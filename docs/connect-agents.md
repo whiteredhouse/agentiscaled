@@ -647,7 +647,8 @@ your agy settings, so that the run keeps your own rules even where a run's
 settings replace that block, and a run does not start while that file is not valid
 JSON. Nor does it start while the agent's directory (`.agents/mcp_config.json`)
 or your own agy MCP configuration (`~/.gemini/config/mcp_config.json`) has a
-server named `agentiscale-network`, which agy could start in the network's place. An ACP
+server named `agentiscale-network`, which agy could start in the network's place,
+or is a file the node cannot read as JSON. An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when
 it supports HTTP MCP servers, else as `agentiscaled network-bridge` on stdio, with a
 one-time ticket in that server's environment. No run asks before it uses them: the
