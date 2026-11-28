@@ -257,6 +257,8 @@ type agentRun struct {
 	cancel  context.CancelCauseFunc
 	begun   bool
 	started time.Time
+	// clock is the task's time up to this turn, which began at started.
+	clock taskClock
 }
 
 // waitingTask is a task that waits for the caller's answer to its agent's
@@ -266,9 +268,9 @@ type waitingTask struct {
 	session  string
 	question string
 	since    time.Time
-	// used is the task's running time so far, and questions the questions
-	// its agent has asked.
-	used      time.Duration
+	// clock is the task's time up to the question, and questions the
+	// questions its agent has asked.
+	clock     taskClock
 	questions int
 	// depth is how far the task had been delegated when it came, which
 	// its answers cannot change.
@@ -473,13 +475,23 @@ func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
 			return
 		}
-		runCtx, stopDeadline := context.WithTimeoutCause(runCtx, s.deadline-prior.used, context.DeadlineExceeded)
+		runCtx, stopDeadline := context.WithTimeoutCause(runCtx, s.deadline-run.clock.active, context.DeadlineExceeded)
 		defer stopDeadline()
 
 		s.mu.Lock()
 		run.begun = true
 		s.mu.Unlock()
-		started := time.Now()
+		started := run.started
+		// spent is the task's time once this turn has ended, as the
+		// metadata of the status that says so.
+		spent := func(meta map[string]any) map[string]any {
+			if meta == nil {
+				meta = map[string]any{}
+			}
+			now := time.Now()
+			meta[metaUsage] = usageMeta(run.clock.ended(started, now).usage(now))
+			return meta
+		}
 		// The run reports its steps while it works; the latest goes to the
 		// caller as the message of the working status, at most one every
 		// progressEvery and maxProgress in a turn, since each one stays in
@@ -497,7 +509,7 @@ func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		// with the turn: revoked when it ends, expired when its time is up.
 		release := func() {}
 		if s.network != nil && depth < maxDelegationDepth {
-			left := s.deadline - prior.used
+			left := s.deadline - run.clock.active
 			access, revoke, err := s.network.grant(runCtx, s.name, execCtx.TaskID, left, depth+1)
 			if err != nil {
 				log.Printf("agent %s: this turn of task %s runs without the network: %v", s.name, execCtx.TaskID, err)
@@ -552,27 +564,31 @@ func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			// Cancel has already ended the task.
 			return
 		case errors.Is(cause, context.Canceled):
-			end(a2a.TaskStateCanceled, "cancelled", "cancelled: the node is shutting down", map[string]any{metaExecutionBegun: true})
+			end(a2a.TaskStateCanceled, "cancelled", "cancelled: the node is shutting down", spent(map[string]any{metaExecutionBegun: true}))
 			return
 		case errors.Is(cause, context.DeadlineExceeded):
-			end(a2a.TaskStateFailed, "timeout", fmt.Sprintf("timed out after %s", s.deadline), nil)
+			end(a2a.TaskStateFailed, "timeout", fmt.Sprintf("timed out after %s", s.deadline), spent(nil))
 			return
 		}
 		if err != nil {
-			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), nil)
+			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), spent(nil))
 			return
 		}
 		if out.Question {
-			if why := s.wait(execCtx.TaskID, waitingTask{sender: sender, session: out.Session, question: out.Text, since: time.Now(),
-				used: prior.used + time.Since(started), questions: prior.questions + 1, depth: depth, contextID: execCtx.ContextID}); why != "" {
-				end(a2a.TaskStateFailed, "failed", "task failed: "+why, nil)
+			asked := time.Now()
+			clock := run.clock.ended(started, asked)
+			if why := s.wait(execCtx.TaskID, waitingTask{sender: sender, session: out.Session, question: out.Text, since: asked,
+				clock: clock, questions: prior.questions + 1, depth: depth, contextID: execCtx.ContextID}); why != "" {
+				end(a2a.TaskStateFailed, "failed", "task failed: "+why, spent(nil))
 				return
 			}
 			// The slot is free before the caller learns of the question,
 			// so that the answer finds it free.
 			s.finish(run)
 			// A question the caller never gets ends the task.
-			waits = yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, agentText(execCtx, out.Text)), nil)
+			ask := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, agentText(execCtx, out.Text))
+			ask.Metadata = map[string]any{metaUsage: usageMeta(clock.usage(asked))}
+			waits = yield(ask, nil)
 			return
 		}
 		artifact := a2a.NewArtifactEvent(execCtx, a2a.NewTextPart(out.Text))
@@ -581,7 +597,7 @@ func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			return
 		}
 		ev := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil)
-		ev.Metadata = map[string]any{metaTerminal: "completed"}
+		ev.Metadata = spent(map[string]any{metaTerminal: "completed"})
 		yield(ev, nil)
 	}
 }
@@ -653,19 +669,22 @@ func (s *agentService) expireLocked(id a2a.TaskID) {
 	}
 	s.endTaskLocked(id)
 	reason := s.answerTimeoutReason()
-	go s.lapse(a2a.TaskInfo{TaskID: id, ContextID: w.contextID}, reason)
+	now := time.Now()
+	waited := w.clock
+	waited.waited += max(now.Sub(w.since), 0)
+	go s.lapse(a2a.TaskInfo{TaskID: id, ContextID: w.contextID}, reason, waited.usage(now))
 }
 
 // lapse publishes that the task, whose answer did not come in time, has
 // timed out. It is the agent's own update to its task, not a caller's: the
 // task store and whoever follows the task get the terminal state, as from any
 // other end of a task.
-func (s *agentService) lapse(task a2a.TaskInfo, reason string) {
+func (s *agentService) lapse(task a2a.TaskInfo, reason string, usage caller.Usage) {
 	if s.updates == nil {
 		return
 	}
 	end := a2a.NewStatusUpdateEvent(task, a2a.TaskStateFailed, agentText(task, reason))
-	end.Metadata = map[string]any{metaTerminal: "timeout", metaExecutionBegun: true}
+	end.Metadata = map[string]any{metaTerminal: "timeout", metaExecutionBegun: true, metaUsage: usageMeta(usage)}
 	retry := 25 * time.Millisecond
 	for s.life.Err() == nil {
 		ctx, cancel := context.WithTimeout(s.life, 10*time.Second)
@@ -785,7 +804,8 @@ func (s *agentService) admit(execCtx *a2asrv.ExecutorContext, from taskSender, f
 		delete(s.waiting, execCtx.TaskID)
 	}
 	// An answer continues a task that already executed its previous turn.
-	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: time.Now()}
+	now := time.Now()
+	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now)}
 	return s.current, prior, "", nil
 }
 
@@ -1012,13 +1032,23 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 		// Expiry may have removed the waiting entry while the store still
 		// holds the question that proves the task already ran.
 		begun := execCtx.StoredTask != nil && execCtx.StoredTask.Status.State == a2a.TaskStateInputRequired
+		now := time.Now()
+		var usage *caller.Usage
 		if run := s.current; run != nil && run.taskID == execCtx.TaskID {
 			begun = begun || run.begun
 			run.cancel(errCancelledByCaller)
+			if run.begun {
+				u := run.clock.ended(run.started, now).usage(now)
+				usage = &u
+			}
 		}
 		// A task waiting for an answer has run already.
-		if _, ok := s.waiting[execCtx.TaskID]; ok {
+		if w, ok := s.waiting[execCtx.TaskID]; ok {
 			begun = true
+			c := w.clock
+			c.waited += max(now.Sub(w.since), 0)
+			u := c.usage(now)
+			usage = &u
 			s.endTaskLocked(execCtx.TaskID)
 		}
 		s.mu.Unlock()
@@ -1028,6 +1058,9 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 		}
 		ev := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, agentText(execCtx, text))
 		ev.Metadata = map[string]any{metaTerminal: "cancelled", metaExecutionBegun: begun}
+		if usage != nil {
+			ev.Metadata[metaUsage] = usageMeta(*usage)
+		}
 		yield(ev, nil)
 	}
 }
