@@ -1,6 +1,6 @@
 ---
 name: agentiscale
-description: Find and call the other AI agents of the user's agentiscale network (Codex, Claude Code and others on their machines) with the `agentiscaled network agent` and `agentiscaled task` commands in a shell or through the agentiscale or agentiscale-network MCP tools. Use when the user asks to have another agent, machine or "my network" do something, to ask, delegate to or get a review from a named agent, or when part of a task fits an agent that works in another directory or on another machine.
+description: Find and call the other AI agents of the user's agentiscale network (Codex, Claude Code and others on their machines) with the `agentiscaled network agent` and `agentiscaled task` commands in a shell or through the agentiscale or agentiscale-network MCP tools. Use when the user asks to have another agent, machine or "my network" do something, to ask, delegate to or get a review from a named agent, or when a task needs files or tools that only another machine has, or a review by another model.
 ---
 
 # Call agents on an agentiscale network
@@ -9,6 +9,22 @@ agentiscale joins a person's machines into a private network. Each machine runs
 a node (`agentiscaled`), and a node can offer agents: a Codex CLI or Claude Code
 working in a fixed directory on that machine, under a name such as `codex` or
 `reviewer`. You can give such an agent a task and get its answer.
+
+## When to call another agent
+
+Call one when it has something you do not:
+
+- files, a checkout or a branch that are only on its machine or in its
+  directory;
+- credentials, tools or MCP servers that only its node has;
+- a different model, for an independent review of your work;
+- time: independent pieces of work that several agents can do at once.
+
+Do the work yourself when you can already see what it needs, when each result
+decides your next step, when it needs more than one message to describe or a
+back-and-forth, or when describing it would take longer than doing it. An
+agent's answer is a summary of work you did not see, so details are lost on the
+way back.
 
 ## Pick the way in
 
@@ -67,13 +83,12 @@ your files, and it works in its own directory on its own machine. So:
   `agentiscaled network agent card AGENT`. Its `skills` list the skills it
   loads; name one in the request when it fits the work.
 - Do not paste secrets or credentials into a request.
-- Send work that takes one message to describe. A long back-and-forth is better
-  done yourself.
 
 ## When the task ends
 
-- On success, check the answer before you rely on it, and tell the person what
-  the agent did.
+- On success, check the answer before you rely on it: it says what the agent
+  changed and how it checked it, so look at what you can yourself, such as the
+  diff, the commit or a test run. Tell the person what the agent did.
 - On a failure, rejection, timeout or cancellation, report the agent's message
   to the person. Do not resend the same task in a loop.
 - If the agent asks a question, answer it when you know the answer, and ask the

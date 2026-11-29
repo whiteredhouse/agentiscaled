@@ -555,7 +555,9 @@ file sets is the agent's model in `agent list`, `network agent list` and the
 console; on the other runtime, and without a definition, they say `default`.
 
 Each task starts a fresh session with none of the caller's conversation, so it
-suits a task you can describe in one message. While it works, the task's
+suits a task you can describe in one message. The agent is asked to start its
+result with the answer, then list what it changed and what it ran or read to
+check it, so that the caller can check the result rather than replay the work. While it works, the task's
 message is the agent's latest step (at most one every 3 seconds), so the caller
 sees what it is doing when it follows the task with `get_task`; a client that
 shows MCP progress notifications also gets each step while `get_task` waits.
