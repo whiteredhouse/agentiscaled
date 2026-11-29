@@ -86,9 +86,10 @@ your files, and it works in its own directory on its own machine. So:
 
 ## When the task ends
 
-- On success, check the answer before you rely on it: it says what the agent
-  changed and how it checked it, so look at what you can yourself, such as the
-  diff, the commit or a test run. Tell the person what the agent did.
+- On success, check the answer before you rely on it: unless you asked for a
+  particular form of answer, it says what the agent changed and how it checked
+  it, so look at what you can yourself, such as the diff, the commit or a test
+  run. Tell the person what the agent did.
 - On a failure, rejection, timeout or cancellation, report the agent's message
   to the person. Do not resend the same task in a loop.
 - If the agent asks a question, answer it when you know the answer, and ask the

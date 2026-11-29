@@ -52,11 +52,14 @@ func parseTurn(message, session string) (turnResult, error) {
 }
 
 // resultInstructions say what a result holds: the caller gets it as a
-// summary of work it did not see, so it needs the answer first and enough
-// to check it, not the steps.
-const resultInstructions = `Start the result with the answer in a few sentences. Then list what you
-changed, if anything (files, commit or branch), and what you ran or read to check it. Leave out
-the steps you took to get there.`
+// summary of work it did not see, so by default it needs the answer first
+// and enough to check it, not the steps. A form of answer the request asks
+// for, such as one value or JSON that the caller parses, comes first.
+const resultInstructions = `If the request asks for a particular form of answer, such as only a value,
+a list or JSON, give exactly that and nothing else. Otherwise start the result with
+the answer in a few sentences, then list what you changed, if anything (files, commit
+or branch), and what you ran or read to check it, and leave out the steps you took
+to get there.`
 
 const turnInstructions = `When you are done, answer with status "done" and the result as text.
 ` + resultInstructions + `
