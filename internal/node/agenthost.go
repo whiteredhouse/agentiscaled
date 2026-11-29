@@ -332,6 +332,7 @@ func (h *agentHost) reload(force bool) (reloadAnswer, error) {
 	h.mu.Unlock()
 
 	var startErr error
+	var started []*runningAgent
 	for i := range agents {
 		a := made[i]
 		if a == nil {
@@ -348,7 +349,21 @@ func (h *agentHost) reload(force bool) (reloadAnswer, error) {
 			break
 		}
 		next[i] = r
+		started = append(started, r)
 		answer.Started = append(answer.Started, a.Name)
+	}
+	// A change that stopped nothing can be taken back whole: the node
+	// withdraws what it started of it and serves what it served, so the
+	// change is refused rather than left partly applied.
+	if startErr != nil && len(stopping) == 0 {
+		for _, r := range started {
+			if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
+				log.Printf("agent %s: withdraw from the network: %v", r.Name, err)
+			}
+			r.stop()
+			<-r.done
+		}
+		return refuse(startErr)
 	}
 	h.mu.Lock()
 	h.running = slices.DeleteFunc(next, func(r *runningAgent) bool { return r == nil })

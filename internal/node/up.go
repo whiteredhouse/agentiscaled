@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -329,6 +330,11 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			c.bindAddr = ""
 		}
 	}
+	// A change that the running node can apply in place leaves its other
+	// agents running as they are, so one of them that no longer passes
+	// its checks (such as a directory that is gone) only stops a restart.
+	inPlace := opts.inPlace && haveSaved && !*noService && inPlacePossible(c.dataDir, saved)
+	var otherAgentErr error
 	for i := range c.agents {
 		// The agent being replaced is checked as it will be, below, so
 		// that a change can repair it, such as a directory that moved.
@@ -336,7 +342,10 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			continue
 		}
 		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
-			return err
+			if !inPlace {
+				return err
+			}
+			otherAgentErr = cmp.Or(otherAgentErr, err)
 		}
 	}
 	if opts.addAgent != nil {
@@ -403,20 +412,27 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 
 	// A change of agents alone, which a node that serves agents before and
 	// after it applies in place, keeping its other agents and their tasks.
-	if opts.inPlace && haveSaved && !*noService && len(c.agents) > 0 {
-		if inPlacePossible(c.dataDir, saved) {
-			next := saved
-			next.Agents = c.agents
-			applied, partial, err := applyInPlace(ctx, c.dataDir, saved, next, !opts.refuseBusy, out)
-			if applied {
-				return err
-			}
-			// A node that changed part of it serves neither the old
-			// agents nor the new: only the restart below repairs it.
-			if partial {
-				opts.refuseBusy = false
-			}
+	partial := false
+	if inPlace && len(c.agents) > 0 {
+		next := saved
+		next.Agents = c.agents
+		var applied bool
+		applied, partial, err = applyInPlace(ctx, c.dataDir, saved, next, !opts.refuseBusy, out)
+		if applied {
+			return err
 		}
+		// A node that changed part of it serves neither the old
+		// agents nor the new: only the restart below repairs it.
+		if partial {
+			opts.refuseBusy = false
+		}
+	}
+	// A restart starts every agent again, so each must pass its checks.
+	if otherAgentErr != nil {
+		if partial {
+			return fmt.Errorf("the running node is partly changed, and the restart that would repair it needs every agent to pass its checks: %w", otherAgentErr)
+		}
+		return otherAgentErr
 	}
 
 	exe, err := stableExecutable()

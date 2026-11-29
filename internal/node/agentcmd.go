@@ -341,10 +341,21 @@ func runAgentRemove(args []string, out io.Writer) error {
 	if err := saveSettings(dir, s); err != nil {
 		return fmt.Errorf("save settings: %w", err)
 	}
-	err = restartNode(dir, s, svc, out)
+	if err := restartNode(dir, s, svc, out); err != nil {
+		// The agent's state stays, and the node runs as it did.
+		if serr := saveSettings(dir, saved); serr != nil {
+			return errors.Join(err, fmt.Errorf("put back the previous settings: %w", serr))
+		}
+		if running {
+			if rerr := restartNode(dir, saved, svc, io.Discard); rerr != nil {
+				return errors.Join(err, fmt.Errorf("start the background service as it was: %w", rerr))
+			}
+		}
+		return fmt.Errorf("%w\nNothing was removed; %s is offered as before", err, caller.ShownAgentName(name))
+	}
 	forget()
 	fmt.Fprint(out, gone)
-	return err
+	return nil
 }
 
 // restartNode restarts a node's background service so that it runs with

@@ -25,11 +25,17 @@ import (
 type fakeRegistry struct {
 	mu     sync.Mutex
 	events []string
+	refuse string // a service name it cannot offer, as when the router is away
 }
 
 func (r *fakeRegistry) RegisterStaticServices(_ context.Context, services []api.ServiceConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, s := range services {
+		if s.Name == r.refuse {
+			return errors.New("router unavailable")
+		}
+	}
 	for _, s := range services {
 		r.events = append(r.events, "offer "+s.Name)
 	}
@@ -323,6 +329,39 @@ func TestBeginCloseTakesNoNewTask(t *testing.T) {
 	}
 }
 
+// R8: a start that fails when the reload stopped no agent takes the
+// change back whole, so the node serves what it served and the command
+// puts the settings back; once it stopped one, the node is partly changed.
+func TestReloadTakesBackAChangeThatStoppedNothing(t *testing.T) {
+	h, reg, def := hostNode(t)
+	one, two := serviceOf(h, "one"), serviceOf(h, "two")
+	reg.refuse = "four"
+	changeAgents(t, def, func(a []agentConfig) []agentConfig {
+		three, four := a[0], a[0]
+		three.Name, three.ID, four.Name, four.ID = "three", "three", "four", "four"
+		return append(a, three, four)
+	})
+	_, err := h.reload(false)
+	if reloadKind(err) != reloadRefused || !strings.Contains(err.Error(), "router unavailable") {
+		t.Fatalf("a new agent the network cannot take: %v", err)
+	}
+	if got := reg.take(); !slices.Equal(got, []string{"offer three", "withdraw three"}) {
+		t.Errorf("registry: %v", got)
+	}
+	if names := h.names(); len(names) != 2 || names[0] != "one" || names[1] != "two" || serviceOf(h, "one") != one || serviceOf(h, "two") != two {
+		t.Errorf("served: %v", names)
+	}
+
+	reg.refuse = "renamed"
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Name = "renamed"; return a[:2] })
+	if _, err := h.reload(false); reloadKind(err) != reloadPartial {
+		t.Fatalf("a renamed agent the network cannot take: %v", err)
+	}
+	if names := h.names(); len(names) != 1 || names[0] != "one" {
+		t.Errorf("served once partly changed: %v", names)
+	}
+}
+
 // standInNode answers the local agent API of a running node: what its
 // agents do, and a reload as reload says.
 type standInNode struct {
@@ -504,6 +543,54 @@ func TestAgentRemoveAppliesInPlace(t *testing.T) {
 	}
 	if sup.stops != 0 || !slices.Equal(n.reloads, []bool{false, true}) {
 		t.Errorf("%d stops, reloads %v", sup.stops, n.reloads)
+	}
+}
+
+// R5, R9: a change the node applies in place leaves its other agents
+// running as they are, so one that no longer passes its checks does not
+// stop it; a restart starts every agent again, so then it does.
+func TestAgentSetInPlaceLeavesTheOtherAgentsChecks(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	s, _ := loadSettings(def)
+	if err := os.RemoveAll(s.Agents[1].Dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, io.Discard); err != nil {
+		t.Fatalf("set next to an agent whose directory is gone: %v", err)
+	}
+	if !slices.Equal(n.reloads, []bool{false}) || sup.starts != 0 {
+		t.Errorf("reloads %v, %d starts", n.reloads, sup.starts)
+	}
+	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Again."}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), s.Agents[1].Dir) {
+		t.Fatalf("restart with an agent whose directory is gone: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
+		t.Errorf("refused, the settings changed or the node stopped (%d stops)", sup.stops)
+	}
+}
+
+// R11: remove that restarts the node keeps the agent, its state and the
+// running service when the restart fails.
+func TestAgentRemoveRollsBackAFailedRestart(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
+	if err := saveDrain(def, "second", drainMark{Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	sup.failStarts = 1
+	err := RunAgent(shortCtx(t), []string{"remove", "-data-dir", def, "second"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "Nothing was removed") {
+		t.Fatalf("remove whose restart fails: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings changed:\n%s", after)
+	}
+	if loadDrain(drainPath(def, "second")) == nil || !sup.running || sup.starts != 2 {
+		t.Errorf("drain %v, service running %v after %d starts", loadDrain(drainPath(def, "second")), sup.running, sup.starts)
 	}
 }
 
