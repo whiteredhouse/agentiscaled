@@ -41,7 +41,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the change cancels")
 	assumeYes := fs.Bool("y", false, "Ask nothing, such as to sign a new runtime in")
 	fs.Usage = func() {
-		fmt.Fprint(fs.Output(), "usage: agentiscaled agent set [NAME] -FLAG VALUE ...\n\nChanges the settings it is given of an agent this machine offers and keeps the rest,\nand the agent's state: its private sign-in, drain and delivery history. NAME may be\nleft out when this machine offers one agent. The node restarts to apply the change.\n\n")
+		fmt.Fprint(fs.Output(), "usage: agentiscaled agent set [NAME] -FLAG VALUE ...\n\nChanges the settings it is given of an agent this machine offers and keeps the rest,\nand the agent's state: its private sign-in, drain and delivery history. NAME may be\nleft out when this machine offers one agent. A running node applies the change in place;\nits other agents keep their tasks.\n\n")
 		fs.PrintDefaults()
 	}
 	rest, err := parseInterleaved(fs, args)
@@ -78,16 +78,12 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	// now as its ID, so that a new name leaves the state where it is.
 	a.ID = old.stateKey()
 
-	// The change stops the agent, which cancels its tasks, and a restart
-	// of the node every agent's. Asked now, so that the command stops
-	// before any question; the node asks again as it stops the agent
-	// (agentHost.reload), or bringUp before a restart (refuseBusy).
+	// The change stops the agent, which cancels its tasks. Asked now, so
+	// that the command stops before any question; the node asks again as
+	// it stops the agent (agentHost.reload), and a restart, which stops
+	// every agent, asks about all of them (saveAndRestart).
 	if !*force {
-		var only []string
-		if inPlacePossible(dataAbs, s) {
-			only = []string{old.Name}
-		}
-		if err := busyAgentsError(ctx, dataAbs, only...); err != nil {
+		if err := busyAgentsError(ctx, dataAbs, old.Name); err != nil {
 			return err
 		}
 	}
@@ -199,23 +195,27 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	// A change that fails leaves the agent as it was: its settings and its
-	// definition's copy together, whatever bringUp saved before it failed.
-	restoreSettings := keepSettingsFile(dataAbs)
-	var restoreDefinition func() error
+	// The agent takes the place of the one with its ID, checked as the
+	// node starts it; a new definition is copied into its state only as
+	// the change is applied, and checked now from its file.
+	next := config{dataDir: dataAbs, agents: slices.Clone(s.Agents)}
+	var definitions map[string]string
+	checked := a
 	if defPath != "" {
-		restoreDefinition = keepDefinitionCopies(dataAbs, key)
-		if a.Definition, err = copyDefinition(dataAbs, key, defPath); err != nil {
-			return errors.Join(err, restoreDefinition())
-		}
+		checked.Definition = ""
+		definitions = map[string]string{key: defPath}
 	}
-
-	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate, locked: true, inPlace: true, refuseBusy: !*force, restoreState: restoreDefinition}
-	if err := bringUp(ctx, []string{"-data-dir", dataAbs, "-y"}, out, opts); err != nil {
-		return rollBack(err, restoreSettings, restoreDefinition)
+	if err := addAgent(ctx, &next, checked, !s.Foreground, !shellEnv, agentUpdate); err != nil {
+		return err
 	}
-	if set["definition"] && *definition == "" {
-		removeDefinitionCopies(dataAbs, key)
+	if defPath != "" {
+		next.agents[slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == key })].Definition = definitionCopy(dataAbs, key, defPath)
+	}
+	if err := agentsTogether(next.agents, dataAbs); err != nil {
+		return err
+	}
+	if err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force}, out); err != nil {
+		return err
 	}
 	if a.Name != old.Name {
 		fmt.Fprintf(out, "\nAgent %s is now %s in your network. Whatever calls it as %s, such as a script, prompt, workflow or task reference from before, needs the new name.\n", old.Name, a.Name, old.Name)
@@ -265,26 +265,6 @@ func busyAgentsError(ctx context.Context, dataDir string, only ...string) error 
 	}
 	slices.Sort(busy)
 	return fmt.Errorf("applying the change would cancel the tasks running or waiting for an answer of %s: let them finish first, such as with 'agentiscaled agent drain %s -wait', or change it anyway with -force", strings.Join(busy, ", "), busy[0])
-}
-
-// rollBack puts back the settings and definition copy that a failed change
-// replaced, and says so with its error.
-func rollBack(err error, restoreSettings func() error, restoreDefinition func() error) error {
-	if errors.Is(err, errReloadOutcomeUnknown) {
-		return err
-	}
-	if rerr := restoreSettings(); rerr != nil {
-		return errors.Join(err, fmt.Errorf("put back the previous settings: %w", rerr))
-	}
-	if restoreDefinition != nil {
-		if rerr := restoreDefinition(); rerr != nil {
-			if errors.Is(err, rerr) { // bringUp's recovery reported it
-				return err
-			}
-			return errors.Join(err, rerr)
-		}
-	}
-	return fmt.Errorf("%w\nThe agent's settings are as they were.", err)
 }
 
 // runAgentRename is `agent rename OLD NEW`, which is `agent set OLD -name NEW`.

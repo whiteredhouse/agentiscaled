@@ -213,6 +213,9 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	// that changed the agents while this one asked makes it start again,
 	// so that its checks above hold and it never writes another agent's
 	// state.
+	if err := checkJoined(offer.dataDir); err != nil {
+		return err
+	}
 	unlock, err := lockSettings(ctx, offer.dataDir, out, false)
 	if err != nil {
 		return err
@@ -221,58 +224,36 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if now, err := loadSettings(offer.dataDir); err != nil || !reflect.DeepEqual(now.Agents, saved.Agents) {
 		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
 	}
-	// An agent added anew starts out taking tasks, also where an agent
-	// removed before from a node that ran in the foreground left its
-	// drain; but while that node still offers the removed agent, the drain
-	// keeps it from taking tasks, so the name waits for its restart.
-	if !replaced && loadDrain(drainPath(offer.dataDir, offer.id)) != nil {
-		if activity, answer := askNodeActivity(ctx, offer.dataDir); answer == nodeAnswered {
-			if _, served := activity[offer.name]; served {
-				return fmt.Errorf("the running node still offers the removed agent %s until it restarts: restart it first, or pick another name", caller.QuotedAgentName(offer.name))
-			}
-		}
-		if _, err := removeDrain(offer.dataDir, offer.id); err != nil {
-			return err
-		}
-	}
 	if ask != nil {
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
 		}
 	}
-	// A replacement that fails leaves the agent as it was, its settings
-	// and its definition's copy together.
-	restoreSettings := keepSettingsFile(offer.dataDir)
-	var restoreDefinition func() error
-	if replaced {
-		restoreDefinition = keepDefinitionCopies(offer.dataDir, offer.id)
-	}
-	// The node runs the agent with its own copy of the definition, which
-	// only `agent set -definition` or `agent add -replace` replaces.
-	if defPath != "" {
-		if offer.definition, err = copyDefinition(offer.dataDir, offer.id, defPath); err != nil {
-			if restoreDefinition != nil {
-				err = errors.Join(err, restoreDefinition())
-			}
-			return err
-		}
-	}
-	// The node has joined (checked above, and again by bringUp, which never
-	// enrolls for agent add); a node that runs restarts to serve the agent
-	// next to the ones it offers already.
+	// The agent joins the node's agents, checked as the node starts it. A
+	// definition is copied into its state only as the change is applied,
+	// and was checked from its file above. The node runs the agent with
+	// that copy, which only `agent set -definition` or `agent add
+	// -replace` replaces.
 	add := offer.config()
+	add.Definition = ""
 	change := agentNew
 	if *replace {
 		change = agentReplace
 	}
-	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change, locked: true, inPlace: true, refuseBusy: !*force, restoreState: restoreDefinition}); err != nil {
-		if replaced {
-			return rollBack(err, restoreSettings, restoreDefinition)
-		}
+	next := config{dataDir: offer.dataDir, agents: slices.Clone(saved.Agents)}
+	if err := addAgent(ctx, &next, add, !saved.Foreground, false, change); err != nil {
 		return err
 	}
-	if defPath == "" {
-		removeDefinitionCopies(offer.dataDir, offer.id)
+	var definitions map[string]string
+	if defPath != "" {
+		definitions = map[string]string{offer.id: defPath}
+		next.agents[slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == offer.id })].Definition = definitionCopy(offer.dataDir, offer.id, defPath)
+	}
+	if err := agentsTogether(next.agents, offer.dataDir); err != nil {
+		return err
+	}
+	if err := applyAgents(ctx, agentEdit{dataDir: offer.dataDir, saved: saved, agents: next.agents, definitions: definitions, force: *force}, out); err != nil {
+		return err
 	}
 	verb := "has"
 	if replaced {
@@ -317,88 +298,14 @@ func runAgentRemove(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	name, key := s.Agents[i].Name, s.Agents[i].stateKey()
-	saved := s
-	s.Agents = slices.DeleteFunc(slices.Clone(s.Agents), func(a agentConfig) bool { return a.Name == name })
-	// Its state goes once the node no longer serves it, which reads it.
-	forget := func() {
-		removeDefinitionCopies(dir, key)
-		// An agent offered again starts out taking tasks.
-		if _, err := removeDrain(dir, key); err != nil {
-			fmt.Fprintf(out, "Could not lift its drain: %v\n", err)
-		}
-	}
-	gone := fmt.Sprintf("This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
-	svc := newService(dir)
-	running := false
-	if svc != nil && !s.Foreground && svc.installed() {
-		_, running = svc.state(context.Background())
-	}
-	// A node that keeps serving other agents stops this one alone.
-	if len(s.Agents) > 0 && inPlacePossible(dir, saved) {
-		applied, _, err := applyInPlace(context.Background(), dir, saved, s, *force, out)
-		if applied {
-			if err == nil {
-				forget()
-				fmt.Fprint(out, gone)
-			}
-			return err
-		}
-	}
-	// A restart stops every agent of the node.
-	if running && !*force {
-		if err := busyAgentsError(context.Background(), dir); err != nil {
-			return err
-		}
-	}
-	if err := saveSettings(dir, s); err != nil {
-		return fmt.Errorf("save settings: %w", err)
-	}
-	if err := restartNode(dir, s, svc, out); err != nil {
-		// The agent's state stays, and the node runs as it did.
-		if serr := saveSettings(dir, saved); serr != nil {
-			return errors.Join(err, fmt.Errorf("put back the previous settings: %w", serr))
-		}
-		if running {
-			if rerr := restartNode(dir, saved, svc, io.Discard); rerr != nil {
-				return errors.Join(err, fmt.Errorf("start the background service as it was: %w", rerr))
-			}
-		}
-		return fmt.Errorf("%w\nNothing was removed; %s is offered as before", err, caller.ShownAgentName(name))
-	}
-	// A node that runs in the foreground serves the agent until it is
-	// restarted by hand, and reads its state until then.
-	if svc == nil || s.Foreground || !svc.installed() {
-		if activity, answer := askNodeActivity(context.Background(), dir); answer == nodeAnswered {
-			if _, served := activity[name]; served {
-				fmt.Fprintf(out, "The running node offers %s until it restarts, so its drain and definition copy stay.\n", caller.ShownAgentName(name))
-				return nil
-			}
-		}
-	}
-	forget()
-	fmt.Fprint(out, gone)
-	return nil
-}
-
-// restartNode restarts a node's background service so that it runs with
-// changed settings, or says how to when it runs in the foreground.
-func restartNode(dir string, s settings, svc service, out io.Writer) error {
-	if svc == nil || s.Foreground || !svc.installed() {
-		fmt.Fprintf(out, "Restart the node to apply it: agentiscaled run -data-dir %s\n", shellQuote(dir))
-		return nil
-	}
-	exe, err := stableExecutable()
-	if err != nil {
+	name := s.Agents[i].Name
+	// The node stops the agent and then removes its state: its definition
+	// copy and drain (applyAgents).
+	next := slices.DeleteFunc(slices.Clone(s.Agents), func(a agentConfig) bool { return a.Name == name })
+	if err := applyAgents(context.Background(), agentEdit{dataDir: dir, saved: s, agents: next, force: *force}, out); err != nil {
 		return err
 	}
-	if err := svc.stop(); err != nil {
-		return err
-	}
-	if err := svc.start(serviceSpec{exe: exe, dataDir: dir, path: s.Path}); err != nil {
-		return fmt.Errorf("restart the background service: %w", err)
-	}
-	fmt.Fprintf(out, "Restarted %s.\n", svc.name())
+	fmt.Fprintf(out, "This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
 	return nil
 }
 
@@ -504,115 +411,6 @@ const (
 	nodeUnreachable                   // no answer for another reason, such as a timeout
 	nodeBadAnswer                     // an answer that cannot be read
 )
-
-// errReloadOutcomeUnknown says the change is saved and the running node
-// may serve it already: nothing puts it back (rollBack).
-var errReloadOutcomeUnknown = errors.New("the change is saved, but the running node's answer was lost")
-
-// errReloadUnavailable says the node running from dataDir cannot change
-// its agents in place: it is not running, serves no agent (no local agent
-// API) or is from before reloads. The command restarts it instead.
-var errReloadUnavailable = errors.New("the node cannot change its agents in place")
-
-// reloadTimeout bounds a reload, which checks each changed agent's runtime
-// and offers it to the network, which waits for a router.
-var reloadTimeout = 2 * time.Minute
-
-// askNodeReload asks the node running from dataDir to serve the agents its
-// saved settings name now (agentHost.reload), stopping a busy one only
-// with force. Its error is a *reloadError when the node answered why, and
-// errReloadUnavailable when it cannot reload.
-func askNodeReload(ctx context.Context, dataDir string, force bool) (reloadAnswer, error) {
-	// A reload asked is seen through: the node goes on with it whatever
-	// the command does, so the command waits for what it did.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reloadTimeout)
-	defer cancel()
-	client := nodeclient.SocketClient(filepath.Join(dataDir, localAgentSocketName))
-	defer client.CloseIdleConnections()
-	body, _ := json.Marshal(reloadRequest{Force: force})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://agentiscaled/agents/reload", bytes.NewReader(body))
-	if err != nil {
-		return reloadAnswer{}, errReloadUnavailable
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrPermission) {
-			return reloadAnswer{}, errReloadUnavailable
-		}
-		// The node may have applied the change before the answer was lost.
-		return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: "no answer from the node: " + err.Error()}
-	}
-	defer resp.Body.Close()
-	limited := io.LimitReader(resp.Body, 1<<20)
-	switch resp.StatusCode {
-	case http.StatusOK:
-		var answer reloadAnswer
-		if err := json.NewDecoder(limited).Decode(&answer); err != nil {
-			return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: "the node's answer cannot be read"}
-		}
-		return answer, nil
-	case http.StatusNotFound, http.StatusMethodNotAllowed:
-		return reloadAnswer{}, errReloadUnavailable
-	}
-	var rerr reloadError
-	if err := json.NewDecoder(limited).Decode(&rerr); err != nil || rerr.Kind == "" {
-		return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: fmt.Sprintf("the node answered %s", resp.Status)}
-	}
-	return reloadAnswer{}, &rerr
-}
-
-// inPlacePossible says whether a change of the agents alone may be applied
-// to the node running from dataDir with s without a restart (applyInPlace,
-// bringUp's inPlace): it runs as its background service, serves agents
-// and was started with this shell's PATH.
-func inPlacePossible(dataDir string, s settings) bool {
-	svc := newService(dataDir)
-	if svc == nil || s.Foreground || len(s.Agents) == 0 || os.Getenv("PATH") != s.Path {
-		return false
-	}
-	_, running := svc.state(context.Background())
-	return running
-}
-
-// applyInPlace saves next, which differs from saved, the settings the node
-// runs with, only in its agents, and asks the running node to apply it
-// without a restart (agentHost.reload). applied says the command is done:
-// the node serves next, or err says why not. When the node refused, it
-// serves what it served and the settings are saved back; when its answer
-// was lost, the settings stay saved as next, which the node may serve
-// already and serves at the latest when it restarts. Otherwise the
-// settings are saved back too and the caller restarts the node, with
-// every rule of a restart: when it cannot reload, or, with partial, when
-// it could not serve again an agent it had stopped, which only a restart
-// repairs.
-func applyInPlace(ctx context.Context, dataDir string, saved, next settings, force bool, out io.Writer) (applied, partial bool, err error) {
-	if err := saveSettings(dataDir, next); err != nil {
-		return true, false, fmt.Errorf("save settings: %w", err)
-	}
-	_, err = askNodeReload(ctx, dataDir, force)
-	var rerr *reloadError
-	switch {
-	case err == nil:
-		fmt.Fprintln(out, "The running node applied the change without a restart; its other agents kept their tasks.")
-		return true, false, nil
-	case errors.As(err, &rerr) && rerr.Kind == reloadUnknown:
-		return true, false, fmt.Errorf("%w (%v), so it may not serve the change yet; see 'agentiscaled agent list', and restart the node to be sure", errReloadOutcomeUnknown, err)
-	case errors.Is(err, errReloadUnavailable):
-	case errors.As(err, &rerr) && rerr.Kind == reloadPartial:
-		fmt.Fprintf(out, "The running node could not apply the change and could not serve again an agent it had stopped (%v); only a restart repairs it.\n", err)
-		partial = true
-	default:
-		applied = true
-	}
-	if serr := saveSettings(dataDir, saved); serr != nil {
-		return true, partial, errors.Join(err, fmt.Errorf("put back the previous settings: %w", serr))
-	}
-	if applied {
-		return true, false, err
-	}
-	return false, partial, nil
-}
 
 // askNodeActivity asks the node running from dataDir what its agents are
 // doing, within ctx and activityTimeout. Only nodeAnswered says what the

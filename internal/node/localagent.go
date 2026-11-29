@@ -86,11 +86,17 @@ type localAgentSource struct {
 	names    func() []caller.AgentName
 	activity func() []agentActivity
 	drains   func() []*agentService
-	reload   func(force bool) (reloadAnswer, error)
+	reload   func(reloadRequest) (reloadAnswer, error)
 }
 
-// reloadRequest asks the node to serve the agents its settings name now.
+// reloadRequest asks the node to serve Agents and save them as its
+// settings' agents (agentHost.reload).
 type reloadRequest struct {
+	// Agents are all the agents the node is to serve, as saved.
+	Agents []agentConfig `json:"agents"`
+	// Definitions are, by agent ID, the definition files the node copies
+	// into those agents' state for them, as 'agent add -definition' does.
+	Definitions map[string]string `json:"definitions,omitempty"`
 	// Force stops an agent that has a task running or waiting for an
 	// answer, which the stop cancels.
 	Force bool `json:"force,omitempty"`
@@ -234,13 +240,18 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 // with a reloadError, 409 when an agent it would stop is busy, 422 when a
 // check failed (the node changed nothing in either case) and 500 when it
 // is partly changed.
-func serveReload(w http.ResponseWriter, r *http.Request, reload func(force bool) (reloadAnswer, error)) {
+func serveReload(w http.ResponseWriter, r *http.Request, reload func(reloadRequest) (reloadAnswer, error)) {
 	var req reloadRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	answer, err := reload(req.Force)
+	answer, err := reload(req)
+	if errors.Is(err, errReloadNotHere) {
+		// As a node from before reloads: the command restarts it.
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	var rerr *reloadError
 	switch {

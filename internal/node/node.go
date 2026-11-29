@@ -50,9 +50,10 @@ type config struct {
 	// service about when it cannot reach it.
 	networkID string
 
-	// noEnroll keeps a node that has not joined from joining: `agent add`
-	// only offers agents from a joined node, and joining is up's job.
-	noEnroll bool
+	// agentsFromSettings says agents are the ones of the node's settings
+	// ('agentiscaled run'), which a reload changes, and not ones given on
+	// the command line (-agent).
+	agentsFromSettings bool
 
 	// signInToken is the owner's access token during `agentiscaled up`.
 	// It lives in memory for enrollment only and is never stored.
@@ -543,7 +544,7 @@ func run(ctx context.Context, c config) error {
 		if err != nil {
 			return fmt.Errorf("start the agents' network API: %w", err)
 		}
-		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
+		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
 		host.started = func(ctx context.Context, a *hostedAgent) {
 			// Each agent's skills are read on their own, first right
 			// away, so that a slow directory never holds up the node or

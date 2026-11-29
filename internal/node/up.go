@@ -3,7 +3,6 @@ package node
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -138,6 +137,8 @@ func (s settings) config(dataDir string) config {
 		agents:       s.Agents,
 		machineName:  s.MachineName,
 		networkID:    s.network(),
+
+		agentsFromSettings: true,
 	}
 }
 
@@ -191,44 +192,15 @@ func RunUp(ctx context.Context, args []string, out io.Writer) error {
 	return bringUp(ctx, args, out, upOptions{askClients: true, askAgent: true, skill: true})
 }
 
-// upOptions are what differs between `up` and the commands that bring a
-// node up on its behalf, such as `agent add`.
+// upOptions are what differs between `up` and the tests that bring a node
+// up.
 type upOptions struct {
-	// addAgent is the agent that `agent add` offers from the node, or
-	// `agent set` changes, in place of the saved one with its ID. `up`
-	// keeps the saved agents and adds one only through its wizard.
-	addAgent *agentConfig
-	// savedEnv checks addAgent with the owner configuration saved with it
-	// (agentConfig.Env), as `agent set` does unless it is given -runtime
-	// or -owner-config, instead of this shell's.
-	savedEnv bool
-	// change says what addAgent may do to the saved agents (agentChange).
-	change agentChange
-	// locked says the caller holds the node's settings lock already
-	// (lockSettings); otherwise bringUp takes it for all it does.
-	locked bool
-	// restoreState, when set, puts back the agent state the caller changed
-	// for addAgent before bringUp, such as a definition's copy, when
-	// bringUp fails and restarts the previous service: before that
-	// restart, which reads it.
-	restoreState func() error
-	// inPlace has the running node apply the change without a restart
-	// when it can (applyInPlace): only the agents change.
-	inPlace bool
-	// refuseBusy stops before the node's background service is stopped
-	// when any of its agents has a task running or waiting for an answer,
-	// which the restart would cancel (busyAgentsError), as `agent set`
-	// does without -force.
-	refuseBusy bool
 	// askClients and askAgent let the wizard ask which clients to connect
 	// and whether to offer an agent.
 	askClients, askAgent bool
 	// skill installs the agentiscale skill when asked to, and keeps an
 	// installed one current.
 	skill bool
-	// noEnroll stops instead of signing in and joining a node that has not
-	// joined, as `agent add` needs.
-	noEnroll bool
 }
 
 // agentChange is what bringUp's addAgent may do to the saved agents, as
@@ -290,13 +262,11 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 	c.dataDir = dataDir
-	if !opts.locked {
-		unlock, err := lockSettings(ctx, c.dataDir, out, true)
-		if err != nil {
-			return err
-		}
-		defer unlock()
+	unlock, err := lockSettings(ctx, c.dataDir, out, true)
+	if err != nil {
+		return err
 	}
+	defer unlock()
 	saved, err := loadSettings(c.dataDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load settings: %w", err)
@@ -330,33 +300,8 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			c.bindAddr = ""
 		}
 	}
-	// A change that the running node can apply in place leaves its other
-	// agents running as they are, so one of them that no longer passes
-	// its checks (such as a directory that is gone) only stops a restart.
-	inPlace := opts.inPlace && haveSaved && !*noService && inPlacePossible(c.dataDir, saved)
-	var otherAgentErr error
 	for i := range c.agents {
-		// The agent being replaced is checked as it will be, below, so
-		// that a change can repair it, such as a directory that moved.
-		if opts.addAgent != nil && opts.change.replaces(*opts.addAgent, c.agents[i]) {
-			continue
-		}
-		if !inPlace {
-			if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
-				return err
-			}
-			continue
-		}
-		// The node compares an agent with the one it serves as saved,
-		// so the check must not write what it resolves (such as the
-		// command's full path) into the settings it is sent.
-		a := c.agents[i]
-		if err := checkSavedAgent(ctx, &a, c.dataDir, !*noService); err != nil {
-			otherAgentErr = cmp.Or(otherAgentErr, err)
-		}
-	}
-	if opts.addAgent != nil {
-		if err := addAgent(ctx, &c, *opts.addAgent, !*noService, opts.savedEnv, opts.change); err != nil {
+		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
 			return err
 		}
 	}
@@ -417,33 +362,6 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 
-	// A change of agents alone, which a node that serves agents before and
-	// after it applies in place, keeping its other agents and their tasks.
-	partial := false
-	if inPlace && len(c.agents) > 0 {
-		next := saved
-		next.Agents = c.agents
-		var applied bool
-		applied, partial, err = applyInPlace(ctx, c.dataDir, saved, next, !opts.refuseBusy, out)
-		if applied {
-			return err
-		}
-		// A command cancelled meanwhile restarts nothing.
-		if err := ctx.Err(); err != nil {
-			if partial {
-				return fmt.Errorf("the running node is partly changed, and only a restart repairs it: %w", err)
-			}
-			return err
-		}
-	}
-	// A restart starts every agent again, so each must pass its checks.
-	if otherAgentErr != nil {
-		if partial {
-			return fmt.Errorf("the running node is partly changed, and the restart that would repair it needs every agent to pass its checks: %w", otherAgentErr)
-		}
-		return otherAgentErr
-	}
-
 	exe, err := stableExecutable()
 	if err != nil {
 		return err
@@ -452,13 +370,6 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	wasRunning := false
 	if svc != nil {
 		_, wasRunning = svc.state(context.Background())
-		// Last before the stop, which cancels every agent's tasks: a task
-		// that began while this command asked or signed in counts too.
-		if opts.refuseBusy && wasRunning && !*noService {
-			if err := busyAgentsError(ctx, c.dataDir); err != nil {
-				return err
-			}
-		}
 		// Unload an installed job even between automatic restart attempts.
 		if svc.installed() {
 			if err := svc.stop(); err != nil {
@@ -479,19 +390,12 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 				return
 			}
 		}
-		if opts.restoreState != nil {
-			if err := opts.restoreState(); err != nil {
-				runErr = errors.Join(runErr, err, errors.New("the previous background service was not restarted, since it would not find the agent as it was"))
-				return
-			}
-		}
 		if err := svc.start(serviceSpec{exe: exe, dataDir: c.dataDir, path: saved.Path}); err != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("restart previous background service: %w", err))
 		} else {
 			fmt.Fprintln(out, "Restored the previous background service and settings.")
 		}
 	}()
-	c.noEnroll = opts.noEnroll
 	joined, err := ensureJoined(ctx, &c, auth, out)
 	if err != nil {
 		return err
@@ -698,6 +602,26 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	return nil
 }
 
+// checkJoined says when the node's settings name a peer whose identity is
+// gone, as after an interrupted reset: a command that does not join, such
+// as `agent add`, stops then. A node that runs holds its store, and has
+// joined.
+func checkJoined(dataDir string) error {
+	store, err := meshnode.NewStore(dataDir)
+	if err != nil && strings.Contains(err.Error(), "file lock") {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer store.Close()
+	identity, _ := store.LoadIdentity()
+	meshURL, _ := store.LoadControlPlaneURL()
+	if len(identity) == 0 || meshURL == "" {
+		return notJoinedError(dataDir)
+	}
+	return nil
+}
+
 // enrollNew enrolls the node with its new key; tests stand in for the mesh.
 var enrollNew = enrollOnly
 
@@ -722,12 +646,6 @@ func ensureJoined(ctx context.Context, c *config, auth authConfig, out io.Writer
 	}
 	identity, _ := store.LoadIdentity()
 	meshURL, _ := store.LoadControlPlaneURL()
-	// Settings can name a peer whose identity is gone, as after an
-	// interrupted reset; without enrollment, stop before making a key.
-	if c.noEnroll && (len(identity) == 0 || meshURL == "") {
-		store.Close()
-		return joinedNode{}, notJoinedError(c.dataDir)
-	}
 	priv := meshnode.GetOrGenerateKey(store)
 	store.Close()
 	pid, err := peer.IDFromPrivateKey(priv)

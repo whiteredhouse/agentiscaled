@@ -301,24 +301,31 @@ it only by its new name: whatever calls it by the old one, such as a script,
 prompt, workflow or a task reference from before, needs the new name, and
 `agent add` can offer a new agent under the old one.
 
-When the node runs as its background service and offers agents before and after
-the change, `agent add`, `agent set`, `agent rename` and `agent remove` apply it
-to the running node without a restart: the node stops and starts only the agents
-that change, and its other agents keep their tasks and their questions. Stopping
-an agent cancels its tasks, so the command refuses while the agent it stops (the
-one it changes, removes or, with `add -replace`, replaces) has a task running or
-waiting for an answer, and names it. Let it finish, such as with
-`agent drain <name> -wait`, or pass `-force`. The node checks the changed agent as
-it does when it starts, and refuses a change it cannot apply without changing
-anything; the settings and definition then stay as they were.
+When the node runs, as its background service or in the foreground with
+`agentiscaled run`, and offers agents before and after the change, `agent add`,
+`agent set`, `agent rename` and `agent remove` apply it to the running node
+without a restart: the node stops and starts only the agents that change, and
+its other agents keep their tasks and their questions. The node saves the
+change in its settings once it serves it. Stopping an agent cancels its tasks,
+so the command refuses while the agent it stops (the one it changes, removes
+or, with `add -replace`, replaces) has a task running or waiting for an answer,
+and names it. Let it finish, such as with `agent drain <name> -wait`, or pass
+`-force`. The node checks the changed agent as it does when it starts, and
+refuses a change it cannot apply without changing anything; the settings and
+definition then stay as they were. If an agent does not start, the node takes
+the change back and serves its agents as before. In the rare case it cannot
+serve one of them again, the command says so and `agentiscaled up` restarts the
+node with its settings, which are as they were.
 
-Otherwise the command restarts the node, which cancels the running tasks of every
-agent it offers, so it refuses while any of them has one, unless `-force`. That is
-the case for a node in the foreground, one that offers no agent before or after
-the change, one run from a shell with another `PATH`, and a node from before this
-version. `up` always restarts the node. A change that fails, such as when the
-background service does not start, leaves the agent's settings and definition as
-they were.
+Otherwise the command saves the change and restarts the node's background
+service, which cancels the running tasks of every agent it offers, so it
+refuses while any of them has one, unless `-force`. That is the case for a node
+that offers no agent before or after the change, and a node from before this
+version. A node run with `-agent`, which does not serve the agents of its
+settings, and a node in the foreground from before this version, take the
+change when you restart them. `up` always restarts the node. A restart that
+fails, such as when the background service does not start, leaves the agents'
+settings and definitions as they were and starts the previous service again.
 
 ### Drain an agent
 
