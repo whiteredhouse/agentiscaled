@@ -236,9 +236,11 @@ func withOwnerEnv(environ, names, owner []string) []string {
 // ownerVars is the value of each variable that locates the owner's
 // configuration of a's runtime (its ownerEnv) for a, "" for none, so that
 // the runtime's default applies: pinned's (the node's agent.env, which wins
-// for all its agents), else the one saved with a. Each agent has its own,
-// since its runtime gets them apart from the node's other agents
-// (withOwnerVars). An agent without the owner's configuration has none.
+// for all its agents), else the one a has (agentConfig.Env: as `agent add`
+// found it, or for the agent of a node run in the foreground with -agent,
+// as its shell has it). Each agent has its own, since its runtime gets
+// them apart from the node's other agents (withOwnerVars). An agent
+// without the owner's configuration has none.
 func (a agentConfig) ownerVars(pinned map[string]string) map[string]string {
 	if !a.policy().OwnerConfig {
 		return nil

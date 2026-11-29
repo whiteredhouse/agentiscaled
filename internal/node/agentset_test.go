@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"io"
 	"net/http"
 	"os"
@@ -500,21 +501,21 @@ func TestAgentAddOvertakenBeforeItSignsIn(t *testing.T) {
 }
 
 // Each agent runs with its own CODEX_HOME: the one saved with it, else
-// Codex's default, never another agent's or the node's. Here one agent has
-// the default (no saved CODEX_HOME), one a CODEX_HOME of its own, and the
-// node's environment a third.
+// Codex's default, never another agent's or the node's (here a shell's);
+// the node's environment keeps its own. agent.env pins it for every agent.
+// The agent of a node run in the foreground with -agent has its shell's.
 func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 	_, command := agentSetNode(t)
 	data := t.TempDir()
 	prev := loginShellTimeout
 	loginShellTimeout = time.Millisecond
 	t.Cleanup(func() { loginShellTimeout = prev })
+	nodeHome := os.Getenv("CODEX_HOME") // signed in by agentSetNode
 	t.Setenv("HOME", t.TempDir())
 	defaultHome := filepath.Join(os.Getenv("HOME"), ".codex")
 	write(t, filepath.Join(defaultHome, "auth.json"), "{}")
 	own := filepath.Join(t.TempDir(), "own-codex")
 	write(t, filepath.Join(own, "auth.json"), "{}")
-	nodeHome := os.Getenv("CODEX_HOME") // the node's, as from its login shell
 	c := &config{dataDir: data, agents: []agentConfig{
 		{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command},
 		{Runtime: "codex", Name: "own", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + own}},
@@ -528,31 +529,86 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 		if r.home != want {
 			t.Errorf("agent %s: home %s, want %s", agents[i].Name, r.home, want)
 		}
-		env := withOwnerEnv(os.Environ(), codexOwnerEnv, r.ownerEnv)
-		got := ""
-		for _, kv := range env {
-			if v, ok := strings.CutPrefix(kv, "CODEX_HOME="); ok {
-				got = v
-			}
-		}
-		if wantEnv := map[int]string{0: "", 1: own}[i]; got != wantEnv {
-			t.Errorf("agent %s runs with CODEX_HOME %q, want %q", agents[i].Name, got, wantEnv)
+		if got, runWith := codexHomeOfRun(r), map[int]string{1: own}[i]; got != runWith {
+			t.Errorf("agent %s runs with CODEX_HOME %q, want %q", agents[i].Name, got, runWith)
 		}
 	}
 	if os.Getenv("CODEX_HOME") != nodeHome {
 		t.Errorf("the node's CODEX_HOME became %q", os.Getenv("CODEX_HOME"))
 	}
-	// agent.env pins it for every agent.
 	write(t, filepath.Join(data, agentEnvFile), "CODEX_HOME="+own+"\n")
 	if err := os.Chmod(filepath.Join(data, agentEnvFile), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	c.agents = []agentConfig{{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command}}
+	c.agents = []agentConfig{{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + nodeHome}}}
 	if agents, err = newAgents(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
-	if r := agents[0].svc.rt.(*codexRuntime); r.home != own {
-		t.Errorf("with agent.env: home %s, want %s", r.home, own)
+	if r := agents[0].svc.rt.(*codexRuntime); r.home != own || codexHomeOfRun(r) != own {
+		t.Errorf("with agent.env: home %s, runs with %s, want %s", r.home, codexHomeOfRun(r), own)
+	}
+	if err := os.Remove(filepath.Join(data, agentEnvFile)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", nodeHome) // the node put agent.env's in its own
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	agent := agentFlags(fs)
+	if err := fs.Parse([]string{"-agent", "codex", "-agent-dir", t.TempDir(), "-agent-command", command}); err != nil {
+		t.Fatal(err)
+	}
+	c.agents = []agentConfig{*agent()}
+	if agents, err = newAgents(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if r := agents[0].svc.rt.(*codexRuntime); r.home != nodeHome || codexHomeOfRun(r) != nodeHome {
+		t.Errorf("run -agent: home %s, runs with %s, want the shell's %s", r.home, codexHomeOfRun(r), nodeHome)
+	}
+}
+
+// codexHomeOfRun is the CODEX_HOME that a run of r has.
+func codexHomeOfRun(r *codexRuntime) string {
+	home := ""
+	for _, kv := range withOwnerEnv(os.Environ(), codexOwnerEnv, r.ownerEnv) {
+		if v, ok := strings.CutPrefix(kv, "CODEX_HOME="); ok {
+			home = v
+		}
+	}
+	return home
+}
+
+// set checks the agent with the CODEX_HOME the node starts it with, which
+// agent.env pins over the one saved with it: it accepts an agent whose
+// saved one is not signed in, and refuses one whose pinned one is not.
+func TestAgentSetChecksWhatAgentEnvPins(t *testing.T) {
+	def, command := agentSetNode(t)
+	signedIn := os.Getenv("CODEX_HOME")
+	signedOut := filepath.Join(t.TempDir(), "signed-out")
+	if err := os.MkdirAll(signedOut, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pin := func(home string) {
+		write(t, filepath.Join(def, agentEnvFile), "CODEX_HOME="+home+"\n")
+		if err := os.Chmod(filepath.Join(def, agentEnvFile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, _ := loadSettings(def)
+	s.Agents = []agentConfig{{Runtime: "codex", Name: "helper", ID: "helper", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + signedOut}}}
+	writeSettings(t, def, s)
+	pin(signedIn)
+	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "helper", "-description", "Pinned."}, io.Discard); err != nil {
+		t.Fatalf("set with agent.env pinning a signed-in CODEX_HOME: %v", err)
+	}
+	s, _ = loadSettings(def)
+	s.Agents[0].Env = []string{"CODEX_HOME=" + signedIn}
+	writeSettings(t, def, s)
+	pin(signedOut)
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "helper", "-description", "Again."}, io.Discard); err == nil || !strings.Contains(err.Error(), "not signed in") {
+		t.Fatalf("set with agent.env pinning a signed-out CODEX_HOME: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings changed:\n%s", after)
 	}
 }
 

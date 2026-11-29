@@ -238,6 +238,11 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 			return nil
 		}
 		a.setPolicy(policy)
+		// It runs with the owner's configuration as this shell has it,
+		// such as its CODEX_HOME (agentConfig.ownerVars).
+		if _, ok := runtimes[a.Runtime]; ok {
+			a.Env = agentOwnerEnv(a.Runtime, policy)
+		}
 		if a.Runtime == "acp" {
 			// An empty command fails when the agent is checked.
 			a.splitCommand()
@@ -343,13 +348,9 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 		if err := ownerEnv(ctx, c.dataDir); err != nil {
 			return nil, err
 		}
-		fileEnv, err := readAgentEnvFile(filepath.Join(c.dataDir, agentEnvFile))
-		if err != nil {
+		var err error
+		if pinned, err = pinnedOwnerVars(c.dataDir); err != nil {
 			return nil, err
-		}
-		for _, kv := range fileEnv {
-			name, value, _ := strings.Cut(kv, "=")
-			pinned[name] = value
 		}
 	}
 	var agents []*hostedAgent

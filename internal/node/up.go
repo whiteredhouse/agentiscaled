@@ -505,11 +505,16 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	return nil
 }
 
-// checkSavedAgent checks a saved agent with the owner's configuration as
-// it was saved, which may differ from this shell's. Client setup and
-// interactive questions use the invoking shell's configuration.
+// checkSavedAgent checks an agent with the owner's configuration that the
+// node starts it with: as saved with it, under what the node's agent.env
+// pins, which may differ from this shell's (agentConfig.ownerVars). Client
+// setup and interactive questions use the invoking shell's configuration.
 func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, service bool) error {
-	return withOwnerVars(a.ownerVars(nil), func() error { return checkAgent(ctx, a, dataDir, service) })
+	pinned, err := pinnedOwnerVars(dataDir)
+	if err != nil {
+		return err
+	}
+	return withOwnerVars(a.ownerVars(pinned), func() error { return checkAgent(ctx, a, dataDir, service) })
 }
 
 // addAgent checks a new or changed agent, with the owner's configuration as
@@ -518,15 +523,13 @@ func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, servic
 // ID, or without an ID of its name, or next to them. No other agent may
 // have its name or ID.
 func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv bool, change agentChange) error {
-	if savedEnv {
-		if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
-			return err
-		}
-	} else {
-		if err := checkAgent(ctx, &a, c.dataDir, service); err != nil {
-			return err
-		}
+	// The agent keeps the owner's configuration saved with it, or takes
+	// this shell's, and is checked as the node starts it with that.
+	if !savedEnv {
 		a.Env = agentOwnerEnv(a.Runtime, a.policy())
+	}
+	if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
+		return err
 	}
 	if a.ID == "" {
 		if i := slices.IndexFunc(c.agents, func(o agentConfig) bool { return o.Name == a.Name }); i >= 0 {
