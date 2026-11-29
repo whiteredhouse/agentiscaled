@@ -54,7 +54,7 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if cmd != "list" {
 		// connect and disconnect write the settings they read.
-		unlock, err := lockSettings(ctx, dir, out)
+		unlock, err := lockSettings(ctx, dir, out, false)
 		if err != nil {
 			return err
 		}

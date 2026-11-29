@@ -172,6 +172,19 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
+	// From here on no other command changes this node's settings until
+	// this one has written them and restarted the node, and nothing is
+	// written before, a sign-in into the agent's profile included. One
+	// that changed the agents since this one read them makes it start
+	// again.
+	unlock, err := lockSettings(ctx, dataAbs, out, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if now, err := loadSettings(dataAbs); err != nil || !reflect.DeepEqual(now.Agents, s.Agents) {
+		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
+	}
 	// A new runtime, or the agent's own configuration in place of the
 	// owner's, may need a sign-in, which a terminal can take now.
 	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged) {
@@ -182,17 +195,6 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	// Asked and signed in: from here on no other command changes this
-	// node's settings until this one has written them and restarted the
-	// node. One that did while it asked makes it start again.
-	unlock, err := lockSettings(ctx, dataAbs, out)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	if now, err := loadSettings(dataAbs); err != nil || !reflect.DeepEqual(now.Agents, s.Agents) {
-		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
-	}
 	// A change that fails leaves the agent as it was: its settings and its
 	// definition's copy together, whatever bringUp saved before it failed.
 	restoreSettings := keepSettingsFile(dataAbs)

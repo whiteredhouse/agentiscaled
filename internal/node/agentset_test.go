@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -436,35 +437,119 @@ func TestAgentSetRefusesATaskThatBeganMeanwhile(t *testing.T) {
 	}
 }
 
-// An add that another add of the same name overtakes while it signs in
-// stops before it writes anything: it neither replaces the other agent's
-// definition nor its settings.
-func TestAgentAddOvertakenWhileItSignsIn(t *testing.T) {
+// An add that another command overtakes before it takes the settings lock
+// stops before it signs in or writes anything: it neither replaces the
+// other agent's private sign-in, its definition nor its settings.
+func TestAgentAddOvertakenBeforeItSignsIn(t *testing.T) {
 	def, command := agentSetNode(t)
 	project := t.TempDir()
 	first := writeDefinition(t, project, ".claude/agents/first.md", strings.Replace(claudeAgentFile, "name: security-reviewer", "name: first", 1))
 	second := writeDefinition(t, project, ".claude/agents/second.md", strings.Replace(claudeAgentFile, "name: security-reviewer", "name: second", 1))
 	upWizardInput(t, "")
 	old := runAttached
+	signedIn := false
 	runAttached = func(context.Context, *exec.Cmd) error {
-		// Meanwhile, another add of the same name finishes.
-		if err := RunAgent(context.Background(), []string{"add", "-data-dir", def, "codex", "-y", "-name", "writer", "-dir", t.TempDir(), "-command", command, "-definition", first}, io.Discard); err != nil {
-			t.Errorf("the other add: %v", err)
-		}
-		write(t, filepath.Join(agentProfileDir(def, "writer"), "auth.json"), "{}")
+		signedIn = true
 		return nil
 	}
 	t.Cleanup(func() { runAttached = old })
-	err := RunAgent(context.Background(), []string{"add", "-data-dir", def, "codex", "-name", "writer", "-dir", t.TempDir(), "-command", command, "-definition", second, "-owner-config=false"}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "changed while this command ran") {
-		t.Fatalf("the overtaken add: %v", err)
+	prev := settingsLockEvery
+	settingsLockEvery = 5 * time.Millisecond
+	t.Cleanup(func() { settingsLockEvery = prev })
+
+	// Another command holds the lock while this add starts, and adds an
+	// agent of the same name, with a sign-in and a definition of its own.
+	unlock, err := lockSettings(context.Background(), def, io.Discard, false)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var out syncBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- RunAgent(context.Background(), []string{"add", "-data-dir", def, "codex", "-name", "writer", "-dir", t.TempDir(), "-command", command, "-definition", second, "-owner-config=false"}, &out)
+	}()
+	for !strings.Contains(out.String(), "Waiting for another agentiscaled command") {
+		time.Sleep(5 * time.Millisecond)
+	}
+	copied, err := copyDefinition(def, "writer", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := filepath.Join(agentProfileDir(def, "writer"), "auth.json")
+	write(t, auth, `{"other":true}`)
 	s, _ := loadSettings(def)
-	if len(s.Agents) != 1 || s.Agents[0].OwnConfig {
-		t.Fatalf("agents after the overtaken add: %+v", s.Agents)
+	s.Agents = []agentConfig{{Runtime: "codex", Name: "writer", ID: "writer", Dir: t.TempDir(), Command: command, Definition: copied, OwnConfig: true}}
+	writeSettings(t, def, s)
+	unlock()
+
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "changed while this command ran") {
+		t.Fatalf("the overtaken add: %v\n%s", err, out.String())
 	}
-	if d, err := loadDefinition(definitionCopy(def, "writer", s.Agents[0].Definition)); err != nil || d.Name != "first" {
-		t.Fatalf("the other add's definition: %+v, %v", d, err)
+	if signedIn {
+		t.Error("the overtaken add signed in")
+	}
+	if b, _ := os.ReadFile(auth); string(b) != `{"other":true}` {
+		t.Errorf("the other agent's sign-in: %s", b)
+	}
+	if d, err := loadDefinition(copied); err != nil || d.Name != "first" {
+		t.Errorf("the other agent's definition: %+v, %v", d, err)
+	}
+	if now, _ := loadSettings(def); !reflect.DeepEqual(now.Agents, s.Agents) {
+		t.Errorf("agents after the overtaken add: %+v", now.Agents)
+	}
+}
+
+// set refuses a change the node would refuse when it starts, before it
+// saves anything: here agents that would disagree on the CODEX_HOME they
+// share.
+func TestAgentSetRefusesAgentsThatWouldDisagree(t *testing.T) {
+	def, command := agentSetNode(t)
+	s, _ := loadSettings(def)
+	env := []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}
+	s.Agents = []agentConfig{
+		{Runtime: "codex", Name: "helper", ID: "helper", Dir: t.TempDir(), Command: command, Env: env},
+		{Runtime: "codex", Name: "second", ID: "second", Dir: t.TempDir(), Command: command, Env: env},
+	}
+	writeSettings(t, def, s)
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	other := filepath.Join(t.TempDir(), "other-codex")
+	write(t, filepath.Join(other, "auth.json"), "{}")
+	t.Setenv("CODEX_HOME", other)
+	err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "helper", "-owner-config"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "would disagree on CODEX_HOME") {
+		t.Fatalf("set from another CODEX_HOME: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings changed:\n%s", after)
+	}
+}
+
+// The restore of a definition's copy acts once, so that a second call,
+// after a restarted node may read it, neither removes nor rewrites it.
+func TestDefinitionRestoreActsOnce(t *testing.T) {
+	dir := t.TempDir()
+	project := t.TempDir()
+	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
+	copied, err := copyDefinition(dir, "writer", md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := keepDefinitionCopies(dir, "writer")
+	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
+	if _, err := copyDefinition(dir, "writer", toml); err != nil {
+		t.Fatal(err)
+	}
+	restore()
+	if _, err := os.Stat(copied); err != nil {
+		t.Fatalf("after the restore: %v", err)
+	}
+	if _, err := os.Stat(definitionCopy(dir, "writer", toml)); !os.IsNotExist(err) {
+		t.Errorf("the new format's copy stays: %v", err)
+	}
+	write(t, copied, "touched")
+	restore()
+	if b, _ := os.ReadFile(copied); string(b) != "touched" {
+		t.Errorf("a second restore rewrote the copy: %q", b)
 	}
 }
 
@@ -472,7 +557,7 @@ func TestAgentAddOvertakenWhileItSignsIn(t *testing.T) {
 // gives up after settingsLockWait.
 func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
 	dir := t.TempDir()
-	unlock, err := lockSettings(context.Background(), dir, io.Discard)
+	unlock, err := lockSettings(context.Background(), dir, io.Discard, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,13 +565,13 @@ func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
 	settingsLockWait = 50 * time.Millisecond
 	t.Cleanup(func() { settingsLockWait = prev })
 	var out bytes.Buffer
-	if _, err := lockSettings(context.Background(), dir, &out); err == nil || !strings.Contains(err.Error(), "run this one again") || !strings.Contains(out.String(), "Waiting for another agentiscaled command") {
+	if _, err := lockSettings(context.Background(), dir, &out, false); err == nil || !strings.Contains(err.Error(), "run this one again") || !strings.Contains(out.String(), "Waiting for another agentiscaled command") {
 		t.Fatalf("a second lock: %v\n%s", err, &out)
 	}
 	settingsLockWait = 5 * time.Second
 	got := make(chan error, 1)
 	go func() {
-		again, err := lockSettings(context.Background(), dir, io.Discard)
+		again, err := lockSettings(context.Background(), dir, io.Discard, false)
 		if err == nil {
 			again()
 		}
@@ -497,7 +582,7 @@ func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
 	if err := <-got; err != nil {
 		t.Fatalf("the lock once given back: %v", err)
 	}
-	if unlock, err := lockSettings(context.Background(), filepath.Join(dir, "missing"), io.Discard); err != nil {
+	if unlock, err := lockSettings(context.Background(), filepath.Join(dir, "missing"), io.Discard, false); err != nil {
 		t.Fatal(err)
 	} else {
 		unlock()
@@ -505,6 +590,17 @@ func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "missing")); !os.IsNotExist(err) {
 		t.Errorf("the lock made the data directory: %v", err)
 	}
+	// The first up makes the data directory to lock it, so that another
+	// command waits for it too.
+	first, err := lockSettings(context.Background(), filepath.Join(dir, "new"), io.Discard, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settingsLockWait = 50 * time.Millisecond
+	if _, err := lockSettings(context.Background(), filepath.Join(dir, "new"), io.Discard, false); err == nil {
+		t.Error("a second command took the lock of a first up")
+	}
+	first()
 }
 
 // When the changed node does not start and bringUp restarts the previous

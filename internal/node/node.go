@@ -299,41 +299,54 @@ type hostedAgent struct {
 	target string
 }
 
+// agentsTogether checks what the node's agents must agree on, as the node
+// checks it when it starts and the commands that change them before they
+// save: each a name and ID of its own, and one value of each variable of
+// the owner's configuration that they take (agentConfig.Env), since the
+// runtimes read it from the node's environment, which they share. It
+// gives that environment.
+func agentsTogether(agents []agentConfig, dataDir string) (map[string]string, error) {
+	env := map[string]string{}
+	names := map[string]bool{}
+	keys := map[string]bool{}
+	for _, a := range agents {
+		name := a.effectiveName()
+		if names[name] {
+			return nil, fmt.Errorf("two agents are named %s; each agent needs a name of its own", caller.QuotedAgentName(name))
+		}
+		names[name] = true
+		if err := agentIDError(a.ID); err != nil {
+			return nil, fmt.Errorf("agent %s: %w; %s", caller.ShownAgentName(name), err, fixInSettings(dataDir))
+		}
+		if keys[a.stateKey()] {
+			return nil, fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
+		}
+		keys[a.stateKey()] = true
+		for _, kv := range a.Env {
+			v, value, _ := strings.Cut(kv, "=")
+			if prev, ok := env[v]; ok && prev != value {
+				return nil, fmt.Errorf("this node's agents would disagree on %s (%s and %s), which they share: run the command from a shell with the same %s as the others, or change each with 'agentiscaled agent set NAME -owner-config' from one shell", v, prev, value, v)
+			}
+			env[v] = value
+		}
+	}
+	return env, nil
+}
+
 // newAgents checks the agents' configuration before the node starts: each
 // callable service needs a runtime that can run and a name of its own.
 func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 	if len(c.agents) == 0 {
 		return nil, nil
 	}
-	// The runtimes read the owner's configuration from the node's own
-	// environment, which all its agents share.
-	env := map[string]string{}
-	ownerConfig := false
-	names := map[string]bool{}
-	keys := map[string]bool{}
 	for i := range c.agents {
-		a := &c.agents[i]
-		a.Name = a.effectiveName()
-		if names[a.Name] {
-			return nil, fmt.Errorf("two agents are named %s; each agent needs a name of its own", caller.QuotedAgentName(a.Name))
-		}
-		names[a.Name] = true
-		if err := agentIDError(a.ID); err != nil {
-			return nil, fmt.Errorf("agent %s: %w; %s", caller.ShownAgentName(a.Name), err, fixInSettings(c.dataDir))
-		}
-		if keys[a.stateKey()] {
-			return nil, fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(c.dataDir))
-		}
-		keys[a.stateKey()] = true
-		ownerConfig = ownerConfig || a.policy().OwnerConfig
-		for _, kv := range a.Env {
-			name, value, _ := strings.Cut(kv, "=")
-			if prev, ok := env[name]; ok && prev != value {
-				return nil, fmt.Errorf("this node's agents disagree on %s (%s and %s); take it from the same shell for each with 'agentiscaled agent set NAME -owner-config'", name, prev, value)
-			}
-			env[name] = value
-		}
+		c.agents[i].Name = c.agents[i].effectiveName()
 	}
+	env, err := agentsTogether(c.agents, c.dataDir)
+	if err != nil {
+		return nil, err
+	}
+	ownerConfig := slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })
 	for name, value := range env {
 		if err := os.Setenv(name, value); err != nil {
 			return nil, err

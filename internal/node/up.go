@@ -287,7 +287,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	}
 	c.dataDir = dataDir
 	if !opts.locked {
-		unlock, err := lockSettings(ctx, c.dataDir, out)
+		unlock, err := lockSettings(ctx, c.dataDir, out, true)
 		if err != nil {
 			return err
 		}
@@ -390,6 +390,12 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 				}
 			}
 		}
+	}
+
+	// The node checks its agents together when it starts; a change it
+	// would refuse is refused here, before anything is saved or stopped.
+	if _, err := agentsTogether(c.agents, c.dataDir); err != nil {
+		return err
 	}
 
 	exe, err := stableExecutable()

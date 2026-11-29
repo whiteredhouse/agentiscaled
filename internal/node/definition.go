@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 	"go.yaml.in/yaml/v3"
@@ -137,7 +138,9 @@ var definitionExts = []string{".md", ".toml"}
 
 // keepDefinitionCopies reads the agent's copies of a definition now, and
 // gives a function that puts them back as they were, for a change that
-// replaces the copy and then fails.
+// replaces the copy and then fails. It acts once, however often it is
+// called, and puts each kept copy back in one step (a rename over the
+// file), so that a node restarted meanwhile never finds one missing.
 func keepDefinitionCopies(dataDir, key string) (restore func()) {
 	kept := map[string][]byte{}
 	for _, ext := range definitionExts {
@@ -146,11 +149,22 @@ func keepDefinitionCopies(dataDir, key string) (restore func()) {
 			kept[path] = b
 		}
 	}
+	var once sync.Once
 	return func() {
-		removeDefinitionCopies(dataDir, key)
-		for path, b := range kept {
-			_ = os.WriteFile(path, b, 0o600)
-		}
+		once.Do(func() {
+			for _, ext := range definitionExts {
+				path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
+				b, ok := kept[path]
+				if !ok {
+					_ = os.Remove(path)
+					continue
+				}
+				tmp := path + ".tmp"
+				if os.WriteFile(tmp, b, 0o600) == nil {
+					_ = os.Rename(tmp, path)
+				}
+			}
+		})
 	}
 }
 

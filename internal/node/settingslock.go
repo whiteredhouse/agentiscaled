@@ -34,10 +34,16 @@ var errSettingsLocked = errors.New("locked")
 
 // lockSettings takes the settings lock of the node in dataDir, waiting for
 // a command that holds it, and says so on out once. unlock gives it back.
-// A data directory that does not exist yet has nothing to lock, and is not
-// made here.
-func lockSettings(ctx context.Context, dataDir string, out io.Writer) (unlock func(), err error) {
-	if _, err := os.Stat(dataDir); errors.Is(err, os.ErrNotExist) {
+// With create, as for `up`, which sets a node up, a data directory that
+// does not exist yet is made, so that two first `up`s take turns too;
+// without, one that does not exist has no settings to change, and is left
+// so.
+func lockSettings(ctx context.Context, dataDir string, out io.Writer, create bool) (unlock func(), err error) {
+	if create {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return nil, err
+		}
+	} else if _, err := os.Stat(dataDir); errors.Is(err, os.ErrNotExist) {
 		return func() {}, nil
 	}
 	path := filepath.Join(dataDir, settingsLockFile)
