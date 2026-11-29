@@ -30,14 +30,22 @@ type codexRuntime struct {
 	// owner's own with policy.OwnerConfig, else the agent's own in the
 	// node's data directory, with home/home as its HOME, so that no skill,
 	// plugin or setting of the owner's Codex reaches a remote request.
-	home   string
-	policy agentPolicy
+	home string
+	// ownerEnv is the agent's CODEX_HOME, when it has one, for its runs
+	// with policy.OwnerConfig, as it was when the runtime was made
+	// (withOwnerVars), whatever the node's environment has.
+	ownerEnv []string
+	policy   agentPolicy
 	// def, when set, is the agent's definition (-definition).
 	def *agentDefinition
 	// extra goes before the prompt argument; tests point Codex at a fake
 	// model with it.
 	extra []string
 }
+
+// codexOwnerEnv names the variable that locates the owner's Codex
+// configuration (runtimeSpec.ownerEnv).
+var codexOwnerEnv = []string{"CODEX_HOME"}
 
 func newCodexRuntime(command, profileDir string, policy agentPolicy) (runtime, error) {
 	if command == "" {
@@ -68,7 +76,11 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy) (runtime, e
 			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  CODEX_HOME=%s %s login", shellQuote(home), shellQuote(path))
 		}
 	}
-	return &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}, nil
+	r := &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}
+	if policy.OwnerConfig {
+		r.ownerEnv = ownerEnvNow(codexOwnerEnv)
+	}
+	return r, nil
 }
 
 func (r *codexRuntime) setDefinition(d *agentDefinition) { r.def = d }
@@ -442,8 +454,8 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	cmd.Dir = dir
 	if r.policy.OwnerConfig {
 		// The owner's Codex as they run it, whose MCP servers may need
-		// variables of theirs.
-		cmd.Env = os.Environ()
+		// variables of theirs, with this agent's CODEX_HOME.
+		cmd.Env = withOwnerEnv(os.Environ(), codexOwnerEnv, r.ownerEnv)
 	} else {
 		cmd.Env = codexEnv(os.Environ(), r.home)
 	}

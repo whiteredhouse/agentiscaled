@@ -132,20 +132,31 @@ type agentPolicy struct {
 	OwnerConfig bool
 }
 
-// agentStateDir is the node's state for one hosted service. Ordinary offer
-// names are already safe path components. Other accepted names can differ
-// only by case or be dot names; hashing the exact name keeps them distinct
+// agentStateDir is the node's state for one hosted service, by its key
+// (agentConfig.stateKey). Ordinary keys are already safe path components.
+// Other accepted ones, the names of agents saved before IDs, can differ
+// only by case or be dot names; hashing the exact key keeps them distinct
 // even on a case-insensitive filesystem.
-func agentStateDir(dataDir, name string) string {
-	if !validAgentName(name) {
-		name = fmt.Sprintf("~%x", sha256.Sum256([]byte(name)))
+func agentStateDir(dataDir, key string) string {
+	if !validAgentName(key) {
+		key = fmt.Sprintf("~%x", sha256.Sum256([]byte(key)))
 	}
-	return filepath.Join(dataDir, "agents", name)
+	return filepath.Join(dataDir, "agents", key)
 }
 
 // agentProfileDir holds the runtime's private configuration and sign-in.
-func agentProfileDir(dataDir, name string) string {
-	return filepath.Join(agentStateDir(dataDir, name), "profile")
+func agentProfileDir(dataDir, key string) string {
+	return filepath.Join(agentStateDir(dataDir, key), "profile")
+}
+
+// agentIDError tells why a saved ID cannot key an agent's state; none
+// (empty) can. An ID follows the rule for names (caller.ValidAgentName),
+// which the names that keyed agents saved before IDs follow too.
+func agentIDError(id string) error {
+	if id == "" || caller.ValidAgentName(id) {
+		return nil
+	}
+	return fmt.Errorf("invalid id %s", caller.ShownAgentName(id))
 }
 
 // agentNameError tells why a name cannot be an agent's service name in the
@@ -180,14 +191,14 @@ var runtimes = map[string]struct {
 	// would (agentPolicy all true), so that `agent add` does not ask.
 	ownerPolicyOnly bool
 }{
-	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, []string{"CODEX_HOME"}, false},
+	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false},
 	// acp agents are made from their command and arguments
 	// (agentConfig.newRuntime).
 	"acp": {},
 	// agy keeps its sign-in and settings where it alone finds them, and runs
 	// only with the owner's configuration (newAgyRuntime).
 	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, ownerPolicyOnly: true},
-	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, []string{"CLAUDE_CONFIG_DIR"}, false},
+	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false},
 }
 
 func ownerRuntimeConfigDir(variable, defaultDir string) (string, error) {
@@ -200,13 +211,80 @@ func agentOwnerEnv(agent string, policy agentPolicy) []string {
 	if !policy.OwnerConfig {
 		return nil
 	}
+	return ownerEnvNow(runtimes[agent].ownerEnv)
+}
+
+// ownerEnvNow is each of the variables names that this process's
+// environment sets, as NAME=value.
+func ownerEnvNow(names []string) []string {
 	var env []string
-	for _, name := range runtimes[agent].ownerEnv {
+	for _, name := range names {
 		if v := os.Getenv(name); v != "" {
 			env = append(env, name+"="+v)
 		}
 	}
 	return env
+}
+
+// withOwnerEnv is environ with the variables names as owner has them, as
+// NAME=value, and no other value of them: a run takes its own agent's,
+// never another agent's or the node's.
+func withOwnerEnv(environ, names, owner []string) []string {
+	return append(withoutEnv(environ, names), owner...)
+}
+
+// ownerVars is the value of each variable that locates the owner's
+// configuration of a's runtime (its ownerEnv) for a, "" for none, so that
+// the runtime's default applies: pinned's (the node's agent.env, which wins
+// for all its agents), else the one a has (agentConfig.Env: as `agent add`
+// found it, or for the agent of a node run in the foreground with -agent,
+// as its shell has it). Each agent has its own, since its runtime gets
+// them apart from the node's other agents (withOwnerVars). An agent
+// without the owner's configuration has none.
+func (a agentConfig) ownerVars(pinned map[string]string) map[string]string {
+	if !a.policy().OwnerConfig {
+		return nil
+	}
+	vars := map[string]string{}
+	for _, name := range runtimes[a.Runtime].ownerEnv {
+		vars[name] = ""
+		for _, kv := range a.Env {
+			if k, v, _ := strings.Cut(kv, "="); k == name {
+				vars[name] = v
+			}
+		}
+		if v, ok := pinned[name]; ok {
+			vars[name] = v
+		}
+	}
+	return vars
+}
+
+// withOwnerVars runs fn, which makes or checks one agent's runtime, with
+// this process's environment holding vars (ownerVars; "" unsets one), and
+// then puts them back. The runtime keeps what it found then for its runs
+// (ownerEnvNow), so agents with different values never see each other's.
+func withOwnerVars(vars map[string]string, fn func() error) error {
+	for name, value := range vars {
+		previous, existed := os.LookupEnv(name)
+		defer func() {
+			if existed {
+				_ = os.Setenv(name, previous)
+			} else {
+				_ = os.Unsetenv(name)
+			}
+		}()
+		var err error
+		if value == "" {
+			err = os.Unsetenv(name)
+		} else {
+			err = os.Setenv(name, value)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return fn()
 }
 
 // agentService is the receiving side of a task: an A2A 1.0 agent that runs
@@ -283,10 +361,11 @@ var (
 	errCancelledByCaller = errors.New("cancelled by the caller")
 )
 
-// newAgentService keeps the named agent's delivery history in its service
-// directory. All agents on the node share the owner's stop file.
-func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentName) (*agentService, error) {
-	state := agentStateDir(dataDir, name.String())
+// newAgentService keeps the named agent's delivery history in its state
+// directory, by its key (agentConfig.stateKey). All agents on the node
+// share the owner's stop file.
+func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentName, key string) (*agentService, error) {
+	state := agentStateDir(dataDir, key)
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return nil, err
 	}
@@ -294,7 +373,7 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 	if err != nil {
 		return nil, err
 	}
-	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, name.String())}, nil
+	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
 }
 
 // drain is the owner's drain of the agent, or nil while it takes new tasks.

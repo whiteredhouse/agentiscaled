@@ -323,7 +323,8 @@ are unavailable and escalation is refused. An owner-configured automatic reviewe
 can use Codex's supported unattended approval flow. The adapter does not turn that
 reviewer on or approve requests on your behalf. Codex runs as yours
 does, with your `CODEX_HOME` (`~/.codex`, or the `CODEX_HOME` set when you ran `agent add`,
-which `agent add` keeps for node B's service): your sign-in, skills, plugins, settings and MCP
+which `agent add` keeps for node B's service, for that agent alone, so agents on one node
+can use different ones): your sign-in, skills, plugins, settings and MCP
 servers, agentiscale included if you connected Codex, so the agent can call your
 network's other agents. Node B's background service starts with almost no
 environment, so when it starts it reads your login shell's (`$SHELL -l -i`, as your
@@ -332,6 +333,22 @@ terminal does, for at most 10 seconds) and adds the variables it lacks, such as 
 set go in `<data-dir>/agent.env`, one `NAME=value` per line, readable only by you
 (`chmod 600`); they win over both. agentiscaled never writes either. The node's log
 says how many variables came from each.
+
+Which configuration an agent runs with, for `CODEX_HOME` and Claude Code's
+`CLAUDE_CONFIG_DIR` alike. The first row that applies wins:
+
+| The agent | Runs with |
+| --- | --- |
+| Has `-owner-config=false` | Its [private profile](#private-runtime-profiles) |
+| Its node's `agent.env` sets the variable | `agent.env`'s value, for every agent of the node |
+| Was saved with a value (`agent add`, or `agent set -runtime` / `-owner-config`, from a shell that set it) | That value |
+| Is a foreground node's `-agent` | The shell's value |
+| Was saved without one | The runtime's default (`~/.codex`, `~/.claude`) |
+
+Each agent has its own: agents on one node may use different ones, and none
+takes another's or the node's. `agent add`, `agent set` and `up` check an agent
+with the configuration this table gives it, the one the node starts it with. A node
+reads `agent.env` only when one of its agents runs with your configuration.
 
 With `-owner-config=false`, Codex uses the service's [private profile](#private-runtime-profiles)
 as `CODEX_HOME` and the `home` subdirectory as `HOME`. It runs with
@@ -467,14 +484,18 @@ agent's directory, turn it off as above, or offer the agent with
 
 ### Private runtime profiles
 
-With `-owner-config=false`, each named service gets its own profile at
+With `-owner-config=false`, each agent gets its own profile at
 `<data-dir>/agents/<service-key>/profile`. For example, an agent added with
 `-name reviewer` uses `<data-dir>/agents/reviewer/profile`. The service key is
-the name used by `agent add`. The node encodes names from saved settings or
-foreground flags when they contain other characters, such as a dot. Two
-services using the same runtime can sign in to different accounts. If you
-switch runtimes under the same service name, the new runtime uses the same
-profile and can read the files already there.
+the agent's ID, which `agent add` sets to the agent's name (or the name with
+`-2`, `-3` and so on when another agent's state already has that key) and which
+never changes: an agent renamed with `agent set -name` or `agent rename` keeps
+its profile and the rest of its state where they are. An agent saved before
+IDs, or offered with `run -agent` flags, has its name for key. The node encodes
+keys that contain other characters, such as a dot. Two agents using the same
+runtime can sign in to different accounts. If you switch an agent to another
+runtime with `agent set -runtime`, the new runtime uses the same profile and can
+read the files already there.
 
 All three runtimes inherit the node's proxy settings, including any credentials
 in a proxy URL.
@@ -518,8 +539,9 @@ directory (`<data-dir>/agents/<service-key>/definition.md` or `.toml`), which th
 agent's directory may not overlap, so no task can change the agent's role and
 no edit, branch switch or delete in the project changes it unseen. The node
 runs the agent with that copy, and `agent list` shows its path. To take a
-changed file, run the same `agent add` again. `agent remove`, or `agent add`
-of the same name without `-definition`, deletes the copy.
+changed file, run `agent set <name> -definition <file>`. `agent remove`,
+`agent set <name> -definition=`, or `agent add -replace` of the same name
+without `-definition`, deletes the copy.
 
 The rest of the file applies only when the agent's runtime is the one it was
 written for, and never widens the agent's permissions; on the other runtime

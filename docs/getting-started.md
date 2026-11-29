@@ -254,13 +254,15 @@ agentiscaled agent add codex -dir ~/work/my-project
 Add `-name <name>` for a name other than the default, or `-description "<text>"` for
 your own description; `-dir` defaults to the agent's own workspace. `-definition <file>`
 gives the agent the role of a project's subagent definition (`.claude/agents/<name>.md`
-or `.codex/agents/<name>.toml`); see [Give an agent a subagent's role](connect-agents.md#give-an-agent-a-subagents-role). Running
-`agent add` again with the same name changes that agent, and `agent add` with
-another name offers one more agent from the same node, next to the first: there
-is no second sign-in, node or service. `agent list` shows the agents this machine
+or `.codex/agents/<name>.toml`); see [Give an agent a subagent's role](connect-agents.md#give-an-agent-a-subagents-role). `agent add`
+with another name offers one more agent from the same node, next to the first:
+there is no second sign-in, node or service. `agent add` with a name this machine
+offers already is refused, so that a mistyped name never changes another agent;
+`agent set` changes an agent (see [Change an agent](#change-an-agent)), and
+`agent add -replace` sets it up anew from its flags alone. `agent list` shows the agents this machine
 offers and, while the node runs, what each is doing: `idle`, `busy` with a task, or
 `waiting for an answer` to a question it asked its caller (see [Connect agents](connect-agents.md)), with how long. `agent remove <name>` stops offering one, leaving its directory as it
-is; `agent add` and `agent remove` restart the node's background service. `up` keeps the offered agents as
+is; `agent add`, `agent set` and `agent remove` restart the node's background service. `up` keeps the offered agents as
 they are; it takes no agent flags. `status`, `down` and `reset` address
 this same node. Reset keeps its agents' configuration and runtime sign-ins.
 
@@ -270,6 +272,40 @@ until `agentiscaled up`. A node in the foreground (`agentiscaled run`, or a
 container) stops with its process: press Ctrl-C or stop the container.
 `agent remove <name>` takes one agent off, and `agentiscaled task cancel`
 stops one task.
+
+### Change an agent
+
+`agent set` changes the settings you give it and keeps the rest:
+
+```sh
+agentiscaled agent set reviewer -runtime claude
+agentiscaled agent set reviewer -dir ~/work/other-project -description "Reviews the API."
+agentiscaled agent rename reviewer api-reviewer
+```
+
+It takes `-name`, `-runtime`, `-dir`, `-description`, `-command`, `-definition`
+and the policy flags of `agent add` (`-owner-config`, `-dir-instructions`,
+`-dir-skills`). `-name` renames the agent, as `agent rename OLD NEW` does.
+`-runtime` moves it to another runtime, which starts from its own default command
+unless you give `-command`. `-definition FILE` takes a new or changed role and
+`-definition=` takes it away. An empty `-description=` or `-command=` goes back
+to the runtime's. The agent keeps the configuration of your runtime that it was
+added with, such as `CODEX_HOME`, unless you give `-runtime` or `-owner-config`,
+which take it as this shell finds it, as `agent add` does. Each agent has its own,
+so this changes no other agent.
+
+The agent keeps its state in the node's data directory: its private sign-in
+(`-owner-config=false`), its definition's copy, its drain and the record of the
+tasks it was sent. A renamed agent stays drained if it was. The network knows
+it only by its new name: whatever calls it by the old one, such as a script,
+prompt, workflow or a task reference from before, needs the new name, and
+`agent add` can offer a new agent under the old one.
+
+`agent set` restarts the node, which cancels the running tasks of every agent it
+offers, so it refuses while any of them has a task running or waiting for an
+answer, and names them. Let them finish, such as with `agent drain <name> -wait`,
+or pass `-force`. A change that fails, such as when the background service does
+not start, leaves the agent's settings and definition as they were.
 
 ### Drain an agent
 

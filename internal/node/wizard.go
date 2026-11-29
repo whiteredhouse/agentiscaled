@@ -21,6 +21,9 @@ import (
 type wizard struct {
 	in  *bufio.Reader
 	out io.Writer
+	// taken are the names of the agents this machine offers already,
+	// which chooseAgent does not take for a new one.
+	taken []string
 }
 
 // interactive tells whether `up` may ask: only with a person at a terminal
@@ -186,11 +189,14 @@ type agentOffer struct {
 	definition  string   // absolute path, empty for none
 	dataDir     string
 	policy      agentPolicy
+	// id keys the agent's state (agentConfig.ID), picked before anything
+	// is saved there, such as its sign-in.
+	id string
 }
 
 // config is the offered agent as the node keeps it.
 func (o *agentOffer) config() agentConfig {
-	a := agentConfig{Runtime: o.runtime, Name: o.name, Dir: o.agentDir, Command: o.command, Args: o.args, Description: o.description, Definition: o.definition}
+	a := agentConfig{Runtime: o.runtime, Name: o.name, ID: o.id, Dir: o.agentDir, Command: o.command, Args: o.args, Description: o.description, Definition: o.definition}
 	a.setPolicy(o.policy)
 	return a
 }
@@ -243,6 +249,10 @@ func (w *wizard) chooseAgent(confirm bool, policy agentPolicy, flagsSet map[stri
 			return nil, nil
 		} else if err != nil {
 			return nil, err
+		}
+		if slices.Contains(w.taken, answer) {
+			fmt.Fprintf(w.out, "  This machine already offers %s; pick another name, or change that agent with 'agentiscaled agent set %s'.\n", answer, answer)
+			continue
 		}
 		if validAgentName(answer) {
 			name = answer
@@ -338,14 +348,27 @@ func expandHome(path string) string {
 	return path
 }
 
-// prepareAgent signs the runtime in before the selected node starts.
+// prepareAgent signs the runtime in before the selected node starts, with
+// the configuration the node will run it with: this shell's, under what the
+// node's agent.env pins (agentConfig.ownerVars).
 func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
+	a := o.config()
+	a.Env = agentOwnerEnv(o.runtime, o.policy)
+	pinned, err := agentPins(a, o.dataDir)
+	if err != nil {
+		return err
+	}
+	return withOwnerVars(a.ownerVars(pinned), func() error { return w.signIn(ctx, o) })
+}
+
+// signIn is prepareAgent's sign-in, with the agent's configuration set.
+func (w *wizard) signIn(ctx context.Context, o *agentOffer) error {
 	spec := runtimes[o.runtime]
 	command := o.command
 	if command == "" {
 		command = spec.defaultCommand
 	}
-	profileDir := agentProfileDir(o.dataDir, o.name)
+	profileDir := agentProfileDir(o.dataDir, o.config().stateKey())
 	if spec.login != nil && !spec.signedIn(command, profileDir, o.policy) {
 		cmd, shown := spec.login(ctx, command, profileDir, o.policy)
 		if spec.envSignedIn != nil && spec.envSignedIn(o.policy) {

@@ -33,7 +33,7 @@ func TestACPRealAgent(t *testing.T) {
 	if err := checkAgent(t.Context(), &a, data, false); err != nil {
 		t.Fatal(err)
 	}
-	svc, err := newAgent(t.Context(), &a, data)
+	svc, err := newAgent(t.Context(), &a, data, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

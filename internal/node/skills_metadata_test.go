@@ -50,7 +50,7 @@ func TestReportActivityPublishesTheSkills(t *testing.T) {
 	t.Setenv("HOME", home)
 	dir := filepath.Join(home, "agent")
 	writeSkillFile(t, filepath.Join(dir, ".agents", "skills"), "review", "---\nname: review\ndescription: Reviews a change.\n---\n")
-	svc, err := newAgentService(dir, &codexRuntime{policy: agentPolicy{DirSkills: true}}, t.TempDir(), "helper")
+	svc, err := newAgentService(dir, &codexRuntime{policy: agentPolicy{DirSkills: true}}, t.TempDir(), "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestSkillsAreReadAtOnce(t *testing.T) {
 	t.Setenv("HOME", home)
 	dir := filepath.Join(home, "agent")
 	writeSkillFile(t, filepath.Join(dir, ".agents", "skills"), "review", "---\nname: review\ndescription: Reviews a change.\n---\n")
-	svc, err := newAgentService(dir, &codexRuntime{policy: agentPolicy{DirSkills: true}}, t.TempDir(), "helper")
+	svc, err := newAgentService(dir, &codexRuntime{policy: agentPolicy{DirSkills: true}}, t.TempDir(), "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestSlowSkillScanDoesNotHoldUpActivity(t *testing.T) {
 	defer func(a, s time.Duration) { activityEvery, skillsEvery = a, s }(activityEvery, skillsEvery)
 	activityEvery, skillsEvery = 5*time.Millisecond, 5*time.Millisecond
 	slow := blockingSkills{fixture: newFixture(), scanning: make(chan struct{}, 1), release: make(chan struct{})}
-	stuck, err := newAgentService(t.TempDir(), slow, t.TempDir(), "stuck")
+	stuck, err := newAgentService(t.TempDir(), slow, t.TempDir(), "stuck", "stuck")
 	if err != nil {
 		t.Fatal(err)
 	}

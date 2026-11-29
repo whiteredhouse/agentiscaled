@@ -32,7 +32,13 @@ type claudeRuntime struct {
 	// else the agent's own in the node's data directory, which holds its
 	// own sign-in and none of the owner's skills, plugins or settings.
 	config string
-	policy agentPolicy
+	// ownerEnv is the agent's CLAUDE_CONFIG_DIR, when it has one, for its
+	// runs with policy.OwnerConfig, and ownerConfig the directory it
+	// names, as they were when the runtime was made (withOwnerVars),
+	// whatever the node's environment has.
+	ownerEnv    []string
+	ownerConfig string
+	policy      agentPolicy
 	// def, when set, is the agent's definition (-definition).
 	def *agentDefinition
 	// noPermissionPrompts is set for a Claude Code without
@@ -48,6 +54,10 @@ func (r *claudeRuntime) setDefinition(d *agentDefinition) { r.def = d }
 // claudeEnvCredentials are the variables Claude Code takes a credential
 // from before its sign-in. Only the owner's configuration may use them.
 var claudeEnvCredentials = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}
+
+// claudeOwnerEnv names the variable that locates the owner's Claude Code
+// configuration (runtimeSpec.ownerEnv).
+var claudeOwnerEnv = []string{"CLAUDE_CONFIG_DIR"}
 
 func newClaudeRuntime(command, profileDir string, policy agentPolicy) (runtime, error) {
 	if command == "" {
@@ -92,7 +102,12 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy) (runtime, 
 			return nil, fmt.Errorf("the agent's Claude Code is not signed in. With -agent-owner-config=false it signs in apart from your own Claude Code, so that a remote request cannot reach your Claude Code skills, plugins or settings: run\n  CLAUDE_CONFIG_DIR=%s %s auth login", shellQuote(config), shellQuote(path))
 		}
 	}
-	return &claudeRuntime{command: path, config: config, policy: policy, noPermissionPrompts: noPrompts}, nil
+	r := &claudeRuntime{command: path, config: config, policy: policy, noPermissionPrompts: noPrompts}
+	if policy.OwnerConfig {
+		r.ownerEnv = ownerEnvNow(claudeOwnerEnv)
+		r.ownerConfig, _ = claudeOwnerConfigDir()
+	}
+	return r, nil
 }
 
 // claudeConfigDir is the run's CLAUDE_CONFIG_DIR: empty with
@@ -192,7 +207,7 @@ func (r *claudeRuntime) Skills(dir string) []a2a.AgentSkill {
 	for _, d := range dirs {
 		roots = append(roots, filepath.Join(d, ".claude", "skills"))
 	}
-	overrides := claudeSkillOverrides(dir)
+	overrides := claudeSkillOverrides(r.ownerConfig, dir)
 	return skillScan{
 		roots:           roots,
 		scope:           dirs[len(dirs)-1],
@@ -224,10 +239,10 @@ func claudeManagedSettings() string {
 // owner's configuration takes from its settings, each skill's from the
 // settings that win: the owner's, the project's (.claude/settings.json in
 // dir, the only one Claude Code reads), the local ones and the managed ones.
-func claudeSkillOverrides(dir string) map[string]string {
+func claudeSkillOverrides(ownerConfig, dir string) map[string]string {
 	var files []string
-	if config, err := claudeOwnerConfigDir(); err == nil {
-		files = append(files, filepath.Join(config, "settings.json"))
+	if ownerConfig != "" {
+		files = append(files, filepath.Join(ownerConfig, "settings.json"))
 	}
 	files = append(files,
 		filepath.Join(dir, ".claude", "settings.json"),
@@ -352,7 +367,7 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	cmd := exec.CommandContext(ctx, r.command, args...)
 	cmd.Dir = dir
 	if r.policy.OwnerConfig {
-		cmd.Env = os.Environ()
+		cmd.Env = withOwnerEnv(os.Environ(), claudeOwnerEnv, r.ownerEnv)
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), r.config)
 	}

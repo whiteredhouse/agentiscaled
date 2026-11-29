@@ -106,8 +106,16 @@ func nodeFlags(fs *flag.FlagSet, c *config) {
 type agentConfig struct {
 	// Runtime runs the agent's tasks (codex, claude).
 	Runtime string `json:"runtime"`
-	// Name is the agent's service name in the network, a2a://<name>.
+	// Name is the agent's service name in the network, a2a://<name>,
+	// which `agent set -name` changes.
 	Name string `json:"name"`
+	// ID keys the node's state of the agent (agentStateDir): its private
+	// profile, definition copy, drain and delivery history. `agent add`
+	// picks it once (newAgentID) and it never changes, so a rename keeps
+	// the agent's state where it is. An agent saved before IDs has none
+	// and its name for key (stateKey) until `agent set` saves that as its
+	// ID.
+	ID string `json:"id,omitempty"`
 	// Dir is the directory the agent works in.
 	Dir string `json:"dir"`
 	// Command is the agent CLI, as an absolute path once checked.
@@ -137,7 +145,7 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string) (runtime, e
 	if a.Runtime == "acp" {
 		return newACPRuntime(ctx, a, dataDir, "")
 	}
-	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.Name), a.policy())
+	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy())
 }
 
 // splitCommand splits an acp agent's -command line into Command and Args;
@@ -169,6 +177,40 @@ func (a agentConfig) effectiveName() string {
 	return runtimeDefaultName(a.Runtime, a.Command)
 }
 
+// stateKey keys the agent's state in the node's data directory: its ID,
+// or, for an agent with none, such as one of `run -agent`, its name.
+func (a agentConfig) stateKey() string {
+	if a.ID != "" {
+		return a.ID
+	}
+	return a.effectiveName()
+}
+
+// newAgentID is the ID of a new agent named name next to agents: the name
+// itself, so that its state reads as it did before IDs and an add retried
+// after a sign-in finds the profile it signed in, unless another agent's
+// state already has that key, such as one renamed from that name; then the
+// name with the first free -2, -3 and so on.
+func newAgentID(name string, agents []agentConfig) string {
+	taken := map[string]bool{}
+	for _, a := range agents {
+		taken[a.stateKey()] = true
+	}
+	if !taken[name] {
+		return name
+	}
+	for i := 2; ; i++ {
+		suffix := fmt.Sprintf("-%d", i)
+		base := name
+		if len(base)+len(suffix) > 63 {
+			base = strings.TrimRight(base[:63-len(suffix)], "-")
+		}
+		if id := base + suffix; !taken[id] {
+			return id
+		}
+	}
+}
+
 func (a agentConfig) policy() agentPolicy {
 	return agentPolicy{DirInstructions: !a.IgnoreDirInstructions, DirSkills: !a.IgnoreDirSkills, OwnerConfig: !a.OwnConfig}
 }
@@ -196,6 +238,11 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 			return nil
 		}
 		a.setPolicy(policy)
+		// It runs with the owner's configuration as this shell has it,
+		// such as its CODEX_HOME (agentConfig.ownerVars).
+		if _, ok := runtimes[a.Runtime]; ok {
+			a.Env = agentOwnerEnv(a.Runtime, policy)
+		}
 		if a.Runtime == "acp" {
 			// An empty command fails when the agent is checked.
 			a.splitCommand()
@@ -257,46 +304,64 @@ type hostedAgent struct {
 	target string
 }
 
+// agentsTogether checks what the node's agents must agree on, as the node
+// checks it when it starts and the commands that change them before they
+// save: each a name and ID of its own, and, when any runs with the owner's
+// configuration, an agent.env the node can read, which only those agents
+// take (agentConfig.ownerVars). The owner's configuration each takes is its
+// own, so agents may differ in it.
+func agentsTogether(agents []agentConfig, dataDir string) error {
+	names := map[string]bool{}
+	keys := map[string]bool{}
+	for _, a := range agents {
+		name := a.effectiveName()
+		if names[name] {
+			return fmt.Errorf("two agents are named %s; each agent needs a name of its own", caller.QuotedAgentName(name))
+		}
+		names[name] = true
+		if err := agentIDError(a.ID); err != nil {
+			return fmt.Errorf("agent %s: %w; %s", caller.ShownAgentName(name), err, fixInSettings(dataDir))
+		}
+		if keys[a.stateKey()] {
+			return fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
+		}
+		keys[a.stateKey()] = true
+	}
+	if slices.ContainsFunc(agents, func(a agentConfig) bool { return a.policy().OwnerConfig }) {
+		if _, err := pinnedOwnerVars(dataDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // newAgents checks the agents' configuration before the node starts: each
 // callable service needs a runtime that can run and a name of its own.
 func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 	if len(c.agents) == 0 {
 		return nil, nil
 	}
-	// The runtimes read the owner's configuration from the node's own
-	// environment, which all its agents share.
-	env := map[string]string{}
-	ownerConfig := false
-	names := map[string]bool{}
 	for i := range c.agents {
-		a := &c.agents[i]
-		a.Name = a.effectiveName()
-		if names[a.Name] {
-			return nil, fmt.Errorf("two agents are named %s; each agent needs a name of its own", caller.QuotedAgentName(a.Name))
-		}
-		names[a.Name] = true
-		ownerConfig = ownerConfig || a.policy().OwnerConfig
-		for _, kv := range a.Env {
-			name, value, _ := strings.Cut(kv, "=")
-			if prev, ok := env[name]; ok && prev != value {
-				return nil, fmt.Errorf("this node's agents disagree on %s (%s and %s); add them again with 'agentiscaled agent add' from the same shell", name, prev, value)
-			}
-			env[name] = value
-		}
+		c.agents[i].Name = c.agents[i].effectiveName()
 	}
-	for name, value := range env {
-		if err := os.Setenv(name, value); err != nil {
+	if err := agentsTogether(c.agents, c.dataDir); err != nil {
+		return nil, err
+	}
+	// agent.env pins a variable for every agent, over the one each was
+	// saved with (ownerVars).
+	pinned := map[string]string{}
+	if slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig }) {
+		if err := ownerEnv(ctx, c.dataDir); err != nil {
 			return nil, err
 		}
-	}
-	if ownerConfig {
-		if err := ownerEnv(ctx, c.dataDir); err != nil {
+		var err error
+		if pinned, err = pinnedOwnerVars(c.dataDir); err != nil {
 			return nil, err
 		}
 	}
 	var agents []*hostedAgent
 	for i := range c.agents {
-		svc, err := newAgent(ctx, &c.agents[i], c.dataDir)
+		svc, err := newAgent(ctx, &c.agents[i], c.dataDir, pinned)
 		if err != nil {
 			return nil, err
 		}
@@ -306,8 +371,10 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 }
 
 // newAgent makes the service of one agent, whose runtime must be able to
-// run. The node's environment is set up already (newAgents).
-func newAgent(ctx context.Context, a *agentConfig, dataDir string) (*agentService, error) {
+// run. The node's environment is set up already (newAgents); the runtime
+// is made with the agent's own owner configuration, pinned's over the one
+// saved with it (ownerVars).
+func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[string]string) (*agentService, error) {
 	if _, ok := runtimes[a.Runtime]; !ok {
 		return nil, fmt.Errorf("agent %s: unknown runtime %q (have %s)", caller.ShownAgentName(a.Name), a.Runtime, strings.Join(runtimeNames(), ", "))
 	}
@@ -330,17 +397,21 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string) (*agentServic
 		return nil, err
 	}
 	a.Dir = dir
-	rt, err := a.newRuntime(ctx, dataDir)
+	var rt runtime
+	err = withOwnerVars(a.ownerVars(pinned), func() (err error) {
+		rt, err = a.newRuntime(ctx, dataDir)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 	}
 	var def *agentDefinition
 	if a.Definition != "" {
-		if def, err = applyDefinition(rt, definitionCopy(dataDir, a.Name, a.Definition)); err != nil {
+		if def, err = applyDefinition(rt, definitionCopy(dataDir, a.stateKey(), a.Definition)); err != nil {
 			return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 		}
 	}
-	s, err := newAgentService(dir, rt, dataDir, name)
+	s, err := newAgentService(dir, rt, dataDir, name, a.stateKey())
 	if err != nil {
 		return nil, err
 	}

@@ -72,7 +72,7 @@ func localAgentsFixture(t *testing.T, role *api.PolicyRole, expiry time.Time, cf
 	var agents []*agentService
 	for _, name := range names {
 		fix := newFixture()
-		agent, err := newAgentService(t.TempDir(), fix, dir, caller.AgentName(name))
+		agent, err := newAgentService(t.TempDir(), fix, dir, caller.AgentName(name), name)
 		if err != nil {
 			t.Fatal(err)
 		}

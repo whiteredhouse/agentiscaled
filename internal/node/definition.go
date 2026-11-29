@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 	"go.yaml.in/yaml/v3"
@@ -95,13 +96,13 @@ func parseDefinition(path string, b []byte) (d *agentDefinition, err error) {
 // the data directory, out of reach of the agent's directory, so that no task
 // can change the agent's role, and no change in the project changes it
 // unseen.
-func definitionCopy(dataDir, name, path string) string {
-	return filepath.Join(agentStateDir(dataDir, name), "definition"+strings.ToLower(filepath.Ext(path)))
+func definitionCopy(dataDir, key, path string) string {
+	return filepath.Join(agentStateDir(dataDir, key), "definition"+strings.ToLower(filepath.Ext(path)))
 }
 
-// copyDefinition copies the definition at source to agent name's state and
-// returns the copy's path.
-func copyDefinition(dataDir, name, source string) (string, error) {
+// copyDefinition copies the definition at source to the state of the agent
+// with key (agentConfig.stateKey) and returns the copy's path.
+func copyDefinition(dataDir, key, source string) (string, error) {
 	b, err := readDefinition(source)
 	if err != nil {
 		return "", err
@@ -109,11 +110,11 @@ func copyDefinition(dataDir, name, source string) (string, error) {
 	if _, err := parseDefinition(source, b); err != nil {
 		return "", err
 	}
-	dst := definitionCopy(dataDir, name, source)
+	dst := definitionCopy(dataDir, key, source)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return "", err
 	}
-	removeDefinitionCopies(dataDir, name)
+	removeDefinitionCopies(dataDir, key)
 	tmp := dst + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return "", err
@@ -124,12 +125,73 @@ func copyDefinition(dataDir, name, source string) (string, error) {
 	return dst, nil
 }
 
-// removeDefinitionCopies removes agent name's copy of a definition, of
-// either format.
-func removeDefinitionCopies(dataDir, name string) {
-	for _, ext := range []string{".md", ".toml"} {
-		_ = os.Remove(filepath.Join(agentStateDir(dataDir, name), "definition"+ext))
+// removeDefinitionCopies removes the copy of a definition, of either
+// format, from the state of the agent with key.
+func removeDefinitionCopies(dataDir, key string) {
+	for _, ext := range definitionExts {
+		_ = os.Remove(filepath.Join(agentStateDir(dataDir, key), "definition"+ext))
 	}
+}
+
+// definitionExts are the extensions of a definition's copy, one per format.
+var definitionExts = []string{".md", ".toml"}
+
+// keepDefinitionCopies reads the agent's copies of a definition now, and
+// gives a function that puts them back as they were, for a change that
+// replaces the copy and then fails. It acts once, however often it is
+// called, giving the same error each time, and puts each kept copy back in
+// one step (a rename over the file), so that a node restarted meanwhile
+// never finds one missing. It reports any copy it could not put back.
+func keepDefinitionCopies(dataDir, key string) (restore func() error) {
+	kept := map[string][]byte{}
+	for _, ext := range definitionExts {
+		path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
+		if b, err := os.ReadFile(path); err == nil {
+			kept[path] = b
+		}
+	}
+	var once sync.Once
+	var restoreErr error
+	return func() error {
+		once.Do(func() {
+			var errs []error
+			for _, ext := range definitionExts {
+				path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
+				b, ok := kept[path]
+				if !ok {
+					if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+						errs = append(errs, err)
+					}
+					continue
+				}
+				if err := writeFileAtomic(path, b); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if err := errors.Join(errs...); err != nil {
+				restoreErr = fmt.Errorf("put back the agent's previous definition: %w", err)
+			}
+		})
+		return restoreErr
+	}
+}
+
+// writeFileAtomic replaces path with b in one step: a rename over it of a
+// file written next to it, which it removes when that fails.
+func writeFileAtomic(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // parseClaudeDefinition reads a Claude Code agent file: YAML front matter

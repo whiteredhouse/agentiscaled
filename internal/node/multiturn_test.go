@@ -283,7 +283,7 @@ func TestAnUnansweredQuestionTimesOutDuringARefusedAnswer(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	fix := newFixture()
-	svc, err := newAgentService(dir, fix, dir, "helper")
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}
