@@ -568,7 +568,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 // codexHomeOfRun is the CODEX_HOME that a run of r has.
 func codexHomeOfRun(r *codexRuntime) string {
 	home := ""
-	for _, kv := range withOwnerEnv(os.Environ(), codexOwnerEnv, r.ownerEnv) {
+	for _, kv := range r.env.environ(os.Environ()) {
 		if v, ok := strings.CutPrefix(kv, "CODEX_HOME="); ok {
 			home = v
 		}

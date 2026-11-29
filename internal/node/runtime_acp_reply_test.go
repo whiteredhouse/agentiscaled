@@ -86,7 +86,7 @@ echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{"agenti
 				t.Fatal(err)
 			}
 			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir()}
-			r, err := a.newRuntime(t.Context(), t.TempDir())
+			r, err := a.newRuntime(t.Context(), t.TempDir(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

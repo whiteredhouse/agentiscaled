@@ -140,12 +140,13 @@ type agentConfig struct {
 	Env []string `json:"env,omitempty"`
 }
 
-// newRuntime makes the agent's runtime, which checks that it can run.
-func (a agentConfig) newRuntime(ctx context.Context, dataDir string) (runtime, error) {
+// newRuntime makes the agent's runtime, which checks that it can run, with
+// the agent's own configuration of it (env, agentConfig.ownerVars).
+func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSettings) (runtime, error) {
 	if a.Runtime == "acp" {
 		return newACPRuntime(ctx, a, dataDir, "")
 	}
-	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy())
+	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
 
 // splitCommand splits an acp agent's -command line into Command and Args;
@@ -397,11 +398,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	a.Dir = dir
-	var rt runtime
-	err = withOwnerVars(a.ownerVars(pinned), func() (err error) {
-		rt, err = a.newRuntime(ctx, dataDir)
-		return err
-	})
+	rt, err := a.newRuntime(ctx, dataDir, a.ownerVars(pinned))
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 	}

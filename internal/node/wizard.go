@@ -358,19 +358,20 @@ func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
 	if err != nil {
 		return err
 	}
-	return withOwnerVars(a.ownerVars(pinned), func() error { return w.signIn(ctx, o) })
+	return w.signIn(ctx, o, a.ownerVars(pinned))
 }
 
-// signIn is prepareAgent's sign-in, with the agent's configuration set.
-func (w *wizard) signIn(ctx context.Context, o *agentOffer) error {
+// signIn is prepareAgent's sign-in, with the agent's configuration of its
+// runtime (env).
+func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) error {
 	spec := runtimes[o.runtime]
 	command := o.command
 	if command == "" {
 		command = spec.defaultCommand
 	}
 	profileDir := agentProfileDir(o.dataDir, o.config().stateKey())
-	if spec.login != nil && !spec.signedIn(command, profileDir, o.policy) {
-		cmd, shown := spec.login(ctx, command, profileDir, o.policy)
+	if spec.login != nil && !spec.signedIn(command, profileDir, o.policy, env) {
+		cmd, shown := spec.login(ctx, command, profileDir, o.policy, env)
 		if spec.envSignedIn != nil && spec.envSignedIn(o.policy) {
 			fmt.Fprintf(w.out, "\nYour %s credential is only in this shell, which the agent's background service does not get; storing it:\n  %s\n", o.runtime, shown)
 		} else if o.policy.OwnerConfig {

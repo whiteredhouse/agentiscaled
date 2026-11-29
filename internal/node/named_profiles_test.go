@@ -67,7 +67,7 @@ esac
 				cfg := offer.config()
 				profile := filepath.Join(dataDir, "agents", name, "profile")
 				wantLogin := provider.env + "=" + shellQuote(profile) + " " + shellQuote(command) + " " + provider.login
-				if err := checkAgent(t.Context(), &cfg, dataDir, true); err == nil || !strings.HasSuffix(err.Error(), wantLogin) {
+				if err := checkAgent(t.Context(), &cfg, dataDir, true, nil); err == nil || !strings.HasSuffix(err.Error(), wantLogin) {
 					t.Fatalf("signed-out %s error = %v, want login command %q", name, err, wantLogin)
 				}
 				t.Setenv("TEST_SIGN_IN", provider.name+"-"+name)
@@ -78,7 +78,7 @@ esac
 				if err := w.prepareAgent(t.Context(), &offer); err != nil {
 					t.Fatalf("reuse sign-in for %s: %v", name, err)
 				}
-				if err := checkAgent(t.Context(), &cfg, dataDir, true); err != nil {
+				if err := checkAgent(t.Context(), &cfg, dataDir, true, nil); err != nil {
 					t.Fatalf("check %s: %v", name, err)
 				}
 				services = append(services, cfg)
@@ -86,7 +86,7 @@ esac
 
 			// Both accounts are signed in before either service handles a task.
 			for _, cfg := range services {
-				rt, err := cfg.newRuntime(t.Context(), dataDir)
+				rt, err := cfg.newRuntime(t.Context(), dataDir, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

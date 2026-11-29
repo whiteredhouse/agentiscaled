@@ -144,7 +144,7 @@ func TestClaudeRuntimeOlderCLI(t *testing.T) {
 	t.Parallel()
 	owner := agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}
 	command, record := fakeClaudeCLI(t, "  --restricted  --tools")
-	rt, err := newClaudeRuntime(command, t.TempDir(), owner)
+	rt, err := newClaudeRuntime(command, t.TempDir(), owner, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestClaudeRuntimeOlderCLI(t *testing.T) {
 	}
 
 	command, record = fakeClaudeCLI(t, "  --restricted  --permission-prompts <target>")
-	if rt, err = newClaudeRuntime(command, t.TempDir(), owner); err != nil {
+	if rt, err = newClaudeRuntime(command, t.TempDir(), owner, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rt.Run(context.Background(), t.TempDir(), taskRequest{Sender: testSender, Text: "x"}); err != nil {
@@ -167,7 +167,7 @@ func TestClaudeRuntimeOlderCLI(t *testing.T) {
 	}
 
 	command, _ = fakeClaudeCLI(t, "  --permission-prompts <target>")
-	if _, err := newClaudeRuntime(command, t.TempDir(), agentPolicy{}); err == nil || !strings.Contains(err.Error(), "update") {
+	if _, err := newClaudeRuntime(command, t.TempDir(), agentPolicy{}, nil); err == nil || !strings.Contains(err.Error(), "update") {
 		t.Errorf("isolated runtime without --restricted: %v", err)
 	}
 }

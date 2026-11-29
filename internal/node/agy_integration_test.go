@@ -31,7 +31,7 @@ func TestAgyCallsTheNetwork(t *testing.T) {
 	bridgeExecutable = func() (string, error) { return self, nil }
 	t.Cleanup(func() { bridgeExecutable = old })
 	t.Setenv("AGENTISCALED_TEST_BRIDGE", "1")
-	rt, err := newAgyRuntime(command, "", agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true})
+	rt, err := newAgyRuntime(command, "", agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

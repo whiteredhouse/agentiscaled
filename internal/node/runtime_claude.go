@@ -32,11 +32,11 @@ type claudeRuntime struct {
 	// else the agent's own in the node's data directory, which holds its
 	// own sign-in and none of the owner's skills, plugins or settings.
 	config string
-	// ownerEnv is the agent's CLAUDE_CONFIG_DIR, when it has one, for its
-	// runs with policy.OwnerConfig, and ownerConfig the directory it
-	// names, as they were when the runtime was made (withOwnerVars),
-	// whatever the node's environment has.
-	ownerEnv    []string
+	// env is the agent's own configuration of Claude Code (its
+	// CLAUDE_CONFIG_DIR) for its runs with policy.OwnerConfig, and
+	// ownerConfig the directory it names, whatever the node's environment
+	// has.
+	env         ownerSettings
 	ownerConfig string
 	policy      agentPolicy
 	// def, when set, is the agent's definition (-definition).
@@ -59,7 +59,7 @@ var claudeEnvCredentials = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
 // configuration (runtimeSpec.ownerEnv).
 var claudeOwnerEnv = []string{"CLAUDE_CONFIG_DIR"}
 
-func newClaudeRuntime(command, profileDir string, policy agentPolicy) (runtime, error) {
+func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerSettings) (runtime, error) {
 	if command == "" {
 		command = "claude"
 	}
@@ -67,13 +67,13 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy) (runtime, 
 	if err != nil {
 		return nil, fmt.Errorf("the Claude Code CLI %q was not found: %w", command, err)
 	}
-	out, err := exec.Command(path, "--version").Output()
+	out, err := probe(env, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	version := strings.TrimSpace(string(out))
 	log.Printf("claude runtime uses %s", version)
-	help, err := exec.Command(path, "--help").Output()
+	help, err := probe(env, path, "--help")
 	if err != nil {
 		return nil, fmt.Errorf("%s --help: %w", path, err)
 	}
@@ -91,21 +91,21 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy) (runtime, 
 		return nil, err
 	}
 	if policy.OwnerConfig {
-		if !claudeSignedIn(path, profileDir, policy) && !claudeEnvSignedIn(policy) {
-			return nil, fmt.Errorf("your Claude Code is not signed in: run\n  %s auth login", path)
+		if !claudeSignedIn(path, profileDir, policy, env) && !claudeEnvSignedIn(policy) {
+			return nil, fmt.Errorf("your Claude Code is not signed in: run\n  %s%s auth login", env.shown(), path)
 		}
 	} else {
 		if err := os.MkdirAll(config, 0o700); err != nil {
 			return nil, err
 		}
-		if !claudeSignedIn(path, profileDir, policy) {
+		if !claudeSignedIn(path, profileDir, policy, env) {
 			return nil, fmt.Errorf("the agent's Claude Code is not signed in. With -agent-owner-config=false it signs in apart from your own Claude Code, so that a remote request cannot reach your Claude Code skills, plugins or settings: run\n  CLAUDE_CONFIG_DIR=%s %s auth login", shellQuote(config), shellQuote(path))
 		}
 	}
 	r := &claudeRuntime{command: path, config: config, policy: policy, noPermissionPrompts: noPrompts}
 	if policy.OwnerConfig {
-		r.ownerEnv = ownerEnvNow(claudeOwnerEnv)
-		r.ownerConfig, _ = claudeOwnerConfigDir()
+		r.env = env
+		r.ownerConfig, _ = env.configDir("CLAUDE_CONFIG_DIR", ".claude")
 	}
 	return r, nil
 }
@@ -120,14 +120,16 @@ func claudeConfigDir(profileDir string, policy agentPolicy) (string, error) {
 	return filepath.Abs(profileDir)
 }
 
+// claudeOwnerConfigDir is the CLAUDE_CONFIG_DIR of this process's
+// environment.
 func claudeOwnerConfigDir() (string, error) {
-	return ownerRuntimeConfigDir("CLAUDE_CONFIG_DIR", ".claude")
+	return ownerSettings(nil).configDir("CLAUDE_CONFIG_DIR", ".claude")
 }
 
 // claudeSignedIn asks Claude Code whether it is signed in, in a way the
 // background service also sees: without a credential from this shell's
 // environment.
-func claudeSignedIn(command, profileDir string, policy agentPolicy) bool {
+func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSettings) bool {
 	if command == "" {
 		command = "claude"
 	}
@@ -139,7 +141,7 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy) bool {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, command, "auth", "status", "--json")
 	if policy.OwnerConfig {
-		cmd.Env = withoutEnv(os.Environ(), claudeEnvCredentials)
+		cmd.Env = env.environ(withoutEnv(os.Environ(), claudeEnvCredentials))
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), config)
 	}
@@ -168,9 +170,11 @@ func claudeEnvSignedIn(policy agentPolicy) bool {
 // claudeLogin is `claude auth login`, Claude Code's own sign-in flow: the
 // owner's own with policy.OwnerConfig, else for the agent's own
 // CLAUDE_CONFIG_DIR, which it creates first.
-func claudeLogin(ctx context.Context, command, profileDir string, policy agentPolicy) (*exec.Cmd, string) {
+func claudeLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string) {
 	if policy.OwnerConfig {
-		return exec.CommandContext(ctx, command, "auth", "login"), shellQuote(command) + " auth login"
+		cmd := exec.CommandContext(ctx, command, "auth", "login")
+		cmd.Env = env.environ(os.Environ())
+		return cmd, env.shown() + shellQuote(command) + " auth login"
 	}
 	config, err := claudeConfigDir(profileDir, policy)
 	if err == nil {
@@ -367,7 +371,7 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	cmd := exec.CommandContext(ctx, r.command, args...)
 	cmd.Dir = dir
 	if r.policy.OwnerConfig {
-		cmd.Env = withOwnerEnv(os.Environ(), claudeOwnerEnv, r.ownerEnv)
+		cmd.Env = r.env.environ(os.Environ())
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), r.config)
 	}

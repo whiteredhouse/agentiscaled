@@ -48,7 +48,7 @@ func agyOwnerConfigDir() (string, error) {
 // may call without asking: the token is what bounds them.
 var agyNetworkTools = []string{"list_agents", "get_agent_card", "send_task", "get_task", "cancel_task"}
 
-func newAgyRuntime(command, _ string, policy agentPolicy) (runtime, error) {
+func newAgyRuntime(command, _ string, policy agentPolicy, _ ownerSettings) (runtime, error) {
 	if command == "" {
 		command = "agy"
 	}

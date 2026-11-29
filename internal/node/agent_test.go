@@ -759,13 +759,13 @@ func TestCodexAPIKeyWithTheOwnersConfig(t *testing.T) {
 	if !codexEnvSignedIn(owner) || codexEnvSignedIn(agentPolicy{}) {
 		t.Error("CODEX_API_KEY must count with the owner's configuration only")
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), owner); err != nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), owner, nil); err != nil {
 		t.Errorf("owner's config with CODEX_API_KEY: %v", err)
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), agentPolicy{}); err == nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), agentPolicy{}, nil); err == nil {
 		t.Error("the agent's own config took the node's CODEX_API_KEY as its sign-in")
 	}
-	cmd, shown := codexLogin(context.Background(), codex, t.TempDir(), owner)
+	cmd, shown := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)
 	if strings.Join(cmd.Args[1:], " ") != "login --with-api-key" || cmd.Stdin == nil || !strings.HasPrefix(shown, "printenv CODEX_API_KEY | ") {
 		t.Errorf("login %q, shown %q", cmd.Args, shown)
 	}
@@ -774,23 +774,23 @@ func TestCodexAPIKeyWithTheOwnersConfig(t *testing.T) {
 	dataDir := t.TempDir()
 	c := agentConfig{Runtime: "codex", Dir: repo, Command: codex}
 	c.setPolicy(owner)
-	if err := checkAgent(t.Context(), &c, dataDir, false); err != nil {
+	if err := checkAgent(t.Context(), &c, dataDir, false, nil); err != nil {
 		t.Errorf("foreground: %v", err)
 	}
-	if err := checkAgent(t.Context(), &c, dataDir, true); err == nil || !strings.Contains(err.Error(), "login --with-api-key") {
+	if err := checkAgent(t.Context(), &c, dataDir, true, nil); err == nil || !strings.Contains(err.Error(), "login --with-api-key") {
 		t.Errorf("service without a stored sign-in: %v", err)
 	}
 	write(t, filepath.Join(home, ".codex", "auth.json"), "{}")
-	if err := checkAgent(t.Context(), &c, dataDir, true); err != nil {
+	if err := checkAgent(t.Context(), &c, dataDir, true, nil); err != nil {
 		t.Errorf("service with a stored sign-in: %v", err)
 	}
 	// The name is checked before anything is set up, by the registry's rule.
 	c.Name = strings.Repeat("a", 64)
-	if err := checkAgent(t.Context(), &c, dataDir, true); err == nil || !strings.Contains(err.Error(), "agent name") {
+	if err := checkAgent(t.Context(), &c, dataDir, true, nil); err == nil || !strings.Contains(err.Error(), "agent name") {
 		t.Errorf("a 64-character name: %v", err)
 	}
 	c.Name = strings.Repeat("a", 63)
-	if err := checkAgent(t.Context(), &c, dataDir, true); err != nil {
+	if err := checkAgent(t.Context(), &c, dataDir, true, nil); err != nil {
 		t.Errorf("a 63-character name: %v", err)
 	}
 }

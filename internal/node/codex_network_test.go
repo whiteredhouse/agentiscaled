@@ -51,7 +51,7 @@ func TestCodexCallsTheNetwork(t *testing.T) {
 			} else {
 				write(t, filepath.Join(profileDir, "auth.json"), `{"OPENAI_API_KEY": "agent-key"}`)
 			}
-			rt, err := newCodexRuntime(command, profileDir, policy)
+			rt, err := newCodexRuntime(command, profileDir, policy, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
