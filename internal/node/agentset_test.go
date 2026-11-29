@@ -7,9 +7,12 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // agentSetNode is a joined node with a fake codex, for the agent set tests,
@@ -381,5 +384,124 @@ func TestAddAgentChecksTheSavedAgentsAgain(t *testing.T) {
 		if err := addAgent(context.Background(), &c, a, false, true, change); err != nil || len(c.agents) != 1 || c.agents[0].Description != "Replaced." {
 			t.Errorf("change %d: %v, %+v", change, err, c.agents)
 		}
+	}
+}
+
+// A task that begins on another agent while set asks or signs in still
+// stops it, before the node's service is stopped: the last check is just
+// before the stop.
+func TestAgentSetRefusesATaskThatBeganMeanwhile(t *testing.T) {
+	def, command := agentSetNode(t)
+	s, _ := loadSettings(def)
+	s.Foreground = false
+	env := []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}
+	s.Agents = []agentConfig{
+		{Runtime: "codex", Name: "helper", ID: "helper", Dir: t.TempDir(), Command: command, Env: env},
+		{Runtime: "codex", Name: "second", ID: "second", Dir: t.TempDir(), Command: command, Env: env},
+	}
+	writeSettings(t, def, s)
+	supervisor := installTestSupervisor(t, def, true)
+	listener, err := listenAgentSocket(filepath.Join(def, localAgentSocketName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asked atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /agents", func(w http.ResponseWriter, r *http.Request) {
+		// Idle when set first asks; second has a task by the time set
+		// would stop the node.
+		second := agentActivity{Name: "second", State: activityIdle}
+		if asked.Add(1) > 1 {
+			second.State = activityBusy
+		}
+		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: []agentActivity{{Name: "helper", State: activityIdle}, second}})
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(listener)
+	t.Cleanup(func() { srv.Close() })
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "helper", "-description", "Helps."}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "of second") {
+		t.Fatalf("set while second began a task: %v", err)
+	}
+	if asked.Load() < 2 {
+		t.Errorf("set asked the node %d times, want a last time before the stop", asked.Load())
+	}
+	if supervisor.stops != 0 {
+		t.Errorf("the service was stopped %d times", supervisor.stops)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings changed:\n%s", after)
+	}
+}
+
+// An add that another add of the same name overtakes while it signs in
+// stops before it writes anything: it neither replaces the other agent's
+// definition nor its settings.
+func TestAgentAddOvertakenWhileItSignsIn(t *testing.T) {
+	def, command := agentSetNode(t)
+	project := t.TempDir()
+	first := writeDefinition(t, project, ".claude/agents/first.md", strings.Replace(claudeAgentFile, "name: security-reviewer", "name: first", 1))
+	second := writeDefinition(t, project, ".claude/agents/second.md", strings.Replace(claudeAgentFile, "name: security-reviewer", "name: second", 1))
+	upWizardInput(t, "")
+	old := runAttached
+	runAttached = func(context.Context, *exec.Cmd) error {
+		// Meanwhile, another add of the same name finishes.
+		if err := RunAgent(context.Background(), []string{"add", "-data-dir", def, "codex", "-y", "-name", "writer", "-dir", t.TempDir(), "-command", command, "-definition", first}, io.Discard); err != nil {
+			t.Errorf("the other add: %v", err)
+		}
+		write(t, filepath.Join(agentProfileDir(def, "writer"), "auth.json"), "{}")
+		return nil
+	}
+	t.Cleanup(func() { runAttached = old })
+	err := RunAgent(context.Background(), []string{"add", "-data-dir", def, "codex", "-name", "writer", "-dir", t.TempDir(), "-command", command, "-definition", second, "-owner-config=false"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "changed while this command ran") {
+		t.Fatalf("the overtaken add: %v", err)
+	}
+	s, _ := loadSettings(def)
+	if len(s.Agents) != 1 || s.Agents[0].OwnConfig {
+		t.Fatalf("agents after the overtaken add: %+v", s.Agents)
+	}
+	if d, err := loadDefinition(definitionCopy(def, "writer", s.Agents[0].Definition)); err != nil || d.Name != "first" {
+		t.Fatalf("the other add's definition: %+v, %v", d, err)
+	}
+}
+
+// One command waits while another holds the node's settings lock, and
+// gives up after settingsLockWait.
+func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := lockSettings(context.Background(), dir, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := settingsLockWait
+	settingsLockWait = 50 * time.Millisecond
+	t.Cleanup(func() { settingsLockWait = prev })
+	var out bytes.Buffer
+	if _, err := lockSettings(context.Background(), dir, &out); err == nil || !strings.Contains(err.Error(), "run this one again") || !strings.Contains(out.String(), "Waiting for another agentiscaled command") {
+		t.Fatalf("a second lock: %v\n%s", err, &out)
+	}
+	settingsLockWait = 5 * time.Second
+	got := make(chan error, 1)
+	go func() {
+		again, err := lockSettings(context.Background(), dir, io.Discard)
+		if err == nil {
+			again()
+		}
+		got <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	unlock()
+	if err := <-got; err != nil {
+		t.Fatalf("the lock once given back: %v", err)
+	}
+	if unlock, err := lockSettings(context.Background(), filepath.Join(dir, "missing"), io.Discard); err != nil {
+		t.Fatal(err)
+	} else {
+		unlock()
+	}
+	if _, err := os.Stat(filepath.Join(dir, "missing")); !os.IsNotExist(err) {
+		t.Errorf("the lock made the data directory: %v", err)
 	}
 }

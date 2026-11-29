@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -210,6 +211,19 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 	}
+	// Asked and signed in: from here on no other command changes this
+	// node's settings until this one has written them and restarted the
+	// node, and nothing is written before. One that changed the agents
+	// while this one asked makes it start again, so that its checks above
+	// hold, and its definition never replaces another agent's.
+	unlock, err := lockSettings(ctx, offer.dataDir, out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if now, err := loadSettings(offer.dataDir); err != nil || !reflect.DeepEqual(now.Agents, saved.Agents) {
+		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
+	}
 	// A replacement that fails leaves the agent as it was, its settings
 	// and its definition's copy together.
 	restoreSettings := keepSettingsFile(offer.dataDir)
@@ -235,7 +249,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if *replace {
 		change = agentReplace
 	}
-	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change}); err != nil {
+	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change, locked: true}); err != nil {
 		if replaced {
 			return rollBack(err, restoreSettings, restoreDefinition)
 		}
@@ -271,6 +285,11 @@ func runAgentRemove(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockSettings(context.Background(), dir, out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s, err := loadSettings(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return errors.New("this machine offers no agent")

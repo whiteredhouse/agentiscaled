@@ -203,6 +203,14 @@ type upOptions struct {
 	savedEnv bool
 	// change says what addAgent may do to the saved agents (agentChange).
 	change agentChange
+	// locked says the caller holds the node's settings lock already
+	// (lockSettings); otherwise bringUp takes it for all it does.
+	locked bool
+	// refuseBusy stops before the node's background service is stopped
+	// when any of its agents has a task running or waiting for an answer,
+	// which the restart would cancel (busyAgentsError), as `agent set`
+	// does without -force.
+	refuseBusy bool
 	// askClients and askAgent let the wizard ask which clients to connect
 	// and whether to offer an agent.
 	askClients, askAgent bool
@@ -273,6 +281,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 	c.dataDir = dataDir
+	if !opts.locked {
+		unlock, err := lockSettings(ctx, c.dataDir, out)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	saved, err := loadSettings(c.dataDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load settings: %w", err)
@@ -380,6 +395,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	wasRunning := false
 	if svc != nil {
 		_, wasRunning = svc.state(context.Background())
+		// Last before the stop, which cancels every agent's tasks: a task
+		// that began while this command asked or signed in counts too.
+		if opts.refuseBusy && wasRunning && !*noService {
+			if err := busyAgentsError(ctx, c.dataDir); err != nil {
+				return err
+			}
+		}
 		// Unload an installed job even between automatic restart attempts.
 		if svc.installed() {
 			if err := svc.stop(); err != nil {

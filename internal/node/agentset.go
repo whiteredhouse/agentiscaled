@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,7 +79,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	a.ID = old.stateKey()
 
 	// The node restarts to apply any change, which cancels the tasks of
-	// every agent it offers, not only this one's.
+	// every agent it offers, not only this one's. Asked now, so that the
+	// command stops before any question, and again by bringUp just before
+	// it stops the node (refuseBusy), for a task that began meanwhile.
 	if !*force {
 		if err := busyAgentsError(ctx, dataAbs); err != nil {
 			return err
@@ -147,26 +150,19 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	shellEnv := runtimeChanged || set["owner-config"]
 
 	key := a.stateKey()
-	// A change that fails leaves the agent as it was: its settings and its
-	// definition's copy together, whatever bringUp saved before it failed.
-	restoreSettings := keepSettingsFile(dataAbs)
-	var restoreDefinition func()
+	// The new definition is read and checked now, and copied into the
+	// agent's state only under the settings lock, below.
+	defPath := ""
 	switch {
 	case set["definition"] && *definition != "":
-		path, err := filepath.Abs(expandHome(*definition))
+		if defPath, err = filepath.Abs(expandHome(*definition)); err != nil {
+			return err
+		}
+		def, err := loadDefinition(defPath)
 		if err != nil {
 			return err
 		}
-		def, err := loadDefinition(path)
-		if err != nil {
-			return err
-		}
-		warnIgnoredDefinition(out, def, path, a.Runtime)
-		restoreDefinition = keepDefinitionCopies(dataAbs, key)
-		if a.Definition, err = copyDefinition(dataAbs, key, path); err != nil {
-			restoreDefinition()
-			return err
-		}
+		warnIgnoredDefinition(out, def, defPath, a.Runtime)
 	case set["definition"]:
 		a.Definition = ""
 	case runtimeChanged && a.Definition != "":
@@ -182,14 +178,34 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		ask := &wizard{in: bufio.NewReader(os.Stdin), out: out}
 		offer := &agentOffer{runtime: a.Runtime, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
 		if err := ask.prepareAgent(ctx, offer); err != nil {
-			if restoreDefinition != nil {
-				restoreDefinition()
-			}
 			return err
 		}
 	}
 
-	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate}
+	// Asked and signed in: from here on no other command changes this
+	// node's settings until this one has written them and restarted the
+	// node. One that did while it asked makes it start again.
+	unlock, err := lockSettings(ctx, dataAbs, out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if now, err := loadSettings(dataAbs); err != nil || !reflect.DeepEqual(now.Agents, s.Agents) {
+		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
+	}
+	// A change that fails leaves the agent as it was: its settings and its
+	// definition's copy together, whatever bringUp saved before it failed.
+	restoreSettings := keepSettingsFile(dataAbs)
+	var restoreDefinition func()
+	if defPath != "" {
+		restoreDefinition = keepDefinitionCopies(dataAbs, key)
+		if a.Definition, err = copyDefinition(dataAbs, key, defPath); err != nil {
+			restoreDefinition()
+			return err
+		}
+	}
+
+	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate, locked: true, refuseBusy: !*force}
 	if err := bringUp(ctx, []string{"-data-dir", dataAbs, "-y"}, out, opts); err != nil {
 		return rollBack(err, restoreSettings, restoreDefinition)
 	}

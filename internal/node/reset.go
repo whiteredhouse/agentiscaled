@@ -34,6 +34,11 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockSettings(ctx, dir, out)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s, err := loadSettings(dir)
 	savedSettings := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
