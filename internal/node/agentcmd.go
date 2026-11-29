@@ -220,6 +220,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	unlock = once(unlock)
 	defer unlock()
 	if now, err := loadSettings(offer.dataDir); err != nil || !reflect.DeepEqual(now.Agents, saved.Agents) {
 		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
@@ -252,7 +253,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err := agentsTogether(next.agents, offer.dataDir); err != nil {
 		return err
 	}
-	if err := applyAgents(ctx, agentEdit{dataDir: offer.dataDir, saved: saved, agents: next.agents, definitions: definitions, force: *force}, out); err != nil {
+	if err := applyAgents(ctx, agentEdit{dataDir: offer.dataDir, saved: saved, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out); err != nil {
 		return err
 	}
 	verb := "has"
@@ -287,6 +288,7 @@ func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	unlock = once(unlock)
 	defer unlock()
 	s, err := loadSettings(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -302,7 +304,7 @@ func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	// The node stops the agent and then removes its state: its definition
 	// copy and drain (applyAgents).
 	next := slices.DeleteFunc(slices.Clone(s.Agents), func(a agentConfig) bool { return a.Name == name })
-	if err := applyAgents(ctx, agentEdit{dataDir: dir, saved: s, agents: next, force: *force}, out); err != nil {
+	if err := applyAgents(ctx, agentEdit{dataDir: dir, saved: s, agents: next, force: *force, unlock: unlock}, out); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))

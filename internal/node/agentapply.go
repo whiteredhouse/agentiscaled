@@ -35,6 +35,11 @@ type agentEdit struct {
 	// force stops agents that have a task running or waiting for an
 	// answer, which the change cancels.
 	force bool
+	// unlock gives back the settings lock the command took to read saved
+	// and check the change: applyAgents gives it up before it asks the
+	// node, whose reload takes it, and saveAndRestart takes it again.
+	// Calling it more than once does nothing.
+	unlock func()
 }
 
 // applyAgents applies a change of a node's agents. A running node that
@@ -46,6 +51,13 @@ type agentEdit struct {
 // settings and restart the node, which stops every agent
 // (saveAndRestart).
 func applyAgents(ctx context.Context, e agentEdit, out io.Writer) error {
+	// Every writer of the settings holds their lock: the node takes it
+	// for its reload, which refuses a change made from settings that
+	// changed meanwhile (reloadRequest.Base), and saveAndRestart takes it
+	// again and checks the same.
+	if e.unlock != nil {
+		e.unlock()
+	}
 	if len(e.agents) > 0 {
 		_, err := askNodeReload(ctx, e.dataDir, reloadRequest{Agents: e.agents, Definitions: e.definitions, Base: agentsRevision(e.saved.Agents), Force: e.force})
 		var rerr *reloadError
@@ -82,6 +94,22 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) error {
 // background service takes the change when it is next started.
 func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) error {
 	dir := e.dataDir
+	unlock, err := lockSettings(ctx, dir, out, false)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// The change was made from the agents the command read; the rest of
+	// the settings, such as the connected clients, are as they are now,
+	// and are what a failed restart puts back.
+	now, err := loadSettings(dir)
+	if err != nil {
+		return fmt.Errorf("load settings: %w", err)
+	}
+	if agentsRevision(now.Agents) != agentsRevision(e.saved.Agents) {
+		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
+	}
+	e.saved = now
 	svc := newService(dir)
 	installed := svc != nil && !e.saved.Foreground && svc.installed()
 	running := false
@@ -141,6 +169,9 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) error {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var restores []func() error
 	undoDefinitions := func() error {
 		var errs []error
@@ -198,6 +229,10 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) error {
 	if err := busyCheck(); err != nil {
 		return errors.Join(err, putBack(dir, e.saved, undoDefinitions))
 	}
+	// A command cancelled by now, -force or not, stops nothing.
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, putBack(dir, e.saved, undoDefinitions))
+	}
 	if err := svc.stop(); err != nil {
 		return errors.Join(err, putBack(dir, e.saved, undoDefinitions))
 	}
@@ -236,9 +271,12 @@ func putBack(dataDir string, saved settings, undoDefinitions func() error) error
 // The command saves the settings and restarts it instead.
 var errReloadUnavailable = errors.New("the node cannot change its agents in place")
 
-// reloadTimeout bounds a reload, which checks each changed agent's runtime
-// and offers it to the network, which waits for a router.
-var reloadTimeout = 2 * time.Minute
+// reloadTimeout bounds a reload, which may wait for the settings lock
+// (settingsLockWait) while another command holds it, checks each changed
+// agent's runtime and offers it to the network, which waits for a router.
+// A reload the command stops waiting for may still be applied; the
+// revision it carries keeps a later change from undoing it unseen.
+var reloadTimeout = 5 * time.Minute
 
 // askNodeReload asks the node running from dataDir to serve the agents of
 // req and save them in its settings (agentHost.reload). Its error is a

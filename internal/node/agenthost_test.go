@@ -595,6 +595,70 @@ func TestReloadKeepsTheDrainOfAnAgentItDoesNotServe(t *testing.T) {
 	}
 }
 
+// R4: a reload holds the settings lock, as every writer of the settings
+// does, so that a command that saves them itself waits for it.
+func TestReloadHoldsTheSettingsLock(t *testing.T) {
+	h, _, def := hostNode(t)
+	unlock, err := lockSettings(t.Context(), def, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[0].Description = "Changed."; return a })
+	done := make(chan error, 1)
+	go func() { _, err := reloadSaved(t, h, false); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("the reload did not wait for the lock: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// R12: a new agent whose ID an agent the node still serves has, as after
+// a remove the node did not apply, takes its drain away only once it
+// takes over: a change refused, or taken back, leaves the drain.
+func TestReloadLiftsADrainOnlyWhenTheNewAgentTakesOver(t *testing.T) {
+	h, reg, def := hostNode(t)
+	if err := saveDrain(def, "two", drainMark{Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// two was removed from the settings, but the node still serves it.
+	s, _ := loadSettings(def)
+	two := s.Agents[1]
+	s.Agents = s.Agents[:1]
+	writeSettings(t, def, s)
+
+	gone := two
+	gone.Dir = filepath.Join(t.TempDir(), "gone")
+	if _, err := h.reload(reloadRequest{Agents: []agentConfig{s.Agents[0], gone}, Base: savedRevision(t, def)}); reloadKind(err) != reloadRefused {
+		t.Fatalf("a re-add whose check fails: %v", err)
+	}
+	if loadDrain(drainPath(def, "two")) == nil {
+		t.Fatal("a refused re-add lifted the drain of the agent still served")
+	}
+
+	again := two
+	again.Description = "Again."
+	reg.refuse = []string{"two"}
+	if _, err := h.reload(reloadRequest{Agents: []agentConfig{s.Agents[0], again}, Base: savedRevision(t, def)}); err == nil {
+		t.Fatal("a re-add the network refuses was applied")
+	}
+	if loadDrain(drainPath(def, "two")) == nil {
+		t.Fatal("a re-add taken back lifted the drain")
+	}
+
+	reg.refuse = nil
+	if _, err := h.reload(reloadRequest{Agents: []agentConfig{s.Agents[0], again}, Base: savedRevision(t, def)}); err != nil {
+		t.Fatal(err)
+	}
+	if loadDrain(drainPath(def, "two")) != nil {
+		t.Error("the new agent took over still drained")
+	}
+}
+
 // R2: a node given its agents on its command line does not serve the
 // agents of its settings, so it does not reload them, and the command
 // restarts it instead.
@@ -961,6 +1025,66 @@ func TestAgentRemoveHonorsCancellation(t *testing.T) {
 	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
 	if err := RunAgent(ctx, []string{"remove", "-data-dir", def, "second"}, io.Discard); !errors.Is(err, context.Canceled) {
 		t.Fatalf("remove cancelled: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
+		t.Errorf("%d stops; settings:\n%s", sup.stops, after)
+	}
+}
+
+// R2, R9: a command that saves the settings itself takes their lock
+// again and saves its change only on the agents it was made from, also
+// one that leaves no agent, as a reload the node went on with meanwhile
+// changed them; the rest of the settings are kept as they are now.
+func TestSaveAndRestartTakesTheSettingsAsTheyAreNow(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
+	n.activity = []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: activityIdle}}
+	read, _ := loadSettings(def)
+
+	// The agents changed since the command read them.
+	now := read
+	now.Agents = append(slices.Clone(read.Agents), read.Agents[0])
+	now.Agents[2].Name, now.Agents[2].ID = "third", "third"
+	writeSettings(t, def, now)
+	err := applyAgents(shortCtx(t), agentEdit{dataDir: def, saved: read, agents: nil}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "changed while") || sup.stops != 0 {
+		t.Fatalf("removing every agent after another change: %v, %d stops", err, sup.stops)
+	}
+	if after, _ := loadSettings(def); len(after.Agents) != 3 {
+		t.Errorf("saved: %+v", after.Agents)
+	}
+
+	// Only the clients changed: they are kept.
+	now = read
+	now.Clients = "codex"
+	writeSettings(t, def, now)
+	changed := slices.Clone(read.Agents)
+	changed[0].Description = "Changed."
+	if err := applyAgents(shortCtx(t), agentEdit{dataDir: def, saved: read, agents: changed}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := loadSettings(def); after.Clients != "codex" || after.Agents[0].Description != "Changed." || sup.starts != 1 {
+		t.Errorf("saved: clients %q, %+v, %d starts", after.Clients, after.Agents[0], sup.starts)
+	}
+}
+
+// R9: a forced command cancelled before the restart stops the node
+// restarts nothing and saves nothing.
+func TestForcedRestartHonorsCancellation(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
+	ctx, cancel := context.WithCancel(shortCtx(t))
+	supervised := commandRunner
+	commandRunner = func(c context.Context, name string, args ...string) ([]byte, error) {
+		if slices.Contains(args, "is-active") || slices.Contains(args, "print") {
+			cancel() // while the command checks the agents it restarts
+		}
+		return supervised(c, name, args...)
+	}
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	err := RunAgent(ctx, []string{"remove", "-data-dir", def, "second", "-force"}, io.Discard)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("forced remove cancelled: %v", err)
 	}
 	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
 		t.Errorf("%d stops; settings:\n%s", sup.stops, after)

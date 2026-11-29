@@ -181,6 +181,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	unlock = once(unlock)
 	defer unlock()
 	if now, err := loadSettings(dataAbs); err != nil || !reflect.DeepEqual(now.Agents, s.Agents) {
 		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
@@ -214,7 +215,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if err := agentsTogether(next.agents, dataAbs); err != nil {
 		return err
 	}
-	if err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force}, out); err != nil {
+	if err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out); err != nil {
 		return err
 	}
 	if a.Name != old.Name {
