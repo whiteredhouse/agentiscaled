@@ -12,11 +12,13 @@ import (
 	"testing"
 )
 
-// agentSetNode is a joined node in the default data directory with a fake
-// codex, for the agent set tests, and the codex command.
+// agentSetNode is a joined node with a fake codex, for the agent set tests,
+// and the codex command. Its data directory is short, as the node's socket
+// path must be on macOS.
 func agentSetNode(t *testing.T) (dataDir, command string) {
 	t.Helper()
-	def := withDefaultDataDir(t)
+	withDefaultDataDir(t)
+	def := shortTempDir(t)
 	mesh := newStandInMesh(t, "fine")
 	command = filepath.Join(t.TempDir(), "codex")
 	write(t, command, "#!/bin/sh\necho codex-cli-test\n")
@@ -38,21 +40,21 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 	def, command := agentSetNode(t)
 	ctx := context.Background()
 	work, other := t.TempDir(), t.TempDir()
-	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "helper", "-dir", work, "-command", command, "-description", "Helps.", "-dir-instructions=false"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", work, "-command", command, "-description", "Helps.", "-dir-instructions=false"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	s, _ := loadSettings(def)
 	if a := s.Agents[0]; a.ID != "helper" {
 		t.Fatalf("a new agent's id: %+v", a)
 	}
-	if err := RunAgent(ctx, []string{"set", "helper"}, io.Discard); err == nil || !strings.Contains(err.Error(), "nothing to change") {
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper"}, io.Discard); err == nil || !strings.Contains(err.Error(), "nothing to change") {
 		t.Fatalf("set without a change: %v", err)
 	}
-	if err := RunAgent(ctx, []string{"set", "nobody", "-dir", other}, io.Discard); err == nil || !strings.Contains(err.Error(), "no agent named") {
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "nobody", "-dir", other}, io.Discard); err == nil || !strings.Contains(err.Error(), "no agent named") {
 		t.Fatalf("set of an unknown agent: %v", err)
 	}
 	var out bytes.Buffer
-	if err := RunAgent(ctx, []string{"set", "helper", "-dir-skills=false"}, &out); err != nil {
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-dir-skills=false"}, &out); err != nil {
 		t.Fatalf("set: %v\n%s", err, &out)
 	}
 	s, _ = loadSettings(def)
@@ -63,7 +65,7 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 		t.Errorf("output:\n%s", &out)
 	}
 	// NAME may be left out when the machine offers one agent.
-	if err := RunAgent(ctx, []string{"set", "-dir", other, "-description="}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "-dir", other, "-description="}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	s, _ = loadSettings(def)
@@ -74,10 +76,10 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"set", "helper", "-runtime", "nope"}, "unknown"},
-		{[]string{"set", "helper", "-runtime", "acp"}, "needs the agent's command"},
-		{[]string{"set", "helper", "-name", "Bad.Name"}, "lowercase"},
-		{[]string{"set", "helper", "-dir", filepath.Join(other, "missing")}, "not a directory"},
+		{[]string{"set", "-data-dir", def, "helper", "-runtime", "nope"}, "unknown"},
+		{[]string{"set", "-data-dir", def, "helper", "-runtime", "acp"}, "needs the agent's command"},
+		{[]string{"set", "-data-dir", def, "helper", "-name", "Bad.Name"}, "lowercase"},
+		{[]string{"set", "-data-dir", def, "helper", "-dir", filepath.Join(other, "missing")}, "not a directory"},
 	} {
 		if err := RunAgent(ctx, tc.args, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%q: %v, want %q", tc.args, err, tc.want)
@@ -93,14 +95,14 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 func TestAgentRenameKeepsItsState(t *testing.T) {
 	def, command := agentSetNode(t)
 	ctx := context.Background()
-	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunAgent(ctx, []string{"drain", "helper", "-reason", "moving"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"drain", "-data-dir", def, "helper", "-reason", "moving"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if err := RunAgent(ctx, []string{"rename", "helper", "reviewer"}, &out); err != nil {
+	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer"}, &out); err != nil {
 		t.Fatalf("rename: %v\n%s", err, &out)
 	}
 	for _, want := range []string{"Agent helper is now reviewer", "needs the new name", "still drained; 'agentiscaled agent undrain reviewer'"} {
@@ -116,10 +118,10 @@ func TestAgentRenameKeepsItsState(t *testing.T) {
 		t.Fatalf("drain after rename: %+v", d)
 	}
 	out.Reset()
-	if err := RunAgent(ctx, []string{"list"}, &out); err != nil || !strings.Contains(out.String(), "reviewer") || !strings.Contains(out.String(), "drained") {
+	if err := RunAgent(ctx, []string{"list", "-data-dir", def}, &out); err != nil || !strings.Contains(out.String(), "reviewer") || !strings.Contains(out.String(), "drained") {
 		t.Fatalf("list after rename: %v\n%s", err, &out)
 	}
-	if err := RunAgent(ctx, []string{"undrain", "reviewer"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"undrain", "-data-dir", def, "reviewer"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if d := loadDrain(drainPath(def, "helper")); d != nil {
@@ -127,7 +129,7 @@ func TestAgentRenameKeepsItsState(t *testing.T) {
 	}
 
 	// The old name is free for a new agent, whose state is its own.
-	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	s, _ = loadSettings(def)
@@ -135,16 +137,16 @@ func TestAgentRenameKeepsItsState(t *testing.T) {
 		t.Fatalf("a new agent of the old name: %+v", s.Agents)
 	}
 	// Replacing the renamed agent keeps its id, and so its state.
-	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-replace", "-name", "reviewer", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-replace", "-name", "reviewer", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ = loadSettings(def); len(s.Agents) != 2 || s.Agents[0].Name != "reviewer" || s.Agents[0].ID != "helper" {
 		t.Fatalf("after add -replace: %+v", s.Agents)
 	}
-	if err := RunAgent(ctx, []string{"rename", "reviewer", "helper"}, io.Discard); err == nil || !strings.Contains(err.Error(), "already offers") {
+	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "reviewer", "helper"}, io.Discard); err == nil || !strings.Contains(err.Error(), "already offers") {
 		t.Fatalf("rename to a name in use: %v", err)
 	}
-	if err := RunAgent(ctx, []string{"rename", "reviewer"}, io.Discard); err == nil || !strings.Contains(err.Error(), "OLD NEW") {
+	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "reviewer"}, io.Discard); err == nil || !strings.Contains(err.Error(), "OLD NEW") {
 		t.Fatalf("rename without a new name: %v", err)
 	}
 }
@@ -159,7 +161,7 @@ func TestAgentRenameOfAnAgentSavedBeforeIDs(t *testing.T) {
 	if err := saveDrain(def, "old", drainMark{Reason: "kept"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunAgent(context.Background(), []string{"rename", "old", "new"}, io.Discard); err != nil {
+	if err := RunAgent(context.Background(), []string{"rename", "-data-dir", def, "old", "new"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	s, _ = loadSettings(def)
@@ -177,10 +179,10 @@ func TestAgentSetDefinition(t *testing.T) {
 	ctx := context.Background()
 	project := t.TempDir()
 	path := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "writer", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "writer", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunAgent(ctx, []string{"set", "writer", "-definition", path}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "writer", "-definition", path}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	copyPath := filepath.Join(def, "agents", "writer", "definition.toml")
@@ -188,13 +190,13 @@ func TestAgentSetDefinition(t *testing.T) {
 	if a := s.Agents[0]; a.Definition != copyPath || a.Name != "writer" {
 		t.Fatalf("after set -definition: %+v", a)
 	}
-	if err := RunAgent(ctx, []string{"rename", "writer", "docs"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "writer", "docs"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(copyPath); err != nil {
 		t.Fatalf("copy after rename: %v", err)
 	}
-	if err := RunAgent(ctx, []string{"set", "docs", "-definition="}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "docs", "-definition="}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	s, _ = loadSettings(def)
@@ -208,7 +210,7 @@ func TestAgentSetDefinition(t *testing.T) {
 func TestAgentSetRefusesABusyAgent(t *testing.T) {
 	def, command := agentSetNode(t)
 	ctx := context.Background()
-	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	listener, err := listenAgentSocket(filepath.Join(def, localAgentSocketName))
@@ -222,10 +224,10 @@ func TestAgentSetRefusesABusyAgent(t *testing.T) {
 	srv := &http.Server{Handler: mux}
 	go srv.Serve(listener)
 	t.Cleanup(func() { srv.Close() })
-	if err := RunAgent(ctx, []string{"rename", "helper", "reviewer"}, io.Discard); err == nil || !strings.Contains(err.Error(), "agent drain helper -wait") {
+	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer"}, io.Discard); err == nil || !strings.Contains(err.Error(), "agent drain helper -wait") {
 		t.Fatalf("rename of a busy agent: %v", err)
 	}
-	if err := RunAgent(ctx, []string{"rename", "helper", "reviewer", "-force"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer", "-force"}, io.Discard); err != nil {
 		t.Fatalf("forced rename: %v", err)
 	}
 	if s, _ := loadSettings(def); s.Agents[0].Name != "reviewer" {
