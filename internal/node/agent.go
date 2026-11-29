@@ -251,6 +251,15 @@ func (s ownerSettings) shown() string {
 	return b.String()
 }
 
+// probe runs path with args, such as --version, as a runtime checks its
+// CLI, with the agent's configuration env, which a command that wraps the
+// CLI may read, and gives its output.
+func probe(env ownerSettings, path string, args ...string) ([]byte, error) {
+	cmd := exec.Command(path, args...)
+	cmd.Env = env.environ(os.Environ())
+	return cmd.Output()
+}
+
 // agentOwnerEnv is what `up` keeps of the runtime's ownerEnv: each variable
 // set in its environment, as NAME=value.
 func agentOwnerEnv(agent string, policy agentPolicy) []string {

@@ -54,7 +54,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	if err != nil {
 		return nil, fmt.Errorf("the Codex CLI %q was not found: %w", command, err)
 	}
-	out, err := exec.Command(path, "--version").Output()
+	out, err := probe(env, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}

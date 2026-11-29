@@ -67,13 +67,13 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 	if err != nil {
 		return nil, fmt.Errorf("the Claude Code CLI %q was not found: %w", command, err)
 	}
-	out, err := exec.Command(path, "--version").Output()
+	out, err := probe(env, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	version := strings.TrimSpace(string(out))
 	log.Printf("claude runtime uses %s", version)
-	help, err := exec.Command(path, "--help").Output()
+	help, err := probe(env, path, "--help")
 	if err != nil {
 		return nil, fmt.Errorf("%s --help: %w", path, err)
 	}

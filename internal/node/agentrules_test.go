@@ -256,3 +256,30 @@ func TestAgentRuntimesAreMadeApart(t *testing.T) {
 		t.Errorf("the node's CODEX_HOME became %s", os.Getenv("CODEX_HOME"))
 	}
 }
+
+// A runtime checks its CLI (--version, --help) with the agent's
+// configuration, as it runs and signs it in: a -command that wraps the CLI
+// may read it.
+func TestRuntimeProbesTakeTheAgentsConfig(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "agent-home")
+	write(t, filepath.Join(home, "auth.json"), "{}")
+	t.Setenv("CODEX_HOME", filepath.Join(root, "node-home"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "node-claude"))
+	codex := filepath.Join(root, "codex")
+	write(t, codex, "#!/bin/sh\n[ \"$CODEX_HOME\" = "+shellQuote(home)+" ] || { echo wrong CODEX_HOME >&2; exit 1; }\necho codex-test\n")
+	claude := filepath.Join(root, "claude")
+	write(t, claude, "#!/bin/sh\n[ \"$CLAUDE_CONFIG_DIR\" = "+shellQuote(home)+" ] || { echo wrong CLAUDE_CONFIG_DIR >&2; exit 1; }\ncase \"$1\" in --version) echo 9.9.9;; --help) echo --restricted --permission-prompts;; auth) echo '{\"loggedIn\": true}';; esac\n")
+	for _, p := range []string{codex, claude} {
+		if err := os.Chmod(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}
+	if _, err := newCodexRuntime(codex, t.TempDir(), owner, ownerSettings{"CODEX_HOME": home}); err != nil {
+		t.Errorf("codex: %v", err)
+	}
+	if _, err := newClaudeRuntime(claude, t.TempDir(), owner, ownerSettings{"CLAUDE_CONFIG_DIR": home}); err != nil {
+		t.Errorf("claude: %v", err)
+	}
+}
