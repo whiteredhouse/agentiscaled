@@ -55,8 +55,10 @@ func TestAgyCallsTheNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(out.Text, "helper") {
-			t.Errorf("answer %q does not name the helper", out.Text)
+		// The request asks for the names alone, which the result's
+		// default form (resultInstructions) yields to.
+		if strings.TrimSpace(out.Text) != "helper" {
+			t.Errorf("answer %q is not the helper's name alone", out.Text)
 		}
 		if got := calls(); !strings.Contains(got, "GET /info Bearer turn-token") {
 			t.Errorf("the node got %q", got)
@@ -68,7 +70,7 @@ func TestAgyCallsTheNetwork(t *testing.T) {
 		defer cancel()
 		dir := t.TempDir()
 		out, err := agy.Run(ctx, dir, taskRequest{Sender: testSender,
-			Text: "Before you answer, ask me which number I picked: answer with needs_input and the question. Once I tell you, answer with the number doubled."})
+			Text: "Before you answer, ask me which number I picked: answer with needs_input and the question. Once I tell you, answer with only the number doubled."})
 		t.Logf("first turn %+v", out)
 		if err != nil {
 			t.Fatal(err)
@@ -81,7 +83,7 @@ func TestAgyCallsTheNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out.Question || !strings.Contains(out.Text, "42") {
+		if out.Question || strings.TrimSpace(out.Text) != "42" {
 			t.Errorf("answer %+v", out)
 		}
 	})

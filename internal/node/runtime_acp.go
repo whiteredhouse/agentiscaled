@@ -645,6 +645,7 @@ func (s *acpSession) logFailure(r *acpRuntime, err error) {
 // acpTurnInstructions are the turn's instructions for an agent that ends
 // its turns with _meta.agentiscale.status.
 const acpTurnInstructions = `When you are done, answer with the result.
+` + resultInstructions + `
 If you cannot go on without information that only the sender can give, ask one
 short question instead; the sender's answer comes in a later message. Ask only when
 you must, never for permission or confirmation, and never for anything your

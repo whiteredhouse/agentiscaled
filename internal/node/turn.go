@@ -51,7 +51,18 @@ func parseTurn(message, session string) (turnResult, error) {
 	return a.result(session)
 }
 
+// resultInstructions say what a result holds: the caller gets it as a
+// summary of work it did not see, so by default it needs the answer first
+// and enough to check it, not the steps. A form of answer the request asks
+// for, such as one value or JSON that the caller parses, comes first.
+const resultInstructions = `If the request asks for a particular form of answer, such as only a value,
+a list or JSON, give exactly that and nothing else. Otherwise start the result with
+the answer in a few sentences, then list what you changed, if anything (files, commit
+or branch), and what you ran or read to check it, and leave out the steps you took
+to get there.`
+
 const turnInstructions = `When you are done, answer with status "done" and the result as text.
+` + resultInstructions + `
 If you cannot go on without information that only the sender can give, answer with
 status "needs_input" and one short question as text instead; the sender's answer
 comes in a later message. Ask only when you must, never for permission or
