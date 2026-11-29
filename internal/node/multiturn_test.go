@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -220,7 +221,7 @@ func TestCancelBeforeTheAdmittedTurnStarts(t *testing.T) {
 			h := newAgentHarness(t, testSender)
 			e := &a2asrv.ExecutorContext{TaskID: "task", Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("work"))}
 			if tc.resumed {
-				if why := h.svc.wait(e.TaskID, waitingTask{sender: testSender, session: "session", since: time.Now()}); why != "" {
+				if _, why := h.svc.wait(t.Context(), e.TaskID, waitingTask{sender: testSender, session: "session", since: time.Now()}); why != "" {
 					t.Fatal(why)
 				}
 				e.StoredTask = &a2a.Task{Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
@@ -562,5 +563,148 @@ func TestAnAgentServedAgainEndsTheQuestionsItLeft(t *testing.T) {
 	h, _ = servedHarness(t, svc, fix, dir)
 	if got, err := h.client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: again.ID}); err != nil || got.Status.State != a2a.TaskStateCanceled {
 		t.Fatalf("the second question: %v %v", got, err)
+	}
+}
+
+func TestQuestionExpiryQueuesItsEndBeforeRemovingTheWait(t *testing.T) {
+	svc, err := newAgentService(t.TempDir(), newFixture(), t.TempDir(), "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		const id a2a.TaskID = "question"
+		svc.answerWait = time.Minute
+		if _, why := svc.wait(t.Context(), id, waitingTask{session: "session", since: time.Now()}); why != "" {
+			t.Fatal(why)
+		}
+		// Model the timeout callback and shutdown contending for the same lock.
+		// Whichever comes next must see the wait or its queued terminal update.
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		time.Sleep(svc.answerWait)
+		svc.expireLocked(id)
+		if svc.waiting[id] != nil {
+			t.Error("expired question still waits")
+		}
+		end, ok := svc.ending[id]
+		if !ok || end.state != a2a.TaskStateFailed || end.terminal != "timeout" {
+			t.Fatal("expiry removed the wait before queuing its timeout")
+		}
+	})
+}
+
+type interruptedTaskEndUpdater struct {
+	attempted chan<- struct{}
+}
+
+func (u interruptedTaskEndUpdater) UpdateTask(context.Context, *a2a.TaskStatusUpdateEvent) (*a2a.Task, error) {
+	select {
+	case u.attempted <- struct{}{}:
+	default:
+	}
+	return nil, context.Canceled
+}
+
+func TestServingAgainRetriesAnUnrecordedTimeout(t *testing.T) {
+	dir := t.TempDir()
+	fix := newFixture()
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, stop := servedHarness(t, svc, fix, dir)
+	task := h.send(t, "", "review", nil)
+	<-fix.prompts
+	fix.ask <- "Which branch?"
+	h.await(t, task.ID, a2a.TaskStateInputRequired)
+	waitIdle(t, svc)
+
+	attempted := make(chan struct{}, 1)
+	svc.mu.Lock()
+	svc.updates = interruptedTaskEndUpdater{attempted: attempted}
+	svc.expireLocked(task.ID)
+	svc.mu.Unlock()
+	select {
+	case <-attempted:
+	case <-time.After(time.Second):
+		t.Fatal("the timeout publisher never called the updater")
+	}
+	stop()
+
+	h, _ = servedHarness(t, svc, fix, dir)
+	if got := h.await(t, task.ID, a2a.TaskStateFailed); terminal(got) != "timeout" {
+		t.Fatalf("terminal reason %q, want timeout", terminal(got))
+	}
+}
+
+func TestInterruptedCallerCancellationSurvivesRollback(t *testing.T) {
+	dir := t.TempDir()
+	fix := newFixture()
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, stop := servedHarness(t, svc, fix, dir)
+	task := h.send(t, "", "review", nil)
+	<-fix.prompts
+	fix.ask <- "Which branch?"
+	waiting := h.await(t, task.ID, a2a.TaskStateInputRequired)
+
+	svc.mu.Lock()
+	svc.updates = interruptedTaskEndUpdater{}
+	svc.mu.Unlock()
+	execCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, StoredTask: waiting}
+	// The cancellation request cannot deliver the result to its store.
+	svc.Cancel(t.Context(), execCtx)(func(a2a.Event, error) bool { return false })
+	stop()
+
+	h, _ = servedHarness(t, svc, fix, dir)
+	if got := h.await(t, task.ID, a2a.TaskStateCanceled); !strings.Contains(statusText(got), "after the task had started") {
+		t.Fatalf("cancellation message %q", statusText(got))
+	}
+}
+
+func TestDiscardedQuestionQueuesCancellation(t *testing.T) {
+	dir := t.TempDir()
+	fix := newFixture()
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	discarded := make(chan struct{})
+	executor := a2asrv.AgentExecutorFunc(func(ctx context.Context, e *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+		return func(yield func(a2a.Event, error) bool) {
+			for ev, err := range svc.Execute(ctx, e) {
+				if status, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && status.Status.State == a2a.TaskStateInputRequired {
+					break
+				}
+				if !yield(ev, err) {
+					return
+				}
+			}
+			close(discarded)
+		}
+	})
+	store := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{CallerAuthenticator: a2asrv.NewTaskStoreCallerAuthenticator()})
+	requests := a2asrv.NewHandler(executor, a2asrv.WithTaskStore(store), a2asrv.WithCallInterceptors(peerIdentity{tasks: store}))
+	svc.updates = interruptedTaskEndUpdater{}
+	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(requests))
+	t.Cleanup(srv.Close)
+	h := &agentHarness{client: a2aClient(t, srv.URL, meshHeaders{"secret", testSender})}
+	task := h.send(t, "", "review", nil)
+	<-fix.prompts
+	fix.ask <- "Which branch?"
+	select {
+	case <-discarded:
+	case <-time.After(time.Second):
+		t.Fatal("the question did not reach the executor consumer")
+	}
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if svc.waiting[task.ID] != nil {
+		t.Error("the discarded question is still waiting")
+	}
+	if end := svc.ending[task.ID]; end == nil || end.state != a2a.TaskStateCanceled {
+		t.Fatal("discarding the question removed the wait without a queued cancellation")
 	}
 }

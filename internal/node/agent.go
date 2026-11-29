@@ -334,10 +334,9 @@ type agentService struct {
 	// agent lives: an agent served again, as when a change of the node's
 	// agents is taken back, keeps them (handler).
 	tasks *taskstore.InMemory
-	// ending are the ends of tasks the agent publishes and its task store
-	// does not have yet (publishEnd), which its shutdown publishes if the
-	// agent stops first.
-	ending map[a2a.TaskID]taskEnd
+	// ending holds terminal updates until the task store records them.
+	// It belongs to the agent, so a replacement listener can retry them.
+	ending map[a2a.TaskID]*taskEnd
 	// delivered holds every request that started a task, so that a delivery
 	// retry never runs a task twice.
 	delivered *deliveries
@@ -568,6 +567,13 @@ func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			case !answer:
 				end(a2a.TaskStateRejected, "rejected", why, meta)
 			case waiting == nil:
+				s.mu.Lock()
+				pending := s.ending[execCtx.TaskID]
+				s.mu.Unlock()
+				if pending != nil {
+					yield(pending.event(), nil)
+					return
+				}
 				end(a2a.TaskStateFailed, "timeout", why, map[string]any{metaExecutionBegun: true})
 			default:
 				yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, agentText(execCtx,
@@ -685,16 +691,24 @@ func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			return
 		}
 		if out.Question {
-			if why := s.wait(execCtx.TaskID, waitingTask{sender: sender, session: out.Session, question: out.Text, since: time.Now(),
-				used: prior.used + time.Since(started), questions: prior.questions + 1, depth: depth, contextID: execCtx.ContextID}); why != "" {
+			id := execCtx.TaskID
+			question, why := s.wait(runCtx, id, waitingTask{sender: sender, session: out.Session, question: out.Text, since: time.Now(),
+				used: prior.used + time.Since(started), questions: prior.questions + 1, depth: depth, contextID: execCtx.ContextID})
+			if why != "" {
 				end(a2a.TaskStateFailed, "failed", "task failed: "+why, nil)
 				return
 			}
-			// The slot is free before the caller learns of the question,
-			// so that the answer finds it free.
+			// The wait owns the session now. Free the running slot before the
+			// caller learns of the question, so the answer finds it free.
+			waits = true
 			s.finish(run)
-			// A question the caller never gets ends the task.
-			waits = yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, agentText(execCtx, out.Text)), nil)
+			if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, agentText(execCtx, out.Text)), nil) {
+				s.mu.Lock()
+				if s.waiting[id] == question {
+					s.endWaitLocked(id, a2a.TaskStateCanceled, "cancelled: the question could not be delivered", "cancelled")
+				}
+				s.mu.Unlock()
+			}
 			return
 		}
 		artifact := a2a.NewArtifactEvent(execCtx, a2a.NewTextPart(out.Text))
@@ -759,27 +773,19 @@ func (s *agentService) endClose() {
 // shutdown runs after the service context is cancelled.
 func (s *agentService) shutdown() {
 	s.mu.Lock()
-	// The ends not yet in the task store, as of a question that timed out
-	// just before, and every question nothing can answer any more.
-	ends := slices.Collect(maps.Values(s.ending))
-	for id, w := range s.waiting {
-		w.timer.Stop()
+	for id := range s.waiting {
+		s.queueWaitEndLocked(id, a2a.TaskStateCanceled,
+			"cancelled: the agent was stopped while the task waited for an answer", "cancelled")
 		s.network.forget(id)
-		ends = append(ends, taskEnd{
-			task:     a2a.TaskInfo{TaskID: id, ContextID: w.contextID},
-			state:    a2a.TaskStateCanceled,
-			text:     "cancelled: the agent was stopped while the task waited for an answer",
-			terminal: "cancelled",
-		})
 	}
-	clear(s.waiting)
+	ends := slices.Collect(maps.Values(s.ending))
+	updates := s.updates
 	s.mu.Unlock()
-	// The agent keeps its tasks for as long as it lives, as when it is
-	// served again after a change of the node's agents was taken back:
-	// each end is in its task store before the agent can be served again.
+	// Try to settle the pending ends before the agent is served again.
+	// Any unacknowledged ends stay queued if the flush is interrupted.
 	for _, end := range ends {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		s.publishEnd(ctx, end)
+		s.publishEnd(ctx, updates, end)
 		cancel()
 	}
 	if k, ok := s.rt.(sessionKeeper); ok {
@@ -798,36 +804,34 @@ func (s *agentService) endTask(id a2a.TaskID) {
 }
 
 func (s *agentService) endTaskLocked(id a2a.TaskID) {
+	s.removeWaitLocked(id)
+	s.release(id)
+	s.network.forget(id)
+}
+
+func (s *agentService) removeWaitLocked(id a2a.TaskID) {
 	if w := s.waiting[id]; w != nil && w.timer != nil {
 		w.timer.Stop()
 	}
 	delete(s.waiting, id)
-	s.release(id)
-	s.network.forget(id)
 }
 
 // expireLocked releases an unanswered task and publishes its timeout once
 // the task store can accept the update.
 func (s *agentService) expireLocked(id a2a.TaskID) {
-	w := s.waiting[id]
-	if w == nil {
+	s.endWaitLocked(id, a2a.TaskStateFailed, s.answerTimeoutReason(), "timeout")
+}
+
+func (s *agentService) endWaitLocked(id a2a.TaskID, state a2a.TaskState, text, terminal string) {
+	end := s.queueWaitEndLocked(id, state, text, terminal)
+	if end == nil {
 		return
 	}
-	s.endTaskLocked(id)
-	reason := s.answerTimeoutReason()
-	go s.lapse(s.life, a2a.TaskInfo{TaskID: id, ContextID: w.contextID}, reason)
+	s.release(id)
+	s.network.forget(id)
+	go s.publishEnd(s.life, s.updates, end)
 }
 
-// lapse publishes that the task, whose answer did not come in time, has
-// timed out. It is the agent's own update to its task, not a caller's: the
-// task store and whoever follows the task get the terminal state, as from any
-// other end of a task.
-func (s *agentService) lapse(life context.Context, task a2a.TaskInfo, reason string) {
-	s.publishEnd(life, taskEnd{task: task, state: a2a.TaskStateFailed, text: reason, terminal: "timeout"})
-}
-
-// taskEnd is how the agent itself ends a task that waits for an answer,
-// which publishEnd publishes.
 type taskEnd struct {
 	task     a2a.TaskInfo
 	state    a2a.TaskState
@@ -835,54 +839,89 @@ type taskEnd struct {
 	terminal string
 }
 
-// publishEnd publishes the agent's own end of a task that waits for an
-// answer: its terminal state, which the task store and whoever follows
-// the task get. It tries while life, the agent's life it was asked in
-// or a bound of its own, lasts.
-func (s *agentService) publishEnd(life context.Context, end taskEnd) {
-	s.mu.Lock()
-	updates := s.updates
-	if s.ending == nil {
-		s.ending = map[a2a.TaskID]taskEnd{}
+func (end *taskEnd) event() *a2a.TaskStatusUpdateEvent {
+	event := a2a.NewStatusUpdateEvent(end.task, end.state, agentText(end.task, end.text))
+	event.Metadata = map[string]any{metaTerminal: end.terminal, metaExecutionBegun: true}
+	return event
+}
+
+// queueWaitEndLocked replaces a live wait with its terminal update. Both
+// changes happen under mu so shutdown cannot miss a question as it expires.
+func (s *agentService) queueWaitEndLocked(id a2a.TaskID, state a2a.TaskState, text, terminal string) *taskEnd {
+	wait := s.waiting[id]
+	if wait == nil {
+		return nil
 	}
-	s.ending[end.task.TaskID] = end
-	s.mu.Unlock()
+	task := a2a.TaskInfo{TaskID: id, ContextID: wait.contextID}
+	end := s.queueTaskEndLocked(task, state, text, terminal)
+	s.removeWaitLocked(id)
+	return end
+}
+
+func (s *agentService) queueTaskEndLocked(task a2a.TaskInfo, state a2a.TaskState, text, terminal string) *taskEnd {
+	end := &taskEnd{task: task, state: state, text: text, terminal: terminal}
+	if s.ending == nil {
+		s.ending = make(map[a2a.TaskID]*taskEnd)
+	}
+	s.ending[task.TaskID] = end
+	return end
+}
+
+// publishEnd uses the context and updater of one listener. Only a confirmed
+// terminal update removes the entry, so an interrupted publisher cannot
+// lose the transition on shutdown or rollback.
+func (s *agentService) publishEnd(life context.Context, updates a2asrv.TaskUpdater, end *taskEnd) {
 	if updates == nil {
 		return
 	}
-	event := a2a.NewStatusUpdateEvent(end.task, end.state, agentText(end.task, end.text))
-	event.Metadata = map[string]any{metaTerminal: end.terminal, metaExecutionBegun: true}
-	done := func() {
-		s.mu.Lock()
-		delete(s.ending, end.task.TaskID)
-		s.mu.Unlock()
-	}
 	retry := 25 * time.Millisecond
+	logged := false
 	for life.Err() == nil {
-		ctx, cancel := context.WithTimeout(life, 10*time.Second)
-		_, err := updates.UpdateTask(ctx, event)
-		cancel()
-		switch {
-		case err == nil, errors.Is(err, a2a.ErrUnsupportedOperation):
-			// A concurrent answer or cancellation may have ended the task.
-			done()
-			return
-		case errors.Is(err, a2asrv.ErrTaskActive):
-			// A refused answer still publishes input-required. Wait for
-			// its execution to finish so the end reaches the store.
-			select {
-			case <-life.Done():
-				return
-			case <-time.After(retry):
-				retry = min(2*retry, time.Second)
-			}
-		default:
-			log.Printf("agent %s: publish the end (%s) of task %s: %v", s.name, end.terminal, end.task.TaskID, err)
-			done()
+		s.mu.Lock()
+		pending := s.ending[end.task.TaskID] == end
+		s.mu.Unlock()
+		if !pending {
 			return
 		}
+		ctx, cancel := context.WithTimeout(life, 10*time.Second)
+		_, err := updates.UpdateTask(ctx, end.event())
+		cancel()
+		switch {
+		case err == nil, errors.Is(err, a2asrv.ErrUpdateStored), errors.Is(err, a2a.ErrUnsupportedOperation):
+			// The store recorded the update or the task was already terminal.
+			s.mu.Lock()
+			if s.ending[end.task.TaskID] == end {
+				delete(s.ending, end.task.TaskID)
+			}
+			s.mu.Unlock()
+			return
+		case errors.Is(err, context.Canceled):
+			return
+		case errors.Is(err, a2asrv.ErrTaskActive):
+			// The task may still be publishing its question.
+		default:
+			if !logged {
+				log.Printf("agent %s: publish the end (%s) of task %s: %v", s.name, end.terminal, end.task.TaskID, err)
+				logged = true
+			}
+		}
+		select {
+		case <-life.Done():
+			return
+		case <-time.After(retry):
+			retry = min(2*retry, time.Second)
+		}
 	}
-	// The agent stopped first: its shutdown publishes the end (ending).
+}
+
+// resumeTaskEnds retries any terminal updates that the previous listener
+// did not finish recording.
+func (s *agentService) resumeTaskEnds(life context.Context) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, end := range s.ending {
+		go s.publishEnd(life, s.updates, end)
+	}
 }
 
 func (s *agentService) answerTimeoutReason() string {
@@ -891,17 +930,17 @@ func (s *agentService) answerTimeoutReason() string {
 
 // wait keeps a task whose agent asked a question until the answer comes,
 // or says why it cannot wait.
-func (s *agentService) wait(id a2a.TaskID, w waitingTask) (why string) {
+func (s *agentService) wait(turn context.Context, id a2a.TaskID, w waitingTask) (*waitingTask, string) {
 	switch {
 	case w.session == "":
-		return "the agent asked a question, but its runtime cannot carry on the task"
+		return nil, "the agent asked a question, but its runtime cannot carry on the task"
 	case w.questions > maxQuestions:
-		return fmt.Sprintf("the agent asked more than %d questions", maxQuestions)
+		return nil, fmt.Sprintf("the agent asked more than %d questions", maxQuestions)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.life.Err() != nil {
-		return "the node is shutting down"
+	if turn.Err() != nil || s.life.Err() != nil {
+		return nil, "the task can no longer wait for an answer"
 	}
 	for other, o := range s.waiting {
 		if time.Since(o.since) >= s.answerWait {
@@ -909,7 +948,7 @@ func (s *agentService) wait(id a2a.TaskID, w waitingTask) (why string) {
 		}
 	}
 	if len(s.waiting) >= maxWaiting {
-		return fmt.Sprintf("the agent asked a question, but %d tasks already wait for answers", maxWaiting)
+		return nil, fmt.Sprintf("the agent asked a question, but %d tasks already wait for answers", maxWaiting)
 	}
 	// A task whose answer does not come in time ends then, not only when
 	// someone next looks.
@@ -922,7 +961,7 @@ func (s *agentService) wait(id a2a.TaskID, w waitingTask) (why string) {
 		}
 	})
 	s.waiting[id] = wp
-	return ""
+	return wp, ""
 }
 
 // admit takes the running slot and, for an answer, its waiting session in
@@ -977,8 +1016,7 @@ func (s *agentService) admit(execCtx *a2asrv.ExecutorContext, from taskSender, f
 		return nil, prior, "refused: the node could not record the request", nil
 	}
 	if prior != nil {
-		prior.timer.Stop()
-		delete(s.waiting, execCtx.TaskID)
+		s.removeWaitLocked(execCtx.TaskID)
 	}
 	// An answer continues a task that already executed its previous turn.
 	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: time.Now()}
@@ -1218,16 +1256,24 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 			begun = begun || run.begun
 			run.cancel(errCancelledByCaller)
 		}
-		// A task waiting for an answer has run already.
-		if _, ok := s.waiting[execCtx.TaskID]; ok {
-			begun = true
-			s.endTaskLocked(execCtx.TaskID)
-		}
-		s.mu.Unlock()
+		id := execCtx.TaskID
+		waiting, pending := s.waiting[id], s.ending[id]
+		begun = begun || waiting != nil || pending != nil
 		text := "cancelled before the task started"
 		if begun {
 			text = "cancelled after the task had started; it was stopped"
 		}
+		// The caller's cancellation can still win before a pending timeout
+		// is recorded. Queue it before dropping a wait, so an interrupted
+		// cancellation request can be settled on shutdown or rollback.
+		switch {
+		case waiting != nil:
+			s.endWaitLocked(id, a2a.TaskStateCanceled, text, "cancelled")
+		case pending != nil:
+			end := s.queueTaskEndLocked(pending.task, a2a.TaskStateCanceled, text, "cancelled")
+			go s.publishEnd(s.life, s.updates, end)
+		}
+		s.mu.Unlock()
 		ev := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, agentText(execCtx, text))
 		ev.Metadata = map[string]any{metaTerminal: "cancelled", metaExecutionBegun: begun}
 		yield(ev, nil)
@@ -1281,15 +1327,15 @@ func (s *agentService) handler(name, token string) http.Handler {
 	cardHandler := a2asrv.NewAgentCardHandler(a2asrv.AgentCardProducerFn(func(context.Context) (*a2a.AgentCard, error) {
 		return s.card(name), nil
 	}))
-	// The caller authenticator tells the server's own updates (lapse) apart,
+	// The caller authenticator tells the server's own updates apart,
 	// which reach every task.
+	s.mu.Lock()
 	if s.tasks == nil {
 		s.tasks = taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{CallerAuthenticator: a2asrv.NewTaskStoreCallerAuthenticator()})
 	}
 	store := s.tasks
 	requests := a2asrv.NewHandler(s, a2asrv.WithTaskStore(store),
 		a2asrv.WithCallInterceptors(peerIdentity{tasks: store}))
-	s.mu.Lock()
 	s.updates, _ = requests.(a2asrv.TaskUpdater)
 	s.mu.Unlock()
 	rpc := a2asrv.NewJSONRPCHandler(boundedStreams{requests})
@@ -1393,6 +1439,7 @@ func serveAgent(ctx context.Context, s *agentService, name string) (string, <-ch
 	s.life = ctx
 	s.mu.Unlock()
 	srv := &http.Server{Handler: s.handler(name, token), ReadHeaderTimeout: 10 * time.Second}
+	s.resumeTaskEnds(ctx)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("agent service: %v", err)
