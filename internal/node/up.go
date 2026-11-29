@@ -510,7 +510,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 // pins, which may differ from this shell's (agentConfig.ownerVars). Client
 // setup and interactive questions use the invoking shell's configuration.
 func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, service bool) error {
-	pinned, err := pinnedOwnerVars(dataDir)
+	pinned, err := agentPins(*a, dataDir)
 	if err != nil {
 		return err
 	}

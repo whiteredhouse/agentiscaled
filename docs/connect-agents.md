@@ -347,7 +347,8 @@ Which configuration an agent runs with, for `CODEX_HOME` and Claude Code's
 
 Each agent has its own: agents on one node may use different ones, and none
 takes another's or the node's. `agent add`, `agent set` and `up` check an agent
-with the configuration this table gives it, the one the node starts it with.
+with the configuration this table gives it, the one the node starts it with. A node
+reads `agent.env` only when one of its agents runs with your configuration.
 
 With `-owner-config=false`, Codex uses the service's [private profile](#private-runtime-profiles)
 as `CODEX_HOME` and the `home` subdirectory as `HOME`. It runs with

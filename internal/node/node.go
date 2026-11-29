@@ -306,9 +306,10 @@ type hostedAgent struct {
 
 // agentsTogether checks what the node's agents must agree on, as the node
 // checks it when it starts and the commands that change them before they
-// save: each a name and ID of its own. The owner's configuration each
-// takes (agentConfig.Env) is its own (agentConfig.ownerVars), so agents may
-// differ in it.
+// save: each a name and ID of its own, and, when any runs with the owner's
+// configuration, an agent.env the node can read, which only those agents
+// take (agentConfig.ownerVars). The owner's configuration each takes is its
+// own, so agents may differ in it.
 func agentsTogether(agents []agentConfig, dataDir string) error {
 	names := map[string]bool{}
 	keys := map[string]bool{}
@@ -325,6 +326,11 @@ func agentsTogether(agents []agentConfig, dataDir string) error {
 			return fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
 		}
 		keys[a.stateKey()] = true
+	}
+	if slices.ContainsFunc(agents, func(a agentConfig) bool { return a.policy().OwnerConfig }) {
+		if _, err := pinnedOwnerVars(dataDir); err != nil {
+			return err
+		}
 	}
 	return nil
 }

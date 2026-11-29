@@ -168,3 +168,48 @@ func TestAgentSignInFollowsTheConfigRules(t *testing.T) {
 		}
 	}
 }
+
+// Only agents that run with the owner's configuration take agent.env, so
+// only a node with one reads it: there an agent.env others can read stops
+// the node from starting, and the commands refuse a change for any of its
+// agents too; on a node of private-profile agents alone it is ignored by
+// both, as by the sign-in of agent add.
+func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
+	def, command := agentSetNode(t)
+	private := agentConfig{Runtime: "codex", Name: "private", ID: "private", Dir: t.TempDir(), Command: command}
+	private.setPolicy(agentPolicy{DirInstructions: true, DirSkills: true})
+	write(t, filepath.Join(agentProfileDir(def, "private"), "auth.json"), "{}")
+	owner := agentConfig{Runtime: "codex", Name: "owner", ID: "owner", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}}
+	write(t, filepath.Join(def, agentEnvFile), "GITHUB_TOKEN=x\n")
+	if err := os.Chmod(filepath.Join(def, agentEnvFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := loginShellTimeout
+	loginShellTimeout = time.Millisecond
+	t.Cleanup(func() { loginShellTimeout = prev })
+
+	s, _ := loadSettings(def)
+	s.Agents = []agentConfig{private}
+	writeSettings(t, def, s)
+	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}); err != nil {
+		t.Fatalf("a node of private agents with an agent.env others can read: %v", err)
+	}
+	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "private", "-description", "Private."}, io.Discard); err != nil {
+		t.Fatalf("set on a node of private agents: %v", err)
+	}
+	w := &wizard{out: io.Discard}
+	o := &agentOffer{runtime: "codex", name: "second", id: "private", command: command, agentDir: t.TempDir(), dataDir: def, policy: agentPolicy{DirInstructions: true, DirSkills: true}}
+	if err := w.prepareAgent(context.Background(), o); err != nil {
+		t.Fatalf("the sign-in of a private agent: %v", err)
+	}
+
+	s, _ = loadSettings(def)
+	s.Agents = append(s.Agents, owner)
+	writeSettings(t, def, s)
+	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("a node with an owner-config agent: %v", err)
+	}
+	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "private", "-description", "Again."}, io.Discard); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("set on a node the agent.env stops: %v", err)
+	}
+}
