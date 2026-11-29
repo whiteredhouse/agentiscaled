@@ -700,8 +700,11 @@ type standInNode struct {
 	activity []agentActivity
 	mute     bool // its activity API fails, as a node that hangs
 	// working, when set, says what its agents do instead of activity.
-	working  func() []agentActivity
-	reload   func(force bool) (int, any)
+	working func() []agentActivity
+	reload  func(force bool) (int, any)
+	// older, when set, makes it a node that predates no_network: it saves
+	// the agents without it.
+	older    bool
 	reloads  []bool // the force of each reload asked
 	requests []reloadRequest
 }
@@ -746,13 +749,18 @@ func inPlaceNode(t *testing.T) (def string, sup *testSupervisor, n *standInNode)
 		n.mu.Lock()
 		n.reloads = append(n.reloads, req.Force)
 		n.requests = append(n.requests, req)
-		reload := n.reload
+		reload, older := n.reload, n.older
 		n.mu.Unlock()
 		status, body := reload(req.Force)
 		// A node that applies a change saves it, as agentHost.reload does.
 		if status == http.StatusOK {
 			s, _ := loadSettings(def)
 			s.Agents = req.Agents
+			if older {
+				for i := range s.Agents {
+					s.Agents[i].NoNetwork = false
+				}
+			}
 			writeSettings(t, def, s)
 		}
 		w.WriteHeader(status)
@@ -1373,5 +1381,30 @@ func TestReloadServesAnAgentWithoutTheNetwork(t *testing.T) {
 	}
 	if two := serviceOf(h, "two"); two.network != network {
 		t.Error("two did not get the network back")
+	}
+}
+
+// A node older than the command applies a reload without the settings it
+// does not know, such as no_network: set says so rather than report the
+// change applied.
+func TestAgentSetSeesASettingTheNodeDropped(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.older = true
+	var out bytes.Buffer
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "older than this command") || strings.Contains(out.String(), "applied the change without a restart") {
+		t.Fatalf("set on an older node: %v\n%s", err, &out)
+	}
+	if sup.stops != 0 || sup.starts != 0 {
+		t.Errorf("restarted: %d stops, %d starts", sup.stops, sup.starts)
+	}
+	// A node that knows the setting keeps it.
+	n.older = false
+	out.Reset()
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, &out); err != nil || !strings.Contains(out.String(), "without a restart") {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
+		t.Errorf("settings: %+v", s.Agents[0])
 	}
 }

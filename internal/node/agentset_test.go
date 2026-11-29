@@ -810,7 +810,8 @@ func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
 }
 
 // -network=false keeps an agent from calling other agents: add saves it,
-// set changes it only when given, and run -agent takes -agent-network.
+// set changes it only when given, and an agent given on the node's command
+// line (-agent) takes -agent-network.
 func TestAgentNetworkSetting(t *testing.T) {
 	def, command := agentSetNode(t)
 	ctx := context.Background()

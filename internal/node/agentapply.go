@@ -63,6 +63,12 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) error {
 		var rerr *reloadError
 		switch {
 		case err == nil:
+			// A node older than this command saves the agents as it reads
+			// them, without the settings it does not know, such as
+			// no_network, and serves them so.
+			if s, err := loadSettings(e.dataDir); err == nil && agentsRevision(s.Agents) != agentsRevision(e.agents) {
+				return fmt.Errorf("the running node applied the change without some of its settings: it is older than this command and does not know them, or another command changed the agents meanwhile. See 'agentiscaled agent list', and restart the node with '%s' to run this version", upCommand(e.dataDir))
+			}
 			fmt.Fprintln(out, "The running node applied the change without a restart; its other agents kept their tasks.")
 			return nil
 		case errors.Is(err, errReloadUnavailable):

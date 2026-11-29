@@ -688,15 +688,21 @@ tokens of its own.
 With your configuration the run also has whatever your configuration gives it, your
 own agentiscale MCP server included if you added it.
 
-To keep an agent from calling other agents, set it up with `-network=false`
-(`agent add`, `agent set`, or `-agent-network=false` for `run -agent`): its runs
-get no token and no `agentiscale-network` server, while other agents can still call
-it. Use it for an agent that takes text from outside, such as issues or code from
-someone else, which could otherwise steer it into sending tasks to your other
-agents, and for one whose work never needs another agent. With your configuration
-the run may still reach the network through your own agentiscale MCP server or
-`agentiscaled task` commands that your configuration allows, so for a hard stop give
-both `-network=false` and `-owner-config=false`.
+To keep the node from giving an agent's tasks this way to the network, set the
+agent up with `-network=false` (`agent add` or `agent set`; for an agent given on
+the node's command line, `agentiscaled -agent codex -agent-network=false`): its
+runs get no token and no `agentiscale-network` server, while other agents can still
+call it. Use it for an agent that takes text from outside, such as issues or code
+from someone else, which could otherwise steer it into sending tasks to your other
+agents, and for one whose work never needs another agent.
+
+The switch covers only the node's own way in. A run with your configuration may
+still reach the network through your agentiscale MCP server or `agentiscaled task`
+commands that your configuration allows. Claude Code and Codex agents leave your
+configuration out with `-owner-config=false`; an ACP agent can only if it declares
+that it enforces that policy, which it then does itself, and `agent add` refuses it
+otherwise; an agy agent cannot, since agy
+runs only with your configuration.
 
 The token also names the task it is for and how far the tasks it sends are
 delegated (`agentiscale-task/1/<task ID>` as the name of its task rule). The run

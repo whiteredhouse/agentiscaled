@@ -34,8 +34,8 @@ import (
 )
 
 // networkFlagUsage is the help of -network (agent add, agent set) and
-// -agent-network (run).
-const networkFlagUsage = "Let the agent's tasks call the other agents of your network; =false keeps it from calling any (other agents can still call it). With your own configuration (-owner-config) its runtime may still reach them through an agentiscale MCP server or shell commands of yours: for a hard stop also give -owner-config=false"
+// -agent-network (an agent given on the node's command line).
+const networkFlagUsage = "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with -owner-config=false, an acp agent only if it declares that it enforces that, and agy cannot"
 
 // The bounds on hosted agents' tasks.
 const (
