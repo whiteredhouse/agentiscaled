@@ -67,7 +67,9 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 	if a := s.Agents[0]; len(s.Agents) != 1 || a.Name != "helper" || a.ID != "helper" || a.Dir != work || a.Description != "Helps." || !a.IgnoreDirInstructions || !a.IgnoreDirSkills || a.Command != command {
 		t.Fatalf("after set -dir-skills=false: %+v", s.Agents)
 	}
-	if !strings.Contains(out.String(), `has the changed agent "helper"`) {
+	// The node runs in the foreground and is not running: the change
+	// waits for its next start.
+	if !strings.Contains(out.String(), `change of agent "helper" is saved; the node serves it when it next starts`) || strings.Contains(out.String(), "Your network has") {
 		t.Errorf("output:\n%s", &out)
 	}
 	// NAME may be left out when the machine offers one agent.
@@ -111,7 +113,7 @@ func TestAgentRenameKeepsItsState(t *testing.T) {
 	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer"}, &out); err != nil {
 		t.Fatalf("rename: %v\n%s", err, &out)
 	}
-	for _, want := range []string{"Agent helper is now reviewer", "needs the new name", "still drained; 'agentiscaled agent undrain reviewer'"} {
+	for _, want := range []string{"Agent helper becomes reviewer", "when the node next starts", "needs the new name", "still drained; 'agentiscaled agent undrain reviewer'"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, &out)
 		}

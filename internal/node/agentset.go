@@ -219,12 +219,20 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if err := agentsTogether(next.agents, dataAbs); err != nil {
 		return err
 	}
-	if err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out); err != nil {
+	live, err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out)
+	if err != nil {
 		return err
 	}
-	if a.Name != old.Name {
+	// A node that serves its agents until it is restarted by hand does
+	// not serve the change yet.
+	switch {
+	case !live && a.Name != old.Name:
+		fmt.Fprintf(out, "\nAgent %s becomes %s in your network when the node next starts. Whatever calls it as %s, such as a script, prompt, workflow or task reference from before, then needs the new name.\n", old.Name, a.Name, old.Name)
+	case !live:
+		fmt.Fprintf(out, "\nThe change of agent %q is saved; the node serves it when it next starts.\n", a.Name)
+	case a.Name != old.Name:
 		fmt.Fprintf(out, "\nAgent %s is now %s in your network. Whatever calls it as %s, such as a script, prompt, workflow or task reference from before, needs the new name.\n", old.Name, a.Name, old.Name)
-	} else {
+	default:
 		fmt.Fprintf(out, "\nYour network has the changed agent %q from this machine.\n", a.Name)
 	}
 	if loadDrain(drainPath(dataAbs, key)) != nil {

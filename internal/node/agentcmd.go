@@ -255,8 +255,13 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err := agentsTogether(next.agents, offer.dataDir); err != nil {
 		return err
 	}
-	if err := applyAgents(ctx, agentEdit{dataDir: offer.dataDir, saved: saved, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out); err != nil {
+	live, err := applyAgents(ctx, agentEdit{dataDir: offer.dataDir, saved: saved, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out)
+	if err != nil {
 		return err
+	}
+	if !live {
+		fmt.Fprintf(out, "\nAgent %q is saved; your network gets it when the node next starts.\n", offer.name)
+		return nil
 	}
 	verb := "has"
 	if replaced {
@@ -306,8 +311,13 @@ func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	// The node stops the agent and then removes its state: its definition
 	// copy and drain (applyAgents).
 	next := slices.DeleteFunc(slices.Clone(s.Agents), func(a agentConfig) bool { return a.Name == name })
-	if err := applyAgents(ctx, agentEdit{dataDir: dir, saved: s, agents: next, force: *force, unlock: unlock}, out); err != nil {
+	live, err := applyAgents(ctx, agentEdit{dataDir: dir, saved: s, agents: next, force: *force, unlock: unlock}, out)
+	if err != nil {
 		return err
+	}
+	if !live {
+		fmt.Fprintf(out, "%s is removed from this machine's settings; the node stops offering it when it next starts. Its directory stays as it is.\n", caller.ShownAgentName(name))
+		return nil
 	}
 	fmt.Fprintf(out, "This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
 	return nil
