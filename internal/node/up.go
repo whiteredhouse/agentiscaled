@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,6 +79,39 @@ func loadSettings(dataDir string) (settings, error) {
 	return s, nil
 }
 
+// keepSettingsFile reads the node's settings file now, and gives a function
+// that puts it back as it was, for a change that saves new settings and
+// then fails, such as a start of the background service that fails after
+// bringUp saved them.
+func keepSettingsFile(dataDir string) (restore func() error) {
+	path := filepath.Join(dataDir, settingsFile)
+	kept, err := os.ReadFile(path)
+	return func() error {
+		if err != nil {
+			return nil
+		}
+		if now, err := os.ReadFile(path); err == nil && bytes.Equal(now, kept) {
+			return nil
+		}
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, kept, 0o600); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
+}
+
+// stateKeyOf is the state key (agentConfig.stateKey) of the saved agent
+// named name, or name itself for one not saved, which has no other.
+func (s settings) stateKeyOf(name string) string {
+	for _, a := range s.Agents {
+		if a.Name == name {
+			return a.stateKey()
+		}
+	}
+	return name
+}
+
 func saveSettings(dataDir string, s settings) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
@@ -103,6 +137,8 @@ func (s settings) config(dataDir string) config {
 		agents:       s.Agents,
 		machineName:  s.MachineName,
 		networkID:    s.network(),
+
+		agentsFromSettings: true,
 	}
 }
 
@@ -156,22 +192,44 @@ func RunUp(ctx context.Context, args []string, out io.Writer) error {
 	return bringUp(ctx, args, out, upOptions{askClients: true, askAgent: true, skill: true})
 }
 
-// upOptions are what differs between `up` and the commands that bring a
-// node up on its behalf, such as `agent add`.
+// upOptions are what differs between `up` and the tests that bring a node
+// up.
 type upOptions struct {
-	// addAgent is the agent that `agent add` offers from the node, in
-	// place of a saved one of the same name. `up` keeps the saved agents
-	// and adds one only through its wizard.
-	addAgent *agentConfig
 	// askClients and askAgent let the wizard ask which clients to connect
 	// and whether to offer an agent.
 	askClients, askAgent bool
 	// skill installs the agentiscale skill when asked to, and keeps an
 	// installed one current.
 	skill bool
-	// noEnroll stops instead of signing in and joining a node that has not
-	// joined, as `agent add` needs.
-	noEnroll bool
+}
+
+// agentChange is what bringUp's addAgent may do to the saved agents, as
+// they are when it reads them, which may be after another command changed
+// them since the one that called it read them.
+type agentChange int
+
+const (
+	// agentNew adds a new agent: no saved one may have its name or ID
+	// (`agent add`, the wizard of `up`).
+	agentNew agentChange = iota
+	// agentReplace puts it in place of the saved one with its ID or, with
+	// none, its name, or adds it (`agent add -replace`).
+	agentReplace
+	// agentUpdate puts it in place of the saved one with its ID, which
+	// must still be there (`agent set`).
+	agentUpdate
+)
+
+// replaces tells whether the change of agent a puts it in place of the
+// saved agent o: one with its ID, or without one its name.
+func (k agentChange) replaces(a, o agentConfig) bool {
+	if k == agentNew {
+		return false
+	}
+	if a.ID != "" {
+		return o.stateKey() == a.ID
+	}
+	return o.Name == a.Name
 }
 
 func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) (runErr error) {
@@ -204,6 +262,11 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 	c.dataDir = dataDir
+	unlock, err := lockSettings(ctx, c.dataDir, out, true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	saved, err := loadSettings(c.dataDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load settings: %w", err)
@@ -239,11 +302,6 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	}
 	for i := range c.agents {
 		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
-			return err
-		}
-	}
-	if opts.addAgent != nil {
-		if err := addAgent(ctx, &c, *opts.addAgent, !*noService); err != nil {
 			return err
 		}
 	}
@@ -287,14 +345,21 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			}
 			if offer != nil {
 				offer.dataDir = c.dataDir
+				offer.id = newAgentID(offer.name, c.agents)
 				if err := ask.prepareAgent(ctx, offer); err != nil {
 					return err
 				}
-				if err := addAgent(ctx, &c, offer.config(), !*noService); err != nil {
+				if err := addAgent(ctx, &c, offer.config(), !*noService, false, agentNew); err != nil {
 					return err
 				}
 			}
 		}
+	}
+
+	// The node checks its agents together when it starts; a change it
+	// would refuse is refused here, before anything is saved or stopped.
+	if err := agentsTogether(c.agents, c.dataDir); err != nil {
+		return err
 	}
 
 	exe, err := stableExecutable()
@@ -331,7 +396,6 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			fmt.Fprintln(out, "Restored the previous background service and settings.")
 		}
 	}()
-	c.noEnroll = opts.noEnroll
 	joined, err := ensureJoined(ctx, &c, auth, out)
 	if err != nil {
 		return err
@@ -391,45 +455,58 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	return nil
 }
 
-// checkSavedAgent checks a saved agent with the owner's configuration as
-// it was saved, which may differ from this shell's. Client setup and
-// interactive questions use the invoking shell's configuration.
+// checkSavedAgent checks an agent with the owner's configuration that the
+// node starts it with: as saved with it, under what the node's agent.env
+// pins, which may differ from this shell's (agentConfig.ownerVars). Client
+// setup and interactive questions use the invoking shell's configuration.
 func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, service bool) error {
-	if a.policy().OwnerConfig {
-		for _, name := range runtimes[a.Runtime].ownerEnv {
-			previous, existed := os.LookupEnv(name)
-			defer func() {
-				if existed {
-					_ = os.Setenv(name, previous)
-				} else {
-					_ = os.Unsetenv(name)
-				}
-			}()
-			value := ""
-			for _, kv := range a.Env {
-				key, v, _ := strings.Cut(kv, "=")
-				if key == name {
-					value = v
-					break
-				}
-			}
-			if err := os.Setenv(name, value); err != nil {
-				return err
-			}
-		}
-	}
-	return checkAgent(ctx, a, dataDir, service)
-}
-
-// addAgent checks a new agent, with the owner's configuration as this shell
-// has it, and adds it to the node's agents, in place of one of the same name.
-func addAgent(ctx context.Context, c *config, a agentConfig, service bool) error {
-	if err := checkAgent(ctx, &a, c.dataDir, service); err != nil {
+	pinned, err := agentPins(*a, dataDir)
+	if err != nil {
 		return err
 	}
-	a.Env = agentOwnerEnv(a.Runtime, a.policy())
+	return checkAgent(ctx, a, dataDir, service, a.ownerVars(pinned))
+}
+
+// addAgent checks a new or changed agent, with the owner's configuration as
+// this shell has it, or with savedEnv as it was saved with a, and puts it
+// among the node's agents as change allows: in place of the one with its
+// ID, or without an ID of its name, or next to them. No other agent may
+// have its name or ID.
+func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv bool, change agentChange) error {
+	// The agent keeps the owner's configuration saved with it, or takes
+	// this shell's, and is checked as the node starts it with that.
+	if !savedEnv {
+		a.Env = agentOwnerEnv(a.Runtime, a.policy())
+	}
+	if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
+		return err
+	}
+	if a.ID == "" {
+		if i := slices.IndexFunc(c.agents, func(o agentConfig) bool { return o.Name == a.Name }); i >= 0 {
+			a.ID = c.agents[i].stateKey()
+		} else {
+			a.ID = newAgentID(a.Name, c.agents)
+		}
+	}
+	// The saved agents may have changed since the command read them, such
+	// as by another command run meanwhile; change says what is allowed.
+	replaced := slices.ContainsFunc(c.agents, func(o agentConfig) bool { return o.stateKey() == a.ID })
+	switch {
+	case change == agentNew && slices.ContainsFunc(c.agents, func(o agentConfig) bool { return o.Name == a.Name }):
+		return fmt.Errorf("this machine already offers an agent named %s: change it with 'agentiscaled agent set %s -FLAG VALUE', or set it up anew with 'agentiscaled agent add -replace'", caller.QuotedAgentName(a.Name), a.Name)
+	case change == agentNew && replaced:
+		return fmt.Errorf("another agent took the id %s while this command ran: run it again", caller.ShownAgentName(a.ID))
+	case change == agentUpdate && !replaced:
+		return fmt.Errorf("agent %s was removed or changed while this command ran: see 'agentiscaled agent list' and run it again", caller.QuotedAgentName(a.Name))
+	}
+	agents := slices.DeleteFunc(slices.Clone(c.agents), func(o agentConfig) bool { return o.stateKey() == a.ID })
+	for _, o := range agents {
+		if o.Name == a.Name {
+			return fmt.Errorf("this machine already offers an agent named %s", caller.QuotedAgentName(a.Name))
+		}
+	}
 	for i := range c.agents {
-		if c.agents[i].Name == a.Name {
+		if c.agents[i].stateKey() == a.ID {
 			c.agents[i] = a
 			return nil
 		}
@@ -463,8 +540,9 @@ func nextSteps(ctx context.Context, out io.Writer, clients string, c config, exe
 // checkAgent checks an agent's settings before anything is enrolled or
 // started, so a background service does not restart forever on a bad
 // setting, and fixes its name to the runtime's default when it has none and
-// its command to an absolute path that the service finds.
-func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service bool) error {
+// its command to an absolute path that the service finds. env is the
+// agent's own configuration of its runtime (agentConfig.ownerVars).
+func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service bool, env ownerSettings) error {
 	spec, ok := runtimes[a.Runtime]
 	if !ok {
 		return fmt.Errorf("agent runtime %q: unknown (have %s)", a.Runtime, strings.Join(runtimeNames(), ", "))
@@ -472,6 +550,9 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	a.Name = a.effectiveName()
 	if err := agentNameError(a.Name); err != nil {
 		return err
+	}
+	if err := agentIDError(a.ID); err != nil {
+		return fmt.Errorf("agent %s: %w; %s", a.Name, err, fixInSettings(dataDir))
 	}
 	if a.Dir == "" {
 		return fmt.Errorf("agent %s has no directory to work in", a.Name)
@@ -503,20 +584,40 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	}
 	policy := a.policy()
 	if a.Definition != "" {
-		if _, err := loadDefinition(definitionCopy(dataDir, a.Name, a.Definition)); err != nil {
-			return fmt.Errorf("agent %s: its definition: %w; run 'agentiscaled agent add' with -definition again", a.Name, err)
+		if _, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition)); err != nil {
+			return fmt.Errorf("agent %s: its definition: %w; give it again with 'agentiscaled agent set %s -definition FILE'", a.Name, err, a.Name)
 		}
 	}
 	// The runtime checks the rest, such as the agent's own sign-in.
-	if _, err = a.newRuntime(ctx, dataDir); err != nil {
+	if _, err = a.newRuntime(ctx, dataDir, env); err != nil {
 		return err
 	}
 	// A credential in this shell's environment does not reach the
 	// background service.
-	profileDir := agentProfileDir(dataDir, a.Name)
-	if service && spec.signedIn != nil && !spec.signedIn(a.Command, profileDir, policy) {
-		_, shown := spec.login(context.Background(), a.Command, profileDir, policy)
+	profileDir := agentProfileDir(dataDir, a.stateKey())
+	if service && spec.signedIn != nil && !spec.signedIn(a.Command, profileDir, policy, env) {
+		_, shown := spec.login(context.Background(), a.Command, profileDir, policy, env)
 		return fmt.Errorf("%s is signed in only through this shell's environment, which the background service does not get: run\n  %s\nor use -foreground and start 'agentiscaled run' from this shell", a.Runtime, shown)
+	}
+	return nil
+}
+
+// checkJoined says when the node's settings name a peer whose identity is
+// gone, as after an interrupted reset: a command that does not join, such
+// as `agent add`, stops then. A node that runs holds its store, and has
+// joined.
+func checkJoined(dataDir string) error {
+	store, err := meshnode.NewStore(dataDir)
+	if err != nil && strings.Contains(err.Error(), "file lock") {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer store.Close()
+	identity, _ := store.LoadIdentity()
+	meshURL, _ := store.LoadControlPlaneURL()
+	if len(identity) == 0 || meshURL == "" {
+		return notJoinedError(dataDir)
 	}
 	return nil
 }
@@ -545,12 +646,6 @@ func ensureJoined(ctx context.Context, c *config, auth authConfig, out io.Writer
 	}
 	identity, _ := store.LoadIdentity()
 	meshURL, _ := store.LoadControlPlaneURL()
-	// Settings can name a peer whose identity is gone, as after an
-	// interrupted reset; without enrollment, stop before making a key.
-	if c.noEnroll && (len(identity) == 0 || meshURL == "") {
-		store.Close()
-		return joinedNode{}, notJoinedError(c.dataDir)
-	}
 	priv := meshnode.GetOrGenerateKey(store)
 	store.Close()
 	pid, err := peer.IDFromPrivateKey(priv)

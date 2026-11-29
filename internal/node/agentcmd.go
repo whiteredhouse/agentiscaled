@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -23,10 +24,13 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
-const agentUsage = `usage: agentiscaled agent add|remove|list|drain|undrain
+const agentUsage = `usage: agentiscaled agent add|set|rename|remove|list|drain|undrain
 
   add [RUNTIME] [-dir DIR] [-name NAME] ...  offer an agent from this machine to your network
                                               (-definition FILE gives it a subagent's role)
+  set [NAME] -FLAG VALUE ...                  change only the given settings of an agent, such as
+                                              -name, -runtime, -dir or -description
+  rename OLD NEW                              give an agent a new name (set OLD -name NEW)
   remove [NAME]                               stop offering an agent
   list                                        show the agents this machine offers
   drain [NAME] [-reason TEXT]                 let an agent finish its tasks but take no new ones
@@ -44,8 +48,12 @@ func RunAgent(ctx context.Context, args []string, out io.Writer) error {
 	switch args[0] {
 	case "add":
 		return runAgentAdd(ctx, args[1:], out)
+	case "set":
+		return runAgentSet(ctx, args[1:], out)
+	case "rename":
+		return runAgentRename(ctx, args[1:], out)
 	case "remove":
-		return runAgentRemove(args[1:], out)
+		return runAgentRemove(ctx, args[1:], out)
 	case "list":
 		return runAgentList(args[1:], out)
 	case "drain":
@@ -68,9 +76,11 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in the node's data directory")
+	replace := fs.Bool("replace", false, "Replace the agent of the same name this machine offers, if any, with one set up from these flags alone; it keeps its state, such as its drain and private sign-in. 'agentiscaled agent set' changes only the settings it is given")
 	assumeYes := fs.Bool("y", false, "Ask nothing; take every default")
+	force := fs.Bool("force", false, "With -replace, replace the agent even while it has a task running or waiting for an answer, which the change cancels; and when the node must restart, which stops every agent, restart it even while one has")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: agentiscaled agent add [RUNTIME] [flags]\n\nRUNTIME is one of %s; in a terminal, without one, add asks.\n\n", strings.Join(runtimeNames(), ", "))
+		fmt.Fprintf(fs.Output(), "usage: agentiscaled agent add [RUNTIME] [flags]\n\nRUNTIME is one of %s; in a terminal, without one, add asks.\nadd offers a new agent; it refuses a name this machine offers already unless -replace is given.\nChange an agent with 'agentiscaled agent set NAME'.\n\n", strings.Join(runtimeNames(), ", "))
 		fs.PrintDefaults()
 	}
 	rest, err := parseInterleaved(fs, args)
@@ -90,7 +100,8 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if s, err := loadSettings(nodeDir); errors.Is(err, os.ErrNotExist) || (err == nil && s.PeerID == "") {
+	saved, err := loadSettings(nodeDir)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && saved.PeerID == "") {
 		return notJoinedError(nodeDir)
 	} else if err != nil {
 		return fmt.Errorf("load settings: %w", err)
@@ -99,6 +110,11 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	var ask *wizard
 	if !*assumeYes && interactive() {
 		ask = &wizard{in: bufio.NewReader(os.Stdin), out: out}
+		if !*replace {
+			for _, a := range saved.Agents {
+				ask.taken = append(ask.taken, a.Name)
+			}
+		}
 	}
 	var def *agentDefinition
 	defPath := ""
@@ -119,10 +135,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 		}
 		offer = &agentOffer{runtime: rt, name: *name, description: *description, agentDir: *dir, policy: policy}
 		if def != nil {
-			if ignored := def.ignoredOn(rt); len(ignored) > 0 {
-				fmt.Fprintf(out, "%s is a %s agent file: %s ignores its %s, and runs with its own default model and the agent's permissions.\n",
-					filepath.Base(defPath), runtimeTitle(def.WrittenFor), rt, strings.Join(ignored, ", "))
-			}
+			warnIgnoredDefinition(out, def, defPath, rt)
 			if offer.name == "" {
 				offer.name = def.Name
 			}
@@ -163,6 +176,18 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	default:
 		return fmt.Errorf("name the agent's runtime: agentiscaled agent add %s [-dir DIR]", strings.Join(runtimeNames(), "|"))
 	}
+	// add makes a new agent; changing one is set's, so that a mistyped
+	// name never changes another agent, nor a reused one adds a second.
+	i := slices.IndexFunc(saved.Agents, func(a agentConfig) bool { return a.Name == offer.name })
+	replaced := i >= 0
+	switch {
+	case replaced && !*replace:
+		return fmt.Errorf("this machine already offers an agent named %s: change it with 'agentiscaled agent set %s -FLAG VALUE', or set it up anew from these flags with -replace", caller.QuotedAgentName(offer.name), offer.name)
+	case replaced:
+		offer.id = saved.Agents[i].stateKey()
+	default:
+		offer.id = newAgentID(offer.name, saved.Agents)
+	}
 
 	offer.command = *command
 	if offer.runtime == "acp" {
@@ -182,31 +207,54 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if a, d := realAbs(offer.agentDir), realAbs(offer.dataDir); within(d, a) || within(a, d) {
 		return fmt.Errorf("the agent's directory %s and the node's data directory %s overlap: the agent could read the node's key and its own sign-in. Pick a -dir outside the data directory", offer.agentDir, offer.dataDir)
 	}
+	// Asked: from here on no other command changes this node's settings
+	// until this one has written them and restarted the node, and nothing
+	// is written before, a sign-in into the agent's profile included. One
+	// that changed the agents while this one asked makes it start again,
+	// so that its checks above hold and it never writes another agent's
+	// state.
+	if err := checkJoined(offer.dataDir); err != nil {
+		return err
+	}
+	unlock, err := lockSettings(ctx, offer.dataDir, out, false)
+	if err != nil {
+		return err
+	}
+	unlock = once(unlock)
+	defer unlock()
+	if now, err := loadSettings(offer.dataDir); err != nil || !reflect.DeepEqual(now.Agents, saved.Agents) {
+		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
+	}
 	if ask != nil {
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
 		}
 	}
-	// The node runs the agent with its own copy of the definition, which
-	// only another `agent add` replaces.
-	if defPath != "" {
-		if offer.definition, err = copyDefinition(offer.dataDir, offer.name, defPath); err != nil {
-			return err
-		}
-	}
-	replaced := false
-	if s, err := loadSettings(offer.dataDir); err == nil {
-		replaced = slices.ContainsFunc(s.Agents, func(a agentConfig) bool { return a.Name == offer.name })
-	}
-	// The node has joined (checked above, and again by bringUp, which never
-	// enrolls for agent add); a node that runs restarts to serve the agent
-	// next to the ones it offers already.
+	// The agent joins the node's agents, checked as the node starts it. A
+	// definition is copied into its state only as the change is applied,
+	// and was checked from its file above. The node runs the agent with
+	// that copy, which only `agent set -definition` or `agent add
+	// -replace` replaces.
 	add := offer.config()
-	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true}); err != nil {
+	add.Definition = ""
+	change := agentNew
+	if *replace {
+		change = agentReplace
+	}
+	next := config{dataDir: offer.dataDir, agents: slices.Clone(saved.Agents)}
+	if err := addAgent(ctx, &next, add, !saved.Foreground, false, change); err != nil {
 		return err
 	}
-	if defPath == "" {
-		removeDefinitionCopies(offer.dataDir, offer.name)
+	var definitions map[string]string
+	if defPath != "" {
+		definitions = map[string]string{offer.id: defPath}
+		next.agents[slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == offer.id })].Definition = definitionCopy(offer.dataDir, offer.id, defPath)
+	}
+	if err := agentsTogether(next.agents, offer.dataDir); err != nil {
+		return err
+	}
+	if err := applyAgents(ctx, agentEdit{dataDir: offer.dataDir, saved: saved, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out); err != nil {
+		return err
 	}
 	verb := "has"
 	if replaced {
@@ -221,9 +269,10 @@ func notJoinedError(dataDir string) error {
 	return fmt.Errorf("this machine has not joined your network: run '%s' first; it can offer the agent too", upCommand(dataDir))
 }
 
-func runAgentRemove(args []string, out io.Writer) error {
+func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent remove", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	force := fs.Bool("force", false, "Remove the agent even while it has a task running or waiting for an answer, which the removal cancels; and when the node must restart, which stops every agent, restart it even while one has")
 	rest, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err
@@ -235,73 +284,30 @@ func runAgentRemove(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := lockSettings(ctx, dir, out, false)
+	if err != nil {
+		return err
+	}
+	unlock = once(unlock)
+	defer unlock()
 	s, err := loadSettings(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return errors.New("this machine offers no agent")
 	} else if err != nil {
 		return fmt.Errorf("load settings: %w", err)
 	}
-	var names []string
-	for _, a := range s.Agents {
-		names = append(names, a.Name)
-	}
-	var name string
-	switch {
-	case len(rest) == 1:
-		// The exact saved name picks the agent; the check below then says
-		// where a refused one is fixed.
-		i := slices.Index(names, rest[0])
-		if i < 0 {
-			return fmt.Errorf("this machine offers no agent named %s; see 'agentiscaled agent list'", caller.QuotedAgentName(rest[0]))
-		}
-		name = names[i]
-	case len(names) == 0:
-		return errors.New("this machine offers no agent")
-	case len(names) > 1:
-		shown := make([]string, len(names))
-		for i, n := range names {
-			shown[i] = caller.ShownAgentName(n)
-		}
-		return fmt.Errorf("name the agent to remove: %s", strings.Join(shown, ", "))
-	default:
-		name = names[0]
-	}
-	// However the agent was picked, a refused name is fixed or deleted in
-	// the settings file, as agent list says.
-	if !caller.ValidAgentName(name) {
-		return fmt.Errorf("agent %s has an invalid name; %s", caller.ShownAgentName(name), fixInSettings(dir))
-	}
-	s.Agents = slices.DeleteFunc(s.Agents, func(a agentConfig) bool { return a.Name == name })
-	if err := saveSettings(dir, s); err != nil {
-		return fmt.Errorf("save settings: %w", err)
-	}
-	removeDefinitionCopies(dir, name)
-	// An agent offered again starts out taking tasks.
-	if _, err := removeDrain(dir, name); err != nil {
-		fmt.Fprintf(out, "Could not lift its drain: %v\n", err)
-	}
-	fmt.Fprintf(out, "This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
-	return restartNode(dir, s, newService(dir), out)
-}
-
-// restartNode restarts a node's background service so that it runs with
-// changed settings, or says how to when it runs in the foreground.
-func restartNode(dir string, s settings, svc service, out io.Writer) error {
-	if svc == nil || s.Foreground || !svc.installed() {
-		fmt.Fprintf(out, "Restart the node to apply it: agentiscaled run -data-dir %s\n", shellQuote(dir))
-		return nil
-	}
-	exe, err := stableExecutable()
+	i, err := pickSavedAgent(s, dir, rest, "remove")
 	if err != nil {
 		return err
 	}
-	if err := svc.stop(); err != nil {
+	name := s.Agents[i].Name
+	// The node stops the agent and then removes its state: its definition
+	// copy and drain (applyAgents).
+	next := slices.DeleteFunc(slices.Clone(s.Agents), func(a agentConfig) bool { return a.Name == name })
+	if err := applyAgents(ctx, agentEdit{dataDir: dir, saved: s, agents: next, force: *force, unlock: unlock}, out); err != nil {
 		return err
 	}
-	if err := svc.start(serviceSpec{exe: exe, dataDir: dir, path: s.Path}); err != nil {
-		return fmt.Errorf("restart the background service: %w", err)
-	}
-	fmt.Fprintf(out, "Restarted %s.\n", svc.name())
+	fmt.Fprintf(out, "This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
 	return nil
 }
 
@@ -335,7 +341,7 @@ func runAgentList(args []string, out io.Writer) error {
 		// The name the node gives it; one it refuses is shown escaped, so
 		// that it cannot be copied into a command as it is.
 		name := a.effectiveName()
-		state := activityText(activity, running, name, now, loadDrain(drainPath(*dataDir, name)))
+		state := activityText(activity, running, name, now, loadDrain(drainPath(*dataDir, a.stateKey())))
 		if agentNameError(name) != nil {
 			name = caller.ShownAgentName(name)
 			state = invalidNameState(*dataDir)
@@ -347,7 +353,7 @@ func runAgentList(args []string, out io.Writer) error {
 		}
 		def := "-"
 		if a.Definition != "" {
-			def = homeRelative(definitionCopy(*dataDir, a.effectiveName(), a.Definition))
+			def = homeRelative(definitionCopy(*dataDir, a.stateKey(), a.Definition))
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", name, state, a.Runtime, model, homeRelative(a.Dir), def)
 	}
@@ -361,7 +367,7 @@ func runAgentList(args []string, out io.Writer) error {
 func savedAgentModel(dataDir string, a agentConfig) string {
 	var def *agentDefinition
 	if a.Definition != "" {
-		d, err := loadDefinition(definitionCopy(dataDir, a.effectiveName(), a.Definition))
+		d, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition))
 		if err != nil {
 			return "-"
 		}
@@ -408,6 +414,14 @@ const (
 	nodeBadAnswer                     // an answer that cannot be read
 )
 
+// noNodeListens says a dial of the node's agent socket failed because no
+// node listens there: no socket, a stale one, or a path too long for a
+// socket (EINVAL), which no node can listen on either, as a long
+// temporary directory on macOS gives.
+func noNodeListens(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EINVAL)
+}
+
 // askNodeActivity asks the node running from dataDir what its agents are
 // doing, within ctx and activityTimeout. Only nodeAnswered says what the
 // agents do. No other outcome proves anything about the node: a node
@@ -427,7 +441,7 @@ func askNodeActivity(ctx context.Context, dataDir string) (map[string]agentActiv
 		switch {
 		case errors.Is(err, os.ErrPermission):
 			return nil, nodeDenied
-		case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED):
+		case noNodeListens(err):
 			return nil, nodeSilent
 		}
 		return nil, nodeUnreachable
@@ -548,6 +562,16 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 	if err != nil {
 		return err
 	}
+	// The agent is found, and its drain written, under the settings lock,
+	// so that no change of the agents, such as a reload that lifts the
+	// drain of an agent's ID as it takes over, comes in between. The lock
+	// is given back before the command waits for the agent's tasks.
+	unlock, err := lockSettings(ctx, dir, out, false)
+	if err != nil {
+		return err
+	}
+	unlock = once(unlock)
+	defer unlock()
 	s, err := loadSettings(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load settings: %w", err)
@@ -572,7 +596,7 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 	}
 	if !drain {
 		for _, name := range names {
-			lifted, err := removeDrain(dir, name.String())
+			lifted, err := removeDrain(dir, s.stateKeyOf(name.String()))
 			switch {
 			case err != nil:
 				return fmt.Errorf("undrain %s: %w", name, err)
@@ -592,14 +616,16 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 		mark := drainMark{Reason: *reason, Since: now, By: caller.DrainSetOnNode}
 		// Draining again changes the reason; the drain still began when it
 		// first did.
-		if prior := loadDrain(drainPath(dir, name.String())); prior != nil && !prior.Since.IsZero() {
+		key := s.stateKeyOf(name.String())
+		if prior := loadDrain(drainPath(dir, key)); prior != nil && !prior.Since.IsZero() {
 			mark.Since = prior.Since
 		}
-		if err := saveDrain(dir, name.String(), mark); err != nil {
+		if err := saveDrain(dir, key, mark); err != nil {
 			return fmt.Errorf("drain %s: %w", name, err)
 		}
 		held[name] = mark.Since
 	}
+	unlock()
 	// -timeout bounds the whole wait, the first question to the node too.
 	if *wait && *timeout > 0 {
 		var cancel context.CancelFunc
@@ -727,7 +753,7 @@ func checkDrains(ctx context.Context, dir string, st settings, activity map[stri
 		case a.Drain != nil:
 			return fmt.Errorf("%s was undrained and drained again while this command waited", name)
 		}
-		if saved := loadDrain(drainPath(dir, name.String())); saved == nil || !saved.Since.Equal(since) {
+		if saved := loadDrain(drainPath(dir, st.stateKeyOf(name.String()))); saved == nil || !saved.Since.Equal(since) {
 			return fmt.Errorf("%s was undrained while this command waited: it takes new tasks", name)
 		}
 		return errOldNode(ctx, dir, st)
@@ -828,7 +854,7 @@ func askDrainWait(ctx context.Context, dir string, held map[caller.AgentName]tim
 		switch {
 		case errors.Is(err, os.ErrPermission):
 			return drainWaitAnswer{}, nodeDenied
-		case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED):
+		case noNodeListens(err):
 			return drainWaitAnswer{}, nodeSilent
 		}
 		return drainWaitAnswer{}, nodeUnreachable

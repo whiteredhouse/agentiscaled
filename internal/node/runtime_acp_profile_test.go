@@ -33,7 +33,7 @@ func TestACPOffersProbeInTheirWorkspaceAndKeepSeparateProfiles(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := agentConfig{Runtime: "acp", Name: name, Dir: dir, Command: "sh", Args: append([]string{"adapter.sh", agent}, flags...), OwnConfig: true}
-		if err := checkAgent(t.Context(), &a, data, false); err != nil {
+		if err := checkAgent(t.Context(), &a, data, false, nil); err != nil {
 			t.Fatalf("validate offer %s: %v", name, err)
 		}
 		observed := filepath.Join(dir, "observed-profile")
@@ -49,7 +49,7 @@ func TestACPOffersProbeInTheirWorkspaceAndKeepSeparateProfiles(t *testing.T) {
 		if err := os.Remove(observed); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := newAgent(t.Context(), &a, data); err != nil {
+		if _, err := newAgent(t.Context(), &a, data, nil); err != nil {
 			t.Fatalf("start %s: %v", name, err)
 		}
 		readProfile()

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -170,7 +171,7 @@ func TestSetUpAgentWithTheOwnersConfig(t *testing.T) {
 	if err := w.prepareAgent(context.Background(), offer); err != nil {
 		t.Fatal(err)
 	}
-	if len(ran) != 1 || strings.Join(ran[0].Args, " ") != "codex login" || ran[0].Env != nil {
+	if len(ran) != 1 || strings.Join(ran[0].Args, " ") != "codex login" || !slices.Contains(ran[0].Env, "CODEX_HOME="+os.Getenv("CODEX_HOME")) {
 		t.Errorf("ran %v\n%s", ran, out)
 	}
 

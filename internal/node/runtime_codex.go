@@ -30,7 +30,10 @@ type codexRuntime struct {
 	// owner's own with policy.OwnerConfig, else the agent's own in the
 	// node's data directory, with home/home as its HOME, so that no skill,
 	// plugin or setting of the owner's Codex reaches a remote request.
-	home   string
+	home string
+	// env is the agent's own configuration of Codex (its CODEX_HOME) for
+	// its runs with policy.OwnerConfig, whatever the node's environment has.
+	env    ownerSettings
 	policy agentPolicy
 	// def, when set, is the agent's definition (-definition).
 	def *agentDefinition
@@ -39,7 +42,11 @@ type codexRuntime struct {
 	extra []string
 }
 
-func newCodexRuntime(command, profileDir string, policy agentPolicy) (runtime, error) {
+// codexOwnerEnv names the variable that locates the owner's Codex
+// configuration (runtimeSpec.ownerEnv).
+var codexOwnerEnv = []string{"CODEX_HOME"}
+
+func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSettings) (runtime, error) {
 	if command == "" {
 		command = "codex"
 	}
@@ -47,47 +54,53 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy) (runtime, e
 	if err != nil {
 		return nil, fmt.Errorf("the Codex CLI %q was not found: %w", command, err)
 	}
-	out, err := exec.Command(path, "--version").Output()
+	out, err := probe(env, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	log.Printf("codex runtime uses %s", strings.TrimSpace(string(out)))
-	home, err := codexHome(profileDir, policy)
+	home, err := codexHome(profileDir, policy, env)
 	if err != nil {
 		return nil, err
 	}
 	if policy.OwnerConfig {
-		if !codexSignedIn(path, profileDir, policy) && !codexEnvSignedIn(policy) {
-			return nil, fmt.Errorf("your Codex is not signed in (CODEX_HOME %s): run\n  %s login", home, path)
+		if !codexSignedIn(path, profileDir, policy, env) && !codexEnvSignedIn(policy) {
+			return nil, fmt.Errorf("your Codex is not signed in (CODEX_HOME %s): run\n  %s%s login", home, env.shown(), path)
 		}
 	} else {
 		if err := os.MkdirAll(filepath.Join(home, "home"), 0o700); err != nil {
 			return nil, err
 		}
-		if !codexSignedIn(path, profileDir, policy) {
+		if !codexSignedIn(path, profileDir, policy, env) {
 			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  CODEX_HOME=%s %s login", shellQuote(home), shellQuote(path))
 		}
 	}
-	return &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}, nil
+	r := &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}
+	if policy.OwnerConfig {
+		r.env = env
+	}
+	return r, nil
 }
 
 func (r *codexRuntime) setDefinition(d *agentDefinition) { r.def = d }
 
 // codexHome is the run's CODEX_HOME: with policy.OwnerConfig the owner's,
-// as Codex finds it ($CODEX_HOME, else ~/.codex), else the service profile.
-func codexHome(profileDir string, policy agentPolicy) (string, error) {
+// as Codex finds it with the agent's configuration (env's CODEX_HOME, else
+// ~/.codex), else the service profile.
+func codexHome(profileDir string, policy agentPolicy, env ownerSettings) (string, error) {
 	if !policy.OwnerConfig {
 		return filepath.Abs(profileDir)
 	}
-	return codexOwnerConfigDir()
+	return env.configDir("CODEX_HOME", ".codex")
 }
 
+// codexOwnerConfigDir is the CODEX_HOME of this process's environment.
 func codexOwnerConfigDir() (string, error) {
-	return ownerRuntimeConfigDir("CODEX_HOME", ".codex")
+	return ownerSettings(nil).configDir("CODEX_HOME", ".codex")
 }
 
-func codexSignedIn(_, profileDir string, policy agentPolicy) bool {
-	home, err := codexHome(profileDir, policy)
+func codexSignedIn(_, profileDir string, policy agentPolicy, env ownerSettings) bool {
+	home, err := codexHome(profileDir, policy, env)
 	if err != nil {
 		return false
 	}
@@ -106,16 +119,19 @@ func codexEnvSignedIn(policy agentPolicy) bool {
 // stores their CODEX_API_KEY when they have one, so that the background
 // service, which does not get it from their shell, signs in with it too;
 // else for the agent's own CODEX_HOME, which it creates first.
-func codexLogin(ctx context.Context, command, profileDir string, policy agentPolicy) (*exec.Cmd, string) {
+func codexLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string) {
 	if policy.OwnerConfig {
 		if key := os.Getenv("CODEX_API_KEY"); key != "" {
 			cmd := exec.CommandContext(ctx, command, "login", "--with-api-key")
+			cmd.Env = env.environ(os.Environ())
 			cmd.Stdin = strings.NewReader(key + "\n")
-			return cmd, "printenv CODEX_API_KEY | " + shellQuote(command) + " login --with-api-key"
+			return cmd, "printenv CODEX_API_KEY | " + env.shown() + shellQuote(command) + " login --with-api-key"
 		}
-		return exec.CommandContext(ctx, command, "login"), shellQuote(command) + " login"
+		cmd := exec.CommandContext(ctx, command, "login")
+		cmd.Env = env.environ(os.Environ())
+		return cmd, env.shown() + shellQuote(command) + " login"
 	}
-	home, err := codexHome(profileDir, policy)
+	home, err := codexHome(profileDir, policy, env)
 	if err == nil {
 		err = os.MkdirAll(home, 0o700)
 	}
@@ -442,8 +458,8 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	cmd.Dir = dir
 	if r.policy.OwnerConfig {
 		// The owner's Codex as they run it, whose MCP servers may need
-		// variables of theirs.
-		cmd.Env = os.Environ()
+		// variables of theirs, with this agent's CODEX_HOME.
+		cmd.Env = r.env.environ(os.Environ())
 	} else {
 		cmd.Env = codexEnv(os.Environ(), r.home)
 	}

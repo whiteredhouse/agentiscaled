@@ -113,7 +113,7 @@ func newACPFromLine(ctx context.Context, line, dataDir string, policy agentPolic
 	}
 	a := agentConfig{Runtime: "acp", Name: runtimeDefaultName("acp", program), Command: program, Args: args, Dir: dataDir}
 	a.setPolicy(policy)
-	return a.newRuntime(ctx, dataDir)
+	return a.newRuntime(ctx, dataDir, nil)
 }
 
 func newFakeACP(t *testing.T, policy agentPolicy, flags ...string) *acpRuntime {
@@ -489,7 +489,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 					_, err := newAgents(ctx, &c)
 					done <- err
 				case "agent add":
-					done <- addAgent(ctx, &c, a, false)
+					done <- addAgent(ctx, &c, a, false, false, agentNew)
 				case "runtime check":
 					done <- runRuntimeCheck(ctx, []string{"-command", program, "-dir", a.Dir, "-data-dir", c.dataDir}, io.Discard)
 				}
@@ -674,17 +674,17 @@ func TestACPCommandLine(t *testing.T) {
 	if err := a.splitCommand(); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkAgent(t.Context(), &a, t.TempDir(), false); err == nil {
+	if err := checkAgent(t.Context(), &a, t.TempDir(), false, nil); err == nil {
 		t.Error("checkAgent without a directory should fail")
 	}
 	a.Dir = t.TempDir()
-	if err := checkAgent(t.Context(), &a, t.TempDir(), false); err != nil {
+	if err := checkAgent(t.Context(), &a, t.TempDir(), false, nil); err != nil {
 		t.Fatalf("checkAgent: %v", err)
 	}
 	if a.Command != filepath.Join(dir, "fake-acp") || !slices.Equal(a.Args, flags) || a.Name != "fake-acp" {
 		t.Errorf("checked agent: %q %q %q", a.Command, a.Args, a.Name)
 	}
-	if _, err := a.newRuntime(t.Context(), t.TempDir()); err != nil {
+	if _, err := a.newRuntime(t.Context(), t.TempDir(), nil); err != nil {
 		t.Errorf("runtime from a path with a space: %v", err)
 	}
 }
@@ -798,7 +798,7 @@ func TestACPRuntimeRelativeCommand(t *testing.T) {
 	script, flags, _ := splitACPCommand(fakeACPCommand(t, "-status"))
 	t.Chdir(filepath.Dir(script))
 	a := agentConfig{Runtime: "acp", Name: "script", Command: "./" + filepath.Base(script), Args: flags, Dir: t.TempDir()}
-	rt, err := a.newRuntime(t.Context(), t.TempDir())
+	rt, err := a.newRuntime(t.Context(), t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -914,7 +914,7 @@ func TestUnpublishedQuestionEndsTheTask(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fix := keepingFixture{newFixture(), make(chan string, 4), make(chan struct{})}
 			dir := t.TempDir()
-			svc, err := newAgentService(dir, fix, dir, "helper")
+			svc, err := newAgentService(dir, fix, dir, "helper", "helper")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -956,7 +956,7 @@ func TestWaitingTaskReleasesWhatTheRuntimeKeeps(t *testing.T) {
 	t.Parallel()
 	fix := keepingFixture{newFixture(), make(chan string, 4), make(chan struct{})}
 	dir := t.TempDir()
-	svc, err := newAgentService(dir, fix, dir, "helper")
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}

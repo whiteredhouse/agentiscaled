@@ -101,6 +101,32 @@ func loginShellEnv(ctx context.Context) ([]string, error) {
 	return env, nil
 }
 
+// pinnedOwnerVars is what the node's agent.env sets, by name, which wins
+// over what each agent was saved with (agentConfig.ownerVars), as the node
+// starts its agents and as the commands that change them check them.
+func pinnedOwnerVars(dataDir string) (map[string]string, error) {
+	fileEnv, err := readAgentEnvFile(filepath.Join(dataDir, agentEnvFile))
+	if err != nil {
+		return nil, err
+	}
+	pinned := map[string]string{}
+	for _, kv := range fileEnv {
+		name, value, _ := strings.Cut(kv, "=")
+		pinned[name] = value
+	}
+	return pinned, nil
+}
+
+// agentPins is what agent.env pins for a: only an agent that runs with the
+// owner's configuration takes it, so for one that does not it is read
+// neither here nor, for that agent, by the node.
+func agentPins(a agentConfig, dataDir string) (map[string]string, error) {
+	if !a.policy().OwnerConfig {
+		return nil, nil
+	}
+	return pinnedOwnerVars(dataDir)
+}
+
 // readAgentEnvFile reads agent.env, if there is one: NAME=value lines, with
 // blank lines and lines starting with # left out. A file others can read is
 // refused, since it may hold tokens.

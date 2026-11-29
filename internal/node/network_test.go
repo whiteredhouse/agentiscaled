@@ -238,7 +238,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	callerRT := &callingRuntime{helper: helperRT, tokens: make(chan string, 1)}
 	targets := map[caller.AgentName]string{}
 	for name, rt := range map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT} {
-		svc, err := newAgentService(t.TempDir(), rt, dir, name)
+		svc, err := newAgentService(t.TempDir(), rt, dir, name, string(name))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -42,6 +42,13 @@ func (c taskClock) ended(started, now time.Time) taskClock {
 	return c
 }
 
+// waitedUntil is the clock of a task whose question, asked at since, has
+// waited for its answer until now.
+func (c taskClock) waitedUntil(since, now time.Time) taskClock {
+	c.waited += max(now.Sub(since), 0)
+	return c
+}
+
 // usage is what the caller sees of the clock at now, of a task whose turns
 // all ended: active and waited as they stand.
 func (c taskClock) usage(now time.Time) caller.Usage {

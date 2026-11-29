@@ -54,7 +54,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 	spec := runtimes["codex"]
 	old := spec
 	fix := newFixture()
-	spec.new = func(string, string, agentPolicy) (runtime, error) { return fix, nil }
+	spec.new = func(string, string, agentPolicy, ownerSettings) (runtime, error) { return fix, nil }
 	runtimes["codex"] = spec
 	t.Cleanup(func() { runtimes["codex"] = old })
 
@@ -67,7 +67,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		}
 		c := saved.config(dir)
 		a := &c.agents[0]
-		agent, err := newAgent(ctx, a, dir)
+		agent, err := newAgent(ctx, a, dir, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -81,3 +81,22 @@ func TestTaskClock(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+// A task cancelled while its question waits counts the wait.
+func TestACancelledQuestionReportsItsWait(t *testing.T) {
+	t.Parallel()
+	h := newAgentHarness(t, testSender)
+	task := h.send(t, "", "double a number", nil)
+	<-h.fix.prompts
+	h.fix.ask <- "Which number?"
+	h.await(t, task.ID, a2a.TaskStateInputRequired)
+	waitIdle(t, h.svc)
+	time.Sleep(20 * time.Millisecond)
+	cancelled, err := h.client.CancelTask(context.Background(), &a2a.CancelTaskRequest{ID: task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := caller.DescribeTask(cancelled).Usage; u == nil || u.Turns != 1 || u.WaitingMS < 20 {
+		t.Fatalf("usage of a cancelled question: %+v", u)
+	}
+}

@@ -70,7 +70,10 @@ func drainState(agents []*agentService, dataDir string, held map[caller.AgentNam
 		if ok {
 			drain = a.Drain
 		} else {
-			drain = loadDrain(drainPath(dataDir, name.String()))
+			// Not served: added since the node started, under the key
+			// its settings give it now.
+			s, _ := loadSettings(dataDir)
+			drain = loadDrain(drainPath(dataDir, s.stateKeyOf(name.String())))
 		}
 		if drain == nil || !drain.Since.Equal(since) {
 			return drainWaitAnswer{State: drainLifted, Agent: name.String()}

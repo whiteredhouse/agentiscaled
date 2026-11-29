@@ -52,6 +52,14 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if cmd != "list" {
+		// connect and disconnect write the settings they read.
+		unlock, err := lockSettings(ctx, dir, out, false)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	s, err := loadSettings(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("no node set up in %s; run 'agentiscaled up' first", dir)

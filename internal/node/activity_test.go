@@ -108,7 +108,7 @@ func TestReportActivity(t *testing.T) {
 	statuses := make(chan *api.ServiceStatus, 64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go reportActivity(ctx, []*agentService{h.svc}, func(name string, st *api.ServiceStatus) {
+	go reportActivity(ctx, func() []*agentService { return []*agentService{h.svc} }, func(name string, st *api.ServiceStatus) {
 		if name != "helper" {
 			t.Errorf("status for %q", name)
 		}

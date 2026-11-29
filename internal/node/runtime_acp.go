@@ -179,11 +179,11 @@ func (a agentConfig) acpConfigDir(dataDir, checkDir string) (string, error) {
 	if !a.OwnConfig {
 		return "", nil
 	}
-	if a.Name == "" {
+	if a.Name == "" && a.ID == "" {
 		key := strings.Join(append([]string{a.Command, checkDir}, a.Args...), "\x00")
 		return filepath.Abs(filepath.Join(dataDir, "acp-checks", fmt.Sprintf("%x", sha256.Sum256([]byte(key)))))
 	}
-	return filepath.Abs(agentProfileDir(dataDir, a.Name))
+	return filepath.Abs(agentProfileDir(dataDir, a.stateKey()))
 }
 
 // newACPRuntime probes the offered command in its configured working directory.

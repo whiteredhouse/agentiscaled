@@ -305,7 +305,7 @@ func TestAgentAddDefinition(t *testing.T) {
 	if b, err := os.ReadFile(copyPath); err != nil || string(b) != codexAgentFile {
 		t.Fatalf("copy: %q, %v", b, err)
 	}
-	svc, err := newAgent(t.Context(), &a, def)
+	svc, err := newAgent(t.Context(), &a, def, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,14 +334,14 @@ func TestAgentAddDefinition(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newAgent(t.Context(), &a, def); err != nil {
+	if _, err := newAgent(t.Context(), &a, def, nil); err != nil {
 		t.Fatalf("agent without its source: %v", err)
 	}
 	// The node reads only the copy in the agent's state, whatever the
 	// settings name.
 	moved := a
 	moved.Definition = filepath.Join(project, "elsewhere", "definition.toml")
-	if _, err := newAgent(t.Context(), &moved, def); err != nil {
+	if _, err := newAgent(t.Context(), &moved, def, nil); err != nil {
 		t.Fatalf("agent with another directory in its definition: %v", err)
 	}
 	write(t, path, codexAgentFile)
@@ -366,8 +366,8 @@ func TestAgentAddDefinition(t *testing.T) {
 	if err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-definition", filepath.Join(project, "missing.md")}, io.Discard); err == nil {
 		t.Fatal("add with a missing definition")
 	}
-	// Adding it again without a definition, or removing it, drops the copy.
-	if err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-name", "writer", "-dir", other, "-command", command}, io.Discard); err != nil {
+	// Replacing it without a definition, or removing it, drops the copy.
+	if err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-replace", "-name", "writer", "-dir", other, "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(def, "agents", "writer", "definition.toml")); !os.IsNotExist(err) {

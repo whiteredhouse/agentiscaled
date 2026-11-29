@@ -254,13 +254,15 @@ agentiscaled agent add codex -dir ~/work/my-project
 Add `-name <name>` for a name other than the default, or `-description "<text>"` for
 your own description; `-dir` defaults to the agent's own workspace. `-definition <file>`
 gives the agent the role of a project's subagent definition (`.claude/agents/<name>.md`
-or `.codex/agents/<name>.toml`); see [Give an agent a subagent's role](connect-agents.md#give-an-agent-a-subagents-role). Running
-`agent add` again with the same name changes that agent, and `agent add` with
-another name offers one more agent from the same node, next to the first: there
-is no second sign-in, node or service. `agent list` shows the agents this machine
+or `.codex/agents/<name>.toml`); see [Give an agent a subagent's role](connect-agents.md#give-an-agent-a-subagents-role). `agent add`
+with another name offers one more agent from the same node, next to the first:
+there is no second sign-in, node or service. `agent add` with a name this machine
+offers already is refused, so that a mistyped name never changes another agent;
+`agent set` changes an agent (see [Change an agent](#change-an-agent)), and
+`agent add -replace` sets it up anew from its flags alone. `agent list` shows the agents this machine
 offers and, while the node runs, what each is doing: `idle`, `busy` with a task, or
 `waiting for an answer` to a question it asked its caller (see [Connect agents](connect-agents.md)), with how long. `agent remove <name>` stops offering one, leaving its directory as it
-is; `agent add` and `agent remove` restart the node's background service. `up` keeps the offered agents as
+is; `agent add`, `agent set` and `agent remove` apply to the running node at once (see [Change an agent](#change-an-agent)). `up` keeps the offered agents as
 they are; it takes no agent flags. `status`, `down` and `reset` address
 this same node. Reset keeps its agents' configuration and runtime sign-ins.
 
@@ -270,6 +272,62 @@ until `agentiscaled up`. A node in the foreground (`agentiscaled run`, or a
 container) stops with its process: press Ctrl-C or stop the container.
 `agent remove <name>` takes one agent off, and `agentiscaled task cancel`
 stops one task.
+
+### Change an agent
+
+`agent set` changes the settings you give it and keeps the rest:
+
+```sh
+agentiscaled agent set reviewer -runtime claude
+agentiscaled agent set reviewer -dir ~/work/other-project -description "Reviews the API."
+agentiscaled agent rename reviewer api-reviewer
+```
+
+It takes `-name`, `-runtime`, `-dir`, `-description`, `-command`, `-definition`
+and the policy flags of `agent add` (`-owner-config`, `-dir-instructions`,
+`-dir-skills`). `-name` renames the agent, as `agent rename OLD NEW` does.
+`-runtime` moves it to another runtime, which starts from its own default command
+unless you give `-command`. `-definition FILE` takes a new or changed role and
+`-definition=` takes it away. An empty `-description=` or `-command=` goes back
+to the runtime's. The agent keeps the configuration of your runtime that it was
+added with, such as `CODEX_HOME`, unless you give `-runtime` or `-owner-config`,
+which take it as this shell finds it, as `agent add` does. Each agent has its own,
+so this changes no other agent.
+
+The agent keeps its state in the node's data directory: its private sign-in
+(`-owner-config=false`), its definition's copy, its drain and the record of the
+tasks it was sent. A renamed agent stays drained if it was. The network knows
+it only by its new name: whatever calls it by the old one, such as a script,
+prompt, workflow or a task reference from before, needs the new name, and
+`agent add` can offer a new agent under the old one.
+
+When the node runs, as its background service or in the foreground with
+`agentiscaled run`, and offers agents before and after the change, `agent add`,
+`agent set`, `agent rename` and `agent remove` apply it to the running node
+without a restart: the node stops and starts only the agents that change, and
+its other agents keep their tasks and their questions. The node saves the
+change in its settings once it serves it. Stopping an agent cancels its tasks,
+so the command refuses while the agent it stops (the one it changes, removes
+or, with `add -replace`, replaces) has a task running or waiting for an answer,
+and names it. Let it finish, such as with `agent drain <name> -wait`, or pass
+`-force`. The node checks the changed agent as it does when it starts, and
+refuses a change it cannot apply without changing anything; the settings and
+definition then stay as they were. It also refuses a change made from settings
+that another change has changed meanwhile: run the command again. If an agent does not start, the node takes
+the change back and serves its agents as before. In the rare case it cannot
+serve one of them again, the command says so and `agentiscaled up` restarts the
+node with its settings, which are as they were.
+
+Otherwise the command saves the change and restarts the node's background
+service, which cancels the running tasks of every agent it offers, so it
+refuses while any of them has one, or while the running service does not say
+what they are doing, unless `-force`. That is the case for a node
+that offers no agent before or after the change, and a node from before this
+version. A node run with `-agent`, which does not serve the agents of its
+settings, and a node in the foreground from before this version, take the
+change when you restart them. `up` always restarts the node. A restart that
+fails, such as when the background service does not start, leaves the agents'
+settings and definitions as they were and starts the previous service again.
 
 ### Drain an agent
 
