@@ -1463,6 +1463,50 @@ func TestServeReloadRefusesAnUnknownSetting(t *testing.T) {
 	}
 }
 
+// A request the node cannot read, or one too large, is refused: only a
+// setting it does not know asks the command to restart it.
+func TestServeReloadRefusesARequestItCannotRead(t *testing.T) {
+	called := false
+	reload := func(reloadRequest) (reloadAnswer, error) { called = true; return reloadAnswer{}, nil }
+	for name, tc := range map[string]struct {
+		body   string
+		status int
+	}{
+		"malformed":  {`{"agents":[{"name":`, http.StatusBadRequest},
+		"wrong type": {`{"agents":{"name":"a"}}`, http.StatusBadRequest},
+		"two values": {`{"agents":[],"base":""} {"agents":[]}`, http.StatusBadRequest},
+		"too large":  {`{"agents":[],"base":"` + strings.Repeat("x", maxReloadRequest) + `"}`, http.StatusRequestEntityTooLarge},
+	} {
+		w := httptest.NewRecorder()
+		serveReload(w, httptest.NewRequest(http.MethodPost, reloadPath, strings.NewReader(tc.body)), reload)
+		var rerr reloadError
+		_ = json.NewDecoder(w.Body).Decode(&rerr)
+		if called || w.Code != tc.status || rerr.Kind != reloadRefused {
+			t.Errorf("%s: called %v, %d %+v", name, called, w.Code, rerr)
+		}
+	}
+}
+
+// The command does not restart a node that refused the request, even with
+// -force: a restart would stop the other agents' tasks for nothing.
+func TestAgentSetDoesNotRestartForARefusedRequest(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) {
+		return http.StatusBadRequest, reloadError{Kind: reloadRefused, Err: "the node cannot read the change: unexpected EOF"}
+	}
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed.", "-force"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "cannot read the change") {
+		t.Fatalf("set: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings changed:\n%s", after)
+	}
+	if sup.stops != 0 || sup.starts != 0 {
+		t.Errorf("restarted: %d stops, %d starts", sup.stops, sup.starts)
+	}
+}
+
 // The command checks the reload it asked for by the revision the node
 // answers with, not by reading the settings again.
 func TestAgentSetChecksTheRevisionTheNodeApplied(t *testing.T) {
