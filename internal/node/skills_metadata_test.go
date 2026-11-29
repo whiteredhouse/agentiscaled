@@ -193,6 +193,6 @@ func TestSlowSkillScanDoesNotHoldUpActivity(t *testing.T) {
 func runReporters(ctx context.Context, agents []*agentService, setStatus func(string, *api.ServiceStatus), setMetadata func(string, map[string]string)) func() {
 	var wg sync.WaitGroup
 	wg.Go(func() { refreshSkillsEvery(ctx, agents) })
-	wg.Go(func() { reportActivity(ctx, agents, setStatus, setMetadata) })
+	wg.Go(func() { reportActivity(ctx, func() []*agentService { return agents }, setStatus, setMetadata) })
 	return wg.Wait
 }

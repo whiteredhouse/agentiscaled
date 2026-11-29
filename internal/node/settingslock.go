@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
@@ -80,4 +81,12 @@ func lockSettings(ctx context.Context, dataDir string, out io.Writer, create boo
 		case <-time.After(settingsLockEvery):
 		}
 	}
+}
+
+// once gives back unlock that gives the lock back the first time it is
+// called and does nothing after, for a command that gives its lock up
+// before it returns (agentEdit.unlock).
+func once(unlock func()) func() {
+	var o sync.Once
+	return func() { o.Do(unlock) }
 }

@@ -193,7 +193,7 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	published := make(chan map[string]string, 64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go reportActivity(ctx, []*agentService{h.svc}, func(string, *api.ServiceStatus) {}, func(name string, md map[string]string) {
+	go reportActivity(ctx, func() []*agentService { return []*agentService{h.svc} }, func(string, *api.ServiceStatus) {}, func(name string, md map[string]string) {
 		if name != "helper" {
 			t.Errorf("metadata for %q", name)
 		}
