@@ -19,7 +19,7 @@ import (
 
 // agentSetFlags are the flags of `agent set` that change a setting, as
 // opposed to those that say how (-data-dir, -force, -y).
-var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "dir-instructions", "dir-skills", "owner-config"}
+var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "dir-instructions", "dir-skills", "owner-config", "network"}
 
 // runAgentSet is `agent set`: it changes the settings of an agent this
 // machine offers that it is given, and keeps the rest, the agent's state
@@ -38,6 +38,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime, as this shell finds it (such as CODEX_HOME); =false uses an isolated configuration in the node's data directory")
+	network := fs.Bool("network", true, networkFlagUsage)
 	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the change cancels")
 	assumeYes := fs.Bool("y", false, "Ask nothing, such as to sign a new runtime in")
 	fs.Usage = func() {
@@ -144,6 +145,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		p.OwnerConfig = policy.OwnerConfig
 	}
 	a.setPolicy(p)
+	if set["network"] {
+		a.NoNetwork = !*network
+	}
 	ownerConfigChanged := p.OwnerConfig != old.policy().OwnerConfig
 	// -owner-config, given at all, takes the owner's configuration as this
 	// shell finds it, as `agent add` does; otherwise the saved one stays.

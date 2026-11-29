@@ -1349,3 +1349,29 @@ func TestServeReloadStatuses(t *testing.T) {
 		}
 	}
 }
+
+// An agent set up with -network=false is served without the network, so
+// its turns get no token; the others keep it.
+func TestReloadServesAnAgentWithoutTheNetwork(t *testing.T) {
+	h, _, def := hostNode(t)
+	network := &taskNetwork{}
+	h.network = network
+	changeAgents(t, def, func(a []agentConfig) []agentConfig {
+		a[0].Description = "Served again."
+		a[1].NoNetwork = true
+		return a
+	})
+	if _, err := reloadSaved(t, h, false); err != nil {
+		t.Fatal(err)
+	}
+	if one, two := serviceOf(h, "one"), serviceOf(h, "two"); one.network != network || two.network != nil {
+		t.Errorf("network of one %p, two %p; want %p and none", one.network, two.network, network)
+	}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].NoNetwork = false; return a })
+	if _, err := reloadSaved(t, h, false); err != nil {
+		t.Fatal(err)
+	}
+	if two := serviceOf(h, "two"); two.network != network {
+		t.Error("two did not get the network back")
+	}
+}

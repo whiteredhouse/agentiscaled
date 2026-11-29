@@ -95,7 +95,12 @@ func agentsRevision(agents []agentConfig) string {
 // network unless register is false (start offers its agents together).
 func (h *agentHost) serve(a *hostedAgent, saved agentConfig, register bool) (*runningAgent, api.ServiceConfig, error) {
 	ctx, cancel := context.WithCancel(h.ctx)
-	a.svc.network = h.network
+	// An agent set up without the network (-network=false) calls no
+	// other agent: its turns get no token and no agentiscale-network.
+	a.svc.network = nil
+	if !a.NoNetwork {
+		a.svc.network = h.network
+	}
 	target, done, err := serveAgent(ctx, a.svc, a.Name)
 	if err != nil {
 		cancel()

@@ -808,3 +808,51 @@ func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
 		t.Errorf("starts %d, running %v: want no recovery start without the definition", starts, supervisor.running)
 	}
 }
+
+// -network=false keeps an agent from calling other agents: add saves it,
+// set changes it only when given, and run -agent takes -agent-network.
+func TestAgentNetworkSetting(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-network=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
+		t.Fatalf("after add -network=false: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-dir-skills=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
+		t.Fatalf("set without -network changed it: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-network"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].NoNetwork {
+		t.Fatalf("after set -network: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "other", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); s.Agents[1].NoNetwork {
+		t.Fatalf("an agent added without -network has none: %+v", s.Agents[1])
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"-agent-network=false"}, true},
+	} {
+		fs := flag.NewFlagSet("run", flag.ContinueOnError)
+		agent := agentFlags(fs)
+		if err := fs.Parse(append([]string{"-agent", "codex", "-agent-dir", t.TempDir(), "-agent-command", command}, tc.args...)); err != nil {
+			t.Fatal(err)
+		}
+		if a := agent(); a.NoNetwork != tc.want {
+			t.Errorf("run %v: NoNetwork %v, want %v", tc.args, a.NoNetwork, tc.want)
+		}
+	}
+}

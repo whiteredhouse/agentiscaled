@@ -688,6 +688,16 @@ tokens of its own.
 With your configuration the run also has whatever your configuration gives it, your
 own agentiscale MCP server included if you added it.
 
+To keep an agent from calling other agents, set it up with `-network=false`
+(`agent add`, `agent set`, or `-agent-network=false` for `run -agent`): its runs
+get no token and no `agentiscale-network` server, while other agents can still call
+it. Use it for an agent that takes text from outside, such as issues or code from
+someone else, which could otherwise steer it into sending tasks to your other
+agents, and for one whose work never needs another agent. With your configuration
+the run may still reach the network through your own agentiscale MCP server or
+`agentiscaled task` commands that your configuration allows, so for a hard stop give
+both `-network=false` and `-owner-config=false`.
+
 The token also names the task it is for and how far the tasks it sends are
 delegated (`agentiscale-task/1/<task ID>` as the name of its task rule). The run
 cannot change that, since the token is sealed, and the node that delivers a call

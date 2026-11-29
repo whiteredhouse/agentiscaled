@@ -33,6 +33,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// networkFlagUsage is the help of -network (agent add, agent set) and
+// -agent-network (run).
+const networkFlagUsage = "Let the agent's tasks call the other agents of your network; =false keeps it from calling any (other agents can still call it). With your own configuration (-owner-config) its runtime may still reach them through an agentiscale MCP server or shell commands of yours: for a hard stop also give -owner-config=false"
+
 // The bounds on hosted agents' tasks.
 const (
 	// taskDeadline bounds a task's running time, over all its turns.
