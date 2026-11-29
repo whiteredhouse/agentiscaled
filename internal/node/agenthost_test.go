@@ -25,14 +25,14 @@ import (
 type fakeRegistry struct {
 	mu     sync.Mutex
 	events []string
-	refuse string // a service name it cannot offer, as when the router is away
+	refuse []string // service names it cannot offer, as when the router is away
 }
 
 func (r *fakeRegistry) RegisterStaticServices(_ context.Context, services []api.ServiceConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, s := range services {
-		if s.Name == r.refuse {
+		if slices.Contains(r.refuse, s.Name) {
 			return errors.New("router unavailable")
 		}
 	}
@@ -329,13 +329,14 @@ func TestBeginCloseTakesNoNewTask(t *testing.T) {
 	}
 }
 
-// R8: a start that fails when the reload stopped no agent takes the
-// change back whole, so the node serves what it served and the command
-// puts the settings back; once it stopped one, the node is partly changed.
-func TestReloadTakesBackAChangeThatStoppedNothing(t *testing.T) {
+// R8: a reload whose start fails takes the whole change back: it
+// withdraws what it started and serves again, as they were, the agents it
+// stopped, so the node serves what it served and the change is refused.
+// Only an agent that cannot be served again leaves the node partly changed.
+func TestReloadTakesBackAFailedChange(t *testing.T) {
 	h, reg, def := hostNode(t)
 	one, two := serviceOf(h, "one"), serviceOf(h, "two")
-	reg.refuse = "four"
+	reg.refuse = []string{"four"}
 	changeAgents(t, def, func(a []agentConfig) []agentConfig {
 		three, four := a[0], a[0]
 		three.Name, three.ID, four.Name, four.ID = "three", "three", "four", "four"
@@ -343,7 +344,7 @@ func TestReloadTakesBackAChangeThatStoppedNothing(t *testing.T) {
 	})
 	_, err := h.reload(false)
 	if reloadKind(err) != reloadRefused || !strings.Contains(err.Error(), "router unavailable") {
-		t.Fatalf("a new agent the network cannot take: %v", err)
+		t.Fatalf("new agents the network cannot take: %v", err)
 	}
 	if got := reg.take(); !slices.Equal(got, []string{"offer three", "withdraw three"}) {
 		t.Errorf("registry: %v", got)
@@ -352,10 +353,33 @@ func TestReloadTakesBackAChangeThatStoppedNothing(t *testing.T) {
 		t.Errorf("served: %v", names)
 	}
 
-	reg.refuse = "renamed"
+	// A renamed agent is stopped under its old name first.
+	reg.refuse = []string{"renamed"}
 	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Name = "renamed"; return a[:2] })
-	if _, err := h.reload(false); reloadKind(err) != reloadPartial {
+	if _, err := h.reload(false); reloadKind(err) != reloadRefused {
 		t.Fatalf("a renamed agent the network cannot take: %v", err)
+	}
+	if got := reg.take(); !slices.Equal(got, []string{"withdraw two", "offer two"}) {
+		t.Errorf("registry: %v", got)
+	}
+	if names := h.names(); len(names) != 2 || names[0] != "one" || names[1] != "two" || serviceOf(h, "one") != one || h.proxy("two") == nil {
+		t.Errorf("served once taken back: %v", names)
+	}
+	// Served again, it takes tasks again.
+	if s := serviceOf(h, "two"); s == nil {
+		t.Error("two is not served again")
+	} else {
+		s.mu.Lock()
+		closing := s.closing
+		s.mu.Unlock()
+		if closing {
+			t.Error("two, served again, refuses tasks")
+		}
+	}
+
+	reg.refuse = []string{"renamed", "two"}
+	if _, err := h.reload(false); reloadKind(err) != reloadPartial || !strings.Contains(err.Error(), "could not be served again") {
+		t.Fatalf("an agent that cannot be served again: %v", err)
 	}
 	if names := h.names(); len(names) != 1 || names[0] != "one" {
 		t.Errorf("served once partly changed: %v", names)
@@ -495,10 +519,18 @@ func TestAgentSetRestartsANodeThatCannotReload(t *testing.T) {
 	}
 	stops := sup.stops
 
+	// A partly changed node is restarted with the rules of a restart.
 	n.reload = func(bool) (int, any) {
 		return http.StatusInternalServerError, reloadError{Kind: reloadPartial, Err: "start agent helper: no port"}
 	}
 	sup.running = true
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Partly."}, io.Discard); err == nil || !strings.Contains(err.Error(), "of second") {
+		t.Fatalf("a partly changed node with a busy agent: %v", err)
+	}
+	if sup.stops != stops || sup.starts != 1 {
+		t.Errorf("refused, the node restarted: %d stops, %d starts", sup.stops, sup.starts)
+	}
+	n.activity[1].State = activityIdle
 	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Partly."}, io.Discard); err != nil {
 		t.Fatalf("a partly changed node: %v", err)
 	}
@@ -569,6 +601,80 @@ func TestAgentSetInPlaceLeavesTheOtherAgentsChecks(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
 		t.Errorf("refused, the settings changed or the node stopped (%d stops)", sup.stops)
+	}
+}
+
+// R9: the command sees a reload it asked for through, also when it is
+// cancelled meanwhile; an answer that is lost leaves the change saved
+// and restarts nothing, since the node may have applied it.
+func TestAgentSetSeesTheReloadThrough(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	ctx, cancel := context.WithCancel(shortCtx(t))
+	n.reload = func(bool) (int, any) {
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+		return http.StatusOK, reloadAnswer{}
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, io.Discard); err != nil {
+		t.Fatalf("set cancelled while the node reloads: %v", err)
+	}
+	n.reload = func(bool) (int, any) { return http.StatusInternalServerError, nil }
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Again."}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "answer was lost") {
+		t.Fatalf("set whose answer is lost: %v", err)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].Description != "Again." || sup.stops != 0 || sup.starts != 0 {
+		t.Errorf("settings %+v, %d stops, %d starts", s.Agents[0], sup.stops, sup.starts)
+	}
+}
+
+// R4, R9: the agents a change leaves are sent to the node as saved, so it
+// keeps them, also when checking them resolves something, such as the
+// full path of a command found on PATH.
+func TestAgentSetSendsTheOtherAgentsAsSaved(t *testing.T) {
+	def, _, n := inPlaceNode(t)
+	s, _ := loadSettings(def)
+	t.Setenv("PATH", filepath.Dir(s.Agents[1].Command)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	s.Path = os.Getenv("PATH")
+	s.Agents[1].Command = filepath.Base(s.Agents[1].Command)
+	writeSettings(t, def, s)
+	var sent settings
+	n.reload = func(bool) (int, any) {
+		sent, _ = loadSettings(def)
+		return http.StatusOK, reloadAnswer{}
+	}
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(sent.Agents) != 2 || sent.Agents[1].Command != s.Agents[1].Command || sent.Agents[0].Description != "Changed." {
+		t.Errorf("sent: %+v", sent.Agents)
+	}
+}
+
+// R11: remove on a node that runs in the foreground keeps the agent's
+// drain while the node says it still serves it; an agent added anew under
+// its ID later starts out taking tasks.
+func TestAgentRemoveFromAForegroundNodeKeepsItsDrain(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.activity = []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: activityIdle}}
+	s, _ := loadSettings(def)
+	s.Foreground = true
+	writeSettings(t, def, s)
+	if err := saveDrain(def, "second", drainMark{Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := RunAgent(shortCtx(t), []string{"remove", "-data-dir", def, "second"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if loadDrain(drainPath(def, "second")) == nil || sup.stops != 0 || !strings.Contains(out.String(), "until it restarts") {
+		t.Errorf("drain %v, %d stops\n%s", loadDrain(drainPath(def, "second")), sup.stops, &out)
+	}
+	if err := RunAgent(shortCtx(t), []string{"add", "-data-dir", def, "codex", "-y", "-name", "second", "-dir", t.TempDir(), "-command", s.Agents[1].Command}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := loadSettings(def); len(after.Agents) != 2 || after.Agents[1].ID != "second" || loadDrain(drainPath(def, "second")) != nil {
+		t.Errorf("added again: %+v, drain %v", after.Agents, loadDrain(drainPath(def, "second")))
 	}
 }
 

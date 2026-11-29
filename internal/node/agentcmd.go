@@ -243,6 +243,13 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 	}
+	// An agent added anew starts out taking tasks, also where an agent
+	// removed before from a node that ran in the foreground left its drain.
+	if !replaced {
+		if _, err := removeDrain(offer.dataDir, offer.id); err != nil {
+			return err
+		}
+	}
 	// The node has joined (checked above, and again by bringUp, which never
 	// enrolls for agent add); a node that runs restarts to serve the agent
 	// next to the ones it offers already.
@@ -322,7 +329,7 @@ func runAgentRemove(args []string, out io.Writer) error {
 	}
 	// A node that keeps serving other agents stops this one alone.
 	if len(s.Agents) > 0 && inPlacePossible(dir, saved) {
-		applied, partial, err := applyInPlace(context.Background(), dir, saved, s, *force, out)
+		applied, _, err := applyInPlace(context.Background(), dir, saved, s, *force, out)
 		if applied {
 			if err == nil {
 				forget()
@@ -330,7 +337,6 @@ func runAgentRemove(args []string, out io.Writer) error {
 			}
 			return err
 		}
-		*force = *force || partial
 	}
 	// A restart stops every agent of the node.
 	if running && !*force {
@@ -352,6 +358,16 @@ func runAgentRemove(args []string, out io.Writer) error {
 			}
 		}
 		return fmt.Errorf("%w\nNothing was removed; %s is offered as before", err, caller.ShownAgentName(name))
+	}
+	// A node that runs in the foreground serves the agent until it is
+	// restarted by hand, and reads its state until then.
+	if svc == nil || s.Foreground || !svc.installed() {
+		if activity, answer := askNodeActivity(context.Background(), dir); answer == nodeAnswered {
+			if _, served := activity[name]; served {
+				fmt.Fprintf(out, "The running node offers %s until it restarts, so its drain and definition copy stay.\n", caller.ShownAgentName(name))
+				return nil
+			}
+		}
 	}
 	forget()
 	fmt.Fprint(out, gone)
@@ -482,6 +498,10 @@ const (
 	nodeBadAnswer                     // an answer that cannot be read
 )
 
+// errReloadOutcomeUnknown says the change is saved and the running node
+// may serve it already: nothing puts it back (rollBack).
+var errReloadOutcomeUnknown = errors.New("the change is saved, but the running node's answer was lost")
+
 // errReloadUnavailable says the node running from dataDir cannot change
 // its agents in place: it is not running, serves no agent (no local agent
 // API) or is from before reloads. The command restarts it instead.
@@ -496,7 +516,9 @@ var reloadTimeout = 2 * time.Minute
 // with force. Its error is a *reloadError when the node answered why, and
 // errReloadUnavailable when it cannot reload.
 func askNodeReload(ctx context.Context, dataDir string, force bool) (reloadAnswer, error) {
-	ctx, cancel := context.WithTimeout(ctx, reloadTimeout)
+	// A reload asked is seen through: the node goes on with it whatever
+	// the command does, so the command waits for what it did.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reloadTimeout)
 	defer cancel()
 	client := nodeclient.SocketClient(filepath.Join(dataDir, localAgentSocketName))
 	defer client.CloseIdleConnections()
@@ -511,8 +533,8 @@ func askNodeReload(ctx context.Context, dataDir string, force bool) (reloadAnswe
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrPermission) {
 			return reloadAnswer{}, errReloadUnavailable
 		}
-		// The node may have changed part of it before the answer was lost.
-		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: "no answer from the node: " + err.Error()}
+		// The node may have applied the change before the answer was lost.
+		return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: "no answer from the node: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	limited := io.LimitReader(resp.Body, 1<<20)
@@ -520,7 +542,7 @@ func askNodeReload(ctx context.Context, dataDir string, force bool) (reloadAnswe
 	case http.StatusOK:
 		var answer reloadAnswer
 		if err := json.NewDecoder(limited).Decode(&answer); err != nil {
-			return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: "the node's answer cannot be read"}
+			return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: "the node's answer cannot be read"}
 		}
 		return answer, nil
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
@@ -528,7 +550,7 @@ func askNodeReload(ctx context.Context, dataDir string, force bool) (reloadAnswe
 	}
 	var rerr reloadError
 	if err := json.NewDecoder(limited).Decode(&rerr); err != nil || rerr.Kind == "" {
-		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: fmt.Sprintf("the node answered %s", resp.Status)}
+		return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: fmt.Sprintf("the node answered %s", resp.Status)}
 	}
 	return reloadAnswer{}, &rerr
 }
@@ -549,11 +571,14 @@ func inPlacePossible(dataDir string, s settings) bool {
 // applyInPlace saves next, which differs from saved, the settings the node
 // runs with, only in its agents, and asks the running node to apply it
 // without a restart (agentHost.reload). applied says the command is done:
-// the node serves next, or err says why it refused, and then the node
-// serves what it served and the settings are saved back. Otherwise the
-// settings are saved back too and the caller restarts the node: when it
-// cannot reload, or, with partial, when it changed only part of it, which
-// only a restart repairs.
+// the node serves next, or err says why not. When the node refused, it
+// serves what it served and the settings are saved back; when its answer
+// was lost, the settings stay saved as next, which the node may serve
+// already and serves at the latest when it restarts. Otherwise the
+// settings are saved back too and the caller restarts the node, with
+// every rule of a restart: when it cannot reload, or, with partial, when
+// it could not serve again an agent it had stopped, which only a restart
+// repairs.
 func applyInPlace(ctx context.Context, dataDir string, saved, next settings, force bool, out io.Writer) (applied, partial bool, err error) {
 	if err := saveSettings(dataDir, next); err != nil {
 		return true, false, fmt.Errorf("save settings: %w", err)
@@ -564,9 +589,11 @@ func applyInPlace(ctx context.Context, dataDir string, saved, next settings, for
 	case err == nil:
 		fmt.Fprintln(out, "The running node applied the change without a restart; its other agents kept their tasks.")
 		return true, false, nil
+	case errors.As(err, &rerr) && rerr.Kind == reloadUnknown:
+		return true, false, fmt.Errorf("%w (%v), so it may not serve the change yet; see 'agentiscaled agent list', and restart the node to be sure", errReloadOutcomeUnknown, err)
 	case errors.Is(err, errReloadUnavailable):
 	case errors.As(err, &rerr) && rerr.Kind == reloadPartial:
-		fmt.Fprintf(out, "The running node could not apply all of the change in place (%v); restarting it.\n", err)
+		fmt.Fprintf(out, "The running node could not apply the change and could not serve again an agent it had stopped (%v); only a restart repairs it.\n", err)
 		partial = true
 	default:
 		applied = true

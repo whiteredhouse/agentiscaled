@@ -256,6 +256,9 @@ func busyAgentsError(ctx context.Context, dataDir string, only ...string) error 
 // rollBack puts back the settings and definition copy that a failed change
 // replaced, and says so with its error.
 func rollBack(err error, restoreSettings func() error, restoreDefinition func() error) error {
+	if errors.Is(err, errReloadOutcomeUnknown) {
+		return err
+	}
 	if rerr := restoreSettings(); rerr != nil {
 		return errors.Join(err, fmt.Errorf("put back the previous settings: %w", rerr))
 	}

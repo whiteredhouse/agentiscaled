@@ -341,10 +341,17 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		if opts.addAgent != nil && opts.change.replaces(*opts.addAgent, c.agents[i]) {
 			continue
 		}
-		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
-			if !inPlace {
+		if !inPlace {
+			if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
 				return err
 			}
+			continue
+		}
+		// The node compares an agent with the one it serves as saved,
+		// so the check must not write what it resolves (such as the
+		// command's full path) into the settings it is sent.
+		a := c.agents[i]
+		if err := checkSavedAgent(ctx, &a, c.dataDir, !*noService); err != nil {
 			otherAgentErr = cmp.Or(otherAgentErr, err)
 		}
 	}
@@ -420,11 +427,6 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		applied, partial, err = applyInPlace(ctx, c.dataDir, saved, next, !opts.refuseBusy, out)
 		if applied {
 			return err
-		}
-		// A node that changed part of it serves neither the old
-		// agents nor the new: only the restart below repairs it.
-		if partial {
-			opts.refuseBusy = false
 		}
 	}
 	// A restart starts every agent again, so each must pass its checks.

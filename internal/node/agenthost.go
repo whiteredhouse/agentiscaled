@@ -210,10 +210,13 @@ type reloadAnswer struct {
 // reloadError is why a reload did not go through: Kind says what the
 // command does next.
 type reloadError struct {
-	// Kind is reloadRefused (the node changed nothing: a check failed),
-	// reloadBusy (likewise: an agent it would stop has work, without
-	// force) or reloadPartial (the node stopped agents and then failed to
-	// start one, so only a restart serves the saved settings).
+	// Kind is reloadRefused (the node serves what it served: a check
+	// failed, or an agent failed to start and the node took the change
+	// back), reloadBusy (likewise: an agent it would stop has work,
+	// without force), reloadPartial (an agent failed to start and the
+	// node could not serve again an agent it had stopped, so only a
+	// restart serves the saved settings) or, on the command's side only,
+	// reloadUnknown (the node's answer was lost).
 	Kind string `json:"kind"`
 	Err  string `json:"error"`
 }
@@ -222,6 +225,7 @@ const (
 	reloadRefused = "refused"
 	reloadBusy    = "busy"
 	reloadPartial = "partial"
+	reloadUnknown = "unknown"
 )
 
 func (e *reloadError) Error() string { return e.Err }
@@ -233,7 +237,8 @@ func (e *reloadError) Error() string { return e.Err }
 // if one fails. An agent it would stop that has a task running or waiting
 // for an answer makes it refuse, unless force, and from that check on,
 // takes no new task. Then it stops the removed and changed agents and
-// serves the changed and new ones.
+// serves the changed and new ones; if one of those fails to start, it
+// takes the whole change back (takeBack).
 func (h *agentHost) reload(force bool) (reloadAnswer, error) {
 	h.reloading.Lock()
 	defer h.reloading.Unlock()
@@ -352,24 +357,56 @@ func (h *agentHost) reload(force bool) (reloadAnswer, error) {
 		started = append(started, r)
 		answer.Started = append(answer.Started, a.Name)
 	}
-	// A change that stopped nothing can be taken back whole: the node
-	// withdraws what it started of it and serves what it served, so the
-	// change is refused rather than left partly applied.
-	if startErr != nil && len(stopping) == 0 {
-		for _, r := range started {
-			if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
-				log.Printf("agent %s: withdraw from the network: %v", r.Name, err)
-			}
-			r.stop()
-			<-r.done
-		}
-		return refuse(startErr)
+	if startErr != nil {
+		return h.takeBack(current, keep, stopping, started, startErr)
 	}
 	h.mu.Lock()
 	h.running = slices.DeleteFunc(next, func(r *runningAgent) bool { return r == nil })
 	h.mu.Unlock()
-	if startErr != nil {
-		return answer, &reloadError{Kind: reloadPartial, Err: startErr.Error()}
-	}
 	return answer, nil
+}
+
+// takeBack undoes a reload whose start failed: it withdraws the agents it
+// started and serves again, as they were, the ones it stopped, so the node
+// serves what it served and the change is refused. Only an agent that
+// cannot be served again leaves the node partly changed.
+func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]bool, stopping, started []*runningAgent, startErr error) (reloadAnswer, error) {
+	for _, r := range started {
+		if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
+			log.Printf("agent %s: withdraw from the network: %v", r.Name, err)
+		}
+		r.stop()
+		<-r.done
+	}
+	again := map[*runningAgent]*runningAgent{}
+	var againErr error
+	for _, r := range stopping {
+		r.svc.endClose()
+		if err := r.svc.reloadDeliveries(); err != nil {
+			againErr = fmt.Errorf("agent %s: %w", r.Name, err)
+			break
+		}
+		served, _, err := h.serve(r.hostedAgent, r.saved, true)
+		if err != nil {
+			againErr = err
+			break
+		}
+		again[r] = served
+	}
+	var running []*runningAgent
+	for _, r := range current {
+		switch {
+		case keep[r]:
+			running = append(running, r)
+		case again[r] != nil:
+			running = append(running, again[r])
+		}
+	}
+	h.mu.Lock()
+	h.running = running
+	h.mu.Unlock()
+	if againErr != nil {
+		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: fmt.Sprintf("%v; and an agent it had stopped could not be served again: %v", startErr, againErr)}
+	}
+	return reloadAnswer{}, &reloadError{Kind: reloadRefused, Err: startErr.Error()}
 }
