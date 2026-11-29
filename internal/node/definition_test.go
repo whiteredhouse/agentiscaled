@@ -366,8 +366,8 @@ func TestAgentAddDefinition(t *testing.T) {
 	if err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-definition", filepath.Join(project, "missing.md")}, io.Discard); err == nil {
 		t.Fatal("add with a missing definition")
 	}
-	// Adding it again without a definition, or removing it, drops the copy.
-	if err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-name", "writer", "-dir", other, "-command", command}, io.Discard); err != nil {
+	// Replacing it without a definition, or removing it, drops the copy.
+	if err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-replace", "-name", "writer", "-dir", other, "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(def, "agents", "writer", "definition.toml")); !os.IsNotExist(err) {

@@ -489,7 +489,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 					_, err := newAgents(ctx, &c)
 					done <- err
 				case "agent add":
-					done <- addAgent(ctx, &c, a, false)
+					done <- addAgent(ctx, &c, a, false, false)
 				case "runtime check":
 					done <- runRuntimeCheck(ctx, []string{"-command", program, "-dir", a.Dir, "-data-dir", c.dataDir}, io.Discard)
 				}
@@ -914,7 +914,7 @@ func TestUnpublishedQuestionEndsTheTask(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fix := keepingFixture{newFixture(), make(chan string, 4), make(chan struct{})}
 			dir := t.TempDir()
-			svc, err := newAgentService(dir, fix, dir, "helper")
+			svc, err := newAgentService(dir, fix, dir, "helper", "helper")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -956,7 +956,7 @@ func TestWaitingTaskReleasesWhatTheRuntimeKeeps(t *testing.T) {
 	t.Parallel()
 	fix := keepingFixture{newFixture(), make(chan string, 4), make(chan struct{})}
 	dir := t.TempDir()
-	svc, err := newAgentService(dir, fix, dir, "helper")
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}

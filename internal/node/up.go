@@ -78,6 +78,17 @@ func loadSettings(dataDir string) (settings, error) {
 	return s, nil
 }
 
+// stateKeyOf is the state key (agentConfig.stateKey) of the saved agent
+// named name, or name itself for one not saved, which has no other.
+func (s settings) stateKeyOf(name string) string {
+	for _, a := range s.Agents {
+		if a.Name == name {
+			return a.stateKey()
+		}
+	}
+	return name
+}
+
 func saveSettings(dataDir string, s settings) error {
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
@@ -159,10 +170,14 @@ func RunUp(ctx context.Context, args []string, out io.Writer) error {
 // upOptions are what differs between `up` and the commands that bring a
 // node up on its behalf, such as `agent add`.
 type upOptions struct {
-	// addAgent is the agent that `agent add` offers from the node, in
-	// place of a saved one of the same name. `up` keeps the saved agents
-	// and adds one only through its wizard.
+	// addAgent is the agent that `agent add` offers from the node, or
+	// `agent set` changes, in place of the saved one with its ID. `up`
+	// keeps the saved agents and adds one only through its wizard.
 	addAgent *agentConfig
+	// savedEnv checks addAgent with the owner configuration saved with it
+	// (agentConfig.Env), as `agent set` does unless it is given -runtime
+	// or -owner-config, instead of this shell's.
+	savedEnv bool
 	// askClients and askAgent let the wizard ask which clients to connect
 	// and whether to offer an agent.
 	askClients, askAgent bool
@@ -243,7 +258,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 	}
 	if opts.addAgent != nil {
-		if err := addAgent(ctx, &c, *opts.addAgent, !*noService); err != nil {
+		if err := addAgent(ctx, &c, *opts.addAgent, !*noService, opts.savedEnv); err != nil {
 			return err
 		}
 	}
@@ -287,10 +302,11 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			}
 			if offer != nil {
 				offer.dataDir = c.dataDir
+				offer.id = newAgentID(offer.name, c.agents)
 				if err := ask.prepareAgent(ctx, offer); err != nil {
 					return err
 				}
-				if err := addAgent(ctx, &c, offer.config(), !*noService); err != nil {
+				if err := addAgent(ctx, &c, offer.config(), !*noService, false); err != nil {
 					return err
 				}
 			}
@@ -421,15 +437,36 @@ func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, servic
 	return checkAgent(ctx, a, dataDir, service)
 }
 
-// addAgent checks a new agent, with the owner's configuration as this shell
-// has it, and adds it to the node's agents, in place of one of the same name.
-func addAgent(ctx context.Context, c *config, a agentConfig, service bool) error {
-	if err := checkAgent(ctx, &a, c.dataDir, service); err != nil {
-		return err
+// addAgent checks a new or changed agent, with the owner's configuration as
+// this shell has it, or with savedEnv as it was saved with a, and puts it
+// among the node's agents, in place of the one with its ID, or without an
+// ID of its name. No other agent may have its name or ID.
+func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv bool) error {
+	if savedEnv {
+		if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
+			return err
+		}
+	} else {
+		if err := checkAgent(ctx, &a, c.dataDir, service); err != nil {
+			return err
+		}
+		a.Env = agentOwnerEnv(a.Runtime, a.policy())
 	}
-	a.Env = agentOwnerEnv(a.Runtime, a.policy())
+	if a.ID == "" {
+		if i := slices.IndexFunc(c.agents, func(o agentConfig) bool { return o.Name == a.Name }); i >= 0 {
+			a.ID = c.agents[i].stateKey()
+		} else {
+			a.ID = newAgentID(a.Name, c.agents)
+		}
+	}
+	agents := slices.DeleteFunc(slices.Clone(c.agents), func(o agentConfig) bool { return o.stateKey() == a.ID })
+	for _, o := range agents {
+		if o.Name == a.Name {
+			return fmt.Errorf("this machine already offers an agent named %s", caller.QuotedAgentName(a.Name))
+		}
+	}
 	for i := range c.agents {
-		if c.agents[i].Name == a.Name {
+		if c.agents[i].stateKey() == a.ID {
 			c.agents[i] = a
 			return nil
 		}
@@ -473,6 +510,9 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	if err := agentNameError(a.Name); err != nil {
 		return err
 	}
+	if err := agentIDError(a.ID); err != nil {
+		return fmt.Errorf("agent %s: %w; %s", a.Name, err, fixInSettings(dataDir))
+	}
 	if a.Dir == "" {
 		return fmt.Errorf("agent %s has no directory to work in", a.Name)
 	}
@@ -503,8 +543,8 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	}
 	policy := a.policy()
 	if a.Definition != "" {
-		if _, err := loadDefinition(definitionCopy(dataDir, a.Name, a.Definition)); err != nil {
-			return fmt.Errorf("agent %s: its definition: %w; run 'agentiscaled agent add' with -definition again", a.Name, err)
+		if _, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition)); err != nil {
+			return fmt.Errorf("agent %s: its definition: %w; give it again with 'agentiscaled agent set %s -definition FILE'", a.Name, err, a.Name)
 		}
 	}
 	// The runtime checks the rest, such as the agent's own sign-in.
@@ -513,7 +553,7 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	}
 	// A credential in this shell's environment does not reach the
 	// background service.
-	profileDir := agentProfileDir(dataDir, a.Name)
+	profileDir := agentProfileDir(dataDir, a.stateKey())
 	if service && spec.signedIn != nil && !spec.signedIn(a.Command, profileDir, policy) {
 		_, shown := spec.login(context.Background(), a.Command, profileDir, policy)
 		return fmt.Errorf("%s is signed in only through this shell's environment, which the background service does not get: run\n  %s\nor use -foreground and start 'agentiscaled run' from this shell", a.Runtime, shown)

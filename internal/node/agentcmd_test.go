@@ -124,8 +124,12 @@ func TestAgentAddListRemove(t *testing.T) {
 	if len(s.Agents) != 1 || s.Agents[0].Runtime != "codex" || s.Agents[0].Name != "helper" || s.Agents[0].Dir != work || !s.Foreground || s.Clients != "none" || s.PeerID != pid {
 		t.Fatalf("first agent: %+v", s)
 	}
-	// Adding the same name again changes it in place.
-	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "helper", "-dir", work, "-command", command, "-dir-skills=false"}, io.Discard); err != nil {
+	// Adding the same name again is refused: add only adds.
+	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "helper", "-dir", work, "-command", command, "-dir-skills=false"}, io.Discard); err == nil || !strings.Contains(err.Error(), "agent set helper") {
+		t.Fatalf("add of a name offered already: %v", err)
+	}
+	// -replace sets it up anew in place.
+	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-replace", "-name", "helper", "-dir", work, "-command", command, "-dir-skills=false"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ = loadSettings(def); len(s.Agents) != 1 || !s.Agents[0].IgnoreDirSkills {

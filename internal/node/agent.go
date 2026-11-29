@@ -132,20 +132,31 @@ type agentPolicy struct {
 	OwnerConfig bool
 }
 
-// agentStateDir is the node's state for one hosted service. Ordinary offer
-// names are already safe path components. Other accepted names can differ
-// only by case or be dot names; hashing the exact name keeps them distinct
+// agentStateDir is the node's state for one hosted service, by its key
+// (agentConfig.stateKey). Ordinary keys are already safe path components.
+// Other accepted ones, the names of agents saved before IDs, can differ
+// only by case or be dot names; hashing the exact key keeps them distinct
 // even on a case-insensitive filesystem.
-func agentStateDir(dataDir, name string) string {
-	if !validAgentName(name) {
-		name = fmt.Sprintf("~%x", sha256.Sum256([]byte(name)))
+func agentStateDir(dataDir, key string) string {
+	if !validAgentName(key) {
+		key = fmt.Sprintf("~%x", sha256.Sum256([]byte(key)))
 	}
-	return filepath.Join(dataDir, "agents", name)
+	return filepath.Join(dataDir, "agents", key)
 }
 
 // agentProfileDir holds the runtime's private configuration and sign-in.
-func agentProfileDir(dataDir, name string) string {
-	return filepath.Join(agentStateDir(dataDir, name), "profile")
+func agentProfileDir(dataDir, key string) string {
+	return filepath.Join(agentStateDir(dataDir, key), "profile")
+}
+
+// agentIDError tells why a saved ID cannot key an agent's state; none
+// (empty) can. An ID follows the rule for names (caller.ValidAgentName),
+// which the names that keyed agents saved before IDs follow too.
+func agentIDError(id string) error {
+	if id == "" || caller.ValidAgentName(id) {
+		return nil
+	}
+	return fmt.Errorf("invalid id %s", caller.ShownAgentName(id))
 }
 
 // agentNameError tells why a name cannot be an agent's service name in the
@@ -283,10 +294,11 @@ var (
 	errCancelledByCaller = errors.New("cancelled by the caller")
 )
 
-// newAgentService keeps the named agent's delivery history in its service
-// directory. All agents on the node share the owner's stop file.
-func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentName) (*agentService, error) {
-	state := agentStateDir(dataDir, name.String())
+// newAgentService keeps the named agent's delivery history in its state
+// directory, by its key (agentConfig.stateKey). All agents on the node
+// share the owner's stop file.
+func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentName, key string) (*agentService, error) {
+	state := agentStateDir(dataDir, key)
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		return nil, err
 	}
@@ -294,7 +306,7 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 	if err != nil {
 		return nil, err
 	}
-	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, name.String())}, nil
+	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
 }
 
 // drain is the owner's drain of the agent, or nil while it takes new tasks.

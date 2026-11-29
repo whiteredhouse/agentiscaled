@@ -95,13 +95,13 @@ func parseDefinition(path string, b []byte) (d *agentDefinition, err error) {
 // the data directory, out of reach of the agent's directory, so that no task
 // can change the agent's role, and no change in the project changes it
 // unseen.
-func definitionCopy(dataDir, name, path string) string {
-	return filepath.Join(agentStateDir(dataDir, name), "definition"+strings.ToLower(filepath.Ext(path)))
+func definitionCopy(dataDir, key, path string) string {
+	return filepath.Join(agentStateDir(dataDir, key), "definition"+strings.ToLower(filepath.Ext(path)))
 }
 
-// copyDefinition copies the definition at source to agent name's state and
-// returns the copy's path.
-func copyDefinition(dataDir, name, source string) (string, error) {
+// copyDefinition copies the definition at source to the state of the agent
+// with key (agentConfig.stateKey) and returns the copy's path.
+func copyDefinition(dataDir, key, source string) (string, error) {
 	b, err := readDefinition(source)
 	if err != nil {
 		return "", err
@@ -109,11 +109,11 @@ func copyDefinition(dataDir, name, source string) (string, error) {
 	if _, err := parseDefinition(source, b); err != nil {
 		return "", err
 	}
-	dst := definitionCopy(dataDir, name, source)
+	dst := definitionCopy(dataDir, key, source)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return "", err
 	}
-	removeDefinitionCopies(dataDir, name)
+	removeDefinitionCopies(dataDir, key)
 	tmp := dst + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return "", err
@@ -124,11 +124,33 @@ func copyDefinition(dataDir, name, source string) (string, error) {
 	return dst, nil
 }
 
-// removeDefinitionCopies removes agent name's copy of a definition, of
-// either format.
-func removeDefinitionCopies(dataDir, name string) {
-	for _, ext := range []string{".md", ".toml"} {
-		_ = os.Remove(filepath.Join(agentStateDir(dataDir, name), "definition"+ext))
+// removeDefinitionCopies removes the copy of a definition, of either
+// format, from the state of the agent with key.
+func removeDefinitionCopies(dataDir, key string) {
+	for _, ext := range definitionExts {
+		_ = os.Remove(filepath.Join(agentStateDir(dataDir, key), "definition"+ext))
+	}
+}
+
+// definitionExts are the extensions of a definition's copy, one per format.
+var definitionExts = []string{".md", ".toml"}
+
+// keepDefinitionCopies reads the agent's copies of a definition now, and
+// gives a function that puts them back as they were, for a change that
+// replaces the copy and then fails.
+func keepDefinitionCopies(dataDir, key string) (restore func()) {
+	kept := map[string][]byte{}
+	for _, ext := range definitionExts {
+		path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
+		if b, err := os.ReadFile(path); err == nil {
+			kept[path] = b
+		}
+	}
+	return func() {
+		removeDefinitionCopies(dataDir, key)
+		for path, b := range kept {
+			_ = os.WriteFile(path, b, 0o600)
+		}
 	}
 }
 

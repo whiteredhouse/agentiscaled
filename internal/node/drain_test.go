@@ -386,7 +386,7 @@ func TestAgentDrainWait(t *testing.T) {
 		*v = short
 		t.Cleanup(func() { *v = prev })
 	}
-	svc, err := newAgentService(t.TempDir(), nil, dir, "codex")
+	svc, err := newAgentService(t.TempDir(), nil, dir, "codex", "codex")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestAgentDrainWait(t *testing.T) {
 func TestDrainWaitEndpoint(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	svc, err := newAgentService(t.TempDir(), nil, dir, "release.bot")
+	svc, err := newAgentService(t.TempDir(), nil, dir, "release.bot", "release.bot")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,11 +624,11 @@ func TestDrainRestartAdvice(t *testing.T) {
 func TestAgentsActivityIsOneMoment(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	a, err := newAgentService(t.TempDir(), nil, dir, "a")
+	a, err := newAgentService(t.TempDir(), nil, dir, "a", "a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := newAgentService(t.TempDir(), nil, dir, "b")
+	b, err := newAgentService(t.TempDir(), nil, dir, "b", "b")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -749,7 +749,7 @@ func TestActivityReadsDrainWithTaskState(t *testing.T) {
 // clock reading.
 func TestActivityJudgesExpiryAtTheSnapshot(t *testing.T) {
 	t.Parallel()
-	s, err := newAgentService(t.TempDir(), nil, t.TempDir(), "b")
+	s, err := newAgentService(t.TempDir(), nil, t.TempDir(), "b", "b")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -133,7 +133,7 @@ func TestCardListsAtMostMaxCardSkills(t *testing.T) {
 // reads it, and an empty list when the directory has none.
 func TestAgentCardShowsTheCurrentSkills(t *testing.T) {
 	dir := t.TempDir()
-	svc, err := newAgentService(dir, &claudeRuntime{policy: agentPolicy{DirSkills: true, OwnerConfig: true}}, t.TempDir(), "helper")
+	svc, err := newAgentService(dir, &claudeRuntime{policy: agentPolicy{DirSkills: true, OwnerConfig: true}}, t.TempDir(), "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}

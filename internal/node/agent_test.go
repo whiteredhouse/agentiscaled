@@ -93,7 +93,7 @@ func newAgentHarness(t *testing.T, sender string) *agentHarness {
 func newAgentHarnessIn(t *testing.T, sender, dir string) *agentHarness {
 	t.Helper()
 	fix := newFixture()
-	svc, err := newAgentService(dir, fix, dir, "helper")
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -832,7 +832,7 @@ func TestAgentsKeepDeliveriesApart(t *testing.T) {
 	dir := t.TempDir()
 	seen := map[string]bool{}
 	for _, name := range []caller.AgentName{"helper", "writer", "Helper", "helper.team"} {
-		svc, err := newAgentService(t.TempDir(), newFixture(), dir, name)
+		svc, err := newAgentService(t.TempDir(), newFixture(), dir, name, string(name))
 		if err != nil {
 			t.Fatal(err)
 		}

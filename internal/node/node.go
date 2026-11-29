@@ -106,8 +106,16 @@ func nodeFlags(fs *flag.FlagSet, c *config) {
 type agentConfig struct {
 	// Runtime runs the agent's tasks (codex, claude).
 	Runtime string `json:"runtime"`
-	// Name is the agent's service name in the network, a2a://<name>.
+	// Name is the agent's service name in the network, a2a://<name>,
+	// which `agent set -name` changes.
 	Name string `json:"name"`
+	// ID keys the node's state of the agent (agentStateDir): its private
+	// profile, definition copy, drain and delivery history. `agent add`
+	// picks it once (newAgentID) and it never changes, so a rename keeps
+	// the agent's state where it is. An agent saved before IDs has none
+	// and its name for key (stateKey) until `agent set` saves that as its
+	// ID.
+	ID string `json:"id,omitempty"`
 	// Dir is the directory the agent works in.
 	Dir string `json:"dir"`
 	// Command is the agent CLI, as an absolute path once checked.
@@ -137,7 +145,7 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string) (runtime, e
 	if a.Runtime == "acp" {
 		return newACPRuntime(ctx, a, dataDir, "")
 	}
-	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.Name), a.policy())
+	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy())
 }
 
 // splitCommand splits an acp agent's -command line into Command and Args;
@@ -167,6 +175,40 @@ func (a agentConfig) effectiveName() string {
 	// Saved ACP agents keep the program apart from its arguments, so
 	// Command is the program's whole path, spaces and all.
 	return runtimeDefaultName(a.Runtime, a.Command)
+}
+
+// stateKey keys the agent's state in the node's data directory: its ID,
+// or, for an agent with none, such as one of `run -agent`, its name.
+func (a agentConfig) stateKey() string {
+	if a.ID != "" {
+		return a.ID
+	}
+	return a.effectiveName()
+}
+
+// newAgentID is the ID of a new agent named name next to agents: the name
+// itself, so that its state reads as it did before IDs and an add retried
+// after a sign-in finds the profile it signed in, unless another agent's
+// state already has that key, such as one renamed from that name; then the
+// name with the first free -2, -3 and so on.
+func newAgentID(name string, agents []agentConfig) string {
+	taken := map[string]bool{}
+	for _, a := range agents {
+		taken[a.stateKey()] = true
+	}
+	if !taken[name] {
+		return name
+	}
+	for i := 2; ; i++ {
+		suffix := fmt.Sprintf("-%d", i)
+		base := name
+		if len(base)+len(suffix) > 63 {
+			base = strings.TrimRight(base[:63-len(suffix)], "-")
+		}
+		if id := base + suffix; !taken[id] {
+			return id
+		}
+	}
 }
 
 func (a agentConfig) policy() agentPolicy {
@@ -268,6 +310,7 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 	env := map[string]string{}
 	ownerConfig := false
 	names := map[string]bool{}
+	keys := map[string]bool{}
 	for i := range c.agents {
 		a := &c.agents[i]
 		a.Name = a.effectiveName()
@@ -275,11 +318,18 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 			return nil, fmt.Errorf("two agents are named %s; each agent needs a name of its own", caller.QuotedAgentName(a.Name))
 		}
 		names[a.Name] = true
+		if err := agentIDError(a.ID); err != nil {
+			return nil, fmt.Errorf("agent %s: %w; %s", caller.ShownAgentName(a.Name), err, fixInSettings(c.dataDir))
+		}
+		if keys[a.stateKey()] {
+			return nil, fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(c.dataDir))
+		}
+		keys[a.stateKey()] = true
 		ownerConfig = ownerConfig || a.policy().OwnerConfig
 		for _, kv := range a.Env {
 			name, value, _ := strings.Cut(kv, "=")
 			if prev, ok := env[name]; ok && prev != value {
-				return nil, fmt.Errorf("this node's agents disagree on %s (%s and %s); add them again with 'agentiscaled agent add' from the same shell", name, prev, value)
+				return nil, fmt.Errorf("this node's agents disagree on %s (%s and %s); take it from the same shell for each with 'agentiscaled agent set NAME -owner-config'", name, prev, value)
 			}
 			env[name] = value
 		}
@@ -336,11 +386,11 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string) (*agentServic
 	}
 	var def *agentDefinition
 	if a.Definition != "" {
-		if def, err = applyDefinition(rt, definitionCopy(dataDir, a.Name, a.Definition)); err != nil {
+		if def, err = applyDefinition(rt, definitionCopy(dataDir, a.stateKey(), a.Definition)); err != nil {
 			return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 		}
 	}
-	s, err := newAgentService(dir, rt, dataDir, name)
+	s, err := newAgentService(dir, rt, dataDir, name, a.stateKey())
 	if err != nil {
 		return nil, err
 	}

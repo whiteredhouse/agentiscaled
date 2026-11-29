@@ -467,14 +467,18 @@ agent's directory, turn it off as above, or offer the agent with
 
 ### Private runtime profiles
 
-With `-owner-config=false`, each named service gets its own profile at
+With `-owner-config=false`, each agent gets its own profile at
 `<data-dir>/agents/<service-key>/profile`. For example, an agent added with
 `-name reviewer` uses `<data-dir>/agents/reviewer/profile`. The service key is
-the name used by `agent add`. The node encodes names from saved settings or
-foreground flags when they contain other characters, such as a dot. Two
-services using the same runtime can sign in to different accounts. If you
-switch runtimes under the same service name, the new runtime uses the same
-profile and can read the files already there.
+the agent's ID, which `agent add` sets to the agent's name (or the name with
+`-2`, `-3` and so on when another agent's state already has that key) and which
+never changes: an agent renamed with `agent set -name` or `agent rename` keeps
+its profile and the rest of its state where they are. An agent saved before
+IDs, or offered with `run -agent` flags, has its name for key. The node encodes
+keys that contain other characters, such as a dot. Two agents using the same
+runtime can sign in to different accounts. If you switch an agent to another
+runtime with `agent set -runtime`, the new runtime uses the same profile and can
+read the files already there.
 
 All three runtimes inherit the node's proxy settings, including any credentials
 in a proxy URL.
@@ -518,8 +522,9 @@ directory (`<data-dir>/agents/<service-key>/definition.md` or `.toml`), which th
 agent's directory may not overlap, so no task can change the agent's role and
 no edit, branch switch or delete in the project changes it unseen. The node
 runs the agent with that copy, and `agent list` shows its path. To take a
-changed file, run the same `agent add` again. `agent remove`, or `agent add`
-of the same name without `-definition`, deletes the copy.
+changed file, run `agent set <name> -definition <file>`. `agent remove`,
+`agent set <name> -definition=`, or `agent add -replace` of the same name
+without `-definition`, deletes the copy.
 
 The rest of the file applies only when the agent's runtime is the one it was
 written for, and never widens the agent's permissions; on the other runtime
