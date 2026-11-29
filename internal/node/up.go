@@ -206,6 +206,11 @@ type upOptions struct {
 	// locked says the caller holds the node's settings lock already
 	// (lockSettings); otherwise bringUp takes it for all it does.
 	locked bool
+	// restoreState, when set, puts back the agent state the caller changed
+	// for addAgent before bringUp, such as a definition's copy, when
+	// bringUp fails and restarts the previous service: before that
+	// restart, which reads it.
+	restoreState func()
 	// refuseBusy stops before the node's background service is stopped
 	// when any of its agents has a task running or waiting for an answer,
 	// which the restart would cancel (busyAgentsError), as `agent set`
@@ -421,6 +426,9 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 				runErr = errors.Join(runErr, fmt.Errorf("restore previous node settings: %w", err))
 				return
 			}
+		}
+		if opts.restoreState != nil {
+			opts.restoreState()
 		}
 		if err := svc.start(serviceSpec{exe: exe, dataDir: c.dataDir, path: saved.Path}); err != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("restart previous background service: %w", err))

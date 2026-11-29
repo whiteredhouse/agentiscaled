@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -503,5 +504,47 @@ func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "missing")); !os.IsNotExist(err) {
 		t.Errorf("the lock made the data directory: %v", err)
+	}
+}
+
+// When the changed node does not start and bringUp restarts the previous
+// service, that service finds the definition its settings name: set puts
+// the copy back before the restart, not after.
+func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
+	def, command := agentSetNode(t)
+	project := t.TempDir()
+	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
+	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
+	copied, err := copyDefinition(def, "writer", md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := loadSettings(def)
+	s.Foreground = false
+	s.Agents = []agentConfig{{Runtime: "codex", Name: "writer", ID: "writer", Dir: t.TempDir(), Command: command, Definition: copied, Env: []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}}}
+	writeSettings(t, def, s)
+	supervisor := installTestSupervisor(t, def, true)
+	supervisor.failStarts = 1
+	var starts []bool // whether the saved definition's copy was there at each start
+	supervised := commandRunner
+	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if slices.Contains(args, "restart") || slices.Contains(args, "bootstrap") {
+			_, err := os.Stat(copied)
+			starts = append(starts, err == nil)
+		}
+		return supervised(ctx, name, args...)
+	}
+	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "settings are as they were") {
+		t.Fatalf("set with a failing start: %v", err)
+	}
+	if len(starts) != 2 || !starts[1] {
+		t.Fatalf("starts (the saved copy there at each): %v; want the recovery start to find it", starts)
+	}
+	if !supervisor.running {
+		t.Error("the previous service is not running again")
+	}
+	if d, err := loadDefinition(copied); err != nil || d.Name != "security-reviewer" {
+		t.Errorf("the saved definition's copy: %+v, %v", d, err)
 	}
 }

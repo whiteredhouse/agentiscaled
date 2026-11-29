@@ -249,7 +249,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if *replace {
 		change = agentReplace
 	}
-	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change, locked: true}); err != nil {
+	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change, locked: true, restoreState: restoreDefinition}); err != nil {
 		if replaced {
 			return rollBack(err, restoreSettings, restoreDefinition)
 		}

@@ -205,7 +205,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate, locked: true, refuseBusy: !*force}
+	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate, locked: true, refuseBusy: !*force, restoreState: restoreDefinition}
 	if err := bringUp(ctx, []string{"-data-dir", dataAbs, "-y"}, out, opts); err != nil {
 		return rollBack(err, restoreSettings, restoreDefinition)
 	}
