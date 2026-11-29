@@ -972,6 +972,27 @@ func TestAgentAddWaitsForTheRemovedAgentToStop(t *testing.T) {
 	}
 }
 
+// R2: with no node to ask, as when no socket is there or its path is too
+// long for a socket (as macOS temporary directories can be), the command
+// saves and restarts instead.
+func TestAskNodeReloadWithoutANode(t *testing.T) {
+	t.Parallel()
+	long := filepath.Join(t.TempDir(), strings.Repeat("d", 120))
+	if err := os.MkdirAll(long, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{t.TempDir(), long} {
+		if _, err := askNodeReload(context.Background(), dir, reloadRequest{}); !errors.Is(err, errReloadUnavailable) {
+			t.Errorf("reload with no node in %s: %v", dir, err)
+		}
+	}
+	// A socket file there whose path is too long to dial.
+	write(t, filepath.Join(long, localAgentSocketName), "")
+	if _, err := askNodeReload(context.Background(), long, reloadRequest{}); !errors.Is(err, errReloadUnavailable) {
+		t.Errorf("reload through a path too long: %v", err)
+	}
+}
+
 // The local agent API answers a reload with a status that says what the
 // command does next (askNodeReload).
 func TestServeReloadStatuses(t *testing.T) {

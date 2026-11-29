@@ -237,7 +237,13 @@ func askNodeReload(ctx context.Context, dataDir string, r reloadRequest) (reload
 	// the command does, so the command waits for what it did.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reloadTimeout)
 	defer cancel()
-	client := nodeclient.SocketClient(filepath.Join(dataDir, localAgentSocketName))
+	socket := filepath.Join(dataDir, localAgentSocketName)
+	// No socket, no node to ask; and a path too long for a socket, which
+	// fails to dial with EINVAL, is one no node can listen on either.
+	if _, err := os.Lstat(socket); errors.Is(err, os.ErrNotExist) {
+		return reloadAnswer{}, errReloadUnavailable
+	}
+	client := nodeclient.SocketClient(socket)
 	defer client.CloseIdleConnections()
 	body, err := json.Marshal(r)
 	if err != nil {
@@ -250,7 +256,7 @@ func askNodeReload(ctx context.Context, dataDir string, r reloadRequest) (reload
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrPermission) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EINVAL) {
 			return reloadAnswer{}, errReloadUnavailable
 		}
 		return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: "no answer from the node: " + err.Error()}
