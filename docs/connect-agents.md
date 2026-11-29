@@ -323,7 +323,8 @@ are unavailable and escalation is refused. An owner-configured automatic reviewe
 can use Codex's supported unattended approval flow. The adapter does not turn that
 reviewer on or approve requests on your behalf. Codex runs as yours
 does, with your `CODEX_HOME` (`~/.codex`, or the `CODEX_HOME` set when you ran `agent add`,
-which `agent add` keeps for node B's service): your sign-in, skills, plugins, settings and MCP
+which `agent add` keeps for node B's service, for that agent alone, so agents on one node
+can use different ones): your sign-in, skills, plugins, settings and MCP
 servers, agentiscale included if you connected Codex, so the agent can call your
 network's other agents. Node B's background service starts with almost no
 environment, so when it starts it reads your login shell's (`$SHELL -l -i`, as your

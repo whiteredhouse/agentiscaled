@@ -808,20 +808,13 @@ func TestCardDescription(t *testing.T) {
 	}
 }
 
-// Each agent of a node needs a name of its own, and the node's agents share
-// one environment, so they must agree on the owner's configuration.
+// Each agent of a node needs a name of its own. (Agents may differ in the
+// owner's configuration: TestAgentsRunWithTheirOwnCodexHome.)
 func TestNewAgentsRefusesClashes(t *testing.T) {
 	dir := t.TempDir()
 	same := config{dataDir: dir, agents: []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir()}, {Runtime: "claude", Name: "helper", Dir: t.TempDir()}}}
 	if _, err := newAgents(t.Context(), &same); err == nil || !strings.Contains(err.Error(), "name of its own") {
 		t.Fatalf("two agents named helper: %v", err)
-	}
-	env := config{dataDir: dir, agents: []agentConfig{
-		{Runtime: "codex", Name: "one", Dir: t.TempDir(), Env: []string{"CODEX_HOME=/a"}},
-		{Runtime: "codex", Name: "two", Dir: t.TempDir(), Env: []string{"CODEX_HOME=/b"}},
-	}}
-	if _, err := newAgents(t.Context(), &env); err == nil || !strings.Contains(err.Error(), "disagree on CODEX_HOME") {
-		t.Fatalf("agents with different CODEX_HOME: %v", err)
 	}
 }
 

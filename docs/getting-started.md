@@ -291,7 +291,8 @@ unless you give `-command`. `-definition FILE` takes a new or changed role and
 `-definition=` takes it away. An empty `-description=` or `-command=` goes back
 to the runtime's. The agent keeps the configuration of your runtime that it was
 added with, such as `CODEX_HOME`, unless you give `-runtime` or `-owner-config`,
-which take it as this shell finds it, as `agent add` does.
+which take it as this shell finds it, as `agent add` does. Each agent has its own,
+so this changes no other agent.
 
 The agent keeps its state in the node's data directory: its private sign-in
 (`-owner-config=false`), its definition's copy, its drain and the record of the

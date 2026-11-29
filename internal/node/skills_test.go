@@ -351,7 +351,7 @@ func TestClaudeCardFollowsSkillOverrides(t *testing.T) {
 	write(filepath.Join(config, "settings.json"), `{"skillOverrides": {"off-user": "off", "back-on": "off"}}`)
 	write(filepath.Join(dir, ".claude", "settings.json"), `{"skillOverrides": {"off-project": "off", "name-only": "name-only"}}`)
 	write(filepath.Join(dir, ".claude", "settings.local.json"), `{"skillOverrides": {"person-only": "user-invocable-only", "back-on": "on"}}`)
-	skills := (&claudeRuntime{policy: agentPolicy{DirSkills: true, OwnerConfig: true}}).Skills(dir)
+	skills := (&claudeRuntime{policy: agentPolicy{DirSkills: true, OwnerConfig: true}, ownerConfig: config}).Skills(dir)
 	if got, want := skillIDs(skills), []string{"back-on", "name-only", "shown"}; !slices.Equal(got, want) {
 		t.Fatalf("skills = %v, want %v", got, want)
 	}

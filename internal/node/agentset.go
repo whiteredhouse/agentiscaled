@@ -198,12 +198,11 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	// A change that fails leaves the agent as it was: its settings and its
 	// definition's copy together, whatever bringUp saved before it failed.
 	restoreSettings := keepSettingsFile(dataAbs)
-	var restoreDefinition func()
+	var restoreDefinition func() error
 	if defPath != "" {
 		restoreDefinition = keepDefinitionCopies(dataAbs, key)
 		if a.Definition, err = copyDefinition(dataAbs, key, defPath); err != nil {
-			restoreDefinition()
-			return err
+			return errors.Join(err, restoreDefinition())
 		}
 	}
 
@@ -248,12 +247,17 @@ func busyAgentsError(ctx context.Context, dataDir string) error {
 
 // rollBack puts back the settings and definition copy that a failed change
 // replaced, and says so with its error.
-func rollBack(err error, restoreSettings func() error, restoreDefinition func()) error {
+func rollBack(err error, restoreSettings func() error, restoreDefinition func() error) error {
 	if rerr := restoreSettings(); rerr != nil {
 		return errors.Join(err, fmt.Errorf("put back the previous settings: %w", rerr))
 	}
 	if restoreDefinition != nil {
-		restoreDefinition()
+		if rerr := restoreDefinition(); rerr != nil {
+			if errors.Is(err, rerr) { // bringUp's recovery reported it
+				return err
+			}
+			return errors.Join(err, rerr)
+		}
 	}
 	return fmt.Errorf("%w\nThe agent's settings are as they were.", err)
 }

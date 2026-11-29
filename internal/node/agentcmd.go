@@ -228,7 +228,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	// A replacement that fails leaves the agent as it was, its settings
 	// and its definition's copy together.
 	restoreSettings := keepSettingsFile(offer.dataDir)
-	var restoreDefinition func()
+	var restoreDefinition func() error
 	if replaced {
 		restoreDefinition = keepDefinitionCopies(offer.dataDir, offer.id)
 	}
@@ -237,7 +237,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if defPath != "" {
 		if offer.definition, err = copyDefinition(offer.dataDir, offer.id, defPath); err != nil {
 			if restoreDefinition != nil {
-				restoreDefinition()
+				err = errors.Join(err, restoreDefinition())
 			}
 			return err
 		}

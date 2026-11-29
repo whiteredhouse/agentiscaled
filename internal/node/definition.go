@@ -139,9 +139,10 @@ var definitionExts = []string{".md", ".toml"}
 // keepDefinitionCopies reads the agent's copies of a definition now, and
 // gives a function that puts them back as they were, for a change that
 // replaces the copy and then fails. It acts once, however often it is
-// called, and puts each kept copy back in one step (a rename over the
-// file), so that a node restarted meanwhile never finds one missing.
-func keepDefinitionCopies(dataDir, key string) (restore func()) {
+// called, giving the same error each time, and puts each kept copy back in
+// one step (a rename over the file), so that a node restarted meanwhile
+// never finds one missing. It reports any copy it could not put back.
+func keepDefinitionCopies(dataDir, key string) (restore func() error) {
 	kept := map[string][]byte{}
 	for _, ext := range definitionExts {
 		path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
@@ -150,22 +151,47 @@ func keepDefinitionCopies(dataDir, key string) (restore func()) {
 		}
 	}
 	var once sync.Once
-	return func() {
+	var restoreErr error
+	return func() error {
 		once.Do(func() {
+			var errs []error
 			for _, ext := range definitionExts {
 				path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
 				b, ok := kept[path]
 				if !ok {
-					_ = os.Remove(path)
+					if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+						errs = append(errs, err)
+					}
 					continue
 				}
-				tmp := path + ".tmp"
-				if os.WriteFile(tmp, b, 0o600) == nil {
-					_ = os.Rename(tmp, path)
+				if err := writeFileAtomic(path, b); err != nil {
+					errs = append(errs, err)
 				}
 			}
+			if err := errors.Join(errs...); err != nil {
+				restoreErr = fmt.Errorf("put back the agent's previous definition: %w", err)
+			}
 		})
+		return restoreErr
 	}
+}
+
+// writeFileAtomic replaces path with b in one step: a rename over it of a
+// file written next to it, which it removes when that fails.
+func writeFileAtomic(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // parseClaudeDefinition reads a Claude Code agent file: YAML front matter

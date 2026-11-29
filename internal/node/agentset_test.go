@@ -499,10 +499,66 @@ func TestAgentAddOvertakenBeforeItSignsIn(t *testing.T) {
 	}
 }
 
-// set refuses a change the node would refuse when it starts, before it
-// saves anything: here agents that would disagree on the CODEX_HOME they
-// share.
-func TestAgentSetRefusesAgentsThatWouldDisagree(t *testing.T) {
+// Each agent runs with its own CODEX_HOME: the one saved with it, else
+// Codex's default, never another agent's or the node's. Here one agent has
+// the default (no saved CODEX_HOME), one a CODEX_HOME of its own, and the
+// node's environment a third.
+func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
+	_, command := agentSetNode(t)
+	data := t.TempDir()
+	prev := loginShellTimeout
+	loginShellTimeout = time.Millisecond
+	t.Cleanup(func() { loginShellTimeout = prev })
+	t.Setenv("HOME", t.TempDir())
+	defaultHome := filepath.Join(os.Getenv("HOME"), ".codex")
+	write(t, filepath.Join(defaultHome, "auth.json"), "{}")
+	own := filepath.Join(t.TempDir(), "own-codex")
+	write(t, filepath.Join(own, "auth.json"), "{}")
+	nodeHome := os.Getenv("CODEX_HOME") // the node's, as from its login shell
+	c := &config{dataDir: data, agents: []agentConfig{
+		{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command},
+		{Runtime: "codex", Name: "own", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + own}},
+	}}
+	agents, err := newAgents(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{defaultHome, own} {
+		r := agents[i].svc.rt.(*codexRuntime)
+		if r.home != want {
+			t.Errorf("agent %s: home %s, want %s", agents[i].Name, r.home, want)
+		}
+		env := withOwnerEnv(os.Environ(), codexOwnerEnv, r.ownerEnv)
+		got := ""
+		for _, kv := range env {
+			if v, ok := strings.CutPrefix(kv, "CODEX_HOME="); ok {
+				got = v
+			}
+		}
+		if wantEnv := map[int]string{0: "", 1: own}[i]; got != wantEnv {
+			t.Errorf("agent %s runs with CODEX_HOME %q, want %q", agents[i].Name, got, wantEnv)
+		}
+	}
+	if os.Getenv("CODEX_HOME") != nodeHome {
+		t.Errorf("the node's CODEX_HOME became %q", os.Getenv("CODEX_HOME"))
+	}
+	// agent.env pins it for every agent.
+	write(t, filepath.Join(data, agentEnvFile), "CODEX_HOME="+own+"\n")
+	if err := os.Chmod(filepath.Join(data, agentEnvFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.agents = []agentConfig{{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command}}
+	if agents, err = newAgents(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	if r := agents[0].svc.rt.(*codexRuntime); r.home != own {
+		t.Errorf("with agent.env: home %s, want %s", r.home, own)
+	}
+}
+
+// Agents that share a CODEX_HOME move to another one at a time: each
+// set -owner-config takes this shell's for that agent alone.
+func TestAgentSetMovesOneAgentToAnotherCodexHome(t *testing.T) {
 	def, command := agentSetNode(t)
 	s, _ := loadSettings(def)
 	env := []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}
@@ -511,16 +567,23 @@ func TestAgentSetRefusesAgentsThatWouldDisagree(t *testing.T) {
 		{Runtime: "codex", Name: "second", ID: "second", Dir: t.TempDir(), Command: command, Env: env},
 	}
 	writeSettings(t, def, s)
-	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
 	other := filepath.Join(t.TempDir(), "other-codex")
 	write(t, filepath.Join(other, "auth.json"), "{}")
 	t.Setenv("CODEX_HOME", other)
-	err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "helper", "-owner-config"}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "would disagree on CODEX_HOME") {
-		t.Fatalf("set from another CODEX_HOME: %v", err)
-	}
-	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
-		t.Errorf("settings changed:\n%s", after)
+	for _, name := range []string{"helper", "second"} {
+		if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, name, "-owner-config"}, io.Discard); err != nil {
+			t.Fatalf("set %s from another CODEX_HOME: %v", name, err)
+		}
+		now, _ := loadSettings(def)
+		for _, a := range now.Agents {
+			want := env[0]
+			if a.Name == name || a.Name == "helper" {
+				want = "CODEX_HOME=" + other
+			}
+			if !slices.Equal(a.Env, []string{want}) {
+				t.Errorf("after set %s, %s has %v, want %s", name, a.Name, a.Env, want)
+			}
+		}
 	}
 }
 
@@ -539,7 +602,9 @@ func TestDefinitionRestoreActsOnce(t *testing.T) {
 	if _, err := copyDefinition(dir, "writer", toml); err != nil {
 		t.Fatal(err)
 	}
-	restore()
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(copied); err != nil {
 		t.Fatalf("after the restore: %v", err)
 	}
@@ -547,7 +612,9 @@ func TestDefinitionRestoreActsOnce(t *testing.T) {
 		t.Errorf("the new format's copy stays: %v", err)
 	}
 	write(t, copied, "touched")
-	restore()
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
 	if b, _ := os.ReadFile(copied); string(b) != "touched" {
 		t.Errorf("a second restore rewrote the copy: %q", b)
 	}
@@ -642,5 +709,46 @@ func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
 	}
 	if d, err := loadDefinition(copied); err != nil || d.Name != "security-reviewer" {
 		t.Errorf("the saved definition's copy: %+v, %v", d, err)
+	}
+}
+
+// A definition that cannot be put back is an error, and the previous
+// service is not restarted to look for it: neither recovery nor set says
+// that all is as it was.
+func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
+	def, command := agentSetNode(t)
+	project := t.TempDir()
+	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
+	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
+	copied, err := copyDefinition(def, "writer", md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := loadSettings(def)
+	s.Foreground = false
+	s.Agents = []agentConfig{{Runtime: "codex", Name: "writer", ID: "writer", Dir: t.TempDir(), Command: command, Definition: copied, Env: []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}}}
+	writeSettings(t, def, s)
+	supervisor := installTestSupervisor(t, def, true)
+	supervisor.failStarts = 1
+	starts := 0
+	supervised := commandRunner
+	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if slices.Contains(args, "restart") || slices.Contains(args, "bootstrap") {
+			starts++
+			// The restore's write of the old copy fails from here on.
+			write(t, filepath.Join(copied+".tmp", "blocked"), "")
+			_ = os.Remove(copied)
+		}
+		return supervised(ctx, name, args...)
+	}
+	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "put back the agent's previous definition") || strings.Contains(err.Error(), "as they were") {
+		t.Fatalf("set whose restore fails: %v", err)
+	}
+	if strings.Count(err.Error(), "put back the agent's previous definition") != 1 {
+		t.Errorf("the restore's error more than once: %v", err)
+	}
+	if starts != 1 || supervisor.running {
+		t.Errorf("starts %d, running %v: want no recovery start without the definition", starts, supervisor.running)
 	}
 }

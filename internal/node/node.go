@@ -301,36 +301,27 @@ type hostedAgent struct {
 
 // agentsTogether checks what the node's agents must agree on, as the node
 // checks it when it starts and the commands that change them before they
-// save: each a name and ID of its own, and one value of each variable of
-// the owner's configuration that they take (agentConfig.Env), since the
-// runtimes read it from the node's environment, which they share. It
-// gives that environment.
-func agentsTogether(agents []agentConfig, dataDir string) (map[string]string, error) {
-	env := map[string]string{}
+// save: each a name and ID of its own. The owner's configuration each
+// takes (agentConfig.Env) is its own (agentConfig.ownerVars), so agents may
+// differ in it.
+func agentsTogether(agents []agentConfig, dataDir string) error {
 	names := map[string]bool{}
 	keys := map[string]bool{}
 	for _, a := range agents {
 		name := a.effectiveName()
 		if names[name] {
-			return nil, fmt.Errorf("two agents are named %s; each agent needs a name of its own", caller.QuotedAgentName(name))
+			return fmt.Errorf("two agents are named %s; each agent needs a name of its own", caller.QuotedAgentName(name))
 		}
 		names[name] = true
 		if err := agentIDError(a.ID); err != nil {
-			return nil, fmt.Errorf("agent %s: %w; %s", caller.ShownAgentName(name), err, fixInSettings(dataDir))
+			return fmt.Errorf("agent %s: %w; %s", caller.ShownAgentName(name), err, fixInSettings(dataDir))
 		}
 		if keys[a.stateKey()] {
-			return nil, fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
+			return fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
 		}
 		keys[a.stateKey()] = true
-		for _, kv := range a.Env {
-			v, value, _ := strings.Cut(kv, "=")
-			if prev, ok := env[v]; ok && prev != value {
-				return nil, fmt.Errorf("this node's agents would disagree on %s (%s and %s), which they share: run the command from a shell with the same %s as the others, or change each with 'agentiscaled agent set NAME -owner-config' from one shell", v, prev, value, v)
-			}
-			env[v] = value
-		}
 	}
-	return env, nil
+	return nil
 }
 
 // newAgents checks the agents' configuration before the node starts: each
@@ -342,24 +333,28 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 	for i := range c.agents {
 		c.agents[i].Name = c.agents[i].effectiveName()
 	}
-	env, err := agentsTogether(c.agents, c.dataDir)
-	if err != nil {
+	if err := agentsTogether(c.agents, c.dataDir); err != nil {
 		return nil, err
 	}
-	ownerConfig := slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })
-	for name, value := range env {
-		if err := os.Setenv(name, value); err != nil {
-			return nil, err
-		}
-	}
-	if ownerConfig {
+	// agent.env pins a variable for every agent, over the one each was
+	// saved with (ownerVars).
+	pinned := map[string]string{}
+	if slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig }) {
 		if err := ownerEnv(ctx, c.dataDir); err != nil {
 			return nil, err
+		}
+		fileEnv, err := readAgentEnvFile(filepath.Join(c.dataDir, agentEnvFile))
+		if err != nil {
+			return nil, err
+		}
+		for _, kv := range fileEnv {
+			name, value, _ := strings.Cut(kv, "=")
+			pinned[name] = value
 		}
 	}
 	var agents []*hostedAgent
 	for i := range c.agents {
-		svc, err := newAgent(ctx, &c.agents[i], c.dataDir)
+		svc, err := newAgent(ctx, &c.agents[i], c.dataDir, pinned)
 		if err != nil {
 			return nil, err
 		}
@@ -369,8 +364,10 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 }
 
 // newAgent makes the service of one agent, whose runtime must be able to
-// run. The node's environment is set up already (newAgents).
-func newAgent(ctx context.Context, a *agentConfig, dataDir string) (*agentService, error) {
+// run. The node's environment is set up already (newAgents); the runtime
+// is made with the agent's own owner configuration, pinned's over the one
+// saved with it (ownerVars).
+func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[string]string) (*agentService, error) {
 	if _, ok := runtimes[a.Runtime]; !ok {
 		return nil, fmt.Errorf("agent %s: unknown runtime %q (have %s)", caller.ShownAgentName(a.Name), a.Runtime, strings.Join(runtimeNames(), ", "))
 	}
@@ -393,7 +390,11 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string) (*agentServic
 		return nil, err
 	}
 	a.Dir = dir
-	rt, err := a.newRuntime(ctx, dataDir)
+	var rt runtime
+	err = withOwnerVars(a.ownerVars(pinned), func() (err error) {
+		rt, err = a.newRuntime(ctx, dataDir)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 	}

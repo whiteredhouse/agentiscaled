@@ -49,7 +49,7 @@ func TestACPOffersProbeInTheirWorkspaceAndKeepSeparateProfiles(t *testing.T) {
 		if err := os.Remove(observed); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := newAgent(t.Context(), &a, data); err != nil {
+		if _, err := newAgent(t.Context(), &a, data, nil); err != nil {
 			t.Fatalf("start %s: %v", name, err)
 		}
 		readProfile()

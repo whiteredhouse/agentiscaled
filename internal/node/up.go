@@ -210,7 +210,7 @@ type upOptions struct {
 	// for addAgent before bringUp, such as a definition's copy, when
 	// bringUp fails and restarts the previous service: before that
 	// restart, which reads it.
-	restoreState func()
+	restoreState func() error
 	// refuseBusy stops before the node's background service is stopped
 	// when any of its agents has a task running or waiting for an answer,
 	// which the restart would cancel (busyAgentsError), as `agent set`
@@ -394,7 +394,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 
 	// The node checks its agents together when it starts; a change it
 	// would refuse is refused here, before anything is saved or stopped.
-	if _, err := agentsTogether(c.agents, c.dataDir); err != nil {
+	if err := agentsTogether(c.agents, c.dataDir); err != nil {
 		return err
 	}
 
@@ -434,7 +434,10 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			}
 		}
 		if opts.restoreState != nil {
-			opts.restoreState()
+			if err := opts.restoreState(); err != nil {
+				runErr = errors.Join(runErr, err, errors.New("the previous background service was not restarted, since it would not find the agent as it was"))
+				return
+			}
 		}
 		if err := svc.start(serviceSpec{exe: exe, dataDir: c.dataDir, path: saved.Path}); err != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("restart previous background service: %w", err))
@@ -506,30 +509,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 // it was saved, which may differ from this shell's. Client setup and
 // interactive questions use the invoking shell's configuration.
 func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, service bool) error {
-	if a.policy().OwnerConfig {
-		for _, name := range runtimes[a.Runtime].ownerEnv {
-			previous, existed := os.LookupEnv(name)
-			defer func() {
-				if existed {
-					_ = os.Setenv(name, previous)
-				} else {
-					_ = os.Unsetenv(name)
-				}
-			}()
-			value := ""
-			for _, kv := range a.Env {
-				key, v, _ := strings.Cut(kv, "=")
-				if key == name {
-					value = v
-					break
-				}
-			}
-			if err := os.Setenv(name, value); err != nil {
-				return err
-			}
-		}
-	}
-	return checkAgent(ctx, a, dataDir, service)
+	return withOwnerVars(a.ownerVars(nil), func() error { return checkAgent(ctx, a, dataDir, service) })
 }
 
 // addAgent checks a new or changed agent, with the owner's configuration as
