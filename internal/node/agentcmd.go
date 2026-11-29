@@ -562,6 +562,16 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 	if err != nil {
 		return err
 	}
+	// The agent is found, and its drain written, under the settings lock,
+	// so that no change of the agents, such as a reload that lifts the
+	// drain of an agent's ID as it takes over, comes in between. The lock
+	// is given back before the command waits for the agent's tasks.
+	unlock, err := lockSettings(ctx, dir, out, false)
+	if err != nil {
+		return err
+	}
+	unlock = once(unlock)
+	defer unlock()
 	s, err := loadSettings(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load settings: %w", err)
@@ -615,6 +625,7 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 		}
 		held[name] = mark.Since
 	}
+	unlock()
 	// -timeout bounds the whole wait, the first question to the node too.
 	if *wait && *timeout > 0 {
 		var cancel context.CancelFunc

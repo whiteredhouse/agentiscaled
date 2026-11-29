@@ -330,6 +330,10 @@ type agentService struct {
 	// updates publishes the agent's own updates to its tasks, outside a
 	// request (handler): the timeout of a question nobody answered (lapse).
 	updates a2asrv.TaskUpdater
+	// tasks holds the agent's tasks and their results for as long as the
+	// agent lives: an agent served again, as when a change of the node's
+	// agents is taken back, keeps them (handler).
+	tasks *taskstore.InMemory
 	// delivered holds every request that started a task, so that a delivery
 	// retry never runs a task twice.
 	delivered *deliveries
@@ -1223,7 +1227,10 @@ func (s *agentService) handler(name, token string) http.Handler {
 	}))
 	// The caller authenticator tells the server's own updates (lapse) apart,
 	// which reach every task.
-	store := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{CallerAuthenticator: a2asrv.NewTaskStoreCallerAuthenticator()})
+	if s.tasks == nil {
+		s.tasks = taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{CallerAuthenticator: a2asrv.NewTaskStoreCallerAuthenticator()})
+	}
+	store := s.tasks
 	requests := a2asrv.NewHandler(s, a2asrv.WithTaskStore(store),
 		a2asrv.WithCallInterceptors(peerIdentity{tasks: store}))
 	s.updates, _ = requests.(a2asrv.TaskUpdater)

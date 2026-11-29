@@ -659,6 +659,24 @@ func TestReloadLiftsADrainOnlyWhenTheNewAgentTakesOver(t *testing.T) {
 	}
 }
 
+// R8: an agent served again after a change taken back keeps its tasks,
+// and their results, as they were.
+func TestReloadTakenBackKeepsTheAgentsTasks(t *testing.T) {
+	h, reg, def := hostNode(t)
+	tasks := serviceOf(h, "two").tasks
+	if tasks == nil {
+		t.Fatal("two has no task store")
+	}
+	reg.refuse = []string{"renamed"}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Name = "renamed"; return a })
+	if _, err := reloadSaved(t, h, false); reloadKind(err) != reloadRefused {
+		t.Fatalf("a rename the network refuses: %v", err)
+	}
+	if s := serviceOf(h, "two"); s == nil || s.tasks != tasks {
+		t.Error("two, served again, lost its tasks")
+	}
+}
+
 // R2: a node given its agents on its command line does not serve the
 // agents of its settings, so it does not reload them, and the command
 // restarts it instead.
@@ -1089,6 +1107,44 @@ func TestForcedRestartHonorsCancellation(t *testing.T) {
 	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
 		t.Errorf("%d stops; settings:\n%s", sup.stops, after)
 	}
+}
+
+// R12: agent drain finds the agent and writes its drain under the
+// settings lock, so that no reload comes in between, and gives the lock
+// back before it waits.
+func TestAgentDrainWaitsForTheSettingsLock(t *testing.T) {
+	def, _, n := inPlaceNode(t)
+	n.activity = []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: activityIdle}}
+	unlock, err := lockSettings(t.Context(), def, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- RunAgent(shortCtx(t), []string{"drain", "-data-dir", def, "second"}, io.Discard)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("drain did not wait for the lock: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if loadDrain(drainPath(def, "second")) != nil {
+		t.Fatal("drain written without the lock")
+	}
+	unlock()
+	// The stand-in node does not report drains, which the command says.
+	if err := <-done; err != nil && !strings.Contains(err.Error(), "the drain is saved") {
+		t.Fatal(err)
+	}
+	if loadDrain(drainPath(def, "second")) == nil {
+		t.Error("not drained")
+	}
+	// The lock is free again once the command is done.
+	again, err := lockSettings(shortCtx(t), def, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again()
 }
 
 // R11: remove on a node that runs in the foreground and cannot reload,
