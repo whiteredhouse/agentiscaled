@@ -405,6 +405,7 @@ func TestAgentDrainWait(t *testing.T) {
 	var old, older atomic.Bool // a node without the wait question; one without drains
 	var failing atomic.Int32   // the next wait questions to answer 503
 	var slow atomic.Int64      // how long each wait answer takes, in nanoseconds
+	var waits atomic.Int32     // the wait questions the node was asked
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /agents", func(w http.ResponseWriter, r *http.Request) {
 		as := agentsActivity([]*agentService{svc})
@@ -414,6 +415,7 @@ func TestAgentDrainWait(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: as})
 	})
 	mux.HandleFunc("POST /agents/drain/wait", func(w http.ResponseWriter, r *http.Request) {
+		waits.Add(1)
 		if old.Load() {
 			http.NotFound(w, r)
 			return
@@ -530,9 +532,14 @@ func TestAgentDrainWait(t *testing.T) {
 
 	// A node that goes away while the agent works is no proof that its
 	// work is done: the wait fails.
+	// It goes away while it holds the command's first wait question, after
+	// the command has heard from it, however slow the machine.
 	setBusy(true)
+	asked := waits.Load()
 	go func() {
-		time.Sleep(50 * time.Millisecond)
+		for waits.Load() == asked {
+			time.Sleep(5 * time.Millisecond)
+		}
 		srv.Close()
 	}()
 	out, err = run("drain", "codex", "-wait", "-timeout", "5s")
