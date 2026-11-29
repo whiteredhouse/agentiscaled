@@ -334,6 +334,9 @@ type agentService struct {
 	// agent lives: an agent served again, as when a change of the node's
 	// agents is taken back, keeps them (handler).
 	tasks *taskstore.InMemory
+	// abandoned are the tasks that waited for an answer when the agent
+	// stopped, which no answer can carry on: served again, it ends them.
+	abandoned []a2a.TaskInfo
 	// delivered holds every request that started a task, so that a delivery
 	// retry never runs a task twice.
 	delivered *deliveries
@@ -755,6 +758,9 @@ func (s *agentService) shutdown() {
 	for id, w := range s.waiting {
 		w.timer.Stop()
 		s.network.forget(id)
+		// Its question can no longer be answered: if the agent is served
+		// again, with its tasks, the task ends (endAbandoned).
+		s.abandoned = append(s.abandoned, a2a.TaskInfo{TaskID: id, ContextID: w.contextID})
 	}
 	clear(s.waiting)
 	s.mu.Unlock()
@@ -799,11 +805,18 @@ func (s *agentService) expireLocked(id a2a.TaskID) {
 // task store and whoever follows the task get the terminal state, as from any
 // other end of a task.
 func (s *agentService) lapse(task a2a.TaskInfo, reason string) {
+	s.publishEnd(task, a2a.TaskStateFailed, reason, "timeout")
+}
+
+// publishEnd publishes the agent's own end of a task that waits for an
+// answer: its terminal state, which the task store and whoever follows
+// the task get.
+func (s *agentService) publishEnd(task a2a.TaskInfo, state a2a.TaskState, text, terminal string) {
 	if s.updates == nil {
 		return
 	}
-	end := a2a.NewStatusUpdateEvent(task, a2a.TaskStateFailed, agentText(task, reason))
-	end.Metadata = map[string]any{metaTerminal: "timeout", metaExecutionBegun: true}
+	end := a2a.NewStatusUpdateEvent(task, state, agentText(task, text))
+	end.Metadata = map[string]any{metaTerminal: terminal, metaExecutionBegun: true}
 	retry := 25 * time.Millisecond
 	for s.life.Err() == nil {
 		ctx, cancel := context.WithTimeout(s.life, 10*time.Second)
@@ -823,9 +836,23 @@ func (s *agentService) lapse(task a2a.TaskInfo, reason string) {
 				retry = min(2*retry, time.Second)
 			}
 		default:
-			log.Printf("agent %s: publish the timeout of task %s: %v", s.name, task.TaskID, err)
+			log.Printf("agent %s: publish the end (%s) of task %s: %v", s.name, terminal, task.TaskID, err)
 			return
 		}
+	}
+}
+
+// endAbandoned cancels, in the task store the agent keeps, each task that
+// waited for an answer when the agent last stopped, as when a change of
+// the node's agents that stopped it was taken back: nothing can answer
+// it any more. Tasks that ended before stay as they ended.
+func (s *agentService) endAbandoned() {
+	s.mu.Lock()
+	abandoned := s.abandoned
+	s.abandoned = nil
+	s.mu.Unlock()
+	for _, task := range abandoned {
+		go s.publishEnd(task, a2a.TaskStateCanceled, "cancelled: the agent was stopped while the task waited for an answer", "cancelled")
 	}
 }
 
@@ -1333,6 +1360,7 @@ func serveAgent(ctx context.Context, s *agentService, name string) (string, <-ch
 	token := hex.EncodeToString(b)
 	s.life = ctx
 	srv := &http.Server{Handler: s.handler(name, token), ReadHeaderTimeout: 10 * time.Second}
+	s.endAbandoned()
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("agent service: %v", err)

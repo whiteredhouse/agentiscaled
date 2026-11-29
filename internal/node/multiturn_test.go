@@ -7,6 +7,7 @@ import (
 	"iter"
 	"log"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -468,5 +469,77 @@ func TestAnExpiredWaitTimesOutWhenTheNextQuestionFindsIt(t *testing.T) {
 	}
 	if strings.Contains(logged.String(), "publish the timeout") {
 		t.Errorf("the node logged a failure: %s", logged.String())
+	}
+}
+
+// servedHarness serves svc as the node does (serveAgent), until the
+// returned stop, and gives a harness that calls it.
+func servedHarness(t *testing.T, svc *agentService, fix *fixture, dir string) (*agentHarness, func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	target, done, err := serveAgent(ctx, svc, "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _ := u.User.Password()
+	base := "http://" + u.Host
+	stop := func() { cancel(); <-done }
+	t.Cleanup(stop)
+	return &agentHarness{svc: svc, fix: fix, url: base, dir: dir, client: a2aClient(t, base, meshHeaders{token, testSender})}, stop
+}
+
+// An agent served again, as when a change of the node's agents that
+// stopped it is taken back, keeps its tasks: one that ended stays as it
+// ended, and one that waited for an answer, which nothing can answer any
+// more, is cancelled.
+func TestAnAgentServedAgainEndsTheQuestionsItLeft(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fix := newFixture()
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, stop := servedHarness(t, svc, fix, dir)
+	done := h.send(t, "", "review", nil)
+	<-h.fix.prompts
+	h.fix.release <- "No findings"
+	h.await(t, done.ID, a2a.TaskStateCompleted)
+	waitIdle(t, h.svc)
+	asked := h.send(t, "", "double a number", nil)
+	<-h.fix.prompts
+	h.fix.ask <- "Which number?"
+	h.await(t, asked.ID, a2a.TaskStateInputRequired)
+	waitIdle(t, h.svc)
+	// A task that runs as the agent stops (-force) ends with it.
+	running := h.send(t, "", "review again", nil)
+	<-h.fix.prompts
+	stop()
+
+	h, _ = servedHarness(t, svc, fix, dir)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		task, err := h.client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: running.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Status.State.Terminal() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the task that ran as the agent stopped: %s (%s)", task.Status.State, statusText(task))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	ended := h.await(t, asked.ID, a2a.TaskStateCanceled)
+	if terminal(ended) != "cancelled" || !strings.Contains(statusText(ended), "stopped") {
+		t.Fatalf("abandoned question: %q %q", terminal(ended), statusText(ended))
+	}
+	if got := h.await(t, done.ID, a2a.TaskStateCompleted); caller.DescribeTask(got).Result != "No findings" {
+		t.Fatalf("completed task: %+v", caller.DescribeTask(got))
 	}
 }
