@@ -340,7 +340,7 @@ func TestBeginCloseTakesNoNewTask(t *testing.T) {
 		_, cancel := context.WithCancelCause(t.Context())
 		t.Cleanup(func() { cancel(nil) })
 		e := &a2asrv.ExecutorContext{TaskID: id, Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("work"))}
-		run, _, why, _ := h.svc.admit(e, taskSender{peer: testSender}, nil, "work", cancel)
+		run, _, why, _ := h.svc.admit(h.svc.life, e, taskSender{peer: testSender}, nil, "work", cancel)
 		return run, why
 	}
 	run, why := admit("first")
