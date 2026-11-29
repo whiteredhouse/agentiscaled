@@ -174,7 +174,7 @@ func TestNewAgyRuntimeRefusesWhatItCannotEnforce(t *testing.T) {
 	dir := t.TempDir()
 	command, _ := fakeAgy(t, dir, "")
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
-	if _, err := newAgyRuntime(command, "", all); err != nil {
+	if _, err := newAgyRuntime(command, "", all, nil); err != nil {
 		t.Fatalf("owner configuration: %v", err)
 	}
 	for name, p := range map[string]agentPolicy{
@@ -182,7 +182,7 @@ func TestNewAgyRuntimeRefusesWhatItCannotEnforce(t *testing.T) {
 		"no instructions": {DirSkills: true, OwnerConfig: true},
 		"no skills":       {DirInstructions: true, OwnerConfig: true},
 	} {
-		if _, err := newAgyRuntime(command, "", p); err == nil {
+		if _, err := newAgyRuntime(command, "", p, nil); err == nil {
 			t.Errorf("%s: agy accepted a policy it cannot enforce", name)
 		}
 	}

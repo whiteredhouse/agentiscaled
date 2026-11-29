@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -170,7 +171,7 @@ func agentNameError(name string) error {
 // behavior. Callers pass the named service's private profile directory.
 // With OwnerConfig enabled, the runtime uses the owner's configuration.
 var runtimes = map[string]struct {
-	new            func(command, profileDir string, policy agentPolicy) (runtime, error)
+	new            func(command, profileDir string, policy agentPolicy, env ownerSettings) (runtime, error)
 	defaultName    string
 	defaultCommand string
 	ownerConfigDir func() (string, error)
@@ -178,10 +179,11 @@ var runtimes = map[string]struct {
 	// it has, in a way the background service also sees, and the command
 	// that signs it in, with how to show that command. A runtime may also
 	// accept a credential in the environment (envSignedIn), which only a
-	// node run from the owner's shell gets.
-	signedIn    func(command, profileDir string, policy agentPolicy) bool
+	// node run from the owner's shell gets. Each takes the agent's own
+	// configuration of the runtime (env).
+	signedIn    func(command, profileDir string, policy agentPolicy, env ownerSettings) bool
 	envSignedIn func(policy agentPolicy) bool
-	login       func(ctx context.Context, command, profileDir string, policy agentPolicy) (*exec.Cmd, string)
+	login       func(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string)
 	// ownerEnv names the variables that locate the owner's configuration
 	// of the runtime. `up` keeps their values for the background service,
 	// which starts without the owner's shell, so that with
@@ -201,8 +203,52 @@ var runtimes = map[string]struct {
 	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false},
 }
 
-func ownerRuntimeConfigDir(variable, defaultDir string) (string, error) {
-	return nodestate.RuntimeConfigDir(variable, defaultDir)
+// ownerSettings is an agent's own value of each variable that locates the
+// owner's configuration of its runtime (runtimeSpec.ownerEnv), such as
+// CODEX_HOME, "" for none, so that the runtime's default applies
+// (agentConfig.ownerVars). The runtime, its checks and the commands it runs
+// take them from here, never from the node's environment, which its agents
+// share. A variable it does not name, and every one of a nil ownerSettings,
+// is as this process's environment has it.
+type ownerSettings map[string]string
+
+// get is the value of the variable name.
+func (s ownerSettings) get(name string) string {
+	if v, ok := s[name]; ok {
+		return v
+	}
+	return os.Getenv(name)
+}
+
+// configDir is the owner's configuration directory that variable names,
+// else defaultDir in the home directory.
+func (s ownerSettings) configDir(variable, defaultDir string) (string, error) {
+	return nodestate.RuntimeConfigDirOf(s.get(variable), defaultDir)
+}
+
+// environ is environ with each of s's variables as s has it, and no other
+// value of them.
+func (s ownerSettings) environ(environ []string) []string {
+	names := slices.Sorted(maps.Keys(s))
+	env := withoutEnv(environ, names)
+	for _, name := range names {
+		if s[name] != "" {
+			env = append(env, name+"="+s[name])
+		}
+	}
+	return env
+}
+
+// shown is how a command line shows s: NAME=value prefixes, each followed
+// by a space, for the variables s sets.
+func (s ownerSettings) shown() string {
+	var b strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(s)) {
+		if s[name] != "" {
+			b.WriteString(name + "=" + shellQuote(s[name]) + " ")
+		}
+	}
+	return b.String()
 }
 
 // agentOwnerEnv is what `up` keeps of the runtime's ownerEnv: each variable
@@ -211,14 +257,8 @@ func agentOwnerEnv(agent string, policy agentPolicy) []string {
 	if !policy.OwnerConfig {
 		return nil
 	}
-	return ownerEnvNow(runtimes[agent].ownerEnv)
-}
-
-// ownerEnvNow is each of the variables names that this process's
-// environment sets, as NAME=value.
-func ownerEnvNow(names []string) []string {
 	var env []string
-	for _, name := range names {
+	for _, name := range runtimes[agent].ownerEnv {
 		if v := os.Getenv(name); v != "" {
 			env = append(env, name+"="+v)
 		}
@@ -226,26 +266,19 @@ func ownerEnvNow(names []string) []string {
 	return env
 }
 
-// withOwnerEnv is environ with the variables names as owner has them, as
-// NAME=value, and no other value of them: a run takes its own agent's,
-// never another agent's or the node's.
-func withOwnerEnv(environ, names, owner []string) []string {
-	return append(withoutEnv(environ, names), owner...)
-}
-
 // ownerVars is the value of each variable that locates the owner's
 // configuration of a's runtime (its ownerEnv) for a, "" for none, so that
 // the runtime's default applies: pinned's (the node's agent.env, which wins
 // for all its agents), else the one a has (agentConfig.Env: as `agent add`
 // found it, or for the agent of a node run in the foreground with -agent,
-// as its shell has it). Each agent has its own, since its runtime gets
-// them apart from the node's other agents (withOwnerVars). An agent
-// without the owner's configuration has none.
-func (a agentConfig) ownerVars(pinned map[string]string) map[string]string {
+// as its shell has it). Each agent has its own, which its runtime takes
+// from here (ownerSettings). An agent without the owner's configuration
+// has none.
+func (a agentConfig) ownerVars(pinned map[string]string) ownerSettings {
 	if !a.policy().OwnerConfig {
 		return nil
 	}
-	vars := map[string]string{}
+	vars := ownerSettings{}
 	for _, name := range runtimes[a.Runtime].ownerEnv {
 		vars[name] = ""
 		for _, kv := range a.Env {
@@ -258,33 +291,6 @@ func (a agentConfig) ownerVars(pinned map[string]string) map[string]string {
 		}
 	}
 	return vars
-}
-
-// withOwnerVars runs fn, which makes or checks one agent's runtime, with
-// this process's environment holding vars (ownerVars; "" unsets one), and
-// then puts them back. The runtime keeps what it found then for its runs
-// (ownerEnvNow), so agents with different values never see each other's.
-func withOwnerVars(vars map[string]string, fn func() error) error {
-	for name, value := range vars {
-		previous, existed := os.LookupEnv(name)
-		defer func() {
-			if existed {
-				_ = os.Setenv(name, previous)
-			} else {
-				_ = os.Unsetenv(name)
-			}
-		}()
-		var err error
-		if value == "" {
-			err = os.Unsetenv(name)
-		} else {
-			err = os.Setenv(name, value)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return fn()
 }
 
 // agentService is the receiving side of a task: an A2A 1.0 agent that runs

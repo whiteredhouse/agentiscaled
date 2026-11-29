@@ -514,7 +514,7 @@ func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, servic
 	if err != nil {
 		return err
 	}
-	return withOwnerVars(a.ownerVars(pinned), func() error { return checkAgent(ctx, a, dataDir, service) })
+	return checkAgent(ctx, a, dataDir, service, a.ownerVars(pinned))
 }
 
 // addAgent checks a new or changed agent, with the owner's configuration as
@@ -590,8 +590,9 @@ func nextSteps(ctx context.Context, out io.Writer, clients string, c config, exe
 // checkAgent checks an agent's settings before anything is enrolled or
 // started, so a background service does not restart forever on a bad
 // setting, and fixes its name to the runtime's default when it has none and
-// its command to an absolute path that the service finds.
-func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service bool) error {
+// its command to an absolute path that the service finds. env is the
+// agent's own configuration of its runtime (agentConfig.ownerVars).
+func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service bool, env ownerSettings) error {
 	spec, ok := runtimes[a.Runtime]
 	if !ok {
 		return fmt.Errorf("agent runtime %q: unknown (have %s)", a.Runtime, strings.Join(runtimeNames(), ", "))
@@ -638,14 +639,14 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 		}
 	}
 	// The runtime checks the rest, such as the agent's own sign-in.
-	if _, err = a.newRuntime(ctx, dataDir); err != nil {
+	if _, err = a.newRuntime(ctx, dataDir, env); err != nil {
 		return err
 	}
 	// A credential in this shell's environment does not reach the
 	// background service.
 	profileDir := agentProfileDir(dataDir, a.stateKey())
-	if service && spec.signedIn != nil && !spec.signedIn(a.Command, profileDir, policy) {
-		_, shown := spec.login(context.Background(), a.Command, profileDir, policy)
+	if service && spec.signedIn != nil && !spec.signedIn(a.Command, profileDir, policy, env) {
+		_, shown := spec.login(context.Background(), a.Command, profileDir, policy, env)
 		return fmt.Errorf("%s is signed in only through this shell's environment, which the background service does not get: run\n  %s\nor use -foreground and start 'agentiscaled run' from this shell", a.Runtime, shown)
 	}
 	return nil

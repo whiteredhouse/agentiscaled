@@ -72,7 +72,7 @@ func TestCodexCardMatchesCodex(t *testing.T) {
 		t.Fatalf("git init: %v: %s", err, out)
 	}
 
-	rt, err := newCodexRuntime(command, codexTempDir(t), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true})
+	rt, err := newCodexRuntime(command, codexTempDir(t), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

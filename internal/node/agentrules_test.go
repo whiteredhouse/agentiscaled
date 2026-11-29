@@ -3,11 +3,13 @@ package node
 import (
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -211,5 +213,46 @@ func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 	}
 	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "private", "-description", "Again."}, io.Discard); err == nil || !strings.Contains(err.Error(), "chmod 600") {
 		t.Fatalf("set on a node the agent.env stops: %v", err)
+	}
+}
+
+// An agent's configuration of its runtime reaches the runtime as it is
+// made, never through the node's environment, so agents with different
+// ones may be made at the same time, as a node that reloads one agent
+// while it runs the others would.
+func TestAgentRuntimesAreMadeApart(t *testing.T) {
+	_, command := agentSetNode(t)
+	data := t.TempDir()
+	nodeHome := os.Getenv("CODEX_HOME")
+	homes := []string{filepath.Join(t.TempDir(), "one"), filepath.Join(t.TempDir(), "two")}
+	for _, h := range homes {
+		write(t, filepath.Join(h, "auth.json"), "{}")
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 40)
+	for i := range 40 {
+		home := homes[i%2]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a := agentConfig{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + home}}
+			svc, err := newAgent(context.Background(), &a, data, nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			r := svc.rt.(*codexRuntime)
+			if r.home != home || codexHomeOfRun(r) != home {
+				errs <- fmt.Errorf("an agent of %s: home %s, runs with %s", home, r.home, codexHomeOfRun(r))
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if os.Getenv("CODEX_HOME") != nodeHome {
+		t.Errorf("the node's CODEX_HOME became %s", os.Getenv("CODEX_HOME"))
 	}
 }

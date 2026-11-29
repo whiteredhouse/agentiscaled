@@ -21,7 +21,14 @@ func DefaultDataDir() string {
 
 // RuntimeConfigDir resolves the configured or default owner runtime directory.
 func RuntimeConfigDir(variable, defaultDir string) (string, error) {
-	if dir := os.Getenv(variable); dir != "" {
+	return RuntimeConfigDirOf(os.Getenv(variable), defaultDir)
+}
+
+// RuntimeConfigDirOf is the owner runtime directory that a variable with
+// value dir names: dir itself, or defaultDir in the home directory when
+// dir is empty.
+func RuntimeConfigDirOf(dir, defaultDir string) (string, error) {
+	if dir != "" {
 		return filepath.Abs(dir)
 	}
 	home, err := os.UserHomeDir()
