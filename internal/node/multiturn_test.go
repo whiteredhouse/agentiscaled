@@ -520,7 +520,12 @@ func TestAnAgentServedAgainEndsTheQuestionsItLeft(t *testing.T) {
 	<-h.fix.prompts
 	stop()
 
-	h, _ = servedHarness(t, svc, fix, dir)
+	h, stop = servedHarness(t, svc, fix, dir)
+	// The stop ended the question in the task store before the agent was
+	// served again.
+	if got, err := h.client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: asked.ID}); err != nil || got.Status.State != a2a.TaskStateCanceled {
+		t.Fatalf("the question as the agent is served again: %v %v", got, err)
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		task, err := h.client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: running.ID})
@@ -541,5 +546,21 @@ func TestAnAgentServedAgainEndsTheQuestionsItLeft(t *testing.T) {
 	}
 	if got := h.await(t, done.ID, a2a.TaskStateCompleted); caller.DescribeTask(got).Result != "No findings" {
 		t.Fatalf("completed task: %+v", caller.DescribeTask(got))
+	}
+
+	// Stopped and served again more than once, at once: the next question
+	// it leaves ends too.
+	waitIdle(t, h.svc)
+	again := h.send(t, "", "double another number", nil)
+	<-h.fix.prompts
+	h.fix.ask <- "Which one?"
+	h.await(t, again.ID, a2a.TaskStateInputRequired)
+	waitIdle(t, h.svc)
+	stop()
+	_, stop = servedHarness(t, svc, fix, dir)
+	stop()
+	h, _ = servedHarness(t, svc, fix, dir)
+	if got, err := h.client.GetTask(context.Background(), &a2a.GetTaskRequest{ID: again.ID}); err != nil || got.Status.State != a2a.TaskStateCanceled {
+		t.Fatalf("the second question: %v %v", got, err)
 	}
 }
