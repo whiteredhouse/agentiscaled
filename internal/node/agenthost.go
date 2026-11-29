@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -71,6 +72,18 @@ func definitionHash(dataDir string, a agentConfig) string {
 		return ""
 	}
 	b, err := os.ReadFile(definitionCopy(dataDir, a.stateKey(), a.Definition))
+	if err != nil {
+		return "unreadable"
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// agentsRevision names the agents' settings as saved, so that the node
+// can tell a change made from the settings it has from one made from
+// settings that changed since (reloadRequest.Base).
+func agentsRevision(agents []agentConfig) string {
+	b, err := json.Marshal(agents)
 	if err != nil {
 		return "unreadable"
 	}
@@ -270,6 +283,12 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 	if err != nil {
 		return refuse(fmt.Errorf("load settings: %w", err))
 	}
+	// Only a change made from the settings as they are now: one made
+	// before another change, as when its command gave up waiting while
+	// another change went on, would undo that change unseen.
+	if req.Base != agentsRevision(s.Agents) {
+		return refuse(errors.New("the agents' settings changed since this command read them: run it again"))
+	}
 	saved := slices.Clone(req.Agents)
 	agents := slices.Clone(req.Agents)
 	for i := range agents {
@@ -336,9 +355,11 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 			answer.Kept = append(answer.Kept, a.Name)
 			continue
 		}
-		if r == nil {
+		if !slices.ContainsFunc(s.Agents, func(o agentConfig) bool { return keyOf(o) == keyOf(saved[i]) }) {
 			// A new agent starts out taking tasks, whatever drain an
-			// agent of its ID left before.
+			// agent of its ID left before. An agent the settings have
+			// is not new, also when the node does not serve it, as after
+			// a change it could not take back whole: it keeps its drain.
 			if _, err := removeDrain(h.dataDir, keyOf(saved[i])); err != nil {
 				return refuseUndone(err)
 			}

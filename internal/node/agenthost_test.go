@@ -95,26 +95,50 @@ func hostNode(t *testing.T) (h *agentHost, reg *fakeRegistry, def string) {
 	return h, reg, def
 }
 
-// reloadSaved asks h to serve the agents saved now, as a command that
-// saved them would.
+// pendingAgents are, by data directory, the agents a test changed with
+// changeAgents and has not had a node take yet: as a command, it sends
+// them and the revision of the settings it changed them from.
+var pendingAgents sync.Map
+
+// reloadSaved asks h to serve the agents as changeAgents left them, or as
+// saved, made from the settings saved now.
 func reloadSaved(t *testing.T, h *agentHost, force bool) (reloadAnswer, error) {
 	t.Helper()
 	s, err := loadSettings(h.dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return h.reload(reloadRequest{Agents: s.Agents, Force: force})
+	agents := s.Agents
+	if p, ok := pendingAgents.Load(h.dataDir); ok {
+		agents = p.([]agentConfig)
+	}
+	return h.reload(reloadRequest{Agents: slices.Clone(agents), Base: agentsRevision(s.Agents), Force: force})
 }
 
-// changeAgents saves the node's agents as change leaves them.
+// changeAgents changes the node's agents as change leaves them, for the
+// next reloadSaved, from what the last change left or else the saved
+// agents.
 func changeAgents(t *testing.T, def string, change func(agents []agentConfig) []agentConfig) {
 	t.Helper()
 	s, err := loadSettings(def)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Agents = change(s.Agents)
-	writeSettings(t, def, s)
+	agents := s.Agents
+	if p, ok := pendingAgents.Load(def); ok {
+		agents = p.([]agentConfig)
+	}
+	pendingAgents.Store(def, change(slices.Clone(agents)))
+}
+
+// savedRevision is the revision of the agents saved now.
+func savedRevision(t *testing.T, def string) string {
+	t.Helper()
+	s, err := loadSettings(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return agentsRevision(s.Agents)
 }
 
 func serviceOf(h *agentHost, name string) *agentService {
@@ -251,7 +275,6 @@ func TestReloadChangesNothingWhenACheckFails(t *testing.T) {
 			return a
 		},
 	} {
-		s, _ := loadSettings(def)
 		changeAgents(t, def, change)
 		_, err := reloadSaved(t, h, false)
 		if reloadKind(err) != reloadRefused {
@@ -263,7 +286,7 @@ func TestReloadChangesNothingWhenACheckFails(t *testing.T) {
 		if got := reg.take(); len(got) != 0 {
 			t.Errorf("%s: registry %v", name, got)
 		}
-		writeSettings(t, def, s)
+		pendingAgents.Delete(def)
 	}
 }
 
@@ -429,7 +452,6 @@ func TestReloadTakenBackKeepsTheDefinitionItHad(t *testing.T) {
 	if _, err := reloadSaved(t, h, false); err != nil {
 		t.Fatal(err)
 	}
-	before, _ := loadSettings(def)
 	copyPath := definitionCopy(def, "two", copied)
 	original, _ := os.ReadFile(copyPath)
 	// A rename with a new definition that the network refuses.
@@ -439,9 +461,10 @@ func TestReloadTakenBackKeepsTheDefinitionItHad(t *testing.T) {
 	if _, err := reloadSaved(t, h, false); reloadKind(err) != reloadRefused {
 		t.Fatalf("a rename the network refuses: %v", err)
 	}
-	// The command puts both back, and the next change leaves two be.
+	// The node put the settings back; the copy, which the test wrote
+	// itself, the test puts back. The next change leaves two be.
 	write(t, copyPath, string(original))
-	writeSettings(t, def, before)
+	pendingAgents.Delete(def)
 	reg.take()
 	served := serviceOf(h, "two")
 	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[0].Description = "Changed."; return a })
@@ -465,7 +488,7 @@ func TestReloadForgetsARemovedAgent(t *testing.T) {
 	s, _ := loadSettings(def)
 	agents := slices.Clone(s.Agents)
 	agents[1].Definition = definitionCopy(def, "two", toml)
-	if _, err := h.reload(reloadRequest{Agents: agents, Definitions: map[string]string{"two": toml}}); err != nil {
+	if _, err := h.reload(reloadRequest{Agents: agents, Definitions: map[string]string{"two": toml}, Base: agentsRevision(s.Agents)}); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := loadSettings(def); len(after.Agents) != 2 || after.Agents[1].Definition != agents[1].Definition {
@@ -477,7 +500,7 @@ func TestReloadForgetsARemovedAgent(t *testing.T) {
 	if err := saveDrain(def, "two", drainMark{Since: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.reload(reloadRequest{Agents: agents[:1]}); err != nil {
+	if _, err := h.reload(reloadRequest{Agents: agents[:1], Base: savedRevision(t, def)}); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := loadSettings(def); len(after.Agents) != 1 || after.Agents[0].ID != "one" {
@@ -499,7 +522,7 @@ func TestReloadTakenBackPutsTheSettingsBack(t *testing.T) {
 	s, _ := loadSettings(def)
 	agents := slices.Clone(s.Agents)
 	agents[1].Definition = definitionCopy(def, "two", toml)
-	if _, err := h.reload(reloadRequest{Agents: agents, Definitions: map[string]string{"two": toml}}); err != nil {
+	if _, err := h.reload(reloadRequest{Agents: agents, Definitions: map[string]string{"two": toml}, Base: agentsRevision(s.Agents)}); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
@@ -509,7 +532,7 @@ func TestReloadTakenBackPutsTheSettingsBack(t *testing.T) {
 	next := slices.Clone(agents)
 	next[1].Name = "renamed"
 	reg.refuse = []string{"renamed"}
-	if _, err := h.reload(reloadRequest{Agents: next, Definitions: map[string]string{"two": changed}}); reloadKind(err) != reloadRefused {
+	if _, err := h.reload(reloadRequest{Agents: next, Definitions: map[string]string{"two": changed}, Base: savedRevision(t, def)}); reloadKind(err) != reloadRefused {
 		t.Fatalf("a rename the network refuses: %v", err)
 	}
 	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
@@ -517,6 +540,58 @@ func TestReloadTakenBackPutsTheSettingsBack(t *testing.T) {
 	}
 	if copied, _ := os.ReadFile(agents[1].Definition); !bytes.Equal(copied, original) {
 		t.Errorf("definition after the change was taken back:\n%s", copied)
+	}
+}
+
+// R9: the node takes only a change made from the settings it has, so a
+// command whose change was made before another change went on cannot
+// undo that change unseen.
+func TestReloadRefusesAChangeMadeFromOlderSettings(t *testing.T) {
+	h, _, def := hostNode(t)
+	s, _ := loadSettings(def)
+	old := agentsRevision(s.Agents)
+	first := slices.Clone(s.Agents)
+	first[0].Description = "First."
+	if _, err := h.reload(reloadRequest{Agents: first, Base: old}); err != nil {
+		t.Fatal(err)
+	}
+	second := slices.Clone(s.Agents)
+	second[1].Description = "Second."
+	_, err := h.reload(reloadRequest{Agents: second, Base: old})
+	if reloadKind(err) != reloadRefused || !strings.Contains(err.Error(), "changed since") {
+		t.Fatalf("a change made from older settings: %v", err)
+	}
+	if after, _ := loadSettings(def); after.Agents[0].Description != "First." || after.Agents[1].Description != "" {
+		t.Errorf("saved: %+v", after.Agents)
+	}
+}
+
+// R8, R12: an agent the settings have is not new to a reload, also when
+// the node does not serve it, as after a change it could not take back
+// whole: it keeps its drain.
+func TestReloadKeepsTheDrainOfAnAgentItDoesNotServe(t *testing.T) {
+	h, reg, def := hostNode(t)
+	if err := saveDrain(def, "two", drainMark{Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// two cannot be served again once stopped: the node is partly changed.
+	reg.refuse = []string{"dos", "two"}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Name = "dos"; return a })
+	if _, err := reloadSaved(t, h, false); reloadKind(err) != reloadPartial {
+		t.Fatalf("partly changed: %v", err)
+	}
+	pendingAgents.Delete(def)
+	if h.proxy("two") != nil {
+		t.Fatal("two is served")
+	}
+	// An unrelated change serves two again, still drained.
+	reg.refuse = nil
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[0].Description = "Changed."; return a })
+	if _, err := reloadSaved(t, h, false); err != nil {
+		t.Fatal(err)
+	}
+	if h.proxy("two") == nil || loadDrain(drainPath(def, "two")) == nil {
+		t.Errorf("two served %v, drain %v", h.proxy("two") != nil, loadDrain(drainPath(def, "two")))
 	}
 }
 
@@ -542,6 +617,8 @@ type standInNode struct {
 	mu       sync.Mutex
 	activity []agentActivity
 	mute     bool // its activity API fails, as a node that hangs
+	// working, when set, says what its agents do instead of activity.
+	working  func() []agentActivity
 	reload   func(force bool) (int, any)
 	reloads  []bool // the force of each reload asked
 	requests []reloadRequest
@@ -575,7 +652,11 @@ func inPlaceNode(t *testing.T) (def string, sup *testSupervisor, n *standInNode)
 			http.Error(w, "busy", http.StatusInternalServerError)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: append([]agentActivity{}, n.activity...)})
+		activity := append([]agentActivity{}, n.activity...)
+		if n.working != nil {
+			activity = n.working()
+		}
+		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: activity})
 	})
 	mux.HandleFunc("POST /agents/reload", func(w http.ResponseWriter, r *http.Request) {
 		var req reloadRequest
@@ -821,6 +902,68 @@ func TestAgentSetAppliesInPlaceInTheForeground(t *testing.T) {
 	}
 	if after, _ := loadSettings(def); after.Agents[0].Description != "Changed." || !after.Foreground {
 		t.Errorf("saved: %+v", after)
+	}
+}
+
+// R2: the busy check of a restart is its last step before the stop: an
+// agent that began a task while the command checked the agents and saved
+// the change stops the restart, and the settings are put back.
+func TestAgentSetRestartChecksTheAgentsLast(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
+	n.working = func() []agentActivity {
+		state := activityIdle
+		if s, _ := loadSettings(def); s.Agents[0].Description == "Changed." {
+			state = activityBusy // a task that began once the change was saved
+		}
+		return []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: state}}
+	}
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "of second") {
+		t.Fatalf("restart while second began a task: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
+		t.Errorf("%d stops; settings:\n%s", sup.stops, after)
+	}
+}
+
+// R2: a background service that runs agents but whose node does not say
+// what they do, as when its agent API is not there, is restarted only
+// with -force.
+func TestAgentSetRestartNeedsAnswerFromARunningService(t *testing.T) {
+	def, sup, _ := inPlaceNode(t)
+	if err := os.Remove(filepath.Join(def, localAgentSocketName)); err != nil {
+		t.Fatal(err)
+	}
+	set := []string{"set", "-data-dir", def, "helper", "-description", "Changed."}
+	err := RunAgent(shortCtx(t), set, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "-force") || sup.stops != 0 {
+		t.Fatalf("restart of a service whose node does not answer: %v, %d stops", err, sup.stops)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].Description == "Changed." {
+		t.Error("the change was saved")
+	}
+	if err := RunAgent(shortCtx(t), append(set, "-force"), io.Discard); err != nil || sup.starts != 1 {
+		t.Fatalf("with -force: %v, %d starts", err, sup.starts)
+	}
+}
+
+// The caller's cancellation reaches agent remove: cancelled before it
+// restarts the node, it changes nothing.
+func TestAgentRemoveHonorsCancellation(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	ctx, cancel := context.WithCancel(shortCtx(t))
+	n.reload = func(bool) (int, any) {
+		cancel()
+		return http.StatusNotFound, nil
+	}
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	if err := RunAgent(ctx, []string{"remove", "-data-dir", def, "second"}, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Fatalf("remove cancelled: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
+		t.Errorf("%d stops; settings:\n%s", sup.stops, after)
 	}
 }
 

@@ -83,7 +83,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	// it stops the agent (agentHost.reload), and a restart, which stops
 	// every agent, asks about all of them (saveAndRestart).
 	if !*force {
-		if err := busyAgentsError(ctx, dataAbs, old.Name); err != nil {
+		if err := busyAgentsError(ctx, dataAbs, false, old.Name); err != nil {
 			return err
 		}
 	}
@@ -230,9 +230,11 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 
 // busyAgentsError says which agents of the node running from dataDir, of
 // only when given, have a task running or waiting for an answer, which a
-// restart of the node would cancel, or nil when none has or no node
-// answers.
-func busyAgentsError(ctx context.Context, dataDir string, only ...string) error {
+// restart of the node would cancel, or nil when none has. A node that
+// does not answer is idle only when no node runs: nodeRuns says a node
+// with agents runs, such as its background service, and then it must say
+// what its agents do.
+func busyAgentsError(ctx context.Context, dataDir string, nodeRuns bool, only ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -241,8 +243,15 @@ func busyAgentsError(ctx context.Context, dataDir string, only ...string) error 
 	case nodeAnswered:
 	case nodeSilent, nodeNoActivity:
 		// No node runs, or one from before activity reports, which
-		// cannot say: as before, nothing stops the change.
-		return nil
+		// cannot say: nothing stops the change, unless the node's
+		// service says it runs agents, which may be busy.
+		if !nodeRuns {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("the node's background service runs, but the node did not say what its agents are doing, and restarting it may cancel their tasks: run the command again once it answers, or restart it anyway with -force")
 	default:
 		// A node that runs but did not answer may have work: only
 		// -force changes it without knowing.

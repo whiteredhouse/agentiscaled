@@ -312,14 +312,16 @@ or, with `add -replace`, replaces) has a task running or waiting for an answer,
 and names it. Let it finish, such as with `agent drain <name> -wait`, or pass
 `-force`. The node checks the changed agent as it does when it starts, and
 refuses a change it cannot apply without changing anything; the settings and
-definition then stay as they were. If an agent does not start, the node takes
+definition then stay as they were. It also refuses a change made from settings
+that another change has changed meanwhile: run the command again. If an agent does not start, the node takes
 the change back and serves its agents as before. In the rare case it cannot
 serve one of them again, the command says so and `agentiscaled up` restarts the
 node with its settings, which are as they were.
 
 Otherwise the command saves the change and restarts the node's background
 service, which cancels the running tasks of every agent it offers, so it
-refuses while any of them has one, unless `-force`. That is the case for a node
+refuses while any of them has one, or while the running service does not say
+what they are doing, unless `-force`. That is the case for a node
 that offers no agent before or after the change, and a node from before this
 version. A node run with `-agent`, which does not serve the agents of its
 settings, and a node in the foreground from before this version, take the

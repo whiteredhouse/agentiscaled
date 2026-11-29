@@ -53,7 +53,7 @@ func RunAgent(ctx context.Context, args []string, out io.Writer) error {
 	case "rename":
 		return runAgentRename(ctx, args[1:], out)
 	case "remove":
-		return runAgentRemove(args[1:], out)
+		return runAgentRemove(ctx, args[1:], out)
 	case "list":
 		return runAgentList(args[1:], out)
 	case "drain":
@@ -268,7 +268,7 @@ func notJoinedError(dataDir string) error {
 	return fmt.Errorf("this machine has not joined your network: run '%s' first; it can offer the agent too", upCommand(dataDir))
 }
 
-func runAgentRemove(args []string, out io.Writer) error {
+func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent remove", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
 	force := fs.Bool("force", false, "Remove the agent even while it has a task running or waiting for an answer, which the removal cancels; and when the node must restart, which stops every agent, restart it even while one has")
@@ -283,7 +283,7 @@ func runAgentRemove(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	unlock, err := lockSettings(context.Background(), dir, out, false)
+	unlock, err := lockSettings(ctx, dir, out, false)
 	if err != nil {
 		return err
 	}
@@ -302,7 +302,7 @@ func runAgentRemove(args []string, out io.Writer) error {
 	// The node stops the agent and then removes its state: its definition
 	// copy and drain (applyAgents).
 	next := slices.DeleteFunc(slices.Clone(s.Agents), func(a agentConfig) bool { return a.Name == name })
-	if err := applyAgents(context.Background(), agentEdit{dataDir: dir, saved: s, agents: next, force: *force}, out); err != nil {
+	if err := applyAgents(ctx, agentEdit{dataDir: dir, saved: s, agents: next, force: *force}, out); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
@@ -412,6 +412,14 @@ const (
 	nodeBadAnswer                     // an answer that cannot be read
 )
 
+// noNodeListens says a dial of the node's agent socket failed because no
+// node listens there: no socket, a stale one, or a path too long for a
+// socket (EINVAL), which no node can listen on either, as a long
+// temporary directory on macOS gives.
+func noNodeListens(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EINVAL)
+}
+
 // askNodeActivity asks the node running from dataDir what its agents are
 // doing, within ctx and activityTimeout. Only nodeAnswered says what the
 // agents do. No other outcome proves anything about the node: a node
@@ -431,7 +439,7 @@ func askNodeActivity(ctx context.Context, dataDir string) (map[string]agentActiv
 		switch {
 		case errors.Is(err, os.ErrPermission):
 			return nil, nodeDenied
-		case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED):
+		case noNodeListens(err):
 			return nil, nodeSilent
 		}
 		return nil, nodeUnreachable
@@ -833,7 +841,7 @@ func askDrainWait(ctx context.Context, dir string, held map[caller.AgentName]tim
 		switch {
 		case errors.Is(err, os.ErrPermission):
 			return drainWaitAnswer{}, nodeDenied
-		case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED):
+		case noNodeListens(err):
 			return drainWaitAnswer{}, nodeSilent
 		}
 		return drainWaitAnswer{}, nodeUnreachable

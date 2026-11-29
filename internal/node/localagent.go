@@ -97,6 +97,11 @@ type reloadRequest struct {
 	// Definitions are, by agent ID, the definition files the node copies
 	// into those agents' state for them, as 'agent add -definition' does.
 	Definitions map[string]string `json:"definitions,omitempty"`
+	// Base is the revision of the agents' settings the change was made
+	// from (agentsRevision): the node refuses a change made from settings
+	// that have changed since, as by a reload that went on after the
+	// command that asked for it gave up waiting.
+	Base string `json:"base"`
 	// Force stops an agent that has a task running or waiting for an
 	// answer, which the stop cancels.
 	Force bool `json:"force,omitempty"`

@@ -753,7 +753,7 @@ func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
 		}
 		return supervised(ctx, name, args...)
 	}
-	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml}, io.Discard)
+	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml, "-force"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "settings are as they were") {
 		t.Fatalf("set with a failing start: %v", err)
 	}
@@ -797,7 +797,7 @@ func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
 		}
 		return supervised(ctx, name, args...)
 	}
-	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml}, io.Discard)
+	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml, "-force"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "put back the agent's previous definition") || strings.Contains(err.Error(), "as they were") {
 		t.Fatalf("set whose restore fails: %v", err)
 	}

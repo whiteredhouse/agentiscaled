@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"syscall"
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
@@ -47,7 +47,7 @@ type agentEdit struct {
 // (saveAndRestart).
 func applyAgents(ctx context.Context, e agentEdit, out io.Writer) error {
 	if len(e.agents) > 0 {
-		_, err := askNodeReload(ctx, e.dataDir, reloadRequest{Agents: e.agents, Definitions: e.definitions, Force: e.force})
+		_, err := askNodeReload(ctx, e.dataDir, reloadRequest{Agents: e.agents, Definitions: e.definitions, Base: agentsRevision(e.saved.Agents), Force: e.force})
 		var rerr *reloadError
 		switch {
 		case err == nil:
@@ -74,7 +74,9 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) error {
 // saveAndRestart applies a change of a node's agents that no running node
 // applies in place: it saves the settings and the definitions and
 // restarts the node's background service, after the busy check of every
-// agent, which the restart stops, unless force. If the restart fails, it
+// agent, which the restart stops, unless force: the last step before the
+// stop, so that no agent checked before it can have begun a task since.
+// If the restart fails, it
 // puts the settings and definitions back as they were before the previous
 // service starts again, which reads them. A node that runs without the
 // background service takes the change when it is next started.
@@ -86,9 +88,16 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) error {
 	if installed {
 		_, running = svc.state(context.Background())
 	}
-	// A restart stops every agent, also one done by hand.
-	if !e.force {
-		if err := busyAgentsError(ctx, dir); err != nil {
+	// A restart stops every agent, also one done by hand. A service that
+	// runs agents must say that none is busy (busyCheck).
+	busyCheck := func() error {
+		if e.force {
+			return nil
+		}
+		return busyAgentsError(ctx, dir, running && len(e.saved.Agents) > 0)
+	}
+	if !installed {
+		if err := busyCheck(); err != nil {
 			return err
 		}
 	}
@@ -186,6 +195,9 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) error {
 	if err != nil {
 		return errors.Join(err, putBack(dir, e.saved, undoDefinitions))
 	}
+	if err := busyCheck(); err != nil {
+		return errors.Join(err, putBack(dir, e.saved, undoDefinitions))
+	}
 	if err := svc.stop(); err != nil {
 		return errors.Join(err, putBack(dir, e.saved, undoDefinitions))
 	}
@@ -237,13 +249,7 @@ func askNodeReload(ctx context.Context, dataDir string, r reloadRequest) (reload
 	// the command does, so the command waits for what it did.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reloadTimeout)
 	defer cancel()
-	socket := filepath.Join(dataDir, localAgentSocketName)
-	// No socket, no node to ask; and a path too long for a socket, which
-	// fails to dial with EINVAL, is one no node can listen on either.
-	if _, err := os.Lstat(socket); errors.Is(err, os.ErrNotExist) {
-		return reloadAnswer{}, errReloadUnavailable
-	}
-	client := nodeclient.SocketClient(socket)
+	client := nodeclient.SocketClient(filepath.Join(dataDir, localAgentSocketName))
 	defer client.CloseIdleConnections()
 	body, err := json.Marshal(r)
 	if err != nil {
@@ -256,7 +262,12 @@ func askNodeReload(ctx context.Context, dataDir string, r reloadRequest) (reload
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EINVAL) {
+		// A dial that failed sent nothing: no node took the request, as
+		// when none listens, this user may not use its socket, or the
+		// socket's path is too long for one (EINVAL, as a long temporary
+		// directory on macOS gives).
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" || noNodeListens(err) || errors.Is(err, os.ErrPermission) {
 			return reloadAnswer{}, errReloadUnavailable
 		}
 		return reloadAnswer{}, &reloadError{Kind: reloadUnknown, Err: "no answer from the node: " + err.Error()}
