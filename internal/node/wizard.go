@@ -348,8 +348,21 @@ func expandHome(path string) string {
 	return path
 }
 
-// prepareAgent signs the runtime in before the selected node starts.
+// prepareAgent signs the runtime in before the selected node starts, with
+// the configuration the node will run it with: this shell's, under what the
+// node's agent.env pins (agentConfig.ownerVars).
 func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
+	a := o.config()
+	a.Env = agentOwnerEnv(o.runtime, o.policy)
+	pinned, err := pinnedOwnerVars(o.dataDir)
+	if err != nil {
+		return err
+	}
+	return withOwnerVars(a.ownerVars(pinned), func() error { return w.signIn(ctx, o) })
+}
+
+// signIn is prepareAgent's sign-in, with the agent's configuration set.
+func (w *wizard) signIn(ctx context.Context, o *agentOffer) error {
 	spec := runtimes[o.runtime]
 	command := o.command
 	if command == "" {

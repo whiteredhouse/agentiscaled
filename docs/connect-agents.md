@@ -334,6 +334,21 @@ set go in `<data-dir>/agent.env`, one `NAME=value` per line, readable only by yo
 (`chmod 600`); they win over both. agentiscaled never writes either. The node's log
 says how many variables came from each.
 
+Which configuration an agent runs with, for `CODEX_HOME` and Claude Code's
+`CLAUDE_CONFIG_DIR` alike. The first row that applies wins:
+
+| The agent | Runs with |
+| --- | --- |
+| Has `-owner-config=false` | Its [private profile](#private-runtime-profiles) |
+| Its node's `agent.env` sets the variable | `agent.env`'s value, for every agent of the node |
+| Was saved with a value (`agent add`, or `agent set -runtime` / `-owner-config`, from a shell that set it) | That value |
+| Is a foreground node's `-agent` | The shell's value |
+| Was saved without one | The runtime's default (`~/.codex`, `~/.claude`) |
+
+Each agent has its own: agents on one node may use different ones, and none
+takes another's or the node's. `agent add`, `agent set` and `up` check an agent
+with the configuration this table gives it, the one the node starts it with.
+
 With `-owner-config=false`, Codex uses the service's [private profile](#private-runtime-profiles)
 as `CODEX_HOME` and the `home` subdirectory as `HOME`. It runs with
 `--ignore-user-config`, so the owner's Codex skills, plugins, settings and MCP servers
