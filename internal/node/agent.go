@@ -34,8 +34,11 @@ import (
 )
 
 // networkFlagUsage is the help of -network (agent add, agent set) and
-// -agent-network (an agent given on the node's command line).
-const networkFlagUsage = "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with -owner-config=false, an acp agent only if it declares that it enforces that, and agy cannot"
+// -agent-network (an agent given on the node's command line), whose
+// command calls the owner-config flag ownerConfigFlag.
+func networkFlagUsage(ownerConfigFlag string) string {
+	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy cannot"
+}
 
 // The bounds on hosted agents' tasks.
 const (

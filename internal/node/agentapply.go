@@ -59,16 +59,14 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) error {
 		e.unlock()
 	}
 	if len(e.agents) > 0 {
-		_, err := askNodeReload(ctx, e.dataDir, reloadRequest{Agents: e.agents, Definitions: e.definitions, Base: agentsRevision(e.saved.Agents), Force: e.force})
+		answer, err := askNodeReload(ctx, e.dataDir, reloadRequest{Agents: e.agents, Definitions: e.definitions, Base: agentsRevision(e.saved.Agents), Force: e.force})
 		var rerr *reloadError
 		switch {
+		case err == nil && answer.Revision != agentsRevision(e.agents):
+			// Only a node that knows every setting of the change gets
+			// it (askNodeReload), so this one saved something else.
+			return fmt.Errorf("the running node applied the change, but not as it was sent: see 'agentiscaled agent list', and restart the node with '%s'", upCommand(e.dataDir))
 		case err == nil:
-			// A node older than this command saves the agents as it reads
-			// them, without the settings it does not know, such as
-			// no_network, and serves them so.
-			if s, err := loadSettings(e.dataDir); err == nil && agentsRevision(s.Agents) != agentsRevision(e.agents) {
-				return fmt.Errorf("the running node applied the change without some of its settings: it is older than this command and does not know them, or another command changed the agents meanwhile. See 'agentiscaled agent list', and restart the node with '%s' to run this version", upCommand(e.dataDir))
-			}
 			fmt.Fprintln(out, "The running node applied the change without a restart; its other agents kept their tasks.")
 			return nil
 		case errors.Is(err, errReloadUnavailable):
@@ -284,6 +282,42 @@ var errReloadUnavailable = errors.New("the node cannot change its agents in plac
 // revision it carries keeps a later change from undoing it unseen.
 var reloadTimeout = 5 * time.Minute
 
+// nodeKnowsSettings asks the node whether it knows every setting of
+// agents (reloadSupport), before anything is sent: errReloadUnavailable
+// when it does not, or predates the question, so that the command restarts
+// it from the settings, with this version, rather than have it save the
+// change without what it does not know.
+func nodeKnowsSettings(ctx context.Context, client *http.Client, agents []agentConfig) error {
+	used, err := settingsUsed(agents)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://agentiscaled/agents/reload", nil)
+	if err != nil {
+		return errReloadUnavailable
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		var op *net.OpError
+		if errors.As(err, &op) && op.Op == "dial" || noNodeListens(err) || errors.Is(err, os.ErrPermission) {
+			return errReloadUnavailable
+		}
+		// Nothing was sent: the node changed nothing.
+		return &reloadError{Kind: reloadRefused, Err: "no answer from the node: " + err.Error()}
+	}
+	defer resp.Body.Close()
+	var support reloadSupport
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&support) != nil {
+		return errReloadUnavailable
+	}
+	for _, name := range used {
+		if !slices.Contains(support.Settings, name) {
+			return errReloadUnavailable
+		}
+	}
+	return nil
+}
+
 // askNodeReload asks the node running from dataDir to serve the agents of
 // req and save them in its settings (agentHost.reload). Its error is a
 // *reloadError when the node answered why not or its answer was lost
@@ -295,6 +329,9 @@ func askNodeReload(ctx context.Context, dataDir string, r reloadRequest) (reload
 	defer cancel()
 	client := nodeclient.SocketClient(filepath.Join(dataDir, localAgentSocketName))
 	defer client.CloseIdleConnections()
+	if err := nodeKnowsSettings(ctx, client, r.Agents); err != nil {
+		return reloadAnswer{}, err
+	}
 	body, err := json.Marshal(r)
 	if err != nil {
 		return reloadAnswer{}, err

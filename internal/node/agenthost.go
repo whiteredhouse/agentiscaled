@@ -228,6 +228,54 @@ type reloadAnswer struct {
 	Kept    []string `json:"kept,omitempty"`
 	Stopped []string `json:"stopped,omitempty"`
 	Started []string `json:"started,omitempty"`
+	// Revision is that of the agents the node saved and serves
+	// (agentsRevision), which the command checks against what it sent.
+	Revision string `json:"revision,omitempty"`
+}
+
+// reloadSupport is what a node that reloads says of it (GET
+// /agents/reload): the agent settings it knows. A command asks first and
+// sends a change only to a node that knows every setting the change has;
+// a node that does not, or that predates the question, would save the
+// change without what it does not know, so the command restarts it from
+// the settings instead.
+type reloadSupport struct {
+	Settings []string `json:"settings"`
+}
+
+// agentSettings are the names of the settings of an agent, as saved.
+func agentSettings() []string {
+	t := reflect.TypeFor[agentConfig]()
+	var names []string
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// settingsUsed are the settings the agents have, by their saved names.
+func settingsUsed(agents []agentConfig) ([]string, error) {
+	b, err := json.Marshal(agents)
+	if err != nil {
+		return nil, err
+	}
+	var saved []map[string]json.RawMessage
+	if err := json.Unmarshal(b, &saved); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, a := range saved {
+		for name := range a {
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	slices.Sort(names)
+	return names, nil
 }
 
 // reloadError is why a reload did not go through: Kind says what the
@@ -511,6 +559,7 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 			removeDefinitionCopies(h.dataDir, keyOf(a))
 		}
 	}
+	answer.Revision = agentsRevision(saved)
 	return answer, nil
 }
 

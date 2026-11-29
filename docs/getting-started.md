@@ -306,7 +306,11 @@ When the node runs, as its background service or in the foreground with
 `agent set`, `agent rename` and `agent remove` apply it to the running node
 without a restart: the node stops and starts only the agents that change, and
 its other agents keep their tasks and their questions. The node saves the
-change in its settings once it serves it. Stopping an agent cancels its tasks,
+change in its settings once it serves it. The command first asks the node which
+agent settings it knows: a node older than the command, as after an upgrade that
+has not restarted it, that does not know one the change has is not sent the
+change, and the command saves it and restarts the node instead, as it does for a
+node that cannot apply changes in place. Stopping an agent cancels its tasks,
 so the command refuses while the agent it stops (the one it changes, removes
 or, with `add -replace`, replaces) has a task running or waiting for an answer,
 and names it. Let it finish, such as with `agent drain <name> -wait`, or pass

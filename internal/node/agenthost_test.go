@@ -702,9 +702,9 @@ type standInNode struct {
 	// working, when set, says what its agents do instead of activity.
 	working func() []agentActivity
 	reload  func(force bool) (int, any)
-	// older, when set, makes it a node that predates no_network: it saves
-	// the agents without it.
-	older    bool
+	// settings are those it says it knows (GET /agents/reload); nil
+	// makes it a node from before that question, which answers 404.
+	settings []string
 	reloads  []bool // the force of each reload asked
 	requests []reloadRequest
 }
@@ -724,7 +724,7 @@ func inPlaceNode(t *testing.T) (def string, sup *testSupervisor, n *standInNode)
 	}
 	writeSettings(t, def, s)
 	sup = installTestSupervisor(t, def, true)
-	n = &standInNode{reload: func(bool) (int, any) { return http.StatusOK, reloadAnswer{} }}
+	n = &standInNode{reload: func(bool) (int, any) { return http.StatusOK, reloadAnswer{} }, settings: agentSettings()}
 	listener, err := listenAgentSocket(filepath.Join(def, localAgentSocketName))
 	if err != nil {
 		t.Fatal(err)
@@ -743,24 +743,34 @@ func inPlaceNode(t *testing.T) (def string, sup *testSupervisor, n *standInNode)
 		}
 		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: activity})
 	})
+	mux.HandleFunc("GET /agents/reload", func(w http.ResponseWriter, r *http.Request) {
+		n.mu.Lock()
+		settings := n.settings
+		n.mu.Unlock()
+		if settings == nil {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(reloadSupport{Settings: settings})
+	})
 	mux.HandleFunc("POST /agents/reload", func(w http.ResponseWriter, r *http.Request) {
 		var req reloadRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		n.mu.Lock()
 		n.reloads = append(n.reloads, req.Force)
 		n.requests = append(n.requests, req)
-		reload, older := n.reload, n.older
+		reload := n.reload
 		n.mu.Unlock()
 		status, body := reload(req.Force)
-		// A node that applies a change saves it, as agentHost.reload does.
+		// A node that applies a change saves it and says what it saved,
+		// as agentHost.reload does.
+		if a, ok := body.(reloadAnswer); ok && status == http.StatusOK && a.Revision == "" {
+			a.Revision = agentsRevision(req.Agents)
+			body = a
+		}
 		if status == http.StatusOK {
 			s, _ := loadSettings(def)
 			s.Agents = req.Agents
-			if older {
-				for i := range s.Agents {
-					s.Agents[i].NoNetwork = false
-				}
-			}
 			writeSettings(t, def, s)
 		}
 		w.WriteHeader(status)
@@ -1384,27 +1394,83 @@ func TestReloadServesAnAgentWithoutTheNetwork(t *testing.T) {
 	}
 }
 
-// A node older than the command applies a reload without the settings it
-// does not know, such as no_network: set says so rather than report the
-// change applied.
-func TestAgentSetSeesASettingTheNodeDropped(t *testing.T) {
+// A change goes to a running node only if it knows every setting the
+// change has: a node from before the question (GET /agents/reload), or
+// one that does not know -network, is restarted with the settings instead,
+// so that it never saves the change without them.
+func TestAgentSetRestartsANodeThatDoesNotKnowASetting(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings []string
+	}{
+		{"from before the question", nil},
+		{"without no_network", slices.DeleteFunc(agentSettings(), func(s string) bool { return s == "no_network" })},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def, sup, n := inPlaceNode(t)
+			n.settings = tc.settings
+			var out bytes.Buffer
+			if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, &out); err != nil {
+				t.Fatalf("set: %v\n%s", err, &out)
+			}
+			if len(n.requests) != 0 || sup.starts == 0 {
+				t.Errorf("reloads sent %d, starts %d\n%s", len(n.requests), sup.starts, &out)
+			}
+			if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
+				t.Errorf("settings: %+v", s.Agents[0])
+			}
+		})
+	}
+	// A node that knows it takes the change in place; a change without the
+	// setting needs nothing more of a node than it had.
 	def, sup, n := inPlaceNode(t)
-	n.older = true
+	n.settings = slices.DeleteFunc(agentSettings(), func(s string) bool { return s == "no_network" })
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	n.settings = agentSettings()
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.requests) != 2 || sup.starts != 0 || !n.requests[1].Agents[0].NoNetwork {
+		t.Errorf("reloads %d, starts %d", len(n.requests), sup.starts)
+	}
+}
+
+// The command checks the reload it asked for by the revision the node
+// answers with, not by reading the settings again.
+func TestAgentSetChecksTheRevisionTheNodeApplied(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) { return http.StatusOK, reloadAnswer{Revision: "something else"} }
 	var out bytes.Buffer
-	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, &out)
-	if err == nil || !strings.Contains(err.Error(), "older than this command") || strings.Contains(out.String(), "applied the change without a restart") {
-		t.Fatalf("set on an older node: %v\n%s", err, &out)
-	}
-	if sup.stops != 0 || sup.starts != 0 {
-		t.Errorf("restarted: %d stops, %d starts", sup.stops, sup.starts)
-	}
-	// A node that knows the setting keeps it.
-	n.older = false
-	out.Reset()
-	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, &out); err != nil || !strings.Contains(out.String(), "without a restart") {
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, &out)
+	if err == nil || !strings.Contains(err.Error(), "not as it was sent") || strings.Contains(out.String(), "without a restart") {
 		t.Fatalf("set: %v\n%s", err, &out)
 	}
-	if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
-		t.Errorf("settings: %+v", s.Agents[0])
+	if sup.starts != 0 {
+		t.Errorf("restarted %d times", sup.starts)
+	}
+}
+
+// The node says which agent settings it knows, every saved one included,
+// and answers a reload with the revision of the agents it saved.
+func TestNodeSaysWhatItReloads(t *testing.T) {
+	for _, name := range []string{"name", "id", "dir", "no_network", "own_config", "env"} {
+		if !slices.Contains(agentSettings(), name) {
+			t.Errorf("agentSettings lacks %s: %v", name, agentSettings())
+		}
+	}
+	used, err := settingsUsed([]agentConfig{{Runtime: "codex", Name: "a", NoNetwork: true}, {Runtime: "codex", Name: "b"}})
+	if err != nil || !slices.Equal(used, []string{"dir", "name", "no_network", "runtime"}) {
+		t.Errorf("settingsUsed: %v, %v", used, err)
+	}
+	h, _, def := hostNode(t)
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].NoNetwork = true; return a })
+	answer, err := reloadSaved(t, h, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer.Revision == "" || answer.Revision != savedRevision(t, def) {
+		t.Errorf("revision %q, saved %q", answer.Revision, savedRevision(t, def))
 	}
 }

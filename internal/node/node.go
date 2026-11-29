@@ -239,7 +239,7 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 	fs.BoolVar(&policy.DirInstructions, "agent-dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of -agent-dir; =false ignores them")
 	fs.BoolVar(&policy.DirSkills, "agent-dir-skills", true, "Let the agent load the skills of -agent-dir; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "agent-owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in -data-dir")
-	network := fs.Bool("agent-network", true, networkFlagUsage)
+	network := fs.Bool("agent-network", true, networkFlagUsage("-agent-owner-config"))
 	return func() *agentConfig {
 		if a.Runtime == "" {
 			return nil

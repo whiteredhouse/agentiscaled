@@ -154,6 +154,11 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 			serveDrainWait(w, r, src.drains(), dataDir)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/agents/reload" && src.reload != nil {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(reloadSupport{Settings: agentSettings()})
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/agents/reload" && src.reload != nil {
 			serveReload(w, r, src.reload)
 			return
