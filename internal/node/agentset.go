@@ -77,13 +77,11 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	// now as its ID, so that a new name leaves the state where it is.
 	a.ID = old.stateKey()
 
-	// The node restarts to apply any change, which cancels the agent's
-	// tasks: a renamed agent's could not be found under the old name.
+	// The node restarts to apply any change, which cancels the tasks of
+	// every agent it offers, not only this one's.
 	if !*force {
-		if activity, answer := askNodeActivity(ctx, dataAbs); answer == nodeAnswered {
-			if act, ok := activity[old.Name]; ok && (act.State == activityBusy || act.Waiting > 0) {
-				return fmt.Errorf("%s has a task running or waiting for an answer, which the node's restart would cancel: let it finish with 'agentiscaled agent drain %s -wait' first, or change it anyway with -force", old.Name, old.Name)
-			}
+		if err := busyAgentsError(ctx, dataAbs); err != nil {
+			return err
 		}
 	}
 
@@ -149,6 +147,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	shellEnv := runtimeChanged || set["owner-config"]
 
 	key := a.stateKey()
+	// A change that fails leaves the agent as it was: its settings and its
+	// definition's copy together, whatever bringUp saved before it failed.
+	restoreSettings := keepSettingsFile(dataAbs)
 	var restoreDefinition func()
 	switch {
 	case set["definition"] && *definition != "":
@@ -188,12 +189,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv}
+	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate}
 	if err := bringUp(ctx, []string{"-data-dir", dataAbs, "-y"}, out, opts); err != nil {
-		if restoreDefinition != nil {
-			restoreDefinition()
-		}
-		return err
+		return rollBack(err, restoreSettings, restoreDefinition)
 	}
 	if set["definition"] && *definition == "" {
 		removeDefinitionCopies(dataAbs, key)
@@ -207,6 +205,39 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "It is still drained; 'agentiscaled agent undrain %s' lets it take new tasks.\n", a.Name)
 	}
 	return nil
+}
+
+// busyAgentsError says which agents of the node running from dataDir have
+// a task running or waiting for an answer, which a restart of the node
+// would cancel, or nil when none has or no node answers.
+func busyAgentsError(ctx context.Context, dataDir string) error {
+	activity, answer := askNodeActivity(ctx, dataDir)
+	if answer != nodeAnswered {
+		return nil
+	}
+	var busy []string
+	for name, act := range activity {
+		if act.State == activityBusy || act.Waiting > 0 {
+			busy = append(busy, caller.ShownAgentName(name))
+		}
+	}
+	if len(busy) == 0 {
+		return nil
+	}
+	slices.Sort(busy)
+	return fmt.Errorf("the node restarts to apply the change, which would cancel the tasks running or waiting for an answer of %s: let them finish first, such as with 'agentiscaled agent drain %s -wait', or change it anyway with -force", strings.Join(busy, ", "), busy[0])
+}
+
+// rollBack puts back the settings and definition copy that a failed change
+// replaced, and says so with its error.
+func rollBack(err error, restoreSettings func() error, restoreDefinition func()) error {
+	if rerr := restoreSettings(); rerr != nil {
+		return errors.Join(err, fmt.Errorf("put back the previous settings: %w", rerr))
+	}
+	if restoreDefinition != nil {
+		restoreDefinition()
+	}
+	return fmt.Errorf("%w\nThe agent's settings are as they were.", err)
 }
 
 // runAgentRename is `agent rename OLD NEW`, which is `agent set OLD -name NEW`.

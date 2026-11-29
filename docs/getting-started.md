@@ -300,9 +300,11 @@ it only by its new name: whatever calls it by the old one, such as a script,
 prompt, workflow or a task reference from before, needs the new name, and
 `agent add` can offer a new agent under the old one.
 
-`agent set` restarts the node, which cancels the agent's running tasks, so it
-refuses while the agent has a task running or waiting for an answer. Drain it
-first with `agent drain <name> -wait`, or pass `-force`.
+`agent set` restarts the node, which cancels the running tasks of every agent it
+offers, so it refuses while any of them has a task running or waiting for an
+answer, and names them. Let them finish, such as with `agent drain <name> -wait`,
+or pass `-force`. A change that fails, such as when the background service does
+not start, leaves the agent's settings and definition as they were.
 
 ### Drain an agent
 

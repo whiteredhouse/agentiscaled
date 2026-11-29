@@ -489,7 +489,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 					_, err := newAgents(ctx, &c)
 					done <- err
 				case "agent add":
-					done <- addAgent(ctx, &c, a, false, false)
+					done <- addAgent(ctx, &c, a, false, false, agentNew)
 				case "runtime check":
 					done <- runRuntimeCheck(ctx, []string{"-command", program, "-dir", a.Dir, "-data-dir", c.dataDir}, io.Discard)
 				}

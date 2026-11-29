@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -76,6 +77,28 @@ func loadSettings(dataDir string) (settings, error) {
 		s.Agents[i].Name = s.Agents[i].effectiveName()
 	}
 	return s, nil
+}
+
+// keepSettingsFile reads the node's settings file now, and gives a function
+// that puts it back as it was, for a change that saves new settings and
+// then fails, such as a start of the background service that fails after
+// bringUp saved them.
+func keepSettingsFile(dataDir string) (restore func() error) {
+	path := filepath.Join(dataDir, settingsFile)
+	kept, err := os.ReadFile(path)
+	return func() error {
+		if err != nil {
+			return nil
+		}
+		if now, err := os.ReadFile(path); err == nil && bytes.Equal(now, kept) {
+			return nil
+		}
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, kept, 0o600); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
 }
 
 // stateKeyOf is the state key (agentConfig.stateKey) of the saved agent
@@ -178,6 +201,8 @@ type upOptions struct {
 	// (agentConfig.Env), as `agent set` does unless it is given -runtime
 	// or -owner-config, instead of this shell's.
 	savedEnv bool
+	// change says what addAgent may do to the saved agents (agentChange).
+	change agentChange
 	// askClients and askAgent let the wizard ask which clients to connect
 	// and whether to offer an agent.
 	askClients, askAgent bool
@@ -187,6 +212,35 @@ type upOptions struct {
 	// noEnroll stops instead of signing in and joining a node that has not
 	// joined, as `agent add` needs.
 	noEnroll bool
+}
+
+// agentChange is what bringUp's addAgent may do to the saved agents, as
+// they are when it reads them, which may be after another command changed
+// them since the one that called it read them.
+type agentChange int
+
+const (
+	// agentNew adds a new agent: no saved one may have its name or ID
+	// (`agent add`, the wizard of `up`).
+	agentNew agentChange = iota
+	// agentReplace puts it in place of the saved one with its ID or, with
+	// none, its name, or adds it (`agent add -replace`).
+	agentReplace
+	// agentUpdate puts it in place of the saved one with its ID, which
+	// must still be there (`agent set`).
+	agentUpdate
+)
+
+// replaces tells whether the change of agent a puts it in place of the
+// saved agent o: one with its ID, or without one its name.
+func (k agentChange) replaces(a, o agentConfig) bool {
+	if k == agentNew {
+		return false
+	}
+	if a.ID != "" {
+		return o.stateKey() == a.ID
+	}
+	return o.Name == a.Name
 }
 
 func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) (runErr error) {
@@ -253,12 +307,17 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 	}
 	for i := range c.agents {
+		// The agent being replaced is checked as it will be, below, so
+		// that a change can repair it, such as a directory that moved.
+		if opts.addAgent != nil && opts.change.replaces(*opts.addAgent, c.agents[i]) {
+			continue
+		}
 		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
 			return err
 		}
 	}
 	if opts.addAgent != nil {
-		if err := addAgent(ctx, &c, *opts.addAgent, !*noService, opts.savedEnv); err != nil {
+		if err := addAgent(ctx, &c, *opts.addAgent, !*noService, opts.savedEnv, opts.change); err != nil {
 			return err
 		}
 	}
@@ -306,7 +365,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 				if err := ask.prepareAgent(ctx, offer); err != nil {
 					return err
 				}
-				if err := addAgent(ctx, &c, offer.config(), !*noService, false); err != nil {
+				if err := addAgent(ctx, &c, offer.config(), !*noService, false, agentNew); err != nil {
 					return err
 				}
 			}
@@ -439,9 +498,10 @@ func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, servic
 
 // addAgent checks a new or changed agent, with the owner's configuration as
 // this shell has it, or with savedEnv as it was saved with a, and puts it
-// among the node's agents, in place of the one with its ID, or without an
-// ID of its name. No other agent may have its name or ID.
-func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv bool) error {
+// among the node's agents as change allows: in place of the one with its
+// ID, or without an ID of its name, or next to them. No other agent may
+// have its name or ID.
+func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv bool, change agentChange) error {
 	if savedEnv {
 		if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
 			return err
@@ -458,6 +518,17 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 		} else {
 			a.ID = newAgentID(a.Name, c.agents)
 		}
+	}
+	// The saved agents may have changed since the command read them, such
+	// as by another command run meanwhile; change says what is allowed.
+	replaced := slices.ContainsFunc(c.agents, func(o agentConfig) bool { return o.stateKey() == a.ID })
+	switch {
+	case change == agentNew && slices.ContainsFunc(c.agents, func(o agentConfig) bool { return o.Name == a.Name }):
+		return fmt.Errorf("this machine already offers an agent named %s: change it with 'agentiscaled agent set %s -FLAG VALUE', or set it up anew with 'agentiscaled agent add -replace'", caller.QuotedAgentName(a.Name), a.Name)
+	case change == agentNew && replaced:
+		return fmt.Errorf("another agent took the id %s while this command ran: run it again", caller.ShownAgentName(a.ID))
+	case change == agentUpdate && !replaced:
+		return fmt.Errorf("agent %s was removed or changed while this command ran: see 'agentiscaled agent list' and run it again", caller.QuotedAgentName(a.Name))
 	}
 	agents := slices.DeleteFunc(slices.Clone(c.agents), func(o agentConfig) bool { return o.stateKey() == a.ID })
 	for _, o := range agents {

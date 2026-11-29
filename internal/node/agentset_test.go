@@ -205,8 +205,8 @@ func TestAgentSetDefinition(t *testing.T) {
 	}
 }
 
-// set refuses while the agent has a task, which the restart would cancel,
-// unless forced.
+// set refuses while any agent of the node has a task, which the restart
+// would cancel, the agent it changes or another, unless forced.
 func TestAgentSetRefusesABusyAgent(t *testing.T) {
 	def, command := agentSetNode(t)
 	ctx := context.Background()
@@ -219,13 +219,13 @@ func TestAgentSetRefusesABusyAgent(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /agents", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: []agentActivity{{Name: "helper", State: activityBusy}}})
+		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: activityIdle, Waiting: 1}}})
 	})
 	srv := &http.Server{Handler: mux}
 	go srv.Serve(listener)
 	t.Cleanup(func() { srv.Close() })
-	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer"}, io.Discard); err == nil || !strings.Contains(err.Error(), "agent drain helper -wait") {
-		t.Fatalf("rename of a busy agent: %v", err)
+	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer"}, io.Discard); err == nil || !strings.Contains(err.Error(), "waiting for an answer of second") || !strings.Contains(err.Error(), "agent drain second -wait") {
+		t.Fatalf("rename of an idle agent next to a busy one: %v", err)
 	}
 	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer", "-force"}, io.Discard); err != nil {
 		t.Fatalf("forced rename: %v", err)
@@ -278,5 +278,108 @@ func TestAgentAddWizardRefusesATakenName(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "already offers helper") {
 		t.Errorf("output:\n%s", out)
+	}
+}
+
+// set checks the agent as it will be, so that it can repair a saved agent
+// the node would refuse: a definition moved to the other format, or a
+// directory that is gone.
+func TestAgentSetRepairsAnAgent(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	project := t.TempDir()
+	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
+	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
+	work := t.TempDir()
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "writer", "-dir", work, "-command", command, "-definition", md}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "writer", "-definition", toml}, io.Discard); err != nil {
+		t.Fatalf("set from a .md definition to a .toml one: %v", err)
+	}
+	s, _ := loadSettings(def)
+	if a := s.Agents[0]; a.Definition != filepath.Join(def, "agents", "writer", "definition.toml") {
+		t.Fatalf("after the switch: %+v", a)
+	}
+	if _, err := os.Stat(filepath.Join(def, "agents", "writer", "definition.md")); !os.IsNotExist(err) {
+		t.Errorf("the .md copy stays: %v", err)
+	}
+	if err := os.RemoveAll(work); err != nil {
+		t.Fatal(err)
+	}
+	moved := t.TempDir()
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "writer", "-dir", moved}, io.Discard); err != nil {
+		t.Fatalf("set -dir of an agent whose directory is gone: %v", err)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].Dir != moved {
+		t.Fatalf("after set -dir: %+v", s.Agents[0])
+	}
+}
+
+// A change whose start of the background service fails leaves the agent as
+// it was, its settings and its definition's copy together, also when the
+// service was not running and bringUp has saved the new settings.
+func TestAgentSetRollsBackAFailedStart(t *testing.T) {
+	def, command := agentSetNode(t)
+	project := t.TempDir()
+	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
+	changed := writeDefinition(t, project, ".claude/agents/changed.md", strings.Replace(claudeAgentFile, "name: security-reviewer", "name: changed", 1))
+	copied, err := copyDefinition(def, "writer", md)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := loadSettings(def)
+	s.Foreground = false
+	s.Agents = []agentConfig{{Runtime: "codex", Name: "writer", ID: "writer", Dir: t.TempDir(), Command: command, Definition: copied, Env: []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}}}
+	writeSettings(t, def, s)
+	before, err := os.ReadFile(filepath.Join(def, settingsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	supervisor := installTestSupervisor(t, def, false)
+	supervisor.failStarts = 1
+	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", changed, "-description", "Writes."}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "settings are as they were") {
+		t.Fatalf("set with a failing start: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings after the failed set:\n%s\nwant\n%s", after, before)
+	}
+	if d, err := loadDefinition(copied); err != nil || d.Name != "security-reviewer" {
+		t.Errorf("the saved definition's copy: %+v, %v", d, err)
+	}
+}
+
+// addAgent applies the change the command meant to the agents as they are
+// saved now, which another command may have changed since it read them.
+func TestAddAgentChecksTheSavedAgentsAgain(t *testing.T) {
+	def, command := agentSetNode(t)
+	env := []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}
+	saved := agentConfig{Runtime: "codex", Name: "helper", ID: "helper", Dir: t.TempDir(), Command: command, Env: env}
+	for _, tc := range []struct {
+		name, id string
+		change   agentChange
+		want     string
+	}{
+		{"helper", "helper", agentNew, "already offers an agent named"},
+		{"other", "helper", agentNew, "took the id helper"},
+		{"helper", "gone", agentUpdate, "removed or changed"},
+	} {
+		c := config{dataDir: def, agents: []agentConfig{saved}}
+		a := agentConfig{Runtime: "codex", Name: tc.name, ID: tc.id, Dir: t.TempDir(), Command: command, Env: env}
+		if err := addAgent(context.Background(), &c, a, false, true, tc.change); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s %s (%d): %v, want %q", tc.name, tc.id, tc.change, err, tc.want)
+		}
+		if len(c.agents) != 1 || c.agents[0].Dir != saved.Dir {
+			t.Errorf("%s %s (%d) changed the agents: %+v", tc.name, tc.id, tc.change, c.agents)
+		}
+	}
+	c := config{dataDir: def, agents: []agentConfig{saved}}
+	a := saved
+	a.Description = "Replaced."
+	for _, change := range []agentChange{agentReplace, agentUpdate} {
+		if err := addAgent(context.Background(), &c, a, false, true, change); err != nil || len(c.agents) != 1 || c.agents[0].Description != "Replaced." {
+			t.Errorf("change %d: %v, %+v", change, err, c.agents)
+		}
 	}
 }

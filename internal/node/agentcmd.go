@@ -210,10 +210,20 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 	}
+	// A replacement that fails leaves the agent as it was, its settings
+	// and its definition's copy together.
+	restoreSettings := keepSettingsFile(offer.dataDir)
+	var restoreDefinition func()
+	if replaced {
+		restoreDefinition = keepDefinitionCopies(offer.dataDir, offer.id)
+	}
 	// The node runs the agent with its own copy of the definition, which
 	// only `agent set -definition` or `agent add -replace` replaces.
 	if defPath != "" {
 		if offer.definition, err = copyDefinition(offer.dataDir, offer.id, defPath); err != nil {
+			if restoreDefinition != nil {
+				restoreDefinition()
+			}
 			return err
 		}
 	}
@@ -221,7 +231,14 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	// enrolls for agent add); a node that runs restarts to serve the agent
 	// next to the ones it offers already.
 	add := offer.config()
-	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true}); err != nil {
+	change := agentNew
+	if *replace {
+		change = agentReplace
+	}
+	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change}); err != nil {
+		if replaced {
+			return rollBack(err, restoreSettings, restoreDefinition)
+		}
 		return err
 	}
 	if defPath == "" {
