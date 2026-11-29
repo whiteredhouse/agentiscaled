@@ -20,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/google/agentmesh/api"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
@@ -228,7 +229,7 @@ func TestCancelBeforeTheAdmittedTurnStarts(t *testing.T) {
 			}
 			_, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
-			run, _, why, _ := h.svc.admit(e, taskSender{peer: testSender}, nil, "work", cancel)
+			run, _, why, _ := h.svc.admit(h.svc.life, e, taskSender{peer: testSender}, nil, "work", cancel)
 			if run == nil {
 				t.Fatal(why)
 			}
@@ -707,4 +708,52 @@ func TestDiscardedQuestionQueuesCancellation(t *testing.T) {
 	if end := svc.ending[task.ID]; end == nil || end.state != a2a.TaskStateCanceled {
 		t.Fatal("discarding the question removed the wait without a queued cancellation")
 	}
+}
+
+// A request the agent's listener accepted just before the agent stopped
+// runs on its own, apart from its connection: when it reaches admission
+// after the agent was served again (a reload taken back), it is refused and
+// never reaches the runtime, while a request to the new listener runs.
+func TestARequestOfAStoppedListenerDoesNotRunWhenServedAgain(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fix := newFixture()
+	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, stop := servedHarness(t, svc, fix, dir)
+	svc.mu.Lock()
+	accepted := servedExecutor{svc, svc.life}
+	svc.mu.Unlock()
+	stop()
+	h, _ := servedHarness(t, svc, fix, dir)
+
+	execCtx := &a2asrv.ExecutorContext{
+		Message:       a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("review")),
+		TaskID:        "paused",
+		ContextID:     "ctx",
+		ServiceParams: a2asrv.NewServiceParams(map[string][]string{api.HeaderPeerID: {testSender}}),
+	}
+	var last a2a.Event
+	for ev, err := range accepted.Execute(context.Background(), execCtx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = ev
+	}
+	status, ok := last.(*a2a.TaskStatusUpdateEvent)
+	if !ok || status.Status.State != a2a.TaskStateRejected {
+		t.Fatalf("the stopped listener's request ended with %#v", last)
+	}
+	select {
+	case prompt := <-fix.prompts:
+		t.Fatalf("the stopped listener's request reached the runtime: %v", prompt)
+	default:
+	}
+
+	task := h.send(t, "", "review", nil)
+	<-fix.prompts
+	fix.release <- "No findings"
+	h.await(t, task.ID, a2a.TaskStateCompleted)
 }

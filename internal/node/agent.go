@@ -536,6 +536,27 @@ func (d *deliveries) record(sender, messageID string, task a2a.TaskID) error {
 // task whose agent asked a question (input-required), which carries on in
 // the runtime's session of the turn before.
 func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	s.mu.Lock()
+	life := s.life
+	s.mu.Unlock()
+	return s.execute(ctx, execCtx, life)
+}
+
+// servedExecutor runs the requests one listener of the agent accepted, in
+// that listener's life (serveAgent). A2A runs a request on its own, apart
+// from its connection, so one accepted just before the agent stopped can
+// reach admit after the node served the agent again (a reload taken back):
+// it is refused, since its life has ended, and never runs in the new one.
+type servedExecutor struct {
+	*agentService
+	life context.Context
+}
+
+func (e servedExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return e.execute(ctx, execCtx, e.life)
+}
+
+func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorContext, life context.Context) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		from, fromErr := senderOf(execCtx.ServiceParams)
 		sender := from.String()
@@ -558,14 +579,11 @@ func (s *agentService) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			yield(ev, nil)
 		}
 		// The run outlives the request that started it (the caller polls),
-		// but not the node.
-		s.mu.Lock()
-		life := s.life
-		s.mu.Unlock()
+		// but not the listener that accepted it.
 		runCtx, cancel := context.WithCancelCause(life)
 		defer cancel(nil)
 		request := messageText(execCtx.Message)
-		run, waiting, why, meta := s.admit(execCtx, from, fromErr, request, cancel)
+		run, waiting, why, meta := s.admit(life, execCtx, from, fromErr, request, cancel)
 		if run == nil {
 			switch {
 			case !answer:
@@ -970,8 +988,10 @@ func (s *agentService) wait(turn context.Context, id a2a.TaskID, w waitingTask) 
 
 // admit takes the running slot and, for an answer, its waiting session in
 // the same critical section as expiry. A refused answer returns its pending
-// question if the caller can still retry.
-func (s *agentService) admit(execCtx *a2asrv.ExecutorContext, from taskSender, fromErr error, request string, cancel context.CancelCauseFunc) (run *agentRun, prior *waitingTask, reason string, metadata map[string]any) {
+// question if the caller can still retry. life is the life of the listener
+// that accepted the request: one that has ended takes nothing, even when
+// the agent is served again.
+func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorContext, from taskSender, fromErr error, request string, cancel context.CancelCauseFunc) (run *agentRun, prior *waitingTask, reason string, metadata map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// A drained agent finishes its tasks, answers to its questions
@@ -991,7 +1011,7 @@ func (s *agentService) admit(execCtx *a2asrv.ExecutorContext, from taskSender, f
 	}
 	sender := from.String()
 	switch {
-	case s.life.Err() != nil:
+	case life.Err() != nil || s.life.Err() != nil:
 		return nil, prior, "refused: the node is shutting down", nil
 	case s.closing:
 		return nil, prior, "refused: " + s.name.String() + " is being changed on its node; try again in a moment", nil
@@ -1338,7 +1358,7 @@ func (s *agentService) handler(name, token string) http.Handler {
 		s.tasks = taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{CallerAuthenticator: a2asrv.NewTaskStoreCallerAuthenticator()})
 	}
 	store := s.tasks
-	requests := a2asrv.NewHandler(s, a2asrv.WithTaskStore(store),
+	requests := a2asrv.NewHandler(servedExecutor{s, s.life}, a2asrv.WithTaskStore(store),
 		a2asrv.WithCallInterceptors(peerIdentity{tasks: store}))
 	s.updates, _ = requests.(a2asrv.TaskUpdater)
 	s.mu.Unlock()
