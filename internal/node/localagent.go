@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -67,7 +68,7 @@ func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mes
 }
 
 // serveLocalHost serves the local agent API for the agents host serves,
-// which a reload changes (POST /agents/reload).
+// which a reload changes (POST reloadPath).
 func serveLocalHost(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, host *agentHost, dataDir string) (*http.Server, error) {
 	return serveLocalAgentFrom(ctx, node, cfg, localAgentSource{
 		proxy:    host.proxy,
@@ -154,7 +155,7 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 			serveDrainWait(w, r, src.drains(), dataDir)
 			return
 		}
-		if r.Method == http.MethodPost && r.URL.Path == "/agents/reload" && src.reload != nil {
+		if r.Method == http.MethodPost && r.URL.Path == reloadPath && src.reload != nil {
 			serveReload(w, r, src.reload)
 			return
 		}
@@ -241,14 +242,52 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 	return server, nil
 }
 
-// serveReload answers POST /agents/reload: 200 with what the node did, or
-// with a reloadError, 409 when an agent it would stop is busy, 422 when a
-// check failed (the node changed nothing in either case) and 500 when it
-// is partly changed.
+// reloadPath is where a node takes a reload. It names the version of the
+// request: a node takes only requests whose every setting it knows
+// (serveReload), and nodes from before that check took /agents/reload, so
+// a command never sends one of them a change it would save in part.
+const reloadPath = "/agents/reload/v2"
+
+// maxReloadRequest bounds the body of a reload request.
+const maxReloadRequest = 1 << 20
+
+// serveReload answers POST reloadPath: 200 with what the node did, or
+// with a reloadError, 400 when the request cannot be read and 413 when it
+// is too large (refused: nothing for a restart to fix), 409 when an agent
+// it would stop is busy, 422 when a check failed or the request has a
+// setting the node does not know (the node changed nothing in any of
+// these) and 500 when it is partly changed.
 func serveReload(w http.ResponseWriter, r *http.Request, reload func(reloadRequest) (reloadAnswer, error)) {
+	refuse := func(status int, kind, msg string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(reloadError{Kind: kind, Err: msg})
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxReloadRequest+1))
+	switch {
+	case err != nil:
+		refuse(http.StatusBadRequest, reloadRefused, "the node cannot read the change: "+err.Error())
+		return
+	case len(body) > maxReloadRequest:
+		refuse(http.StatusRequestEntityTooLarge, reloadRefused, "the change is too large for the node")
+		return
+	}
 	var req reloadRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
+	dec := json.NewDecoder(bytes.NewReader(body))
+	// A setting the node does not know would be left out of what it saves
+	// and serves: it refuses the change, and the command restarts it with
+	// the settings instead. Only that answer leads to a restart.
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		if strings.HasPrefix(err.Error(), "json: unknown field ") {
+			refuse(http.StatusUnprocessableEntity, reloadUnsupported, "the node does not know a setting in the change: "+err.Error())
+		} else {
+			refuse(http.StatusBadRequest, reloadRefused, "the node cannot read the change: "+err.Error())
+		}
+		return
+	}
+	if dec.More() {
+		refuse(http.StatusBadRequest, reloadRefused, "the node cannot read the change: more than one value")
 		return
 	}
 	answer, err := reload(req)

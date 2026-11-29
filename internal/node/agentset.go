@@ -19,7 +19,7 @@ import (
 
 // agentSetFlags are the flags of `agent set` that change a setting, as
 // opposed to those that say how (-data-dir, -force, -y).
-var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "dir-instructions", "dir-skills", "owner-config"}
+var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "dir-instructions", "dir-skills", "owner-config", "network"}
 
 // runAgentSet is `agent set`: it changes the settings of an agent this
 // machine offers that it is given, and keeps the rest, the agent's state
@@ -38,6 +38,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime, as this shell finds it (such as CODEX_HOME); =false uses an isolated configuration in the node's data directory")
+	network := fs.Bool("network", true, networkFlagUsage("-owner-config"))
 	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the change cancels")
 	assumeYes := fs.Bool("y", false, "Ask nothing, such as to sign a new runtime in")
 	fs.Usage = func() {
@@ -144,6 +145,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		p.OwnerConfig = policy.OwnerConfig
 	}
 	a.setPolicy(p)
+	if set["network"] {
+		a.NoNetwork = !*network
+	}
 	ownerConfigChanged := p.OwnerConfig != old.policy().OwnerConfig
 	// -owner-config, given at all, takes the owner's configuration as this
 	// shell finds it, as `agent add` does; otherwise the saved one stays.
@@ -215,12 +219,20 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if err := agentsTogether(next.agents, dataAbs); err != nil {
 		return err
 	}
-	if err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out); err != nil {
+	live, err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out)
+	if err != nil {
 		return err
 	}
-	if a.Name != old.Name {
+	// A node that serves its agents until it is restarted by hand does
+	// not serve the change yet.
+	switch {
+	case !live && a.Name != old.Name:
+		fmt.Fprintf(out, "\nAgent %s becomes %s in your network when the node next starts. Whatever calls it as %s, such as a script, prompt, workflow or task reference from before, then needs the new name.\n", old.Name, a.Name, old.Name)
+	case !live:
+		fmt.Fprintf(out, "\nThe change of agent %q is saved; the node serves it when it next starts.\n", a.Name)
+	case a.Name != old.Name:
 		fmt.Fprintf(out, "\nAgent %s is now %s in your network. Whatever calls it as %s, such as a script, prompt, workflow or task reference from before, needs the new name.\n", old.Name, a.Name, old.Name)
-	} else {
+	default:
 		fmt.Fprintf(out, "\nYour network has the changed agent %q from this machine.\n", a.Name)
 	}
 	if loadDrain(drainPath(dataAbs, key)) != nil {

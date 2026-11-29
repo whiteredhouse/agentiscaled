@@ -700,8 +700,13 @@ type standInNode struct {
 	activity []agentActivity
 	mute     bool // its activity API fails, as a node that hangs
 	// working, when set, says what its agents do instead of activity.
-	working  func() []agentActivity
-	reload   func(force bool) (int, any)
+	working func() []agentActivity
+	reload  func(force bool) (int, any)
+	// old makes it a node from before reloadPath, which answers 404;
+	// unknown are settings it does not know, whose change it refuses as
+	// serveReload does.
+	old      bool
+	unknown  []string
 	reloads  []bool // the force of each reload asked
 	requests []reloadRequest
 }
@@ -740,16 +745,36 @@ func inPlaceNode(t *testing.T) (def string, sup *testSupervisor, n *standInNode)
 		}
 		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: activity})
 	})
-	mux.HandleFunc("POST /agents/reload", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+reloadPath, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
 		var req reloadRequest
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.Unmarshal(raw, &req)
+		n.mu.Lock()
+		old, unknown := n.old, n.unknown
+		n.mu.Unlock()
+		if old {
+			http.NotFound(w, r)
+			return
+		}
+		for _, name := range unknown {
+			if bytes.Contains(raw, []byte(`"`+name+`":`)) {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(reloadError{Kind: reloadUnsupported, Err: "unknown field " + name})
+				return
+			}
+		}
 		n.mu.Lock()
 		n.reloads = append(n.reloads, req.Force)
 		n.requests = append(n.requests, req)
 		reload := n.reload
 		n.mu.Unlock()
 		status, body := reload(req.Force)
-		// A node that applies a change saves it, as agentHost.reload does.
+		// A node that applies a change saves it and says what it saved,
+		// as agentHost.reload does.
+		if a, ok := body.(reloadAnswer); ok && status == http.StatusOK && a.Revision == "" {
+			a.Revision = agentsRevision(req.Agents)
+			body = a
+		}
 		if status == http.StatusOK {
 			s, _ := loadSettings(def)
 			s.Agents = req.Agents
@@ -1064,7 +1089,7 @@ func TestSaveAndRestartTakesTheSettingsAsTheyAreNow(t *testing.T) {
 	now.Agents = append(slices.Clone(read.Agents), read.Agents[0])
 	now.Agents[2].Name, now.Agents[2].ID = "third", "third"
 	writeSettings(t, def, now)
-	err := applyAgents(shortCtx(t), agentEdit{dataDir: def, saved: read, agents: nil}, io.Discard)
+	_, err := applyAgents(shortCtx(t), agentEdit{dataDir: def, saved: read, agents: nil}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "changed while") || sup.stops != 0 {
 		t.Fatalf("removing every agent after another change: %v, %d stops", err, sup.stops)
 	}
@@ -1078,7 +1103,7 @@ func TestSaveAndRestartTakesTheSettingsAsTheyAreNow(t *testing.T) {
 	writeSettings(t, def, now)
 	changed := slices.Clone(read.Agents)
 	changed[0].Description = "Changed."
-	if err := applyAgents(shortCtx(t), agentEdit{dataDir: def, saved: read, agents: changed}, io.Discard); err != nil {
+	if _, err := applyAgents(shortCtx(t), agentEdit{dataDir: def, saved: read, agents: changed}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if after, _ := loadSettings(def); after.Clients != "codex" || after.Agents[0].Description != "Changed." || sup.starts != 1 {
@@ -1347,5 +1372,165 @@ func TestServeReloadStatuses(t *testing.T) {
 				t.Errorf("%v: body %s", tc.err, w.Body)
 			}
 		}
+	}
+}
+
+// An agent set up with -network=false is served without the network, so
+// its turns get no token; the others keep it.
+func TestReloadServesAnAgentWithoutTheNetwork(t *testing.T) {
+	h, _, def := hostNode(t)
+	network := &taskNetwork{}
+	h.network = network
+	changeAgents(t, def, func(a []agentConfig) []agentConfig {
+		a[0].Description = "Served again."
+		a[1].NoNetwork = true
+		return a
+	})
+	if _, err := reloadSaved(t, h, false); err != nil {
+		t.Fatal(err)
+	}
+	if one, two := serviceOf(h, "one"), serviceOf(h, "two"); one.network != network || two.network != nil {
+		t.Errorf("network of one %p, two %p; want %p and none", one.network, two.network, network)
+	}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].NoNetwork = false; return a })
+	if _, err := reloadSaved(t, h, false); err != nil {
+		t.Fatal(err)
+	}
+	if two := serviceOf(h, "two"); two.network != network {
+		t.Error("two did not get the network back")
+	}
+}
+
+// A node that cannot take a change whole, because it predates reloadPath
+// or does not know a setting of it, is restarted with the settings
+// instead, so that it never saves the change without them; a node that
+// knows the settings takes it in place.
+func TestAgentSetRestartsANodeThatDoesNotKnowASetting(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		old     bool
+		unknown []string
+	}{
+		{name: "from before the versioned reload", old: true},
+		{name: "without no_network", unknown: []string{"no_network"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def, sup, n := inPlaceNode(t)
+			n.old, n.unknown = tc.old, tc.unknown
+			var out bytes.Buffer
+			if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, &out); err != nil {
+				t.Fatalf("set: %v\n%s", err, &out)
+			}
+			if len(n.requests) != 0 || sup.starts == 0 || strings.Contains(out.String(), "without a restart") {
+				t.Errorf("reloads applied %d, starts %d\n%s", len(n.requests), sup.starts, &out)
+			}
+			if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
+				t.Errorf("settings: %+v", s.Agents[0])
+			}
+		})
+	}
+	// A change without the setting needs nothing more of the node.
+	def, sup, n := inPlaceNode(t)
+	n.unknown = []string{"no_network"}
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	n.unknown = nil
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-network=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.requests) != 2 || sup.starts != 0 || !n.requests[1].Agents[0].NoNetwork {
+		t.Errorf("reloads %d, starts %d", len(n.requests), sup.starts)
+	}
+}
+
+// The node refuses a reload with a setting it does not know before it
+// changes anything, and the command takes that as a node it must restart.
+func TestServeReloadRefusesAnUnknownSetting(t *testing.T) {
+	called := false
+	reload := func(reloadRequest) (reloadAnswer, error) { called = true; return reloadAnswer{}, nil }
+	w := httptest.NewRecorder()
+	serveReload(w, httptest.NewRequest(http.MethodPost, reloadPath, strings.NewReader(`{"agents":[{"name":"a","runtime":"codex","dir":"/x","from_the_future":true}],"base":""}`)), reload)
+	var rerr reloadError
+	_ = json.NewDecoder(w.Body).Decode(&rerr)
+	if called || w.Code != http.StatusUnprocessableEntity || rerr.Kind != reloadUnsupported {
+		t.Errorf("called %v, %d %+v", called, w.Code, rerr)
+	}
+	w = httptest.NewRecorder()
+	serveReload(w, httptest.NewRequest(http.MethodPost, reloadPath, strings.NewReader(`{"agents":[{"name":"a","runtime":"codex","dir":"/x","no_network":true}],"base":""}`)), reload)
+	if !called || w.Code != http.StatusOK {
+		t.Errorf("a known setting: called %v, %d", called, w.Code)
+	}
+}
+
+// A request the node cannot read, or one too large, is refused: only a
+// setting it does not know asks the command to restart it.
+func TestServeReloadRefusesARequestItCannotRead(t *testing.T) {
+	called := false
+	reload := func(reloadRequest) (reloadAnswer, error) { called = true; return reloadAnswer{}, nil }
+	for name, tc := range map[string]struct {
+		body   string
+		status int
+	}{
+		"malformed":  {`{"agents":[{"name":`, http.StatusBadRequest},
+		"wrong type": {`{"agents":{"name":"a"}}`, http.StatusBadRequest},
+		"two values": {`{"agents":[],"base":""} {"agents":[]}`, http.StatusBadRequest},
+		"too large":  {`{"agents":[],"base":"` + strings.Repeat("x", maxReloadRequest) + `"}`, http.StatusRequestEntityTooLarge},
+	} {
+		w := httptest.NewRecorder()
+		serveReload(w, httptest.NewRequest(http.MethodPost, reloadPath, strings.NewReader(tc.body)), reload)
+		var rerr reloadError
+		_ = json.NewDecoder(w.Body).Decode(&rerr)
+		if called || w.Code != tc.status || rerr.Kind != reloadRefused {
+			t.Errorf("%s: called %v, %d %+v", name, called, w.Code, rerr)
+		}
+	}
+}
+
+// The command does not restart a node that refused the request, even with
+// -force: a restart would stop the other agents' tasks for nothing.
+func TestAgentSetDoesNotRestartForARefusedRequest(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) {
+		return http.StatusBadRequest, reloadError{Kind: reloadRefused, Err: "the node cannot read the change: unexpected EOF"}
+	}
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed.", "-force"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "cannot read the change") {
+		t.Fatalf("set: %v", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings changed:\n%s", after)
+	}
+	if sup.stops != 0 || sup.starts != 0 {
+		t.Errorf("restarted: %d stops, %d starts", sup.stops, sup.starts)
+	}
+}
+
+// The command checks the reload it asked for by the revision the node
+// answers with, not by reading the settings again.
+func TestAgentSetChecksTheRevisionTheNodeApplied(t *testing.T) {
+	def, sup, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) { return http.StatusOK, reloadAnswer{Revision: "something else"} }
+	var out bytes.Buffer
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, &out)
+	if err == nil || !strings.Contains(err.Error(), "not as it was sent") || strings.Contains(out.String(), "without a restart") {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	if sup.starts != 0 {
+		t.Errorf("restarted %d times", sup.starts)
+	}
+}
+
+// The node answers a reload with the revision of the agents it saved.
+func TestReloadAnswersTheRevisionItSaved(t *testing.T) {
+	h, _, def := hostNode(t)
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].NoNetwork = true; return a })
+	answer, err := reloadSaved(t, h, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if answer.Revision == "" || answer.Revision != savedRevision(t, def) {
+		t.Errorf("revision %q, saved %q", answer.Revision, savedRevision(t, def))
 	}
 }

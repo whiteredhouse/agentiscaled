@@ -67,7 +67,9 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 	if a := s.Agents[0]; len(s.Agents) != 1 || a.Name != "helper" || a.ID != "helper" || a.Dir != work || a.Description != "Helps." || !a.IgnoreDirInstructions || !a.IgnoreDirSkills || a.Command != command {
 		t.Fatalf("after set -dir-skills=false: %+v", s.Agents)
 	}
-	if !strings.Contains(out.String(), `has the changed agent "helper"`) {
+	// The node runs in the foreground and is not running: the change
+	// waits for its next start.
+	if !strings.Contains(out.String(), `change of agent "helper" is saved; the node serves it when it next starts`) || strings.Contains(out.String(), "Your network has") {
 		t.Errorf("output:\n%s", &out)
 	}
 	// NAME may be left out when the machine offers one agent.
@@ -111,7 +113,7 @@ func TestAgentRenameKeepsItsState(t *testing.T) {
 	if err := RunAgent(ctx, []string{"rename", "-data-dir", def, "helper", "reviewer"}, &out); err != nil {
 		t.Fatalf("rename: %v\n%s", err, &out)
 	}
-	for _, want := range []string{"Agent helper is now reviewer", "needs the new name", "still drained; 'agentiscaled agent undrain reviewer'"} {
+	for _, want := range []string{"Agent helper becomes reviewer", "when the node next starts", "needs the new name", "still drained; 'agentiscaled agent undrain reviewer'"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("output lacks %q:\n%s", want, &out)
 		}
@@ -806,5 +808,54 @@ func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
 	}
 	if starts != 1 || supervisor.running {
 		t.Errorf("starts %d, running %v: want no recovery start without the definition", starts, supervisor.running)
+	}
+}
+
+// -network=false keeps an agent from calling other agents: add saves it,
+// set changes it only when given, and an agent given on the node's command
+// line (-agent) takes -agent-network.
+func TestAgentNetworkSetting(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-network=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
+		t.Fatalf("after add -network=false: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-dir-skills=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); !s.Agents[0].NoNetwork {
+		t.Fatalf("set without -network changed it: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-network"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].NoNetwork {
+		t.Fatalf("after set -network: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "other", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); s.Agents[1].NoNetwork {
+		t.Fatalf("an agent added without -network has none: %+v", s.Agents[1])
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"-agent-network=false"}, true},
+	} {
+		fs := flag.NewFlagSet("run", flag.ContinueOnError)
+		agent := agentFlags(fs)
+		if err := fs.Parse(append([]string{"-agent", "codex", "-agent-dir", t.TempDir(), "-agent-command", command}, tc.args...)); err != nil {
+			t.Fatal(err)
+		}
+		if a := agent(); a.NoNetwork != tc.want {
+			t.Errorf("run %v: NoNetwork %v, want %v", tc.args, a.NoNetwork, tc.want)
+		}
 	}
 }

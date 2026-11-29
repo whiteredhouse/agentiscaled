@@ -95,7 +95,12 @@ func agentsRevision(agents []agentConfig) string {
 // network unless register is false (start offers its agents together).
 func (h *agentHost) serve(a *hostedAgent, saved agentConfig, register bool) (*runningAgent, api.ServiceConfig, error) {
 	ctx, cancel := context.WithCancel(h.ctx)
-	a.svc.network = h.network
+	// An agent set up without the network (-network=false) calls no
+	// other agent: its turns get no token and no agentiscale-network.
+	a.svc.network = nil
+	if !a.NoNetwork {
+		a.svc.network = h.network
+	}
 	target, done, err := serveAgent(ctx, a.svc, a.Name)
 	if err != nil {
 		cancel()
@@ -223,6 +228,9 @@ type reloadAnswer struct {
 	Kept    []string `json:"kept,omitempty"`
 	Stopped []string `json:"stopped,omitempty"`
 	Started []string `json:"started,omitempty"`
+	// Revision is that of the agents the node saved and serves
+	// (agentsRevision), which the command checks against what it sent.
+	Revision string `json:"revision,omitempty"`
 }
 
 // reloadError is why a reload did not go through: Kind says what the
@@ -235,7 +243,8 @@ type reloadError struct {
 	// node could not take the change back whole, so only a restart serves
 	// the saved settings again) or, on the command's side only,
 	// reloadUnknown (the node's answer was lost; its settings say what it
-	// serves).
+	// serves). reloadUnsupported is a request with a setting the node does
+	// not know, which it refuses before it changes anything.
 	Kind string `json:"kind"`
 	Err  string `json:"error"`
 }
@@ -245,6 +254,8 @@ const (
 	reloadBusy    = "busy"
 	reloadPartial = "partial"
 	reloadUnknown = "unknown"
+	// reloadUnsupported: the command is newer than the node.
+	reloadUnsupported = "unsupported"
 )
 
 func (e *reloadError) Error() string { return e.Err }
@@ -506,6 +517,7 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 			removeDefinitionCopies(h.dataDir, keyOf(a))
 		}
 	}
+	answer.Revision = agentsRevision(saved)
 	return answer, nil
 }
 

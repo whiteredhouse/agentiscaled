@@ -136,6 +136,10 @@ type agentConfig struct {
 	IgnoreDirInstructions bool `json:"ignore_dir_instructions,omitempty"`
 	IgnoreDirSkills       bool `json:"ignore_dir_skills,omitempty"`
 	OwnConfig             bool `json:"own_config,omitempty"`
+	// NoNetwork keeps the agent's tasks from calling the network's other
+	// agents: the node gives its runs no agentiscale-network server and no
+	// token (-network=false). Other agents can still call it.
+	NoNetwork bool `json:"no_network,omitempty"`
 	// Env locates the owner's configuration of the agent's runtime, such
 	// as CODEX_HOME, as `agent add` found it (agentOwnerEnv).
 	Env []string `json:"env,omitempty"`
@@ -235,11 +239,13 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 	fs.BoolVar(&policy.DirInstructions, "agent-dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of -agent-dir; =false ignores them")
 	fs.BoolVar(&policy.DirSkills, "agent-dir-skills", true, "Let the agent load the skills of -agent-dir; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "agent-owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in -data-dir")
+	network := fs.Bool("agent-network", true, networkFlagUsage("-agent-owner-config"))
 	return func() *agentConfig {
 		if a.Runtime == "" {
 			return nil
 		}
 		a.setPolicy(policy)
+		a.NoNetwork = !*network
 		// It runs with the owner's configuration as this shell has it,
 		// such as its CODEX_HOME (agentConfig.ownerVars).
 		if _, ok := runtimes[a.Runtime]; ok {
