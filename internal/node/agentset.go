@@ -233,9 +233,23 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 // restart of the node would cancel, or nil when none has or no node
 // answers.
 func busyAgentsError(ctx context.Context, dataDir string, only ...string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	activity, answer := askNodeActivity(ctx, dataDir)
-	if answer != nodeAnswered {
+	switch answer {
+	case nodeAnswered:
+	case nodeSilent, nodeNoActivity:
+		// No node runs, or one from before activity reports, which
+		// cannot say: as before, nothing stops the change.
 		return nil
+	default:
+		// A node that runs but did not answer may have work: only
+		// -force changes it without knowing.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("the running node did not say what its agents are doing, and applying the change may cancel their tasks: run the command again, or change it anyway with -force")
 	}
 	var busy []string
 	for name, act := range activity {

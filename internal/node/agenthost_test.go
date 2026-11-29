@@ -386,11 +386,71 @@ func TestReloadTakesBackAFailedChange(t *testing.T) {
 	}
 }
 
+// R8: taking a change back serves again every agent it can, also after
+// one that cannot be, and says which could not.
+func TestReloadServesAgainEveryAgentItCan(t *testing.T) {
+	h, reg, def := hostNode(t)
+	reg.refuse = []string{"uno", "one"}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig {
+		a[0].Name, a[1].Name = "uno", "dos"
+		return a
+	})
+	_, err := h.reload(false)
+	if reloadKind(err) != reloadPartial || !strings.Contains(err.Error(), "offer agent one") {
+		t.Fatalf("an agent that cannot be served again: %v", err)
+	}
+	if names := h.names(); len(names) != 1 || names[0] != "two" {
+		t.Errorf("served: %v", names)
+	}
+}
+
+// R4, R8: an agent served again runs with the definition it had, and the
+// node knows it as that one, so it keeps it once the command put the
+// definition's copy back.
+func TestReloadTakenBackKeepsTheDefinitionItHad(t *testing.T) {
+	h, reg, def := hostNode(t)
+	toml := writeDefinition(t, t.TempDir(), ".codex/agents/docs-writer.toml", codexAgentFile)
+	copied, err := copyDefinition(def, "two", toml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Definition = copied; return a })
+	if _, err := h.reload(false); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := loadSettings(def)
+	copyPath := definitionCopy(def, "two", copied)
+	original, _ := os.ReadFile(copyPath)
+	// A rename with a new definition that the network refuses.
+	write(t, copyPath, strings.Replace(codexAgentFile, "docs", "API docs", 1))
+	reg.refuse = []string{"renamed"}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Name = "renamed"; return a })
+	if _, err := h.reload(false); reloadKind(err) != reloadRefused {
+		t.Fatalf("a rename the network refuses: %v", err)
+	}
+	// The command puts both back, and the next change leaves two be.
+	write(t, copyPath, string(original))
+	writeSettings(t, def, before)
+	reg.take()
+	served := serviceOf(h, "two")
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[0].Description = "Changed."; return a })
+	if _, err := h.reload(false); err != nil {
+		t.Fatal(err)
+	}
+	if serviceOf(h, "two") != served {
+		t.Error("the agent served again was replaced by an unrelated change")
+	}
+	if got := reg.take(); !slices.Equal(got, []string{"withdraw one", "offer one"}) {
+		t.Errorf("registry: %v", got)
+	}
+}
+
 // standInNode answers the local agent API of a running node: what its
 // agents do, and a reload as reload says.
 type standInNode struct {
 	mu       sync.Mutex
 	activity []agentActivity
+	mute     bool // its activity API fails, as a node that hangs
 	reload   func(force bool) (int, any)
 	reloads  []bool // the force of each reload asked
 }
@@ -419,6 +479,10 @@ func inPlaceNode(t *testing.T) (def string, sup *testSupervisor, n *standInNode)
 	mux.HandleFunc("GET /agents", func(w http.ResponseWriter, r *http.Request) {
 		n.mu.Lock()
 		defer n.mu.Unlock()
+		if n.mute {
+			http.Error(w, "busy", http.StatusInternalServerError)
+			return
+		}
 		_ = json.NewEncoder(w).Encode(localAgentsActivity{Agents: append([]agentActivity{}, n.activity...)})
 	})
 	mux.HandleFunc("POST /agents/reload", func(w http.ResponseWriter, r *http.Request) {
@@ -670,6 +734,10 @@ func TestAgentRemoveFromAForegroundNodeKeepsItsDrain(t *testing.T) {
 	if loadDrain(drainPath(def, "second")) == nil || sup.stops != 0 || !strings.Contains(out.String(), "until it restarts") {
 		t.Errorf("drain %v, %d stops\n%s", loadDrain(drainPath(def, "second")), sup.stops, &out)
 	}
+	// Once the node restarted, it no longer offers the removed agent.
+	n.mu.Lock()
+	n.activity = n.activity[:1]
+	n.mu.Unlock()
 	if err := RunAgent(shortCtx(t), []string{"add", "-data-dir", def, "codex", "-y", "-name", "second", "-dir", t.TempDir(), "-command", s.Agents[1].Command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -697,6 +765,100 @@ func TestAgentRemoveRollsBackAFailedRestart(t *testing.T) {
 	}
 	if loadDrain(drainPath(def, "second")) == nil || !sup.running || sup.starts != 2 {
 		t.Errorf("drain %v, service running %v after %d starts", loadDrain(drainPath(def, "second")), sup.running, sup.starts)
+	}
+}
+
+// R1, R2, R8, R9: what agent set does for each answer of the node, with
+// another agent busy or idle: whether it restarts the node, what it saves
+// and what it says. A restart never skips the busy check without -force,
+// and a command cancelled meanwhile restarts nothing.
+func TestAgentSetForEachAnswerOfTheNode(t *testing.T) {
+	const (
+		kept    = "Kept."
+		changed = "Changed."
+	)
+	partial := func(bool) (int, any) {
+		return http.StatusInternalServerError, reloadError{Kind: reloadPartial, Err: "start agent helper: no port"}
+	}
+	for _, tc := range []struct {
+		name     string
+		reload   func(force bool) (int, any)
+		busy     bool // the other agent has a task
+		mute     bool // the node does not say what its agents do
+		cancel   bool // the command is cancelled while the node reloads
+		wantErr  string
+		restarts int
+		saved    string
+	}{
+		{name: "applied", reload: func(bool) (int, any) { return http.StatusOK, reloadAnswer{} }, busy: true, saved: changed},
+		{name: "applied though cancelled", reload: func(bool) (int, any) { return http.StatusOK, reloadAnswer{} }, busy: true, cancel: true, saved: changed},
+		{name: "refused", reload: func(bool) (int, any) {
+			return http.StatusUnprocessableEntity, reloadError{Kind: reloadRefused, Err: "no sign-in"}
+		}, wantErr: "no sign-in", saved: kept},
+		{name: "busy", reload: func(bool) (int, any) {
+			return http.StatusConflict, reloadError{Kind: reloadBusy, Err: "the change stops helper"}
+		}, wantErr: "stops helper", saved: kept},
+		{name: "answer lost", reload: func(bool) (int, any) { return http.StatusInternalServerError, nil }, wantErr: "answer was lost", saved: changed},
+		{name: "cannot reload, busy", reload: func(bool) (int, any) { return http.StatusNotFound, nil }, busy: true, wantErr: "of second", saved: kept},
+		{name: "cannot reload, idle", reload: func(bool) (int, any) { return http.StatusNotFound, nil }, restarts: 1, saved: changed},
+		{name: "cannot reload, mute", reload: func(bool) (int, any) { return http.StatusNotFound, nil }, mute: true, wantErr: "did not say", saved: kept},
+		{name: "cannot reload, cancelled", reload: func(bool) (int, any) { return http.StatusNotFound, nil }, cancel: true, wantErr: "canceled", saved: kept},
+		{name: "partly changed, busy", reload: partial, busy: true, wantErr: "of second", saved: kept},
+		{name: "partly changed, idle", reload: partial, restarts: 1, saved: changed},
+		{name: "partly changed, cancelled", reload: partial, cancel: true, wantErr: "partly changed", saved: kept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def, sup, n := inPlaceNode(t)
+			state := activityIdle
+			if tc.busy {
+				state = activityBusy
+			}
+			n.activity = []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: state}}
+			n.mute = tc.mute
+			s, _ := loadSettings(def)
+			s.Agents[0].Description = kept
+			writeSettings(t, def, s)
+			ctx, cancel := context.WithCancel(shortCtx(t))
+			n.reload = func(force bool) (int, any) {
+				if tc.cancel {
+					cancel()
+				}
+				return tc.reload(force)
+			}
+			err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-description", changed}, io.Discard)
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error %v, want %q", err, tc.wantErr)
+			}
+			if sup.starts != tc.restarts || tc.restarts == 0 && sup.stops != 0 {
+				t.Errorf("%d stops, %d starts, want %d restarts", sup.stops, sup.starts, tc.restarts)
+			}
+			if s, _ := loadSettings(def); s.Agents[0].Description != tc.saved {
+				t.Errorf("saved %q, want %q", s.Agents[0].Description, tc.saved)
+			}
+		})
+	}
+}
+
+// R11: while a node in the foreground still offers a removed agent, its
+// drain stays and its name is not taken again.
+func TestAgentAddWaitsForTheRemovedAgentToStop(t *testing.T) {
+	def, _, n := inPlaceNode(t)
+	n.activity = []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: activityIdle}}
+	s, _ := loadSettings(def)
+	s.Foreground = true
+	writeSettings(t, def, s)
+	if err := saveDrain(def, "second", drainMark{Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(shortCtx(t), []string{"remove", "-data-dir", def, "second"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	add := []string{"add", "-data-dir", def, "codex", "-y", "-name", "second", "-dir", t.TempDir(), "-command", s.Agents[1].Command}
+	if err := RunAgent(shortCtx(t), add, io.Discard); err == nil || !strings.Contains(err.Error(), "still offers the removed agent") {
+		t.Fatalf("add while the removed agent is served: %v", err)
+	}
+	if loadDrain(drainPath(def, "second")) == nil {
+		t.Error("the drain of the agent still served was lifted")
 	}
 }
 

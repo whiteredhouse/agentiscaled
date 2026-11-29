@@ -428,6 +428,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		if applied {
 			return err
 		}
+		// A command cancelled meanwhile restarts nothing.
+		if err := ctx.Err(); err != nil {
+			if partial {
+				return fmt.Errorf("the running node is partly changed, and only a restart repairs it: %w", err)
+			}
+			return err
+		}
 	}
 	// A restart starts every agent again, so each must pass its checks.
 	if otherAgentErr != nil {

@@ -221,6 +221,20 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if now, err := loadSettings(offer.dataDir); err != nil || !reflect.DeepEqual(now.Agents, saved.Agents) {
 		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
 	}
+	// An agent added anew starts out taking tasks, also where an agent
+	// removed before from a node that ran in the foreground left its
+	// drain; but while that node still offers the removed agent, the drain
+	// keeps it from taking tasks, so the name waits for its restart.
+	if !replaced && loadDrain(drainPath(offer.dataDir, offer.id)) != nil {
+		if activity, answer := askNodeActivity(ctx, offer.dataDir); answer == nodeAnswered {
+			if _, served := activity[offer.name]; served {
+				return fmt.Errorf("the running node still offers the removed agent %s until it restarts: restart it first, or pick another name", caller.QuotedAgentName(offer.name))
+			}
+		}
+		if _, err := removeDrain(offer.dataDir, offer.id); err != nil {
+			return err
+		}
+	}
 	if ask != nil {
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
@@ -240,13 +254,6 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			if restoreDefinition != nil {
 				err = errors.Join(err, restoreDefinition())
 			}
-			return err
-		}
-	}
-	// An agent added anew starts out taking tasks, also where an agent
-	// removed before from a node that ran in the foreground left its drain.
-	if !replaced {
-		if _, err := removeDrain(offer.dataDir, offer.id); err != nil {
 			return err
 		}
 	}

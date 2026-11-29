@@ -378,21 +378,26 @@ func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]boo
 		r.stop()
 		<-r.done
 	}
+	// Each agent is served again even when another cannot be.
 	again := map[*runningAgent]*runningAgent{}
-	var againErr error
+	var againErrs []error
 	for _, r := range stopping {
 		r.svc.endClose()
 		if err := r.svc.reloadDeliveries(); err != nil {
-			againErr = fmt.Errorf("agent %s: %w", r.Name, err)
-			break
+			againErrs = append(againErrs, fmt.Errorf("agent %s: %w", r.Name, err))
+			continue
 		}
 		served, _, err := h.serve(r.hostedAgent, r.saved, true)
 		if err != nil {
-			againErr = err
-			break
+			againErrs = append(againErrs, err)
+			continue
 		}
+		// It runs with the definition it had, whatever copy the
+		// command left on disk meanwhile.
+		served.definition = r.definition
 		again[r] = served
 	}
+	againErr := errors.Join(againErrs...)
 	var running []*runningAgent
 	for _, r := range current {
 		switch {
@@ -406,7 +411,7 @@ func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]boo
 	h.running = running
 	h.mu.Unlock()
 	if againErr != nil {
-		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: fmt.Sprintf("%v; and an agent it had stopped could not be served again: %v", startErr, againErr)}
+		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: fmt.Sprintf("%v; and agents it had stopped could not be served again: %v", startErr, againErr)}
 	}
 	return reloadAnswer{}, &reloadError{Kind: reloadRefused, Err: startErr.Error()}
 }
