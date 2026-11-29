@@ -262,7 +262,7 @@ offers already is refused, so that a mistyped name never changes another agent;
 `agent add -replace` sets it up anew from its flags alone. `agent list` shows the agents this machine
 offers and, while the node runs, what each is doing: `idle`, `busy` with a task, or
 `waiting for an answer` to a question it asked its caller (see [Connect agents](connect-agents.md)), with how long. `agent remove <name>` stops offering one, leaving its directory as it
-is; `agent add`, `agent set` and `agent remove` restart the node's background service. `up` keeps the offered agents as
+is; `agent add`, `agent set` and `agent remove` apply to the running node at once (see [Change an agent](#change-an-agent)). `up` keeps the offered agents as
 they are; it takes no agent flags. `status`, `down` and `reset` address
 this same node. Reset keeps its agents' configuration and runtime sign-ins.
 
@@ -301,11 +301,24 @@ it only by its new name: whatever calls it by the old one, such as a script,
 prompt, workflow or a task reference from before, needs the new name, and
 `agent add` can offer a new agent under the old one.
 
-`agent set` restarts the node, which cancels the running tasks of every agent it
-offers, so it refuses while any of them has a task running or waiting for an
-answer, and names them. Let them finish, such as with `agent drain <name> -wait`,
-or pass `-force`. A change that fails, such as when the background service does
-not start, leaves the agent's settings and definition as they were.
+When the node runs as its background service and offers agents before and after
+the change, `agent add`, `agent set`, `agent rename` and `agent remove` apply it
+to the running node without a restart: the node stops and starts only the agents
+that change, and its other agents keep their tasks and their questions. Stopping
+an agent cancels its tasks, so the command refuses while the agent it stops (the
+one it changes, removes or, with `add -replace`, replaces) has a task running or
+waiting for an answer, and names it. Let it finish, such as with
+`agent drain <name> -wait`, or pass `-force`. The node checks the changed agent as
+it does when it starts, and refuses a change it cannot apply without changing
+anything; the settings and definition then stay as they were.
+
+Otherwise the command restarts the node, which cancels the running tasks of every
+agent it offers, so it refuses while any of them has one, unless `-force`. That is
+the case for a node in the foreground, one that offers no agent before or after
+the change, one run from a shell with another `PATH`, and a node from before this
+version. `up` always restarts the node. A change that fails, such as when the
+background service does not start, leaves the agent's settings and definition as
+they were.
 
 ### Drain an agent
 

@@ -78,6 +78,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in the node's data directory")
 	replace := fs.Bool("replace", false, "Replace the agent of the same name this machine offers, if any, with one set up from these flags alone; it keeps its state, such as its drain and private sign-in. 'agentiscaled agent set' changes only the settings it is given")
 	assumeYes := fs.Bool("y", false, "Ask nothing; take every default")
+	force := fs.Bool("force", false, "With -replace, replace the agent even while it has a task running or waiting for an answer, which the change cancels; and when the node must restart, which stops every agent, restart it even while one has")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: agentiscaled agent add [RUNTIME] [flags]\n\nRUNTIME is one of %s; in a terminal, without one, add asks.\nadd offers a new agent; it refuses a name this machine offers already unless -replace is given.\nChange an agent with 'agentiscaled agent set NAME'.\n\n", strings.Join(runtimeNames(), ", "))
 		fs.PrintDefaults()
@@ -250,7 +251,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if *replace {
 		change = agentReplace
 	}
-	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change, locked: true, restoreState: restoreDefinition}); err != nil {
+	if err := bringUp(ctx, []string{"-data-dir", offer.dataDir, "-y"}, out, upOptions{addAgent: &add, noEnroll: true, change: change, locked: true, inPlace: true, refuseBusy: !*force, restoreState: restoreDefinition}); err != nil {
 		if replaced {
 			return rollBack(err, restoreSettings, restoreDefinition)
 		}
@@ -275,6 +276,7 @@ func notJoinedError(dataDir string) error {
 func runAgentRemove(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent remove", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	force := fs.Bool("force", false, "Remove the agent even while it has a task running or waiting for an answer, which the removal cancels; and when the node must restart, which stops every agent, restart it even while one has")
 	rest, err := parseInterleaved(fs, args)
 	if err != nil {
 		return err
@@ -302,17 +304,47 @@ func runAgentRemove(args []string, out io.Writer) error {
 		return err
 	}
 	name, key := s.Agents[i].Name, s.Agents[i].stateKey()
-	s.Agents = slices.DeleteFunc(s.Agents, func(a agentConfig) bool { return a.Name == name })
+	saved := s
+	s.Agents = slices.DeleteFunc(slices.Clone(s.Agents), func(a agentConfig) bool { return a.Name == name })
+	// Its state goes once the node no longer serves it, which reads it.
+	forget := func() {
+		removeDefinitionCopies(dir, key)
+		// An agent offered again starts out taking tasks.
+		if _, err := removeDrain(dir, key); err != nil {
+			fmt.Fprintf(out, "Could not lift its drain: %v\n", err)
+		}
+	}
+	gone := fmt.Sprintf("This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
+	svc := newService(dir)
+	running := false
+	if svc != nil && !s.Foreground && svc.installed() {
+		_, running = svc.state(context.Background())
+	}
+	// A node that keeps serving other agents stops this one alone.
+	if len(s.Agents) > 0 && inPlacePossible(dir, saved) {
+		applied, partial, err := applyInPlace(context.Background(), dir, saved, s, *force, out)
+		if applied {
+			if err == nil {
+				forget()
+				fmt.Fprint(out, gone)
+			}
+			return err
+		}
+		*force = *force || partial
+	}
+	// A restart stops every agent of the node.
+	if running && !*force {
+		if err := busyAgentsError(context.Background(), dir); err != nil {
+			return err
+		}
+	}
 	if err := saveSettings(dir, s); err != nil {
 		return fmt.Errorf("save settings: %w", err)
 	}
-	removeDefinitionCopies(dir, key)
-	// An agent offered again starts out taking tasks.
-	if _, err := removeDrain(dir, key); err != nil {
-		fmt.Fprintf(out, "Could not lift its drain: %v\n", err)
-	}
-	fmt.Fprintf(out, "This machine no longer offers %s; its directory stays as it is.\n", caller.ShownAgentName(name))
-	return restartNode(dir, s, newService(dir), out)
+	err = restartNode(dir, s, svc, out)
+	forget()
+	fmt.Fprint(out, gone)
+	return err
 }
 
 // restartNode restarts a node's background service so that it runs with
@@ -438,6 +470,104 @@ const (
 	nodeUnreachable                   // no answer for another reason, such as a timeout
 	nodeBadAnswer                     // an answer that cannot be read
 )
+
+// errReloadUnavailable says the node running from dataDir cannot change
+// its agents in place: it is not running, serves no agent (no local agent
+// API) or is from before reloads. The command restarts it instead.
+var errReloadUnavailable = errors.New("the node cannot change its agents in place")
+
+// reloadTimeout bounds a reload, which checks each changed agent's runtime
+// and offers it to the network, which waits for a router.
+var reloadTimeout = 2 * time.Minute
+
+// askNodeReload asks the node running from dataDir to serve the agents its
+// saved settings name now (agentHost.reload), stopping a busy one only
+// with force. Its error is a *reloadError when the node answered why, and
+// errReloadUnavailable when it cannot reload.
+func askNodeReload(ctx context.Context, dataDir string, force bool) (reloadAnswer, error) {
+	ctx, cancel := context.WithTimeout(ctx, reloadTimeout)
+	defer cancel()
+	client := nodeclient.SocketClient(filepath.Join(dataDir, localAgentSocketName))
+	defer client.CloseIdleConnections()
+	body, _ := json.Marshal(reloadRequest{Force: force})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://agentiscaled/agents/reload", bytes.NewReader(body))
+	if err != nil {
+		return reloadAnswer{}, errReloadUnavailable
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrPermission) {
+			return reloadAnswer{}, errReloadUnavailable
+		}
+		// The node may have changed part of it before the answer was lost.
+		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: "no answer from the node: " + err.Error()}
+	}
+	defer resp.Body.Close()
+	limited := io.LimitReader(resp.Body, 1<<20)
+	switch resp.StatusCode {
+	case http.StatusOK:
+		var answer reloadAnswer
+		if err := json.NewDecoder(limited).Decode(&answer); err != nil {
+			return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: "the node's answer cannot be read"}
+		}
+		return answer, nil
+	case http.StatusNotFound, http.StatusMethodNotAllowed:
+		return reloadAnswer{}, errReloadUnavailable
+	}
+	var rerr reloadError
+	if err := json.NewDecoder(limited).Decode(&rerr); err != nil || rerr.Kind == "" {
+		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: fmt.Sprintf("the node answered %s", resp.Status)}
+	}
+	return reloadAnswer{}, &rerr
+}
+
+// inPlacePossible says whether a change of the agents alone may be applied
+// to the node running from dataDir with s without a restart (applyInPlace,
+// bringUp's inPlace): it runs as its background service, serves agents
+// and was started with this shell's PATH.
+func inPlacePossible(dataDir string, s settings) bool {
+	svc := newService(dataDir)
+	if svc == nil || s.Foreground || len(s.Agents) == 0 || os.Getenv("PATH") != s.Path {
+		return false
+	}
+	_, running := svc.state(context.Background())
+	return running
+}
+
+// applyInPlace saves next, which differs from saved, the settings the node
+// runs with, only in its agents, and asks the running node to apply it
+// without a restart (agentHost.reload). applied says the command is done:
+// the node serves next, or err says why it refused, and then the node
+// serves what it served and the settings are saved back. Otherwise the
+// settings are saved back too and the caller restarts the node: when it
+// cannot reload, or, with partial, when it changed only part of it, which
+// only a restart repairs.
+func applyInPlace(ctx context.Context, dataDir string, saved, next settings, force bool, out io.Writer) (applied, partial bool, err error) {
+	if err := saveSettings(dataDir, next); err != nil {
+		return true, false, fmt.Errorf("save settings: %w", err)
+	}
+	_, err = askNodeReload(ctx, dataDir, force)
+	var rerr *reloadError
+	switch {
+	case err == nil:
+		fmt.Fprintln(out, "The running node applied the change without a restart; its other agents kept their tasks.")
+		return true, false, nil
+	case errors.Is(err, errReloadUnavailable):
+	case errors.As(err, &rerr) && rerr.Kind == reloadPartial:
+		fmt.Fprintf(out, "The running node could not apply all of the change in place (%v); restarting it.\n", err)
+		partial = true
+	default:
+		applied = true
+	}
+	if serr := saveSettings(dataDir, saved); serr != nil {
+		return true, partial, errors.Join(err, fmt.Errorf("put back the previous settings: %w", serr))
+	}
+	if applied {
+		return true, false, err
+	}
+	return false, partial, nil
+}
 
 // askNodeActivity asks the node running from dataDir what its agents are
 // doing, within ctx and activityTimeout. Only nodeAnswered says what the

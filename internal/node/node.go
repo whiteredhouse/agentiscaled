@@ -451,6 +451,8 @@ func run(ctx context.Context, c config) error {
 	}
 	defer store.Close()
 
+	// The agents as saved, which a reload compares with (agentHost).
+	savedAgents := slices.Clone(c.agents)
 	agents, err := newAgents(ctx, &c)
 	if err != nil {
 		return err
@@ -530,6 +532,7 @@ func run(ctx context.Context, c config) error {
 			return fmt.Errorf("register services: %w", err)
 		}
 	}
+	var host *agentHost
 	if len(agents) > 0 {
 		// The agents' tasks reach the network's other agents through the
 		// node's API and the local agent API, both started below.
@@ -540,48 +543,34 @@ func run(ctx context.Context, c config) error {
 		if err != nil {
 			return fmt.Errorf("start the agents' network API: %w", err)
 		}
-		var stopped []<-chan struct{}
+		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
+		host.started = func(ctx context.Context, a *hostedAgent) {
+			// Each agent's skills are read on their own, first right
+			// away, so that a slow directory never holds up the node or
+			// the activity reports. Until then the metadata lists none.
+			go refreshSkillsEvery(ctx, []*agentService{a.svc})
+			log.Printf("serving a2a://%s: %s agent in %s", a.Name, a.Runtime, a.Dir)
+			go warnDuplicateAgent(ctx, node.Host.ID().String(), a.Name, func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
+				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, a.Name)
+			})
+		}
 		defer func() {
 			// Cancel every service before joining any of them, including
 			// when startup fails after a service has begun accepting tasks.
 			stopNode()
-			for _, done := range stopped {
-				<-done
+			host.mu.RLock()
+			running := slices.Clone(host.running)
+			host.mu.RUnlock()
+			for _, r := range running {
+				<-r.done
 			}
 		}()
-		var services []api.ServiceConfig
-		for _, a := range agents {
-			a.svc.network = network
-			target, done, err := serveAgent(nodeCtx, a.svc, a.Name)
-			if err != nil {
-				return fmt.Errorf("start agent %s: %w", a.Name, err)
-			}
-			stopped = append(stopped, done)
-			a.target = target
-			services = append(services, api.ServiceConfig{
-				Type:        api.ServiceTypeStringA2A,
-				Name:        a.Name,
-				Description: a.svc.cardDescription(),
-				TargetURL:   target,
-				// A drained agent is never listed as taking tasks, also
-				// not before its first activity report.
-				Metadata: a.svc.activity().serviceMetadata(),
-			})
-		}
-		if err := node.RegisterStaticServices(ctx, services); err != nil {
-			return fmt.Errorf("register agents: %w", err)
+		if err := host.start(agents, savedAgents); err != nil {
+			return err
 		}
 		// The catalog reports say what each agent is doing, for the owner's
 		// console; never what a task asks or returns.
-		svcs := make([]*agentService, 0, len(agents))
-		for _, a := range agents {
-			svcs = append(svcs, a.svc)
-		}
-		// Each agent's skills are read on their own, first right away, so
-		// that a slow directory never holds up the node's start or the
-		// activity reports. Until then the metadata lists no skills.
-		go refreshSkillsEvery(nodeCtx, svcs)
-		go reportActivity(nodeCtx, svcs, func(name string, status *api.ServiceStatus) {
+		go reportActivity(nodeCtx, host.services, func(name string, status *api.ServiceStatus) {
 			// The times are the node's clock, which JSON can always render;
 			// a refusal would mean a clock past year 9999.
 			if err := node.SetServiceStatus(api.ServiceType_SERVICE_TYPE_A2A, name, status); err != nil {
@@ -601,28 +590,12 @@ func run(ctx context.Context, c config) error {
 		return fmt.Errorf("start node API: %w", err)
 	}
 	defer srv.Close()
-	if len(agents) > 0 {
-		targets := map[caller.AgentName]string{}
-		for _, a := range agents {
-			targets[a.svc.name] = a.target
-		}
-		svcs := make([]*agentService, 0, len(agents))
-		for _, a := range agents {
-			svcs = append(svcs, a.svc)
-		}
-		localAPI, err := serveLocalAgent(nodeCtx, node, nodeConfig, targets, c.dataDir, func() []agentActivity {
-			return agentsActivity(svcs)
-		}, svcs)
+	if host != nil {
+		localAPI, err := serveLocalHost(nodeCtx, node, nodeConfig, host, c.dataDir)
 		if err != nil {
 			return fmt.Errorf("start local agent API: %w", err)
 		}
 		defer localAPI.Close()
-		for _, a := range agents {
-			log.Printf("serving a2a://%s: %s agent in %s", a.Name, a.Runtime, a.Dir)
-			go warnDuplicateAgent(nodeCtx, node.Host.ID().String(), a.Name, func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
-				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, a.Name)
-			})
-		}
 	}
 	log.Printf("agentiscaled running")
 

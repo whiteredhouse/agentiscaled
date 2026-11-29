@@ -38,7 +38,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime, as this shell finds it (such as CODEX_HOME); =false uses an isolated configuration in the node's data directory")
-	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the node's restart cancels")
+	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the change cancels")
 	assumeYes := fs.Bool("y", false, "Ask nothing, such as to sign a new runtime in")
 	fs.Usage = func() {
 		fmt.Fprint(fs.Output(), "usage: agentiscaled agent set [NAME] -FLAG VALUE ...\n\nChanges the settings it is given of an agent this machine offers and keeps the rest,\nand the agent's state: its private sign-in, drain and delivery history. NAME may be\nleft out when this machine offers one agent. The node restarts to apply the change.\n\n")
@@ -78,12 +78,16 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	// now as its ID, so that a new name leaves the state where it is.
 	a.ID = old.stateKey()
 
-	// The node restarts to apply any change, which cancels the tasks of
-	// every agent it offers, not only this one's. Asked now, so that the
-	// command stops before any question, and again by bringUp just before
-	// it stops the node (refuseBusy), for a task that began meanwhile.
+	// The change stops the agent, which cancels its tasks, and a restart
+	// of the node every agent's. Asked now, so that the command stops
+	// before any question; the node asks again as it stops the agent
+	// (agentHost.reload), or bringUp before a restart (refuseBusy).
 	if !*force {
-		if err := busyAgentsError(ctx, dataAbs); err != nil {
+		var only []string
+		if inPlacePossible(dataAbs, s) {
+			only = []string{old.Name}
+		}
+		if err := busyAgentsError(ctx, dataAbs, only...); err != nil {
 			return err
 		}
 	}
@@ -206,7 +210,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate, locked: true, refuseBusy: !*force, restoreState: restoreDefinition}
+	opts := upOptions{addAgent: &a, noEnroll: true, savedEnv: !shellEnv, change: agentUpdate, locked: true, inPlace: true, refuseBusy: !*force, restoreState: restoreDefinition}
 	if err := bringUp(ctx, []string{"-data-dir", dataAbs, "-y"}, out, opts); err != nil {
 		return rollBack(err, restoreSettings, restoreDefinition)
 	}
@@ -224,16 +228,20 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	return nil
 }
 
-// busyAgentsError says which agents of the node running from dataDir have
-// a task running or waiting for an answer, which a restart of the node
-// would cancel, or nil when none has or no node answers.
-func busyAgentsError(ctx context.Context, dataDir string) error {
+// busyAgentsError says which agents of the node running from dataDir, of
+// only when given, have a task running or waiting for an answer, which a
+// restart of the node would cancel, or nil when none has or no node
+// answers.
+func busyAgentsError(ctx context.Context, dataDir string, only ...string) error {
 	activity, answer := askNodeActivity(ctx, dataDir)
 	if answer != nodeAnswered {
 		return nil
 	}
 	var busy []string
 	for name, act := range activity {
+		if len(only) > 0 && !slices.Contains(only, name) {
+			continue
+		}
 		if act.State == activityBusy || act.Waiting > 0 {
 			busy = append(busy, caller.ShownAgentName(name))
 		}
@@ -242,7 +250,7 @@ func busyAgentsError(ctx context.Context, dataDir string) error {
 		return nil
 	}
 	slices.Sort(busy)
-	return fmt.Errorf("the node restarts to apply the change, which would cancel the tasks running or waiting for an answer of %s: let them finish first, such as with 'agentiscaled agent drain %s -wait', or change it anyway with -force", strings.Join(busy, ", "), busy[0])
+	return fmt.Errorf("applying the change would cancel the tasks running or waiting for an answer of %s: let them finish first, such as with 'agentiscaled agent drain %s -wait', or change it anyway with -force", strings.Join(busy, ", "), busy[0])
 }
 
 // rollBack puts back the settings and definition copy that a failed change
@@ -266,7 +274,7 @@ func rollBack(err error, restoreSettings func() error, restoreDefinition func() 
 func runAgentRename(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent rename", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
-	force := fs.Bool("force", false, "Rename the agent even while it has a task running or waiting for an answer, which the node's restart cancels")
+	force := fs.Bool("force", false, "Rename the agent even while it has a task running or waiting for an answer, which the change cancels")
 	fs.Usage = func() {
 		fmt.Fprint(fs.Output(), "usage: agentiscaled agent rename OLD NEW\n\nGives an agent this machine offers a new name in your network, as 'agentiscaled agent set OLD -name NEW' does.\nIt keeps its state; whatever calls it by its old name needs the new one.\n\n")
 		fs.PrintDefaults()

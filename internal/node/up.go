@@ -211,6 +211,9 @@ type upOptions struct {
 	// bringUp fails and restarts the previous service: before that
 	// restart, which reads it.
 	restoreState func() error
+	// inPlace has the running node apply the change without a restart
+	// when it can (applyInPlace): only the agents change.
+	inPlace bool
 	// refuseBusy stops before the node's background service is stopped
 	// when any of its agents has a task running or waiting for an answer,
 	// which the restart would cancel (busyAgentsError), as `agent set`
@@ -396,6 +399,24 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	// would refuse is refused here, before anything is saved or stopped.
 	if err := agentsTogether(c.agents, c.dataDir); err != nil {
 		return err
+	}
+
+	// A change of agents alone, which a node that serves agents before and
+	// after it applies in place, keeping its other agents and their tasks.
+	if opts.inPlace && haveSaved && !*noService && len(c.agents) > 0 {
+		if inPlacePossible(c.dataDir, saved) {
+			next := saved
+			next.Agents = c.agents
+			applied, partial, err := applyInPlace(ctx, c.dataDir, saved, next, !opts.refuseBusy, out)
+			if applied {
+				return err
+			}
+			// A node that changed part of it serves neither the old
+			// agents nor the new: only the restart below repairs it.
+			if partial {
+				opts.refuseBusy = false
+			}
+		}
 	}
 
 	exe, err := stableExecutable()

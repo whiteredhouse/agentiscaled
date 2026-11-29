@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,21 +48,56 @@ type agentSocketContextKey struct{}
 func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, targets map[caller.AgentName]string, dataDir string, activity func() []agentActivity, drains []*agentService) (*http.Server, error) {
 	proxies := map[caller.AgentName]*httputil.ReverseProxy{}
 	for name, target := range targets {
-		backend, err := url.Parse(target)
-		if err != nil || backend == nil || backend.User == nil {
-			return nil, fmt.Errorf("invalid local agent backend for %s", name)
+		proxy, err := localAgentProxy(target)
+		if err != nil {
+			return nil, fmt.Errorf("%v for %s", err, name)
 		}
-		token, ok := backend.User.Password()
-		if !ok || token == "" {
-			return nil, fmt.Errorf("local agent backend for %s has no credential", name)
-		}
-		backend.User = nil
-		proxies[name] = &httputil.ReverseProxy{Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(backend)
-			pr.Out.Header.Set("Authorization", "Bearer "+token)
-		}}
+		proxies[name] = proxy
 	}
 	names := slices.Sorted(maps.Keys(proxies))
+	src := localAgentSource{
+		proxy:    func(name caller.AgentName) *httputil.ReverseProxy { return proxies[name] },
+		names:    func() []caller.AgentName { return names },
+		activity: activity,
+	}
+	if drains != nil {
+		src.drains = func() []*agentService { return drains }
+	}
+	return serveLocalAgentFrom(ctx, node, cfg, src, dataDir)
+}
+
+// serveLocalHost serves the local agent API for the agents host serves,
+// which a reload changes (POST /agents/reload).
+func serveLocalHost(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, host *agentHost, dataDir string) (*http.Server, error) {
+	return serveLocalAgentFrom(ctx, node, cfg, localAgentSource{
+		proxy:    host.proxy,
+		names:    host.names,
+		activity: func() []agentActivity { return agentsActivity(host.services()) },
+		drains:   host.services,
+		reload:   host.reload,
+	}, dataDir)
+}
+
+// localAgentSource is what the local agent API serves: how it reaches each
+// agent, their names, what they do, the ones a drain waits for, and how
+// the node reloads them; a nil one is not served.
+type localAgentSource struct {
+	proxy    func(caller.AgentName) *httputil.ReverseProxy
+	names    func() []caller.AgentName
+	activity func() []agentActivity
+	drains   func() []*agentService
+	reload   func(force bool) (reloadAnswer, error)
+}
+
+// reloadRequest asks the node to serve the agents its settings name now.
+type reloadRequest struct {
+	// Force stops an agent that has a task running or waiting for an
+	// answer, which the stop cancels.
+	Force bool `json:"force,omitempty"`
+}
+
+func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, src localAgentSource, dataDir string) (*http.Server, error) {
+	activity := src.activity
 	authorization := nodeclient.SocketClient(filepath.Join(dataDir, meshnode.DefaultSocketName))
 	authorization.Timeout = 5 * time.Second
 	authorization.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -73,7 +107,7 @@ func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mes
 			http.Error(w, "Unix socket required", http.StatusForbidden)
 			return
 		}
-		info := localAgentInfo{PeerID: node.Host.ID().String(), Services: names}
+		info := localAgentInfo{PeerID: node.Host.ID().String(), Services: src.names()}
 		if r.Method == http.MethodGet && r.URL.Path == "/info" {
 			if activity != nil {
 				for _, a := range activity() {
@@ -105,8 +139,12 @@ func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mes
 			_ = json.NewEncoder(w).Encode(info)
 			return
 		}
-		if r.Method == http.MethodPost && r.URL.Path == "/agents/drain/wait" && drains != nil {
-			serveDrainWait(w, r, drains, dataDir)
+		if r.Method == http.MethodPost && r.URL.Path == "/agents/drain/wait" && src.drains != nil {
+			serveDrainWait(w, r, src.drains(), dataDir)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/agents/reload" && src.reload != nil {
+			serveReload(w, r, src.reload)
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/agents" && activity != nil {
@@ -118,9 +156,9 @@ func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mes
 		rest, ok := strings.CutPrefix(r.URL.Path, "/a2a/"+info.PeerID+"/")
 		segment, sub, _ := strings.Cut(rest, "/")
 		name, err := caller.ParseAgentName(segment)
-		proxy := proxies[name]
-		if err != nil {
-			proxy = nil
+		var proxy *httputil.ReverseProxy
+		if err == nil {
+			proxy = src.proxy(name)
 		}
 		backendPath, allowedMethod := "/", http.MethodPost
 		switch {
@@ -190,6 +228,34 @@ func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mes
 	}()
 	go func() { <-ctx.Done(); _ = server.Close() }()
 	return server, nil
+}
+
+// serveReload answers POST /agents/reload: 200 with what the node did, or
+// with a reloadError, 409 when an agent it would stop is busy, 422 when a
+// check failed (the node changed nothing in either case) and 500 when it
+// is partly changed.
+func serveReload(w http.ResponseWriter, r *http.Request, reload func(force bool) (reloadAnswer, error)) {
+	var req reloadRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	answer, err := reload(req.Force)
+	w.Header().Set("Content-Type", "application/json")
+	var rerr *reloadError
+	switch {
+	case err == nil:
+		_ = json.NewEncoder(w).Encode(answer)
+		return
+	case !errors.As(err, &rerr):
+		rerr = &reloadError{Kind: reloadPartial, Err: err.Error()}
+	}
+	status := map[string]int{reloadBusy: http.StatusConflict, reloadRefused: http.StatusUnprocessableEntity}[rerr.Kind]
+	if status == 0 {
+		status = http.StatusInternalServerError
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(rerr)
 }
 
 // authorizeLocalAgent checks the provider with public policy primitives, then

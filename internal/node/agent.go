@@ -321,6 +321,9 @@ type agentService struct {
 
 	mu      sync.Mutex
 	current *agentRun
+	// closing is set when the node is about to stop the agent to change
+	// it (beginClose): it takes no new task and no answer from then on.
+	closing bool
 	// waiting holds the tasks whose agent asked the caller a question,
 	// until the answer comes.
 	waiting map[a2a.TaskID]*waitingTask
@@ -474,6 +477,20 @@ func loadDeliveries(path string) (*deliveries, error) {
 			return d, nil
 		}
 	}
+}
+
+// reloadDeliveries reads the agent's delivery record again, for a service
+// made while another of the same agent still served and may have recorded
+// a task since.
+func (s *agentService) reloadDeliveries() error {
+	d, err := loadDeliveries(s.delivered.path)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.delivered = d
+	s.mu.Unlock()
+	return nil
 }
 
 func (d *deliveries) first(sender, messageID string) (a2a.TaskID, bool) {
@@ -705,6 +722,29 @@ func (s *agentService) release(task a2a.TaskID) {
 	}
 }
 
+// beginClose readies the agent to be stopped for a change: unless force,
+// it refuses when the agent has a task running or waiting for an answer,
+// which the stop would cancel, and gives busy true; otherwise the agent
+// takes no new task or answer from now on (admit), in the same critical
+// section as the check, so none can start before the stop. endClose takes
+// that back when the change does not go ahead.
+func (s *agentService) beginClose(force bool) (busy bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !force && (s.current != nil || len(s.waiting) > 0) {
+		return true
+	}
+	s.closing = true
+	return false
+}
+
+// endClose lets an agent that beginClose readied take tasks again.
+func (s *agentService) endClose() {
+	s.mu.Lock()
+	s.closing = false
+	s.mu.Unlock()
+}
+
 // shutdown runs after the service context is cancelled.
 func (s *agentService) shutdown() {
 	s.mu.Lock()
@@ -850,6 +890,8 @@ func (s *agentService) admit(execCtx *a2asrv.ExecutorContext, from taskSender, f
 	switch {
 	case s.life.Err() != nil:
 		return nil, prior, "refused: the node is shutting down", nil
+	case s.closing:
+		return nil, prior, "refused: " + s.name.String() + " is being changed on its node; try again in a moment", nil
 	case fromErr != nil:
 		return nil, prior, "refused: " + fromErr.Error(), nil
 	case prior != nil && prior.sender != sender:
@@ -1070,18 +1112,24 @@ func refreshSkillsEvery(ctx context.Context, agents []*agentService) {
 
 // reportActivity hands each agent's activity to setStatus, and its
 // metadata to setMetadata when it changes, until ctx ends.
-func reportActivity(ctx context.Context, agents []*agentService, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
+func reportActivity(ctx context.Context, agents func() []*agentService, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
 	ticker := time.NewTicker(activityEvery)
 	defer ticker.Stop()
-	reported := map[caller.AgentName]map[string]string{}
+	reported := map[*agentService]map[string]string{}
 	for {
-		for _, s := range agents {
+		now := agents()
+		for s := range reported {
+			if !slices.Contains(now, s) {
+				delete(reported, s) // stopped by a reload
+			}
+		}
+		for _, s := range now {
 			a := s.activity()
 			setStatus(s.name.String(), a.serviceStatus())
 			md := a.serviceMetadata()
-			if last, ok := reported[s.name]; !ok || !maps.Equal(last, md) {
+			if last, ok := reported[s]; !ok || !maps.Equal(last, md) {
 				setMetadata(s.name.String(), md)
-				reported[s.name] = md
+				reported[s] = md
 			}
 		}
 		select {
