@@ -25,10 +25,12 @@ The agentiscale skill teaches an agent when and how to find and call the other
 agents of your network. print (the default) writes its SKILL.md to standard
 output, or with FILE one of the references it links to, such as
 references/cli.md. install writes all its files where each RUNTIME (claude,
-codex; both when none is named) loads skills:
+codex or universal; claude and codex when none is named) loads skills:
 
-  claude  $CLAUDE_CONFIG_DIR/skills/agentiscale, by default ~/.claude/skills/agentiscale
-  codex   ~/.agents/skills/agentiscale
+  claude     $CLAUDE_CONFIG_DIR/skills/agentiscale, by default ~/.claude/skills/agentiscale
+  codex      ~/.agents/skills/agentiscale
+  universal  ~/.agents/skills/agentiscale, the shared directory that Codex and
+             other agents read
 
 With -dir, it installs into that project instead: DIR/.claude/skills/agentiscale
 and DIR/.agents/skills/agentiscale. Running install again updates the skill to
@@ -84,6 +86,10 @@ func RunSkill(args []string, out, errOut io.Writer) error {
 // knows; an agent of the acp runtime keeps its skills its own way.
 var skillRuntimes = []string{"claude", "codex"}
 
+// universalSkills names the shared ~/.agents/skills directory, which Codex
+// and other agents read, for skill install; it installs where codex does.
+const universalSkills = "universal"
+
 // SkillRuntimes are the runtimes whose skills directory skill install knows.
 func SkillRuntimes() []string { return slices.Clone(skillRuntimes) }
 
@@ -121,8 +127,11 @@ func installSkill(names []string, project string, out io.Writer) error {
 	}
 	var dirs []string
 	for _, name := range names {
+		if name == universalSkills {
+			name = "codex"
+		}
 		if !slices.Contains(skillRuntimes, name) {
-			return fmt.Errorf("unknown runtime %q: use %s", name, strings.Join(skillRuntimes, " or "))
+			return fmt.Errorf("unknown runtime %q: use %s or %s", name, strings.Join(skillRuntimes, ", "), universalSkills)
 		}
 		dir, err := skillDir(name, project)
 		if err != nil {

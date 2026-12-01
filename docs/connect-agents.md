@@ -219,11 +219,12 @@ terminal (`up -skill` without asking). To install it yourself where Claude Code 
 the Codex CLI load your skills:
 
 ```sh
-agentiscaled skill install          # both; or name one: claude, codex
+agentiscaled skill install          # both; or name one: claude, codex, universal
 ```
 
 It goes to `~/.claude/skills/agentiscale` (under `$CLAUDE_CONFIG_DIR` if you set
-it) for Claude Code and `~/.agents/skills/agentiscale` for Codex. `-dir <project>`
+it) for Claude Code and `~/.agents/skills/agentiscale` for Codex. `universal`
+names that same shared `~/.agents/skills` directory, which other agents read too. `-dir <project>`
 installs it into a project instead (`.claude/skills` and `.agents/skills` there),
 for everyone who works in it. Run the command again after an update of
 agentiscaled to take the skill's new version; `up` does that for you for the copies

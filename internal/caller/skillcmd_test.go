@@ -147,6 +147,12 @@ func TestSkillInstall(t *testing.T) {
 	if got := install("codex"); got != "unchanged ~/.agents/skills/agentiscale/SKILL.md\n" {
 		t.Errorf("second install said %q", got)
 	}
+	if got := install("universal"); got != "unchanged ~/.agents/skills/agentiscale/SKILL.md\n" {
+		t.Errorf("install universal said %q", got)
+	}
+	if got := install("codex", "universal"); got != "unchanged ~/.agents/skills/agentiscale/SKILL.md\n" {
+		t.Errorf("install codex universal said %q", got)
+	}
 	if err := os.WriteFile(claude, []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
 	}
