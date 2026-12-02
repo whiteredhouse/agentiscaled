@@ -25,7 +25,7 @@ The agentiscale skill teaches an agent when and how to find and call the other
 agents of your network. print (the default) writes its SKILL.md to standard
 output, or with FILE one of the references it links to, such as
 references/cli.md. install writes all its files where each RUNTIME (claude,
-codex or universal; claude and codex when none is named) loads skills:
+codex or universal; universal when none is named) loads skills:
 
   claude     $CLAUDE_CONFIG_DIR/skills/agentiscale, by default ~/.claude/skills/agentiscale
   codex      ~/.agents/skills/agentiscale
@@ -33,7 +33,7 @@ codex or universal; claude and codex when none is named) loads skills:
              other agents read
 
 With -dir, it installs into that project instead: DIR/.claude/skills/agentiscale
-and DIR/.agents/skills/agentiscale. Running install again updates the skill to
+for claude, DIR/.agents/skills/agentiscale for codex and universal. Running install again updates the skill to
 this agentiscaled's version. agentiscaled up offers to install the skill for
 the runtimes it finds, and updates the copies in your user skills.
 
@@ -120,10 +120,11 @@ func SkillManaged(dir string) bool {
 // says what it did: installed, updated or unchanged.
 func InstallSkillDir(dir string) (string, error) { return installSkillFiles(dir) }
 
-// installSkill writes the skill for each runtime named, all when none is.
+// installSkill writes the skill for each runtime named, the shared
+// universal directory when none is.
 func installSkill(names []string, project string, out io.Writer) error {
 	if len(names) == 0 {
-		names = skillRuntimes
+		names = []string{universalSkills}
 	}
 	var dirs []string
 	for _, name := range names {

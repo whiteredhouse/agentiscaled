@@ -138,7 +138,13 @@ func (s *skillStep) run(out io.Writer) {
 		fmt.Fprintf(out, "  %s: %s %s\n", skillRuntimeNames[t.runtime], did, cli.HomeRelative(filepath.Join(t.dir, "SKILL.md")))
 	}
 	if !have && len(s.missing()) > 0 {
-		fmt.Fprintln(out, "\nTeach "+strings.Join(s.missing(), " and ")+" to call your other agents with 'agentiscaled skill install'.")
+		var runtimes []string
+		for _, t := range s.targets {
+			if !t.installed {
+				runtimes = append(runtimes, t.runtime)
+			}
+		}
+		fmt.Fprintln(out, "\nTeach "+strings.Join(s.missing(), " and ")+" to call your other agents with 'agentiscaled skill install "+strings.Join(runtimes, " ")+"'.")
 	}
 }
 

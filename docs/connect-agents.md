@@ -215,17 +215,19 @@ network and how: which tools to use, what to put in the request, how to follow
 the task and answer its questions, and what to do when it fails. It covers the
 `agentiscale` MCP server, the `agentiscale-network` server of a hosted agent and
 `agentiscaled task send` in a shell. `agentiscaled up` offers to install it in a
-terminal (`up -skill` without asking). To install it yourself where Claude Code and
-the Codex CLI load your skills:
+terminal (`up -skill` without asking). To install it yourself:
 
 ```sh
-agentiscaled skill install          # both; or name one: claude, codex, universal
+agentiscaled skill install          # the shared ~/.agents/skills (Codex and others)
+agentiscaled skill install claude   # Claude Code's ~/.claude/skills
 ```
 
-It goes to `~/.claude/skills/agentiscale` (under `$CLAUDE_CONFIG_DIR` if you set
-it) for Claude Code and `~/.agents/skills/agentiscale` for Codex. `universal`
-names that same shared `~/.agents/skills` directory, which other agents read too. `-dir <project>`
-installs it into a project instead (`.claude/skills` and `.agents/skills` there),
+With no runtime named it goes to the shared `~/.agents/skills/agentiscale`, which
+Codex and other agents read (`universal` and `codex` name the same directory).
+Claude Code reads only its own directory, so name `claude` for it: the skill goes to
+`~/.claude/skills/agentiscale`, under `$CLAUDE_CONFIG_DIR` if you set it. Name
+several to install them at once. `-dir <project>` installs it into a project
+instead (`.agents/skills` there, and `.claude/skills` with `claude`),
 for everyone who works in it. Run the command again after an update of
 agentiscaled to take the skill's new version; `up` does that for you for the copies
 in your user skills. `install` marks each copy it writes with a `.agentiscaled` file,
