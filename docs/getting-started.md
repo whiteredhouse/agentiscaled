@@ -192,8 +192,12 @@ skill, and after a no a later `up` does not ask again. To install it without `up
 after a no:
 
 ```sh
-agentiscaled skill install
+agentiscaled skill install claude universal
 ```
+
+`universal` is the shared `~/.agents/skills` that Codex and other agents read, and
+what `skill install` writes when you name nothing; `claude` is Claude Code's own
+`~/.claude/skills`.
 
 Every `up` updates the copies agentiscaled installed, so the skill stays in step with
 your agentiscaled after an upgrade, also when `up` asks nothing. It leaves alone a copy

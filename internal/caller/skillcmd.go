@@ -25,13 +25,15 @@ The agentiscale skill teaches an agent when and how to find and call the other
 agents of your network. print (the default) writes its SKILL.md to standard
 output, or with FILE one of the references it links to, such as
 references/cli.md. install writes all its files where each RUNTIME (claude,
-codex; both when none is named) loads skills:
+codex or universal; universal when none is named) loads skills:
 
-  claude  $CLAUDE_CONFIG_DIR/skills/agentiscale, by default ~/.claude/skills/agentiscale
-  codex   ~/.agents/skills/agentiscale
+  claude     $CLAUDE_CONFIG_DIR/skills/agentiscale, by default ~/.claude/skills/agentiscale
+  codex      ~/.agents/skills/agentiscale
+  universal  ~/.agents/skills/agentiscale, the shared directory that Codex and
+             other agents read
 
 With -dir, it installs into that project instead: DIR/.claude/skills/agentiscale
-and DIR/.agents/skills/agentiscale. Running install again updates the skill to
+for claude, DIR/.agents/skills/agentiscale for codex and universal. Running install again updates the skill to
 this agentiscaled's version. agentiscaled up offers to install the skill for
 the runtimes it finds, and updates the copies in your user skills.
 
@@ -84,6 +86,10 @@ func RunSkill(args []string, out, errOut io.Writer) error {
 // knows; an agent of the acp runtime keeps its skills its own way.
 var skillRuntimes = []string{"claude", "codex"}
 
+// universalSkills names the shared ~/.agents/skills directory, which Codex
+// and other agents read, for skill install; it installs where codex does.
+const universalSkills = "universal"
+
 // SkillRuntimes are the runtimes whose skills directory skill install knows.
 func SkillRuntimes() []string { return slices.Clone(skillRuntimes) }
 
@@ -114,15 +120,19 @@ func SkillManaged(dir string) bool {
 // says what it did: installed, updated or unchanged.
 func InstallSkillDir(dir string) (string, error) { return installSkillFiles(dir) }
 
-// installSkill writes the skill for each runtime named, all when none is.
+// installSkill writes the skill for each runtime named, the shared
+// universal directory when none is.
 func installSkill(names []string, project string, out io.Writer) error {
 	if len(names) == 0 {
-		names = skillRuntimes
+		names = []string{universalSkills}
 	}
 	var dirs []string
 	for _, name := range names {
+		if name == universalSkills {
+			name = "codex"
+		}
 		if !slices.Contains(skillRuntimes, name) {
-			return fmt.Errorf("unknown runtime %q: use %s", name, strings.Join(skillRuntimes, " or "))
+			return fmt.Errorf("unknown runtime %q: use %s or %s", name, strings.Join(skillRuntimes, ", "), universalSkills)
 		}
 		dir, err := skillDir(name, project)
 		if err != nil {

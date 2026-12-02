@@ -139,13 +139,26 @@ func TestSkillInstall(t *testing.T) {
 		}
 	}
 
-	if got, want := install(), "installed ~/.claude/skills/agentiscale/SKILL.md\ninstalled ~/.agents/skills/agentiscale/SKILL.md\n"; got != want {
+	// No runtime named installs the shared universal directory only.
+	if got, want := install(), "installed ~/.agents/skills/agentiscale/SKILL.md\n"; got != want {
 		t.Errorf("first install said\n%s\nwant\n%s", got, want)
 	}
-	check(claude)
 	check(codex)
+	if _, err := os.Stat(claude); !os.IsNotExist(err) {
+		t.Errorf("install with no runtime wrote Claude Code's skills (%v)", err)
+	}
+	if got, want := install("claude"), "installed ~/.claude/skills/agentiscale/SKILL.md\n"; got != want {
+		t.Errorf("install claude said\n%s\nwant\n%s", got, want)
+	}
+	check(claude)
 	if got := install("codex"); got != "unchanged ~/.agents/skills/agentiscale/SKILL.md\n" {
 		t.Errorf("second install said %q", got)
+	}
+	if got := install("universal"); got != "unchanged ~/.agents/skills/agentiscale/SKILL.md\n" {
+		t.Errorf("install universal said %q", got)
+	}
+	if got := install("codex", "universal"); got != "unchanged ~/.agents/skills/agentiscale/SKILL.md\n" {
+		t.Errorf("install codex universal said %q", got)
 	}
 	if err := os.WriteFile(claude, []byte("old"), 0o644); err != nil {
 		t.Fatal(err)
@@ -187,8 +200,12 @@ func TestSkillInstall(t *testing.T) {
 	// -dir installs into a project, before or after the runtimes.
 	project := t.TempDir()
 	install("-dir", project)
-	check(filepath.Join(project, ".claude", "skills", "agentiscale", "SKILL.md"))
 	check(filepath.Join(project, ".agents", "skills", "agentiscale", "SKILL.md"))
+	if _, err := os.Stat(filepath.Join(project, ".claude")); !os.IsNotExist(err) {
+		t.Errorf("-dir with no runtime wrote the project's Claude Code skills (%v)", err)
+	}
+	install("-dir", project, "claude")
+	check(filepath.Join(project, ".claude", "skills", "agentiscale", "SKILL.md"))
 	other := t.TempDir()
 	install("codex", "-dir", other)
 	check(filepath.Join(other, ".agents", "skills", "agentiscale", "SKILL.md"))
