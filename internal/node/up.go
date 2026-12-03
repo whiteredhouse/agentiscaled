@@ -372,6 +372,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 	}
 
+	// Ctrl-C during the wizard ends here, before its answers are saved or
+	// the service starts: a node that joined first stays joined, and the
+	// next `up` asks again without signing in.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// The node checks its agents together when it starts; a change it
 	// would refuse is refused here, before anything is saved or stopped.
 	if err := agentsTogether(c.agents, c.dataDir); err != nil {
@@ -651,11 +658,19 @@ type joinedNode struct {
 }
 
 // hasIdentity tells whether the node in dataDir has joined a network. A
-// store another agentiscaled holds counts as joined: ensureJoined decides
-// for it once that one is stopped.
+// node `up` saved settings for, or one running now (its API socket is
+// there), counts as joined without opening its store, which a running node
+// holds and would keep `up` waiting for its lock. So does a store another
+// agentiscaled holds: ensureJoined decides for it once that one is stopped.
 func hasIdentity(dataDir string) bool {
 	if _, err := os.Stat(dataDir); err != nil {
 		return false
+	}
+	if s, err := loadSettings(dataDir); err == nil && s.PeerID != "" {
+		return true
+	}
+	if exists(filepath.Join(dataDir, meshnode.DefaultSocketName)) {
+		return true
 	}
 	store, err := meshnode.NewStore(dataDir)
 	if err != nil {

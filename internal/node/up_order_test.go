@@ -5,11 +5,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/google/uuid"
 )
 
@@ -75,4 +79,52 @@ func TestUpSignsInBeforeTheWizard(t *testing.T) {
 			t.Fatalf("join reported %d times:\n%s", n, out)
 		}
 	})
+}
+
+// Ctrl-C during the wizard of a node that joined first saves nothing and
+// fails; the node stays joined for the next `up`.
+func TestUpCancelledAfterJoiningSavesNothing(t *testing.T) {
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	enrollNew = func(_ context.Context, c config) (string, error) {
+		seedNode(t, c.dataDir, "https://"+uuid.NewString()+".mesh.test", key)
+		cancel() // the owner presses Ctrl-C once the node has joined
+		return uuid.NewString(), nil
+	}
+	t.Cleanup(func() { enrollNew = enrollOnly })
+	dir := withDefaultDataDir(t)
+	idp := newFakeIdP(t, "")
+	upWizardInput(t, "n\n")
+	err := RunUp(ctx, []string{"-foreground", "-clients", "none", "-skill=false", "-control", "https://control.test", "-auth-issuer", idp.srv.URL, "-auth-client-id", "CLIENT"}, io.Discard)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("up after Ctrl-C: %v", err)
+	}
+	if _, err := loadSettings(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("settings saved after Ctrl-C: %v", err)
+	}
+	if !hasIdentity(dir) {
+		t.Fatal("node did not stay joined")
+	}
+}
+
+// A node running now holds its store; `up` must not wait for its lock to
+// learn that it has joined.
+func TestHasIdentityDoesNotWaitForARunningNode(t *testing.T) {
+	dir := shortTempDir(t)
+	_, key, _ := ed25519.GenerateKey(rand.Reader)
+	seedNode(t, dir, "https://"+uuid.NewString()+".mesh.test", key)
+	store, err := meshnode.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	write(t, filepath.Join(dir, meshnode.DefaultSocketName), "")
+	start := time.Now()
+	if !hasIdentity(dir) {
+		t.Fatal("running node counted as not joined")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("waited %v for the running node's store", d)
+	}
 }
