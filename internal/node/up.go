@@ -657,45 +657,13 @@ type joinedNode struct {
 	meshURL   string
 }
 
-// hasIdentity tells whether the node in dataDir has joined a network. A
-// node `up` saved settings for, or one running now (its API socket is
-// there, or its store is locked), counts as joined without opening its
-// store, which would keep `up` waiting for the running node's lock; once
-// that node is stopped, ensureJoined decides for it.
+// hasIdentity tells whether the node in dataDir has joined a network,
+// without waiting for its store. A store another agentiscaled holds counts
+// as joined: a node is running there, and ensureJoined decides for it once
+// that one is stopped.
 func hasIdentity(dataDir string) bool {
-	if _, err := os.Stat(dataDir); err != nil {
-		return false
-	}
-	if s, err := loadSettings(dataDir); err == nil && s.PeerID != "" {
-		return true
-	}
-	if exists(filepath.Join(dataDir, meshnode.DefaultSocketName)) || storeInUse(dataDir) {
-		return true
-	}
-	store, err := meshnode.NewStore(dataDir)
-	if err != nil {
-		return true
-	}
-	defer store.Close()
-	identity, _ := store.LoadIdentity()
-	meshURL, _ := store.LoadControlPlaneURL()
-	return len(identity) > 0 && meshURL != ""
-}
-
-// storeInUse tells, without waiting, whether another open store holds the
-// lock on dataDir's node database, as a node does from the moment it starts,
-// before it has an API socket or saved settings.
-func storeInUse(dataDir string) bool {
-	f, err := os.Open(filepath.Join(dataDir, meshnode.StoreFile))
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	if err := tryLockFile(f); err != nil {
-		return errors.Is(err, errSettingsLocked)
-	}
-	unlockFile(f)
-	return false
+	joined, err := meshnode.HasIdentity(dataDir)
+	return joined || err != nil
 }
 
 // ensureJoined enrolls the node unless it already has an identity: with a
