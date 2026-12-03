@@ -21,14 +21,15 @@ const maxDefinitionSize = 96 << 10
 
 // agentDefinition is a subagent definition that a hosted agent takes its
 // role from (-definition): a Claude Code agent file (Markdown with YAML
-// front matter, as in .claude/agents) or a Codex agent file (TOML, as in
+// front matter, as in .claude/agents), an OpenCode one (the same, with a
+// mode, as in .opencode/agent) or a Codex agent file (TOML, as in
 // .codex/agents). Its instructions are added to the system prompt of every
 // task the agent runs. Its model and tool settings apply only when the
 // agent's runtime is the one the file was written for, and only ever narrow
 // what the agent's policy allows.
 type agentDefinition struct {
 	// WrittenFor is the runtime the file was written for, by its format:
-	// claude or codex. It does not pick the agent's runtime.
+	// claude, codex or opencode. It does not pick the agent's runtime.
 	WrittenFor   string
 	Name         string
 	Description  string
@@ -80,7 +81,7 @@ func parseDefinition(path string, b []byte) (d *agentDefinition, err error) {
 	case ".toml":
 		d, err = parseCodexDefinition(b)
 	default:
-		return nil, fmt.Errorf("agent definition %s: use a Claude Code agent file (.md) or a Codex agent file (.toml)", path)
+		return nil, fmt.Errorf("agent definition %s: use a Claude Code or OpenCode agent file (.md) or a Codex agent file (.toml)", path)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("agent definition %s: %w", path, err)
@@ -194,8 +195,8 @@ func writeFileAtomic(path string, b []byte) error {
 	return nil
 }
 
-// parseClaudeDefinition reads a Claude Code agent file: YAML front matter
-// between --- lines, then the agent's system prompt.
+// parseClaudeDefinition reads a Claude Code or OpenCode agent file: YAML
+// front matter between --- lines, then the agent's system prompt.
 func parseClaudeDefinition(b []byte) (*agentDefinition, error) {
 	b = bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
 	rest, ok := bytes.CutPrefix(b, []byte("---\n"))
@@ -207,6 +208,18 @@ func parseClaudeDefinition(b []byte) (*agentDefinition, error) {
 		if front, ok = bytes.CutSuffix(rest, []byte("\n---")); !ok {
 			return nil, errors.New("front matter has no closing --- line")
 		}
+	}
+	// An OpenCode agent file has the same form, and a mode (primary,
+	// subagent or all) that a Claude Code one does not. Its tools and
+	// permissions do not apply on any runtime.
+	var oc struct {
+		Description string `yaml:"description"`
+		Mode        string `yaml:"mode"`
+		Model       string `yaml:"model"`
+	}
+	if err := yaml.Unmarshal(front, &oc); err == nil && oc.Mode != "" {
+		return &agentDefinition{WrittenFor: "opencode", Description: oc.Description,
+			Instructions: strings.TrimSpace(string(body)), Model: oc.Model}, nil
 	}
 	var m struct {
 		Name            string    `yaml:"name"`
@@ -273,16 +286,16 @@ func parseCodexDefinition(b []byte) (*agentDefinition, error) {
 }
 
 // definitionRoot is the directory a definition belongs to when it sits in
-// a project's .claude/agents or .codex/agents: the project's, which an agent
-// with that definition works in unless -dir says otherwise. It is empty for
-// a definition anywhere else.
+// a project's .claude/agents, .codex/agents or .opencode/agent(s): the
+// project's, which an agent with that definition works in unless -dir says
+// otherwise. It is empty for a definition anywhere else.
 func definitionRoot(path string) string {
 	agents := filepath.Dir(path)
-	if filepath.Base(agents) != "agents" {
-		return ""
-	}
 	tool := filepath.Dir(agents)
-	if b := filepath.Base(tool); b != ".claude" && b != ".codex" {
+	switch b := filepath.Base(tool); {
+	case filepath.Base(agents) == "agents" && (b == ".claude" || b == ".codex" || b == ".opencode"):
+	case filepath.Base(agents) == "agent" && b == ".opencode":
+	default:
 		return ""
 	}
 	return filepath.Dir(tool)

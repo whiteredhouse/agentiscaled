@@ -19,6 +19,7 @@ func TestRuntimesList(t *testing.T) {
 	t.Setenv("PATH", bin)
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("AGENTISCALED_TEST_MAIN", "1")
 	for _, tc := range []struct {
 		name, codexHome, claudeHome, wantCodex, wantClaude string
@@ -34,7 +35,7 @@ func TestRuntimesList(t *testing.T) {
 				t.Fatalf("runtime list: %v\n%s", err, out)
 			}
 			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if len(lines) != 5 || strings.Join(strings.Fields(lines[0]), " ") != "RUNTIME COMMAND EXECUTABLE CONFIG DIR" {
+			if len(lines) != 6 || strings.Join(strings.Fields(lines[0]), " ") != "RUNTIME COMMAND EXECUTABLE CONFIG DIR" {
 				t.Fatalf("unexpected table:\n%s", out)
 			}
 			if got := strings.Join(strings.Fields(lines[1]), " "); got != "acp - set with -command -" {
@@ -48,6 +49,9 @@ func TestRuntimesList(t *testing.T) {
 			}
 			if got := strings.Join(strings.Fields(lines[4]), " "); got != "codex codex "+codex+" "+tc.wantCodex {
 				t.Errorf("Codex row: %s", lines[4])
+			}
+			if got := strings.Join(strings.Fields(lines[5]), " "); got != "opencode opencode not found on PATH ~/.config/opencode" {
+				t.Errorf("OpenCode row: %s", lines[5])
 			}
 		})
 	}

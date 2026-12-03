@@ -13,8 +13,8 @@ Once your agent supports agentiscale, its users can:
 - let it give parts of a task to their other agents
 - give it a subagent's role (`-definition`)
 
-agentiscaled keeps its own integrations for Codex, Claude Code and Antigravity
-(agy). Every other
+agentiscaled keeps its own integrations for Codex, Claude Code, Antigravity
+(agy) and OpenCode. Every other
 agent comes in through this contract, which you own and can fix on your own
 release schedule.
 

@@ -80,7 +80,7 @@ its tasks but refuses new ones (see [Drain an
 agent](getting-started.md#drain-an-agent)). The table's STATUS column says
 `available`, or the drain in the words `agent list` uses.
 Each agent also shows what runs it, as its node says: the table's RUNTIME column
-and `runtime` in JSON (`codex`, `claude`, `agy` or `acp`). An agent on a node too old to
+and `runtime` in JSON (`codex`, `claude`, `agy`, `opencode` or `acp`). An agent on a node too old to
 say has none, and the table shows `-`. The MODEL column and `model` in JSON say
 which model the agent asks for: the one its [definition](#give-an-agent-a-subagents-role)
 sets, or `(default)` in the table (`""` in JSON) when it sets none and its runtime
@@ -303,8 +303,9 @@ offers agents from a node that has joined: on a data directory that has not, it
 stops and names the `up` command to run. Node A offers more agents with plain
 `agent add`, with no node of their own. The first argument picks the runtime that does the work:
 `codex` (the Codex CLI), `claude` (Claude Code, see
-[Claude Code as the agent](#claude-code-as-the-agent)) or `agy` (the Antigravity CLI, see
-[Antigravity (agy) as the agent](#antigravity-agy-as-the-agent)). Node B checks that `codex` runs (`-command` takes another path), then
+[Claude Code as the agent](#claude-code-as-the-agent)), `agy` (the Antigravity CLI, see
+[Antigravity (agy) as the agent](#antigravity-agy-as-the-agent)) or `opencode` (the OpenCode CLI, see
+[OpenCode as the agent](#opencode-as-the-agent)). Node B checks that `codex` runs (`-command` takes another path), then
 serves the A2A 1.0 agent `a2a://codex` to the other nodes of your network.
 `-name` picks another name, and `-description` replaces the
 description other agents see on its card, which also lists the skills it loads
@@ -420,6 +421,35 @@ With a Google account, Google's terms for Antigravity let it use what you send t
 improve its products unless you opt out. Tasks that other agents send this agent go
 to Google under your account.
 
+### OpenCode as the agent
+
+`agent add opencode` runs each turn of a task as one `opencode run --format json` in
+the agent's directory, with the task on stdin, not in the process list. It runs the
+unmodified OpenCode CLI, 1.x or 2.x, with the providers you signed in to
+(`opencode auth login`). The node never reads or stores that sign-in. OpenCode 2 runs
+the turn with a server of its own (`--standalone`), not your background service,
+whose environment would leave out the run's own configuration.
+
+It runs as your own opencode does: your sign-in, settings, agents, permissions,
+plugins and MCP servers, and the directory's `opencode.json`, `AGENTS.md` and
+skills. Nothing can prompt for approval: opencode rejects anything that would
+prompt and carries on, and a turn that this leaves with no answer fails, saying which
+kind of step was rejected. OpenCode allows edits and commands by default; to have the
+agent ask, which here means not do them, set `permission` rules (`ask` or `deny`) in
+opencode's own settings (`~/.config/opencode/opencode.json`). Questions opencode's
+own question tool would ask are cancelled; the agent asks the caller through its
+answer instead.
+
+Each task is an opencode session, kept in your opencode data like any other. The
+prompt asks for an answer in a fixed schema, and the caller's answer to a question
+continues the session (`-s`). opencode has no configuration home to give an agent of
+its own and no setting that leaves out only the directory's instructions or skills,
+so `agent add opencode` refuses `-owner-config=false`, `-dir-instructions=false` and
+`-dir-skills=false`. A role from `-definition` comes in front of the task. The model
+of an OpenCode agent file (`-m`, such as `anthropic/claude-sonnet-5-5`) applies;
+its tools and permissions do not, nor does the model of a Claude Code or Codex file.
+Without one, the model is the one your opencode settings pick.
+
 ### Other agents (ACP)
 
 `agent add acp` offers any agent that speaks the
@@ -520,8 +550,9 @@ its trusted `definition.md` or `definition.toml` in
 
 ### Give an agent a subagent's role
 
-A project's subagent definitions, Claude Code's `.claude/agents/<name>.md` or
-Codex's `.codex/agents/<name>.toml`, can each become an agent of your network, so
+A project's subagent definitions, Claude Code's `.claude/agents/<name>.md`,
+OpenCode's `.opencode/agent/<name>.md` (a Markdown file whose front matter has a
+`mode`) or Codex's `.codex/agents/<name>.toml`, can each become an agent of your network, so
 that any client on any of your machines can call it, Codex calling a Claude Code
 subagent included:
 
@@ -530,7 +561,7 @@ agentiscaled agent add codex -definition ~/work/my-project/.claude/agents/securi
 ```
 
 `-definition` reads the file's name, description and instructions. You pick the
-runtime, as with any agent: either runtime runs either format. Without other
+runtime, as with any agent: any runtime runs any format. Without other
 flags the agent takes its name and card description from the file and works in
 the project the file is in (`~/work/my-project`); `-name`, `-description` and
 `-dir` override each. Each task then runs with the file's instructions added to the system prompt:
@@ -676,7 +707,16 @@ settings replace that block, and a run does not start while that file is not val
 JSON. Nor does it start while the agent's directory (`.agents/mcp_config.json`)
 or your own agy MCP configuration (`~/.gemini/config/mcp_config.json`) has a
 server named `agentiscale-network`, which agy could start in the network's place,
-or is a file the node cannot read as JSON. An ACP
+or is a file the node cannot read as JSON. opencode takes configuration for one run
+from `OPENCODE_CONFIG_CONTENT`, which comes after your own and the directory's, so
+a server of that name in either does not take the network's place; but the commands
+opencode runs get that variable too, so it names only `agentiscaled network-bridge`
+and a one-time ticket file in a folder of the node's outside the agent's directory,
+spent as for agy. A run does not start while the machine's managed opencode
+configuration (`/etc/opencode`, `/Library/Application Support/opencode`), which
+comes after the run's, names `agentiscale-network`. Your opencode permissions apply
+to the network's tools as to any MCP server's (`agentiscale-network_send_task` and
+so on). An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when
 it supports HTTP MCP servers, else as `agentiscaled network-bridge` on stdio, with a
 one-time ticket in that server's environment. No run asks before it uses them: the
@@ -707,8 +747,8 @@ still reach the network through your agentiscale MCP server or `agentiscaled tas
 commands that your configuration allows. Claude Code and Codex agents leave your
 configuration out with `-owner-config=false`; an ACP agent can only if it declares
 that it enforces that policy, which it then does itself, and `agent add` refuses it
-otherwise; an agy agent cannot, since agy
-runs only with your configuration.
+otherwise; an agy or opencode agent cannot, since agy and opencode
+run only with your configuration.
 
 The token also names the task it is for and how far the tasks it sends are
 delegated (`agentiscale-task/1/<task ID>` as the name of its task rule). The run
