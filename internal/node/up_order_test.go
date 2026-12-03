@@ -119,12 +119,18 @@ func TestHasIdentityDoesNotWaitForARunningNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
+	check := func(when string) {
+		t.Helper()
+		start := time.Now()
+		if !hasIdentity(dir) {
+			t.Fatalf("%s: running node counted as not joined", when)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("%s: waited %v for the running node's store", when, d)
+		}
+	}
+	// Starting: the store is locked, with no socket or settings yet.
+	check("starting")
 	write(t, filepath.Join(dir, meshnode.DefaultSocketName), "")
-	start := time.Now()
-	if !hasIdentity(dir) {
-		t.Fatal("running node counted as not joined")
-	}
-	if d := time.Since(start); d > time.Second {
-		t.Fatalf("waited %v for the running node's store", d)
-	}
+	check("ready")
 }
