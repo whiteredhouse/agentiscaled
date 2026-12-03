@@ -141,11 +141,11 @@ func TestNetworkAgentListShowsDrains(t *testing.T) {
 	if err := caller.RunNetwork(context.Background(), []string{"agent", "list", "-data-dir", dir}, nil, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	// The STATE column uses agent list's words: draining while work is
+	// The STATUS column uses agent list's words: draining while work is
 	// left, which a node too old to say always is, then drained.
 	ago := `\(\d+h\d+m\)`
 	for _, line := range []string{
-		`(?m)^AGENT +PEER +STATE +RUNTIME +MODEL +DESCRIPTION$`,
+		`(?m)^AGENT +PEER +STATUS +RUNTIME +MODEL +DESCRIPTION$`,
 		`(?m)^helper +local +drained ` + ago + `: re-login +- +- *$`,
 		`(?m)^open +local +available +- +- *$`,
 		`(?m)^reviewer +\S+ +draining ` + ago + `: reboot +- +- +reviews$`,
@@ -212,7 +212,7 @@ func TestNetworkAgentListShowsRuntime(t *testing.T) {
 }
 
 // Each agent shows the model it asks for: the one its definition sets,
-// "default" when it runs its runtime's, and "-" when its node does not say
+// "(default)" when it runs its runtime's, and "-" when its node does not say
 // or says something that is not a model.
 func TestNetworkAgentListShowsModel(t *testing.T) {
 	t.Parallel()
@@ -243,8 +243,8 @@ func TestNetworkAgentListShowsModel(t *testing.T) {
 	for _, row := range result.Agents {
 		got[row.Service.String()] = caller.ShownModel(row.Model)
 	}
-	want := map[string]string{"helper": "sonnet", "plain": "default", "old-local": "-", "null-local": "-", "reviewer": "gpt-5.1-codex",
-		"bedrock": "us.anthropic.claude-opus-4-1-20250805-v1:0", "default": "default", "odd": "-", "old": "-"}
+	want := map[string]string{"helper": "sonnet", "plain": "(default)", "old-local": "-", "null-local": "-", "reviewer": "gpt-5.1-codex",
+		"bedrock": "us.anthropic.claude-opus-4-1-20250805-v1:0", "default": "(default)", "odd": "-", "old": "-"}
 	if !maps.Equal(got, want) {
 		t.Fatalf("models = %v, want %v", got, want)
 	}

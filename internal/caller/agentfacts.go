@@ -55,14 +55,15 @@ func ModelFromMetadata(md map[string]string) (model string, ok bool) {
 	return m, true
 }
 
-// ShownModel is a model as tables show it: the model, "default" for the
-// runtime's own, and "-" when the node does not say.
+// ShownModel is a model as tables show it: the model, "(default)" for the
+// runtime's own, and "-" when the node does not say. The parentheses keep
+// it apart from a model named "default", which ValidModel allows.
 func ShownModel(model *string) string {
 	switch {
 	case model == nil:
 		return "-"
 	case *model == "":
-		return "default"
+		return "(default)"
 	}
 	return *model
 }

@@ -87,7 +87,7 @@ func TestModelFromMetadata(t *testing.T) {
 		}
 	}
 	sonnet, none := "sonnet", ""
-	for model, want := range map[*string]string{&sonnet: "sonnet", &none: "default", nil: "-"} {
+	for model, want := range map[*string]string{&sonnet: "sonnet", &none: "(default)", nil: "-"} {
 		if got := ShownModel(model); got != want {
 			t.Errorf("ShownModel = %q, want %q", got, want)
 		}

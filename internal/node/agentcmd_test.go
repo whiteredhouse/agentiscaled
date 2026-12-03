@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 )
 
 func TestWithClients(t *testing.T) {
@@ -325,5 +327,53 @@ func TestAgentAddNeverEnrollsAStaleNode(t *testing.T) {
 	}
 	if s, err := loadSettings(def); err != nil || len(s.Agents) != 0 {
 		t.Fatalf("add saved settings: %+v, %v", s.Agents, err)
+	}
+}
+
+// agent list shows who an agent is first and what it is doing last, with
+// a long directory cut to its last directories; -wide shows it whole.
+func TestAgentListColumns(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	project := filepath.Join(home, "src", "github.com", "example-org", "a-long-project-name")
+	for _, tc := range []struct{ path, want string }{
+		{"/srv/app", "/srv/app"},
+		{filepath.Join(home, "app"), "~/app"},
+		{project, "~/…/example-org/a-long-project-name"},
+		{"/very-long-directory-name/another-long-one/project", "/…/another-long-one/project"},
+		{"/" + strings.Repeat("x", 50) + "/project", "/…/project"},
+		{"/" + strings.Repeat("y", 50), "/" + strings.Repeat("y", 50)},
+		// 25 runes, but 43 cells on a terminal.
+		{"/データ/プロジェクト/アプリケーション/api", "/…/プロジェクト/アプリケーション/api"},
+	} {
+		if got := shortPath(tc.path); got != tc.want {
+			t.Errorf("shortPath(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+	if got := shortPath(project); cli.DisplayWidth(got) > maxListPath {
+		t.Errorf("shortPath(%q) = %q, longer than %d", project, got, maxListPath)
+	}
+
+	dir := shortTempDir(t)
+	writeSettings(t, dir, settings{Control: "https://control.test", Agents: []agentConfig{
+		{Runtime: "codex", Name: "helper", Dir: project},
+	}})
+	list := func(args ...string) []string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := RunAgent(context.Background(), append([]string{"list", "-data-dir", dir}, args...), &out); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimSpace(out.String()), "\n")
+	}
+	lines := list()
+	if got := strings.Fields(lines[0]); !slices.Equal(got, []string{"NAME", "RUNTIME", "DIRECTORY", "MODEL", "STATUS"}) {
+		t.Fatalf("header: %q", lines[0])
+	}
+	if got := strings.Fields(lines[1]); !slices.Equal(got, []string{"helper", "codex", "~/…/example-org/a-long-project-name", "(default)", "node", "not", "running"}) {
+		t.Fatalf("row: %q", lines[1])
+	}
+	if got := strings.Fields(list("-wide")[1]); len(got) < 3 || got[2] != "~/src/github.com/example-org/a-long-project-name" {
+		t.Fatalf("wide row: %q", got)
 	}
 }

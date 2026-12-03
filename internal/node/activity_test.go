@@ -210,7 +210,7 @@ func TestAgentListShowsActivity(t *testing.T) {
 		}
 		return out.String()
 	}
-	if out := list(); !strings.HasPrefix(out, "NAME      STATE ") || strings.Count(out, "node not running") != 2 {
+	if out := list(); !strings.HasPrefix(out, "NAME      RUNTIME ") || strings.Count(out, "node not running") != 2 {
 		t.Fatalf("no node running:\n%s", out)
 	}
 
@@ -239,7 +239,7 @@ func TestAgentListShowsActivity(t *testing.T) {
 
 	old.Store(true)
 	for _, line := range strings.Split(strings.TrimSpace(list()), "\n")[1:] {
-		if fields := strings.Fields(line); fields[1] != "-" {
+		if fields := strings.Fields(line); fields[len(fields)-1] != "-" {
 			t.Fatalf("node without the activity API: %q", line)
 		}
 	}

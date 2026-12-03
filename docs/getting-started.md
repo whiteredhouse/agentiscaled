@@ -264,8 +264,8 @@ there is no second sign-in, node or service. `agent add` with a name this machin
 offers already is refused, so that a mistyped name never changes another agent;
 `agent set` changes an agent (see [Change an agent](#change-an-agent)), and
 `agent add -replace` sets it up anew from its flags alone. `agent list` shows the agents this machine
-offers and, while the node runs, what each is doing: `idle`, `busy` with a task, or
-`waiting for an answer` to a question it asked its caller (see [Connect agents](connect-agents.md)), with how long. `agent remove <name>` stops offering one, leaving its directory as it
+offers, with their runtime, directory and model, and, in its STATUS column while the node runs, what each is doing: `idle`, `busy` with a task, or
+`waiting for an answer` to a question it asked its caller (see [Connect agents](connect-agents.md)), with how long. A long directory keeps its last directories, such as `~/…/acme/api`; `agent list -wide` shows it whole. `agent remove <name>` stops offering one, leaving its directory as it
 is; `agent add`, `agent set` and `agent remove` apply to the running node at once (see [Change an agent](#change-an-agent)). `up` keeps the offered agents as
 they are; it takes no agent flags. `status`, `down` and `reset` address
 this same node. Reset keeps its agents' configuration and runtime sign-ins.
@@ -363,7 +363,7 @@ up to 200 bytes, and everyone in your network can read it.
 
 `agent list` shows a drained agent as `draining` while it still has work, then
 as `drained`, with how long ago the drain began and its reason. Callers see the
-drain too: the STATE column of `network agent list` shows it the same way, the
+drain too: the STATUS column of `network agent list` shows it the same way, the
 `draining` field of its entry in `network agent list -json` and of the
 `list_agents` tool gives the reason, when it began and `drained: true` once no
 task is left (a node too old to say shows as draining), and `task send` passes

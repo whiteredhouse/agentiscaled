@@ -141,7 +141,7 @@ func (d Drain) Text() string {
 	return "is " + d.Word() + ": " + d.Reason
 }
 
-// State is how the agent lists show a drain in their STATE column: its
+// State is how the agent lists show a drain in their STATUS column: its
 // word, how long ago it began as of now, and its reason, such as
 // "drained (2h5m): reboot".
 func (d Drain) State(now time.Time) string {
