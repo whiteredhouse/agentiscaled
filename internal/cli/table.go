@@ -55,5 +55,24 @@ func (t *Table) WriteTo(w io.Writer) (int64, error) {
 // emoji with a skin tone takes two cells as a whole, and a combining mark
 // adds nothing to the character it joins.
 func DisplayWidth(s string) int {
-	return uniseg.StringWidth(s)
+	n := 0
+	g := uniseg.NewGraphemes(s)
+	for g.Next() {
+		if isKeycap(g.Str()) {
+			// uniseg takes the width of the digit, but terminals draw
+			// the emoji, two cells wide.
+			n += 2
+			continue
+		}
+		n += g.Width()
+	}
+	return n
+}
+
+// isKeycap reports whether cluster is an emoji keycap sequence, such as
+// 1️⃣: a digit, # or *, the emoji presentation selector (U+FE0F) and
+// the combining enclosing keycap (U+20E3). Without the selector, the
+// sequence is text and drawn one cell wide.
+func isKeycap(cluster string) bool {
+	return len(cluster) == 7 && strings.ContainsRune("0123456789#*", rune(cluster[0])) && cluster[1:] == "\ufe0f\u20e3"
 }
