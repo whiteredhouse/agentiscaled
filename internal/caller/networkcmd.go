@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"text/tabwriter"
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
@@ -103,10 +102,10 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		return err
 	}
 	now := time.Now()
-	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "AGENT\tPEER\tSTATUS\tRUNTIME\tMODEL\tDESCRIPTION"); err != nil {
-		return err
-	}
+	// A drain reason can hold wide characters, so the table pads by
+	// display width.
+	var table cli.Table
+	table.Row("AGENT", "PEER", "STATUS", "RUNTIME", "MODEL", "DESCRIPTION")
 	for _, agent := range list.Agents {
 		where := agent.PeerID
 		if where == "" {
@@ -128,11 +127,10 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		}
 		// The model is a plain word too (ValidModel): "(default)" when the
 		// runtime picks it, "-" when the node does not say.
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", agent.Service, where, state, runtime, ShownModel(agent.Model), description); err != nil {
-			return err
-		}
+		table.Row(agent.Service.String(), where, state, runtime, ShownModel(agent.Model), description)
 	}
-	return w.Flush()
+	_, err = table.WriteTo(out)
+	return err
 }
 
 func listNetworkAgents(ctx context.Context, client *Client, dir string) (AgentList, error) {

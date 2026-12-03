@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 )
 
 func TestWithClients(t *testing.T) {
@@ -341,12 +343,14 @@ func TestAgentListColumns(t *testing.T) {
 		{"/very-long-directory-name/another-long-one/project", "/…/another-long-one/project"},
 		{"/" + strings.Repeat("x", 50) + "/project", "/…/project"},
 		{"/" + strings.Repeat("y", 50), "/" + strings.Repeat("y", 50)},
+		// 25 runes, but 43 cells on a terminal.
+		{"/データ/プロジェクト/アプリケーション/api", "/…/プロジェクト/アプリケーション/api"},
 	} {
 		if got := shortPath(tc.path); got != tc.want {
 			t.Errorf("shortPath(%q) = %q, want %q", tc.path, got, tc.want)
 		}
 	}
-	if got := shortPath(project); len([]rune(got)) > maxListPath {
+	if got := shortPath(project); cli.DisplayWidth(got) > maxListPath {
 		t.Errorf("shortPath(%q) = %q, longer than %d", project, got, maxListPath)
 	}
 

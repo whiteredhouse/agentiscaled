@@ -17,11 +17,10 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"text/tabwriter"
 	"time"
-	"unicode/utf8"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
@@ -348,13 +347,14 @@ func runAgentList(args []string, out io.Writer) error {
 	}
 	activity, running := nodeActivity(*dataDir)
 	defined := slices.ContainsFunc(s.Agents, func(a agentConfig) bool { return a.Definition != "" })
-	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	// Who the agent is first and what it is doing last, where the eye
-	// ends; STATUS is the column whose text runs longest.
+	// ends; STATUS is the column whose text runs longest. A path can hold
+	// wide characters, so the table pads by display width.
+	var table cli.Table
 	if defined {
-		fmt.Fprintln(tw, "NAME\tRUNTIME\tDIRECTORY\tMODEL\tDEFINITION\tSTATUS")
+		table.Row("NAME", "RUNTIME", "DIRECTORY", "MODEL", "DEFINITION", "STATUS")
 	} else {
-		fmt.Fprintln(tw, "NAME\tRUNTIME\tDIRECTORY\tMODEL\tSTATUS")
+		table.Row("NAME", "RUNTIME", "DIRECTORY", "MODEL", "STATUS")
 	}
 	now := time.Now()
 	for _, a := range s.Agents {
@@ -368,19 +368,21 @@ func runAgentList(args []string, out io.Writer) error {
 		}
 		model := savedAgentModel(*dataDir, a)
 		if !defined {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", name, a.Runtime, shown(a.Dir), model, status)
+			table.Row(name, a.Runtime, shown(a.Dir), model, status)
 			continue
 		}
 		def := "-"
 		if a.Definition != "" {
 			def = shown(definitionCopy(*dataDir, a.stateKey(), a.Definition))
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", name, a.Runtime, shown(a.Dir), model, def, status)
+		table.Row(name, a.Runtime, shown(a.Dir), model, def, status)
 	}
-	return tw.Flush()
+	_, err = table.WriteTo(out)
+	return err
 }
 
-// maxListPath is the most runes agent list gives a path without -wide.
+// maxListPath is the most terminal cells agent list gives a path without
+// -wide.
 const maxListPath = 40
 
 // shortPath is a path as agent list shows it: relative to the home
@@ -389,7 +391,7 @@ const maxListPath = 40
 // last element is always kept whole, so the row still names the project.
 func shortPath(path string) string {
 	p := homeRelative(path)
-	if utf8.RuneCountInString(p) <= maxListPath {
+	if cli.DisplayWidth(p) <= maxListPath {
 		return p
 	}
 	sep := string(filepath.Separator)
@@ -400,7 +402,7 @@ func shortPath(path string) string {
 	short := p
 	for i := 1; i < len(parts)-1; i++ {
 		short = parts[0] + sep + "…" + sep + strings.Join(parts[i+1:], sep)
-		if utf8.RuneCountInString(short) <= maxListPath {
+		if cli.DisplayWidth(short) <= maxListPath {
 			break
 		}
 	}
