@@ -183,11 +183,12 @@ func RunSaved(ctx context.Context, args []string) error {
 }
 
 // RunUp is `agentiscaled up`: it signs the owner in through the
-// browser if the node has no identity yet, joins the node to their network,
-// saves its settings and (re)starts it as a per-user background service.
-// In a terminal it first asks which agent clients to connect, whether to
-// install the agentiscale skill and whether to offer an agent, as
-// `client connect`, `skill install` and `agent add` do on their own.
+// browser if the node has no identity yet and joins the node to their
+// network, then, in a terminal, asks which agent clients to connect, whether
+// to install the agentiscale skill and whether to offer an agent, as
+// `client connect`, `skill install` and `agent add` do on their own. Last it
+// saves the node's settings and (re)starts it as a per-user background
+// service.
 func RunUp(ctx context.Context, args []string, out io.Writer) error {
 	return bringUp(ctx, args, out, upOptions{askClients: true, askAgent: true, skill: true})
 }
@@ -309,6 +310,21 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 
+	// A new node signs in and joins first, before the wizard asks anything:
+	// a failed sign-in then costs the owner no answers, and what the wizard
+	// sets up is for a node already in their network. A joined node, or one
+	// with a background service installed, joins as before, after the
+	// wizard, once its service is stopped.
+	var joined *joinedNode
+	if svc := newService(c.dataDir); (svc == nil || !svc.installed()) && !hasIdentity(c.dataDir) {
+		j, err := ensureJoined(ctx, &c, auth, out)
+		if err != nil {
+			return err
+		}
+		joined = &j
+		fmt.Fprintf(out, "This node is %s in network %s.\n", j.peerID, j.networkID)
+	}
+
 	// Gather and validate changes while the existing node remains available.
 	// Runtime login or an invalid workspace must not stop a working service.
 	if ask != nil {
@@ -356,6 +372,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 	}
 
+	// Ctrl-C during the wizard ends here, before its answers are saved or
+	// the service starts: a node that joined first stays joined, and the
+	// next `up` asks again without signing in.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// The node checks its agents together when it starts; a change it
 	// would refuse is refused here, before anything is saved or stopped.
 	if err := agentsTogether(c.agents, c.dataDir); err != nil {
@@ -396,11 +419,14 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			fmt.Fprintln(out, "Restored the previous background service and settings.")
 		}
 	}()
-	joined, err := ensureJoined(ctx, &c, auth, out)
-	if err != nil {
-		return err
+	if joined == nil {
+		j, err := ensureJoined(ctx, &c, auth, out)
+		if err != nil {
+			return err
+		}
+		joined = &j
+		fmt.Fprintf(out, "This node is %s in network %s.\n", j.peerID, j.networkID)
 	}
-	fmt.Fprintf(out, "This node is %s in network %s.\n", joined.peerID, joined.networkID)
 	s := settings{
 		Control:      c.control,
 		ConfigFile:   c.configFile,
@@ -629,6 +655,47 @@ type joinedNode struct {
 	peerID    string
 	networkID string
 	meshURL   string
+}
+
+// hasIdentity tells whether the node in dataDir has joined a network. A
+// node `up` saved settings for, or one running now (its API socket is
+// there, or its store is locked), counts as joined without opening its
+// store, which would keep `up` waiting for the running node's lock; once
+// that node is stopped, ensureJoined decides for it.
+func hasIdentity(dataDir string) bool {
+	if _, err := os.Stat(dataDir); err != nil {
+		return false
+	}
+	if s, err := loadSettings(dataDir); err == nil && s.PeerID != "" {
+		return true
+	}
+	if exists(filepath.Join(dataDir, meshnode.DefaultSocketName)) || storeInUse(dataDir) {
+		return true
+	}
+	store, err := meshnode.NewStore(dataDir)
+	if err != nil {
+		return true
+	}
+	defer store.Close()
+	identity, _ := store.LoadIdentity()
+	meshURL, _ := store.LoadControlPlaneURL()
+	return len(identity) > 0 && meshURL != ""
+}
+
+// storeInUse tells, without waiting, whether another open store holds the
+// lock on dataDir's node database, as a node does from the moment it starts,
+// before it has an API socket or saved settings.
+func storeInUse(dataDir string) bool {
+	f, err := os.Open(filepath.Join(dataDir, meshnode.StoreFile))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := tryLockFile(f); err != nil {
+		return errors.Is(err, errSettingsLocked)
+	}
+	unlockFile(f)
+	return false
 }
 
 // ensureJoined enrolls the node unless it already has an identity: with a

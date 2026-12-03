@@ -75,7 +75,17 @@ For Docker or Kubernetes, see [In a container](#in-a-container).
 agentiscaled up
 ```
 
-In a terminal, `up` first asks which agent apps to connect, whether to install the
+If this node has not joined yet, `up` first opens your browser to sign in with Google,
+and shows a code. Check that the page shows the same code, and approve. On a machine
+without a browser, such as a server, open the printed link on your phone or laptop
+instead. If the sign-in fails or you cancel it, `up` stops before asking anything else;
+run it again.
+
+The first time you sign in, agentiscale creates your private network, which takes
+about a minute. `up` waits for it and joins this machine. Your sign-in is used once
+and not stored on the machine. A node that has already joined skips this step.
+
+In a terminal, `up` then asks which agent apps to connect, whether to install the
 agentiscale skill and whether to offer an agent. Pressing Enter at each takes its
 default:
 
@@ -98,17 +108,12 @@ install` installs the skill ([Teach your agents](connect-agents.md#teach-your-ag
 and `agentiscaled agent add` offers an agent
 ([Offer an agent](#offer-an-agent-to-your-network)).
 
-If you offer an agent, its setup questions and any required `codex login` finish
-before the agentiscale browser sign-in.
+If you offer an agent, its setup questions and any required `codex login` come after
+the agentiscale sign-in. If you stop `up` during these questions, the node stays
+joined; run `up` again and it asks them again without signing in.
 
-`up` then opens your browser to sign in with Google if this node has not joined
-yet, and shows a code. Check that the page shows the same code, and approve. On a machine without a browser, such as a server,
-open the printed link on your phone or laptop instead.
-
-The first time you sign in, agentiscale creates your private network, which takes
-about a minute. `up` waits for it, joins this machine, and starts the node as a
-background service of your user account, so it runs again after a restart or when you
-log in. Your sign-in is used once and not stored on the machine.
+Last, `up` starts the node as a background service of your user account, so it runs
+again after a restart or when you log in.
 
 If your account has more than one network, signing in joins your first one. To join
 another, name it: `agentiscaled up -network <id>`, with the ID the console shows for
@@ -245,8 +250,8 @@ only about the remaining choices.
 
 The agent runs on the same node your local apps use. There is one mesh identity,
 one sign-in to agentiscale, and one background service. If Codex needs a runtime
-sign-in, agentiscaled runs `codex login` during agent setup, before joining the node and
-(re)starting the service. Local apps can discover and call this agent through the same
+sign-in, agentiscaled runs `codex login` during agent setup, before (re)starting the
+service. Local apps can discover and call this agent through the same
 node, as well as agents on other machines.
 
 To offer it without questions, name the runtime:
