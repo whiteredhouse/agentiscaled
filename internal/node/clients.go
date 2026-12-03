@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -168,8 +169,9 @@ func servesNode(e mcpEntry, dataDir string) bool {
 // connectClients adds this node to each client's MCP configuration. It never
 // changes an entry that is there: when this node already has one, or its name
 // is taken, or the configuration cannot be read, it says so and leaves the
-// step to the owner.
-func connectClients(ctx context.Context, out io.Writer, clients []agentClient, exe, dataDir string) {
+// step to the owner. in is the owner's answers, or nil when nobody may be
+// asked.
+func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, clients []agentClient, exe, dataDir string) {
 	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	fmt.Fprintln(out, "\nAgent clients:")
 	for _, c := range clients {
@@ -193,13 +195,59 @@ func connectClients(ctx context.Context, out io.Writer, clients []agentClient, e
 			fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
 			continue
 		}
+		app, hasApp := c.(openApp)
+		if hasApp && app.open() && !askToQuit(out, in, c.name(), app) {
+			fmt.Fprintf(out, "  %s: is open, and it rewrites its configuration while open, which can drop a server added meanwhile; left it as it is. Quit it (Cmd+Q), then run 'agentiscaled client connect%s %s'.\n", c.name(), dataDirFlag(dataDir), app.id())
+			continue
+		}
 		did, err := c.add(ctx, name, e)
 		if err != nil {
 			fmt.Fprintf(out, "  %s: %v. Connect it yourself:\n%s", c.name(), err, c.step(name, e))
 			continue
 		}
 		fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
+		if hasApp {
+			fmt.Fprintf(out, "  Open %s, then check that it kept the server with 'agentiscaled client list%s'.\n", c.name(), dataDirFlag(dataDir))
+		}
 	}
+}
+
+// openApp is a client app that may rewrite its configuration while it is
+// open, from what it read at start, and so drop a server added meanwhile:
+// Claude Desktop does.
+type openApp interface {
+	// id is the client's -clients name.
+	id() string
+	open() bool
+}
+
+// askToQuit asks the owner to quit an open app before its configuration is
+// changed, and answers whether it is closed now. With nobody to ask (in is
+// nil, as with -y or without a terminal) it answers false. Tests replace it.
+var askToQuit = func(out io.Writer, in *bufio.Reader, name string, app openApp) bool {
+	if in == nil {
+		return false
+	}
+	for range 3 {
+		fmt.Fprintf(out, "  %s is open. Quit it (Cmd+Q) so that it keeps the new server, then press Enter: ", name)
+		if _, err := in.ReadString('\n'); err != nil {
+			fmt.Fprintln(out)
+			return false
+		}
+		if !app.open() {
+			return true
+		}
+	}
+	return false
+}
+
+// dataDirFlag is the -data-dir flag a command for the node in dataDir
+// needs, with a leading space, or "" for the default data directory.
+func dataDirFlag(dataDir string) string {
+	if realAbs(dataDir) == realAbs(defaultDataDir()) {
+		return ""
+	}
+	return " -data-dir " + shellQuote(dataDir)
 }
 
 // entryForNode is the name of an entry that serves the node: the first in
@@ -232,10 +280,12 @@ func backupFile(path string) (string, error) {
 type claudeDesktop struct {
 	path string   // claude_desktop_config.json
 	apps []string // where the app may be installed
+	// running tells whether the app is open; nil is never.
+	running func() bool
 }
 
 func newClaudeDesktop() *claudeDesktop {
-	c := &claudeDesktop{apps: []string{"/Applications/Claude.app"}}
+	c := &claudeDesktop{apps: []string{"/Applications/Claude.app"}, running: claudeDesktopRunning}
 	if dir, err := os.UserConfigDir(); err == nil {
 		c.path = filepath.Join(dir, "Claude", "claude_desktop_config.json")
 	}
@@ -246,6 +296,20 @@ func newClaudeDesktop() *claudeDesktop {
 }
 
 func (c *claudeDesktop) name() string { return "Claude Desktop" }
+func (c *claudeDesktop) id() string   { return "claude-desktop" }
+func (c *claudeDesktop) open() bool   { return c.running != nil && c.running() }
+
+// claudeDesktopRunning tells whether Claude Desktop's main process runs, from
+// wherever the app is installed; its helpers run from elsewhere in the app.
+// When that cannot be told it answers false, as before the check.
+func claudeDesktopRunning() bool {
+	if goruntime.GOOS != "darwin" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "pgrep", "-q", "-f", `Claude\.app/Contents/MacOS/Claude( |$)`).Run() == nil
+}
 
 func (c *claudeDesktop) installed() bool {
 	if c.path == "" {
@@ -319,7 +383,7 @@ func (c *claudeDesktop) add(_ context.Context, name string, e mcpEntry) (string,
 	if backup != "" {
 		did += fmt.Sprintf(" (the file before: %s)", backup)
 	}
-	return did + ". Quit Claude Desktop (Cmd+Q) and open it again to load it.", nil
+	return did + ".", nil
 }
 
 func (c *claudeDesktop) remove(_ context.Context, name string) (string, error) {

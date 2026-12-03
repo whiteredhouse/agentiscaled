@@ -1,9 +1,11 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,7 +94,7 @@ func testClaudeDesktop(t *testing.T) *claudeDesktop {
 func connect(t *testing.T, c agentClient, dataDir string) string {
 	t.Helper()
 	var out bytes.Buffer
-	connectClients(context.Background(), &out, []agentClient{c}, "/opt/homebrew/bin/agentiscaled", dataDir)
+	connectClients(context.Background(), &out, nil, []agentClient{c}, "/opt/homebrew/bin/agentiscaled", dataDir)
 	return out.String()
 }
 
@@ -118,7 +120,7 @@ func TestClaudeDesktopKeepsTheOwnersConfig(t *testing.T) {
 	}
 	dataDir := "/srv/agentiscale-review"
 	out := connect(t, c, dataDir)
-	if !strings.Contains(out, `added "agentiscale-review"`) || !strings.Contains(out, "Quit Claude Desktop") {
+	if !strings.Contains(out, `added "agentiscale-review"`) || !strings.Contains(out, "Open Claude Desktop, then check") {
 		t.Fatalf("output:\n%s", out)
 	}
 	after, err := os.ReadFile(c.path)
@@ -333,5 +335,35 @@ func TestCodexWithTheRealCLI(t *testing.T) {
 	}
 	if out := connect(t, c, dataDir); !strings.Contains(out, "already connected") {
 		t.Errorf("second run:\n%s", out)
+	}
+}
+
+func TestClaudeDesktopOpenIsLeftUntilQuit(t *testing.T) {
+	def := withDefaultDataDir(t)
+	isOpen := true
+	asked := 0
+	restore := askToQuit
+	t.Cleanup(func() { askToQuit = restore })
+
+	// Without a person to quit it, the open app's file is left as it is.
+	askToQuit = func(io.Writer, *bufio.Reader, string, openApp) bool { asked++; return false }
+	c := testClaudeDesktop(t)
+	c.running = func() bool { return isOpen }
+	out := connect(t, c, def)
+	if _, err := os.Stat(c.path); !os.IsNotExist(err) {
+		t.Errorf("wrote the configuration of an open app: %v", err)
+	}
+	if asked != 1 || !strings.Contains(out, "is open") || !strings.Contains(out, "client connect claude-desktop") {
+		t.Errorf("asked %d times:\n%s", asked, out)
+	}
+
+	// Once it is quit, the server is added, and the owner is told to check.
+	askToQuit = func(io.Writer, *bufio.Reader, string, openApp) bool { isOpen = false; return true }
+	out = connect(t, c, def)
+	if b, _ := os.ReadFile(c.path); !strings.Contains(string(b), `"agentiscale"`) {
+		t.Errorf("not added after quitting:\n%s\n%s", b, out)
+	}
+	if !strings.Contains(out, "client list") {
+		t.Errorf("no check to make:\n%s", out)
 	}
 }

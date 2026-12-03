@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -82,7 +83,11 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 				return nil
 			}
 		}
-		connectClients(ctx, out, selectClients(strings.Join(names, ",")), exe, dir)
+		var in *bufio.Reader
+		if interactive() {
+			in = bufio.NewReader(os.Stdin)
+		}
+		connectClients(ctx, out, in, selectClients(strings.Join(names, ",")), exe, dir)
 	case "disconnect":
 		if len(names) == 0 {
 			names = systemClients()

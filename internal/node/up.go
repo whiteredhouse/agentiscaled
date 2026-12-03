@@ -456,7 +456,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
 		if opts.askClients || *clients != "none" {
-			nextSteps(ctx, out, *clients, c, exe, skill)
+			nextSteps(ctx, out, ask, *clients, c, exe, skill)
 		}
 		return nil
 	}
@@ -476,7 +476,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
 	if opts.askClients || *clients != "none" {
-		nextSteps(ctx, out, *clients, c, exe, skill)
+		nextSteps(ctx, out, ask, *clients, c, exe, skill)
 	}
 	return nil
 }
@@ -543,21 +543,21 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 
 // nextSteps connects the chosen agent clients to the node, or prints how
 // to, and takes the skill step, if any.
-func nextSteps(ctx context.Context, out io.Writer, clients string, c config, exe string, skill *skillStep) {
+func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, exe string, skill *skillStep) {
 	switch {
 	case clients == "none":
 		printNextSteps(out, exe, c.dataDir)
 	default:
-		connectClients(ctx, out, selectClients(clients), exe, c.dataDir)
+		var in *bufio.Reader
+		if ask != nil {
+			in = ask.in
+		}
+		connectClients(ctx, out, in, selectClients(clients), exe, c.dataDir)
 	}
 	if skill != nil {
 		skill.run(out)
 	}
-	dirFlag := ""
-	if realAbs(c.dataDir) != realAbs(defaultDataDir()) {
-		dirFlag = " -data-dir " + shellQuote(c.dataDir)
-	}
-	fmt.Fprintf(out, "\nConnect or disconnect agent clients later with 'agentiscaled client connect%s' or 'client disconnect'.\n", dirFlag)
+	fmt.Fprintf(out, "\nConnect or disconnect agent clients later with 'agentiscaled client connect%s' or 'client disconnect'.\n", dataDirFlag(c.dataDir))
 	if len(c.agents) == 0 {
 		fmt.Fprintln(out, "Offer an agent from this machine with 'agentiscaled agent add'.")
 	}
