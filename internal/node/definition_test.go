@@ -324,7 +324,7 @@ func TestAgentAddDefinition(t *testing.T) {
 	out.Reset()
 	if err := RunAgent(context.Background(), []string{"list"}, &out); err != nil || !strings.Contains(out.String(), "DEFINITION") ||
 		!strings.Contains(out.String(), "agents/docs-writer/definition.toml") || strings.Contains(out.String(), ".codex/agents") ||
-		!regexp.MustCompile(`(?m)^docs-writer +.* codex +gpt-5-codex +`).MatchString(out.String()) {
+		!regexp.MustCompile(`(?m)^docs-writer +codex +\S+ +gpt-5-codex +\S+ +\S`).MatchString(out.String()) {
 		t.Fatalf("list: %v\n%s", err, &out)
 	}
 	write(t, path, strings.Replace(codexAgentFile, "You write docs.", "You write poems.", 1))
@@ -442,8 +442,7 @@ func TestAgentModelComesFromItsDefinition(t *testing.T) {
 	want := map[string]string{"reviewer": "sonnet", "cross": "default", "plain": "default", "lost": "-", "odd": "-"}
 	for _, line := range lines[1:] {
 		f := strings.Fields(line)
-		// STATE is "node not running": three words.
-		if len(f) < 6 || f[5] != want[f[0]] {
+		if len(f) < 4 || f[3] != want[f[0]] {
 			t.Errorf("line %q, want model %q:\n%s", line, want[f[0]], got)
 		}
 		delete(want, f[0])

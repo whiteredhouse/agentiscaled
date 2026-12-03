@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
@@ -32,7 +33,7 @@ const agentUsage = `usage: agentiscaled agent add|set|rename|remove|list|drain|u
                                               -name, -runtime, -dir or -description
   rename OLD NEW                              give an agent a new name (set OLD -name NEW)
   remove [NAME]                               stop offering an agent
-  list                                        show the agents this machine offers
+  list [-wide]                                show the agents this machine offers
   drain [NAME] [-reason TEXT]                 let an agent finish its tasks but take no new ones
                                               (without NAME, every agent this machine offers)
   undrain [NAME]                              let a drained agent take new tasks again
@@ -326,6 +327,7 @@ func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 func runAgentList(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent list", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	wide := fs.Bool("wide", false, "Show directories and definition paths whole; by default a long one keeps its last directories")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -340,36 +342,69 @@ func runAgentList(args []string, out io.Writer) error {
 		fmt.Fprintln(out, "This machine offers no agent. Offer one with 'agentiscaled agent add'.")
 		return nil
 	}
+	shown := shortPath
+	if *wide {
+		shown = homeRelative
+	}
 	activity, running := nodeActivity(*dataDir)
 	defined := slices.ContainsFunc(s.Agents, func(a agentConfig) bool { return a.Definition != "" })
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	// Who the agent is first and what it is doing last, where the eye
+	// ends; STATUS is the column whose text runs longest.
 	if defined {
-		fmt.Fprintln(tw, "NAME\tSTATE\tRUNTIME\tMODEL\tDIRECTORY\tDEFINITION")
+		fmt.Fprintln(tw, "NAME\tRUNTIME\tDIRECTORY\tMODEL\tDEFINITION\tSTATUS")
 	} else {
-		fmt.Fprintln(tw, "NAME\tSTATE\tRUNTIME\tMODEL\tDIRECTORY")
+		fmt.Fprintln(tw, "NAME\tRUNTIME\tDIRECTORY\tMODEL\tSTATUS")
 	}
 	now := time.Now()
 	for _, a := range s.Agents {
 		// The name the node gives it; one it refuses is shown escaped, so
 		// that it cannot be copied into a command as it is.
 		name := a.effectiveName()
-		state := activityText(activity, running, name, now, loadDrain(drainPath(*dataDir, a.stateKey())))
+		status := activityText(activity, running, name, now, loadDrain(drainPath(*dataDir, a.stateKey())))
 		if agentNameError(name) != nil {
 			name = caller.ShownAgentName(name)
-			state = invalidNameState(*dataDir)
+			status = invalidNameState(*dataDir)
 		}
 		model := savedAgentModel(*dataDir, a)
 		if !defined {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", name, state, a.Runtime, model, homeRelative(a.Dir))
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", name, a.Runtime, shown(a.Dir), model, status)
 			continue
 		}
 		def := "-"
 		if a.Definition != "" {
-			def = homeRelative(definitionCopy(*dataDir, a.stateKey(), a.Definition))
+			def = shown(definitionCopy(*dataDir, a.stateKey(), a.Definition))
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", name, state, a.Runtime, model, homeRelative(a.Dir), def)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", name, a.Runtime, shown(a.Dir), model, def, status)
 	}
 	return tw.Flush()
+}
+
+// maxListPath is the most runes agent list gives a path without -wide.
+const maxListPath = 40
+
+// shortPath is a path as agent list shows it: relative to the home
+// directory, and when that is longer than maxListPath, with the
+// directories after its root ("~" or "/") cut to "…" until it fits. The
+// last element is always kept whole, so the row still names the project.
+func shortPath(path string) string {
+	p := homeRelative(path)
+	if utf8.RuneCountInString(p) <= maxListPath {
+		return p
+	}
+	sep := string(filepath.Separator)
+	parts := strings.Split(p, sep)
+	if len(parts) <= 2 {
+		return p
+	}
+	short := p
+	for i := 1; i < len(parts)-1; i++ {
+		short = parts[0] + sep + "…" + sep + strings.Join(parts[i+1:], sep)
+		if utf8.RuneCountInString(short) <= maxListPath {
+			break
+		}
+	}
+	return short
 }
 
 // savedAgentModel is the model a saved agent asks its runtime for, as agent
@@ -476,7 +511,7 @@ func askNodeActivity(ctx context.Context, dataDir string) (map[string]agentActiv
 	return activity, nodeAnswered
 }
 
-// activityText is what `agent list` shows in an agent's STATE column:
+// activityText is what `agent list` shows in an agent's STATUS column:
 // what it is doing, and last its drain, which drain is when the node does
 // not say.
 func activityText(activity map[string]agentActivity, running bool, name string, now time.Time, drain *drainMark) string {

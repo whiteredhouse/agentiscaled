@@ -141,11 +141,11 @@ func TestNetworkAgentListShowsDrains(t *testing.T) {
 	if err := caller.RunNetwork(context.Background(), []string{"agent", "list", "-data-dir", dir}, nil, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	// The STATE column uses agent list's words: draining while work is
+	// The STATUS column uses agent list's words: draining while work is
 	// left, which a node too old to say always is, then drained.
 	ago := `\(\d+h\d+m\)`
 	for _, line := range []string{
-		`(?m)^AGENT +PEER +STATE +RUNTIME +MODEL +DESCRIPTION$`,
+		`(?m)^AGENT +PEER +STATUS +RUNTIME +MODEL +DESCRIPTION$`,
 		`(?m)^helper +local +drained ` + ago + `: re-login +- +- *$`,
 		`(?m)^open +local +available +- +- *$`,
 		`(?m)^reviewer +\S+ +draining ` + ago + `: reboot +- +- +reviews$`,

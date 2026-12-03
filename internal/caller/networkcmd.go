@@ -104,7 +104,7 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 	}
 	now := time.Now()
 	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "AGENT\tPEER\tSTATE\tRUNTIME\tMODEL\tDESCRIPTION"); err != nil {
+	if _, err := fmt.Fprintln(w, "AGENT\tPEER\tSTATUS\tRUNTIME\tMODEL\tDESCRIPTION"); err != nil {
 		return err
 	}
 	for _, agent := range list.Agents {

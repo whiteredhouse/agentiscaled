@@ -77,7 +77,7 @@ service name as `service` and includes a `peer_id` for a remote agent. An agent
 whose owner drained it has `draining`, with the owner's `reason`, `since`,
 when the drain began, and `drained: true` once it has no task left: it finishes
 its tasks but refuses new ones (see [Drain an
-agent](getting-started.md#drain-an-agent)). The table's STATE column says
+agent](getting-started.md#drain-an-agent)). The table's STATUS column says
 `available`, or the drain in the words `agent list` uses.
 Each agent also shows what runs it, as its node says: the table's RUNTIME column
 and `runtime` in JSON (`codex`, `claude`, `agy` or `acp`). An agent on a node too old to
