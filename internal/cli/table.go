@@ -3,9 +3,8 @@ package cli
 import (
 	"io"
 	"strings"
-	"unicode"
 
-	"golang.org/x/text/width"
+	"github.com/rivo/uniseg"
 )
 
 // tableGap is the space between two columns of a Table.
@@ -49,25 +48,12 @@ func (t *Table) WriteTo(w io.Writer) (int64, error) {
 	return int64(n), err
 }
 
-// DisplayWidth is the number of terminal cells s takes: two for a wide or
-// fullwidth rune (East Asian Width W or F, which covers CJK and most emoji),
-// none for a combining mark or format character, such as a variation
-// selector or a zero-width joiner, and one for any other rune.
+// DisplayWidth is the number of terminal cells s takes, measured by
+// grapheme cluster, the way a terminal draws it: two for a wide or
+// fullwidth character (CJK) or an emoji, one for most others. An emoji
+// sequence joined by zero-width joiners, such as a family, a flag or an
+// emoji with a skin tone takes two cells as a whole, and a combining mark
+// adds nothing to the character it joins.
 func DisplayWidth(s string) int {
-	n := 0
-	for _, r := range s {
-		switch {
-		case unicode.In(r, unicode.Mn, unicode.Me, unicode.Cf):
-		case isWide(r):
-			n += 2
-		default:
-			n++
-		}
-	}
-	return n
-}
-
-func isWide(r rune) bool {
-	k := width.LookupRune(r).Kind()
-	return k == width.EastAsianWide || k == width.EastAsianFullwidth
+	return uniseg.StringWidth(s)
 }

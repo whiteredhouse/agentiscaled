@@ -7,16 +7,20 @@ import (
 
 func TestDisplayWidth(t *testing.T) {
 	for s, want := range map[string]int{
-		"":                  0,
-		"codex":             5,
-		"~/…/api":           7, // the ellipsis is one cell
-		"プロジェクト":            12,
-		"项目/app":            8,
-		"ｆｕｌｌ":              8, // fullwidth Latin
-		"é":                1, // e and a combining acute accent
-		"🚀":                 2,
-		"❤️":                1, // heart and a variation selector
-		"drained (2h): 再起動": 20,
+		"":             0,
+		"codex":        5,
+		"~/…/api":      7, // the ellipsis is one cell
+		"プロジェクト":       12,
+		"项目/app":       8,
+		"ｆｕｌｌ":         8, // fullwidth Latin
+		"é":           1, // e and a combining acute accent
+		"🚀":            2,
+		"\u2764\ufe0f": 2, // heart with emoji presentation
+		"\U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466": 2, // family: four emoji and zero-width joiners
+		"\U0001F44D\U0001F3FD":         2, // thumbs up with a skin tone
+		"\U0001F1EC\U0001F1E7":         2, // flag: two regional indicators
+		"\u2764\ufe0f\u200d\U0001F525": 2, // heart on fire
+		"drained (2h): 再起動":            20,
 	} {
 		if got := DisplayWidth(s); got != want {
 			t.Errorf("DisplayWidth(%q) = %d, want %d", s, got, want)
@@ -31,6 +35,7 @@ func TestTableAlignsByDisplayWidth(t *testing.T) {
 	table.Row("NAME", "DIRECTORY", "MODEL", "STATUS")
 	table.Row("helper", "~/プロジェクト/api", "(default)", "idle")
 	table.Row("reviewer", "~/src/api", "sonnet", "drained (2h): 再起動")
+	table.Row("family", "~/\U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466/api", "(default)", "idle")
 	var b strings.Builder
 	if _, err := table.WriteTo(&b); err != nil {
 		t.Fatal(err)
@@ -38,7 +43,8 @@ func TestTableAlignsByDisplayWidth(t *testing.T) {
 	want := "" +
 		"NAME      DIRECTORY           MODEL      STATUS\n" +
 		"helper    ~/プロジェクト/api  (default)  idle\n" +
-		"reviewer  ~/src/api           sonnet     drained (2h): 再起動\n"
+		"reviewer  ~/src/api           sonnet     drained (2h): 再起動\n" +
+		"family    ~/\U0001F468\u200d\U0001F469\u200d\U0001F467\u200d\U0001F466/api            (default)  idle\n"
 	if b.String() != want {
 		t.Fatalf("table:\n%s\nwant:\n%s", b.String(), want)
 	}
