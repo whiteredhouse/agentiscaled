@@ -126,7 +126,7 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		if runtime == "" {
 			runtime = "-"
 		}
-		// The model is a plain word too (ValidModel): "default" when the
+		// The model is a plain word too (ValidModel): "(default)" when the
 		// runtime picks it, "-" when the node does not say.
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", agent.Service, where, state, runtime, ShownModel(agent.Model), description); err != nil {
 			return err

@@ -439,7 +439,7 @@ func TestAgentModelComesFromItsDefinition(t *testing.T) {
 	if f := strings.Fields(lines[0]); len(f) < 4 || f[3] != "MODEL" {
 		t.Fatalf("header: %q", lines[0])
 	}
-	want := map[string]string{"reviewer": "sonnet", "cross": "default", "plain": "default", "lost": "-", "odd": "-"}
+	want := map[string]string{"reviewer": "sonnet", "cross": "(default)", "plain": "(default)", "lost": "-", "odd": "-"}
 	for _, line := range lines[1:] {
 		f := strings.Fields(line)
 		if len(f) < 4 || f[3] != want[f[0]] {

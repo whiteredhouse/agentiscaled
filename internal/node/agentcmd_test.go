@@ -366,7 +366,7 @@ func TestAgentListColumns(t *testing.T) {
 	if got := strings.Fields(lines[0]); !slices.Equal(got, []string{"NAME", "RUNTIME", "DIRECTORY", "MODEL", "STATUS"}) {
 		t.Fatalf("header: %q", lines[0])
 	}
-	if got := strings.Fields(lines[1]); !slices.Equal(got, []string{"helper", "codex", "~/…/example-org/a-long-project-name", "default", "node", "not", "running"}) {
+	if got := strings.Fields(lines[1]); !slices.Equal(got, []string{"helper", "codex", "~/…/example-org/a-long-project-name", "(default)", "node", "not", "running"}) {
 		t.Fatalf("row: %q", lines[1])
 	}
 	if got := strings.Fields(list("-wide")[1]); len(got) < 3 || got[2] != "~/src/github.com/example-org/a-long-project-name" {

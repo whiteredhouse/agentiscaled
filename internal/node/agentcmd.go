@@ -409,7 +409,7 @@ func shortPath(path string) string {
 
 // savedAgentModel is the model a saved agent asks its runtime for, as agent
 // list shows it: the one its definition's copy sets (agentDefinition.modelOn),
-// "default" when it sets none, and "-" when the copy cannot be read or its
+// "(default)" when it sets none, and "-" when the copy cannot be read or its
 // model is not one callers would see.
 func savedAgentModel(dataDir string, a agentConfig) string {
 	var def *agentDefinition

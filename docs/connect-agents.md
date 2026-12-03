@@ -83,7 +83,7 @@ Each agent also shows what runs it, as its node says: the table's RUNTIME column
 and `runtime` in JSON (`codex`, `claude`, `agy` or `acp`). An agent on a node too old to
 say has none, and the table shows `-`. The MODEL column and `model` in JSON say
 which model the agent asks for: the one its [definition](#give-an-agent-a-subagents-role)
-sets, or `default` in the table (`""` in JSON) when it sets none and its runtime
+sets, or `(default)` in the table (`""` in JSON) when it sets none and its runtime
 picks the model when it runs, from your own settings for example. A node too
 old to say leaves `model` out, and the table shows `-`. The node writes these
 values itself, so they describe the agent but grant nothing.
@@ -555,7 +555,7 @@ in that list are not built-in and are left out. A Codex agent's `model` and
 `model_reasoning_effort` apply, and `sandbox_mode = "read-only"` makes a run with
 your configuration read-only; other sandbox modes are ignored. The model the
 file sets is the agent's model in `agent list`, `network agent list` and the
-console; on the other runtime, and without a definition, they say `default`.
+console; on the other runtime, and without a definition, the tables say `(default)`.
 
 Each task starts a fresh session with none of the caller's conversation, so it
 suits a task you can describe in one message. Unless the request asks for a
