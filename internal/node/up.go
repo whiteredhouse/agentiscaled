@@ -660,8 +660,8 @@ type joinedNode struct {
 // hasIdentity tells whether the node in dataDir has joined a network. A
 // node `up` saved settings for, or one running now (its API socket is
 // there, or its store is locked), counts as joined without opening its
-// store, which would keep `up` waiting for the running node's lock. So does a store another
-// agentiscaled holds: ensureJoined decides for it once that one is stopped.
+// store, which would keep `up` waiting for the running node's lock; once
+// that node is stopped, ensureJoined decides for it.
 func hasIdentity(dataDir string) bool {
 	if _, err := os.Stat(dataDir); err != nil {
 		return false
