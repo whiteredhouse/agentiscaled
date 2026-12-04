@@ -60,8 +60,10 @@ platform requirements, alongside the existing wildcard for discovered releases.
 Add a catalog release only after checking its actual published source, checksum
 manifest, provenance and Homebrew revision. Pending declarations contain only a
 version and immutable source, and cannot be selected or tested as audited inputs.
-The checked-in catalog contains audited v0.1.10, v0.1.11 and v0.1.12 releases.
-Its ordinary plans retain both 0.1.10-to-0.1.11 and 0.1.11-to-0.1.12 upgrades.
+The checked-in catalog contains audited v0.25.0, v0.26.0 and v0.27.0 releases.
+Its ordinary plans retain both 0.25.0-to-0.26.0 and 0.26.0-to-0.27.0 upgrades.
+Each upgrade pair adds minutes to every native run, so advance the reviewed
+baseline when the plan nears the job time limit rather than raising it.
 Synthetic future-release unit fixtures remain separate from those published inputs.
 
 Four push-only, single-job workflows produce Exacly0.6 evidence, one per native

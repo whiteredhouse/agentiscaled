@@ -14,7 +14,7 @@ def future_catalog():
     catalog = copy.deepcopy(discover.CATALOG)
     # Future controls stay synthetic even after the real catalog grows.
     catalog["releases"] = catalog["releases"][:2]
-    catalog["releases"].append({"version": "0.1.12", "commit": "1" * 40,
+    catalog["releases"].append({"version": "0.26.1", "commit": "1" * 40,
                                  "manifest_sha256": "2" * 64, "tap_commit": "3" * 40,
                                  "status": "audited"})
     return catalog
@@ -24,8 +24,8 @@ class ReleaseCatalog(unittest.TestCase):
     def test_complete_existing_baseline_is_preserved(self):
         catalog = load_catalog()
         self.assertEqual(required_pairs(catalog)[0], tuple(discover.BASE["releases"]))
-        self.assertEqual(select_release(catalog, "0.1.11"), discover.BASE["releases"][1])
-        self.assertEqual(catalog["baseline_pair"], ["0.1.10", "0.1.11"])
+        self.assertEqual(select_release(catalog, "0.26.0"), discover.BASE["releases"][1])
+        self.assertEqual(catalog["baseline_pair"], ["0.25.0", "0.26.0"])
         with self.assertRaisesRegex(ValueError, "baseline"):
             load_catalog(baseline={})
 
@@ -34,7 +34,7 @@ class ReleaseCatalog(unittest.TestCase):
             with self.subTest(change=change):
                 catalog = future_catalog()
                 if change == "pair":
-                    catalog["baseline_pair"] = ["0.1.11", "0.1.12"]
+                    catalog["baseline_pair"] = ["0.26.0", "0.26.1"]
                 elif change == "missing":
                     catalog["releases"] = catalog["releases"][1:]
                 else:
@@ -62,7 +62,7 @@ class ReleaseCatalog(unittest.TestCase):
 
     def test_future_audit_requires_complete_immutable_metadata(self):
         for key, value in (("commit", "main"), ("manifest_sha256", "short"), ("tap_commit", None),
-                           ("version", "0.1.12-rc1"), ("license_sha256", "bad"),
+                           ("version", "0.26.1-rc1"), ("license_sha256", "bad"),
                            ("status", "published"), ("unexpected", "value")):
             with self.subTest(key=key):
                 catalog = future_catalog()
@@ -77,22 +77,22 @@ class ReleaseCatalog(unittest.TestCase):
 
     def test_source_selection_cannot_override_audited_commit(self):
         catalog = validate_catalog(future_catalog(), discover.BASE)
-        self.assertEqual(select_release(catalog, "0.1.12", commit="1" * 40)["manifest_sha256"], "2" * 64)
+        self.assertEqual(select_release(catalog, "0.26.1", commit="1" * 40)["manifest_sha256"], "2" * 64)
         with self.assertRaisesRegex(ValueError, "source"):
-            select_release(catalog, "0.1.12", commit="0" * 40)
+            select_release(catalog, "0.26.1", commit="0" * 40)
         with self.assertRaisesRegex(ValueError, "absent"):
-            select_release(catalog, "0.1.13")
+            select_release(catalog, "0.26.2")
 
     def test_pending_release_is_never_promoted_by_discovery_or_selection(self):
         catalog = future_catalog()
-        catalog["releases"][-1] = {"version": "0.1.12", "commit": "1" * 40,
+        catalog["releases"][-1] = {"version": "0.26.1", "commit": "1" * 40,
                                    "status": "pending-publication"}
         validate_catalog(catalog, discover.BASE)
         rows = [{"tag_name": "v" + release["version"], "draft": False, "prerelease": False}
                 for release in catalog["releases"]]
         with mock.patch.object(discover, "CATALOG", catalog), mock.patch("discover.api") as api:
-            for operation in (lambda: select_release(catalog, "0.1.12"), lambda: discover.pairs(rows),
-                              lambda: discover.plan(False, False), lambda: discover.resolve("v0.1.12", [])):
+            for operation in (lambda: select_release(catalog, "0.26.1"), lambda: discover.pairs(rows),
+                              lambda: discover.plan(False, False), lambda: discover.resolve("v0.26.1", [])):
                 with self.assertRaisesRegex(ValueError, "pending publication and audit"):
                     operation()
             api.assert_not_called()
@@ -105,7 +105,7 @@ class ReleaseCatalog(unittest.TestCase):
         with mock.patch.object(discover, "CATALOG", catalog):
             plan = discover.plan(False, False)
             self.assertEqual([tuple(release["version"] for release in entry["pins"]["releases"])
-                              for entry in plan["include"]], [("0.1.10", "0.1.11"), ("0.1.11", "0.1.12")])
+                              for entry in plan["include"]], [("0.25.0", "0.26.0"), ("0.26.0", "0.26.1")])
             self.assertEqual(validated_pairs(plan), plan["include"])
             with self.assertRaisesRegex(ValueError, "catalog pair"):
                 validated_pairs({"include": plan["include"][:1]})
@@ -123,7 +123,7 @@ class ReleaseCatalog(unittest.TestCase):
         with mock.patch.object(discover, "CATALOG", catalog), mock.patch("discover.api", return_value=rows) as api:
             plan = discover.plan(True, False)
             self.assertEqual([tuple(release["version"] for release in entry["pins"]["releases"])
-                              for entry in plan["include"]], [("0.1.10", "0.1.11"), ("0.1.11", "0.1.12")])
+                              for entry in plan["include"]], [("0.25.0", "0.26.0"), ("0.26.0", "0.26.1")])
             self.assertEqual(plan["include"][1]["pins"]["releases"][1]["manifest_sha256"], "2" * 64)
             self.assertEqual(validated_pairs(plan), plan["include"])
             # Known audited tap/source inputs need no mutable-history lookup.
@@ -132,23 +132,23 @@ class ReleaseCatalog(unittest.TestCase):
     def test_release_api_cannot_omit_an_audited_intermediate_version(self):
         catalog = validate_catalog(future_catalog(), discover.BASE)
         rows = [{"tag_name": tag, "draft": False, "prerelease": False}
-                for tag in ("v0.1.10", "v0.1.11", "v0.1.13")]
+                for tag in ("v0.25.0", "v0.26.0", "v0.26.2")]
         with mock.patch.object(discover, "CATALOG", catalog):
             with self.assertRaisesRegex(ValueError, "omits required"):
                 discover.pairs(rows)
-            rows.append({"tag_name": "v0.1.12", "draft": False, "prerelease": False})
-            self.assertEqual(discover.pairs(rows), [("v0.1.10", "v0.1.11"), ("v0.1.11", "v0.1.12"),
-                                                   ("v0.1.12", "v0.1.13")])
+            rows.append({"tag_name": "v0.26.1", "draft": False, "prerelease": False})
+            self.assertEqual(discover.pairs(rows), [("v0.25.0", "v0.26.0"), ("v0.26.0", "v0.26.1"),
+                                                   ("v0.26.1", "v0.26.2")])
 
     def test_discovery_unions_catalog_pairs_with_intermediate_stable_releases(self):
         catalog = future_catalog()
-        catalog["releases"][-1]["version"] = "0.1.13"
+        catalog["releases"][-1]["version"] = "0.26.2"
         validate_catalog(catalog, discover.BASE)
         rows = [{"tag_name": tag, "draft": False, "prerelease": False}
-                for tag in ("v0.1.10", "v0.1.11", "v0.1.12", "v0.1.13")]
+                for tag in ("v0.25.0", "v0.26.0", "v0.26.1", "v0.26.2")]
         with mock.patch.object(discover, "CATALOG", catalog):
-            self.assertEqual(discover.pairs(rows), [("v0.1.10", "v0.1.11"), ("v0.1.11", "v0.1.12"),
-                                                   ("v0.1.11", "v0.1.13"), ("v0.1.12", "v0.1.13")])
+            self.assertEqual(discover.pairs(rows), [("v0.25.0", "v0.26.0"), ("v0.26.0", "v0.26.1"),
+                                                   ("v0.26.0", "v0.26.2"), ("v0.26.1", "v0.26.2")])
 
     def test_catalog_files_reject_duplicate_keys_symlinks_and_oversize(self):
         with tempfile.TemporaryDirectory() as directory:
