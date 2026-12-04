@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // withDefaultDataDir points the default data directory into a test directory.
@@ -346,9 +348,9 @@ func TestClaudeDesktopOpenIsLeftUntilQuit(t *testing.T) {
 	t.Cleanup(func() { askToQuit = restore })
 
 	// Without a person to quit it, the open app's file is left as it is.
-	askToQuit = func(io.Writer, *bufio.Reader, string, openApp) bool { asked++; return false }
+	askToQuit = func(context.Context, io.Writer, *bufio.Reader, string, openApp) bool { asked++; return false }
 	c := testClaudeDesktop(t)
-	c.running = func() bool { return isOpen }
+	c.running = func(context.Context) (bool, error) { return isOpen, nil }
 	out := connect(t, c, def)
 	if _, err := os.Stat(c.path); !os.IsNotExist(err) {
 		t.Errorf("wrote the configuration of an open app: %v", err)
@@ -358,12 +360,62 @@ func TestClaudeDesktopOpenIsLeftUntilQuit(t *testing.T) {
 	}
 
 	// Once it is quit, the server is added, and the owner is told to check.
-	askToQuit = func(io.Writer, *bufio.Reader, string, openApp) bool { isOpen = false; return true }
+	askToQuit = func(context.Context, io.Writer, *bufio.Reader, string, openApp) bool { isOpen = false; return true }
 	out = connect(t, c, def)
 	if b, _ := os.ReadFile(c.path); !strings.Contains(string(b), `"agentiscale"`) {
 		t.Errorf("not added after quitting:\n%s\n%s", b, out)
 	}
 	if !strings.Contains(out, "client list") {
 		t.Errorf("no check to make:\n%s", out)
+	}
+}
+
+// When it cannot be told whether Claude Desktop is open, nothing is written.
+func TestClaudeDesktopUnknownStateIsLeft(t *testing.T) {
+	def := withDefaultDataDir(t)
+	restore := askToQuit
+	t.Cleanup(func() { askToQuit = restore })
+	askToQuit = func(context.Context, io.Writer, *bufio.Reader, string, openApp) bool {
+		t.Error("asked to quit an app whose state is unknown")
+		return true
+	}
+	c := testClaudeDesktop(t)
+	c.running = func(context.Context) (bool, error) { return false, errors.New("pgrep: exit status 3") }
+	out := connect(t, c, def)
+	if _, err := os.Stat(c.path); !os.IsNotExist(err) {
+		t.Errorf("wrote the configuration: %v", err)
+	}
+	if !strings.Contains(out, "could not tell whether it is open (pgrep: exit status 3)") || !strings.Contains(out, "client connect claude-desktop") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+// Ctrl-C ends the wait for the owner to quit the app, so that the command
+// can return and release its locks.
+func TestAskToQuitEndsWithTheContext(t *testing.T) {
+	r, w := io.Pipe()
+	t.Cleanup(func() { w.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	app := &claudeDesktop{running: func(context.Context) (bool, error) { return true, nil }}
+	done := make(chan bool)
+	go func() { done <- askToQuit(ctx, io.Discard, bufio.NewReader(r), "Claude Desktop", app) }()
+	cancel()
+	select {
+	case closed := <-done:
+		if closed {
+			t.Error("answered that the app is closed")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting for Enter after the context ended")
+	}
+}
+
+// The step by hand quits the app before the file is edited, in an editor.
+func TestClaudeDesktopStepOrder(t *testing.T) {
+	c := testClaudeDesktop(t)
+	step := c.step("agentiscale", mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}})
+	quit, file := strings.Index(step, "Quit Claude Desktop"), strings.Index(step, "claude_desktop_config.json")
+	if quit < 0 || file < quit || strings.Contains(step, "Settings") {
+		t.Errorf("step:\n%s", step)
 	}
 }

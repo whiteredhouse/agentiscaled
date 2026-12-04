@@ -25,8 +25,9 @@ a server added meanwhile, so they ask you to quit it first, and leave the file
 as it is when nobody is at the terminal to do so. After you open it again,
 `agentiscaled client list` shows whether it kept the server.
 
-To add it by hand, quit Claude Desktop (Cmd+Q), open Settings, Developer, Edit Config, which opens
-`~/Library/Application Support/Claude/claude_desktop_config.json`, and add:
+To add it by hand, quit Claude Desktop (Cmd+Q), open
+`~/Library/Application Support/Claude/claude_desktop_config.json` in an editor
+(create it if it is not there), and add:
 
 ```json
 {

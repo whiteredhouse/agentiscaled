@@ -88,6 +88,10 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 			in = bufio.NewReader(os.Stdin)
 		}
 		connectClients(ctx, out, in, selectClients(strings.Join(names, ",")), exe, dir)
+		if err := ctx.Err(); err != nil {
+			// Stopped, as with Ctrl-C: the choice is not recorded.
+			return err
+		}
 	case "disconnect":
 		if len(names) == 0 {
 			names = systemClients()

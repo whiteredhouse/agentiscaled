@@ -456,7 +456,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
 		if opts.askClients || *clients != "none" {
-			nextSteps(ctx, out, ask, *clients, c, exe, skill)
+			return nextSteps(ctx, out, ask, *clients, c, exe, skill)
 		}
 		return nil
 	}
@@ -476,7 +476,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
 	if opts.askClients || *clients != "none" {
-		nextSteps(ctx, out, ask, *clients, c, exe, skill)
+		return nextSteps(ctx, out, ask, *clients, c, exe, skill)
 	}
 	return nil
 }
@@ -542,8 +542,9 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 }
 
 // nextSteps connects the chosen agent clients to the node, or prints how
-// to, and takes the skill step, if any.
-func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, exe string, skill *skillStep) {
+// to, and takes the skill step, if any. It answers ctx's error when it was
+// stopped, as with Ctrl-C, while waiting for the owner.
+func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, exe string, skill *skillStep) error {
 	switch {
 	case clients == "none":
 		printNextSteps(out, exe, c.dataDir)
@@ -554,6 +555,9 @@ func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, 
 		}
 		connectClients(ctx, out, in, selectClients(clients), exe, c.dataDir)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if skill != nil {
 		skill.run(out)
 	}
@@ -561,6 +565,7 @@ func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, 
 	if len(c.agents) == 0 {
 		fmt.Fprintln(out, "Offer an agent from this machine with 'agentiscaled agent add'.")
 	}
+	return nil
 }
 
 // checkAgent checks an agent's settings before anything is enrolled or
