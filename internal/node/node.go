@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -96,7 +97,7 @@ func nodeFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.networkID, "network", "", "ID of the network to join: the one an --oidc-token-path token is for, or, when you sign in, one of your networks other than your first")
 	fs.StringVar(&c.dataDir, "data-dir", defaultDataDir(), "Directory for the node's key, identity and socket")
 	fs.StringVar(&c.configFile, "config", "", "Optional agentmesh-node.yaml (static services, labels)")
-	fs.StringVar(&c.bindAddr, "bind-addr", "127.0.0.1:8080", "Local TCP address of the node API; empty serves only the Unix socket")
+	fs.StringVar(&c.bindAddr, "bind-addr", "", "Local TCP address, such as "+legacyBindAddr+", on which the node also serves its API and MCP over Streamable HTTP (default: only its Unix socket)")
 	fs.StringVar(&c.apiTokenPath, "api-token-path", "", "File holding the bearer token for the TCP node API (default <data-dir>/api-token, generated if missing)")
 	fs.StringVar(&c.listen, "listen", "/ip4/0.0.0.0/udp/5001/quic-v1,/ip4/0.0.0.0/tcp/5002", "Comma-separated libp2p listen addresses")
 	fs.StringVar(&c.logLevel, "log-level", "info", "Log level (debug, info, warn, error)")
@@ -625,18 +626,37 @@ func run(ctx context.Context, c config) error {
 	return halt(ctx, c.dataDir, *halted)
 }
 
-// startNodeAPI requires the owned Unix listener when local agent calls depend
-// on it. Mesh otherwise permits a TCP-only fallback when that socket is blocked.
+// startNodeAPI requires the owned Unix listener: the CLI, `agentiscaled mcp`,
+// local agent calls and `status` all reach the node there, so a node on TCP
+// alone, which Mesh would otherwise fall back to when the socket is blocked,
+// would run where none of them could see it.
+//
+// A TCP address that cannot be bound, typically a port another program
+// holds, only costs the node its Streamable HTTP: every local client reaches
+// it on the socket, and a node that exited instead would be restarted into
+// the same failure by its background service, again and again.
 func startNodeAPI(node *meshnode.AgentMeshNode, c config, token string) (*http.Server, error) {
 	socket := filepath.Join(c.dataDir, meshnode.DefaultSocketName)
 	server, err := meshnode.StartSidecarServer(node, c.bindAddr, socket, token, "", "", "")
+	var listenErr *net.OpError
+	var notServed string
+	if err != nil && c.bindAddr != "" && errors.As(err, &listenErr) && listenErr.Op == "listen" {
+		notServed = listenReason(listenErr)
+		log.Printf("Streamable HTTP is off: cannot listen on %s: %s. The node API is on its Unix socket only.", c.bindAddr, notServed)
+		server, err = meshnode.StartSidecarServer(node, "", socket, token, "", "", "")
+	}
 	if err != nil {
 		return nil, err
 	}
-	if len(c.agents) > 0 && node.BoundSocketPath != socket {
+	if node.BoundSocketPath != socket {
 		server.Close()
-		return nil, fmt.Errorf("hosted agent requires the node API Unix socket at %s", socket)
+		return nil, fmt.Errorf("cannot serve the node API on its Unix socket at %s; see the log for why", socket)
 	}
+	st := httpAPIState{Addr: c.bindAddr, Error: notServed}
+	if notServed == "" {
+		st.Bound = node.BoundHTTPAddr
+	}
+	saveHTTPAPIState(c.dataDir, st)
 	return server, nil
 }
 

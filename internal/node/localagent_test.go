@@ -566,7 +566,7 @@ func TestLocalProviderUsesCurrentPublishPolicy(t *testing.T) {
 	}
 }
 
-func TestNodeAPIRequiresSocketForHostedAgent(t *testing.T) {
+func TestNodeAPIRequiresSocket(t *testing.T) {
 	t.Parallel()
 	for _, hosted := range []bool{false, true} {
 		t.Run(fmt.Sprint(hosted), func(t *testing.T) {
@@ -584,12 +584,10 @@ func TestNodeAPIRequiresSocketForHostedAgent(t *testing.T) {
 			if server != nil {
 				defer server.Close()
 			}
-			if hosted {
-				if err == nil || !strings.Contains(err.Error(), "hosted agent requires") {
-					t.Fatalf("missing required Unix socket did not fail startup: %v", err)
-				}
-			} else if err != nil {
-				t.Fatalf("ordinary TCP node lost its optional socket fallback: %v", err)
+			// Even with TCP: nothing of agentiscale's own reaches a node
+			// that runs on TCP alone.
+			if err == nil || !strings.Contains(err.Error(), "cannot serve the node API on its Unix socket") {
+				t.Fatalf("missing Unix socket did not fail startup: %v", err)
 			}
 			content, _ := os.ReadFile(path)
 			if string(content) != "keep" {
