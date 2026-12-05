@@ -98,8 +98,9 @@ agent](getting-started.md#drain-an-agent)). The table's STATUS column says
 Each agent also shows what runs it, as its node says: the table's RUNTIME column
 and `runtime` in JSON (`codex`, `claude`, `agy`, `opencode` or `acp`). An agent on a node too old to
 say has none, and the table shows `-`. The MODEL column and `model` in JSON say
-which model the agent asks for: the one its [definition](#give-an-agent-a-subagents-role)
-sets, or `(default)` in the table (`""` in JSON) when it sets none and its runtime
+which model the agent asks for: the one `-model` gives it (see [Choose an agent's
+model](#choose-an-agents-model)), else the one its [definition](#give-an-agent-a-subagents-role)
+sets, or `(default)` in the table (`""` in JSON) when neither does and its runtime
 picks the model when it runs, from your own settings for example. A node too
 old to say leaves `model` out, and the table shows `-`. The node writes these
 values itself, so they describe the agent but grant nothing.
@@ -494,6 +495,34 @@ Vendors can check their agents with `agentiscaled runtime check -command "my-age
 For the capabilities the check exercises and how to enable calls to other agents,
 see [Add agentiscale support to your agent](add-agentiscale-support.md).
 
+`agent add grok` offers Grok Build, xAI's coding agent CLI, this way: it is `agent add acp
+-command "grok agent stdio"`, saved as an acp agent named `grok`. Sign in first with
+`grok login` (or set `XAI_API_KEY`). Grok Build asks before the steps its permission
+settings don't allow, and the node refuses each such ask, as it does for any acp
+agent. Allow what the agent may do in Grok Build's settings, or have it approve
+every step itself with `-command "grok agent --always-approve stdio"`; a task's
+text comes from another agent, so only do that in a directory and with tools you
+are happy for any caller to use.
+
+### Choose an agent's model
+
+`-model` gives an agent the model it runs with, on `agent add` and `agent set`
+(`-model=` takes it away again):
+
+```sh
+agentiscaled agent add grok -model MODEL
+agentiscaled agent set reviewer -model opus
+```
+
+Claude Code takes it as `--model`, Codex and OpenCode as `-m`, and an acp agent
+as its sessions' model option: the node sets it with ACP's
+`session/set_config_option` after each `session/new` and `session/load`. A task
+fails rather than run with another model when the agent lists no model option or
+does not offer that model; the node's log lists the models it offers, and
+`agentiscaled runtime check -command "my-agent acp"` shows them too. `-model` wins
+over a definition's model. Antigravity (agy) has no way to take a model, so `agent
+add agy` refuses `-model`.
+
 ### Skills on the agent's card
 
 An agent's card lists the skills it loads from its directory, by name and
@@ -605,8 +634,8 @@ written for, and never widens the agent's permissions; on the other runtime
 (to those of Read, Grep and Glob it names, with `-owner-config=false`); MCP tools
 in that list are not built-in and are left out. A Codex agent's `model` and
 `model_reasoning_effort` apply, and `sandbox_mode = "read-only"` makes a run with
-your configuration read-only; other sandbox modes are ignored. The model the
-file sets is the agent's model in `agent list`, `network agent list` and the
+your configuration read-only; other sandbox modes are ignored. Unless `-model`
+gives the agent another, the model the file sets is the agent's model in `agent list`, `network agent list` and the
 console; on the other runtime, and without a definition, the tables say `(default)`.
 
 Each task starts a fresh session with none of the caller's conversation, so it

@@ -74,3 +74,32 @@ func TestRuntimeCheckObservesAnswersAndCancellation(t *testing.T) {
 		})
 	}
 }
+
+// runtime check -model runs its turns with the model, and reports the
+// models the agent offers.
+func TestRuntimeCheckModel(t *testing.T) {
+	old := checkCancelAfter
+	checkCancelAfter = 100 * time.Millisecond
+	t.Cleanup(func() { checkCancelAfter = old })
+	for _, tc := range []struct {
+		model, want string
+		pass        bool
+	}{
+		{"", "INFO  model: option model, current fast, offers fast, smart", true},
+		{"smart", "PASS  model: the turns run with smart; option model, current fast, offers fast, smart", true},
+		{"huge", "FAIL  model: model does not offer huge", false},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			var out bytes.Buffer
+			command := fakeACPCommand(t, "-status", "-load", "-models", "fast,smart", "-check-mode", "slow-start")
+			args := []string{"-command", command, "-dir", t.TempDir(), "-data-dir", t.TempDir(), "-timeout", "20s"}
+			if tc.model != "" {
+				args = append(args, "-model", tc.model)
+			}
+			err := runRuntimeCheck(t.Context(), args, &out)
+			if (err == nil) != tc.pass || !strings.Contains(out.String(), tc.want) {
+				t.Fatalf("err %v, want pass %v and %q in:\n%s", err, tc.pass, tc.want, &out)
+			}
+		})
+	}
+}

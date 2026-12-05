@@ -72,12 +72,18 @@ type acpRuntime struct {
 	config string
 	policy agentPolicy
 	def    *agentDefinition
+	// model, when set, is the model each session runs with, chosen by its
+	// model configuration option (chooseModel).
+	model string
 	// info is what the agent declared when the runtime was made.
 	info acpAgent
 	// runtime check observes which process received a prompt, whether it
 	// loaded the session, and the reason it stopped.
 	prompted func(*acpSession, bool)
 	stopped  func(string)
+	// configured, if set, takes the configuration options a new session
+	// listed, nil when it listed none; runtime check reports its models.
+	configured func([]acpConfigOption)
 	// sessions holds every process until it is reaped. A running turn
 	// supplies its cancellation function; an idle process needs only EOF.
 	sessionsMu sync.Mutex
@@ -95,6 +101,7 @@ type acpRuntime struct {
 }
 
 func (r *acpRuntime) setDefinition(d *agentDefinition) { r.def = d }
+func (r *acpRuntime) setModel(m string)                { r.model = m }
 
 // acpAgent is what an agent declares in its answer to initialize.
 type acpAgent struct {
@@ -210,7 +217,7 @@ func newACPRuntime(ctx context.Context, a agentConfig, dataDir, checkDir string)
 			return nil, err
 		}
 	}
-	r := &acpRuntime{command: a.Command, args: a.Args, config: config, policy: a.policy()}
+	r := &acpRuntime{command: a.Command, args: a.Args, config: config, policy: a.policy(), model: a.Model}
 	if bridge, err := bridgeExecutable(); err == nil {
 		r.bridge = bridge
 	}
@@ -355,7 +362,8 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 		// next prompt.
 	case session == "":
 		var created struct {
-			SessionID string `json:"sessionId"`
+			SessionID     string            `json:"sessionId"`
+			ConfigOptions []acpConfigOption `json:"configOptions"`
 		}
 		if err := s.call(ctx, "session/new", map[string]any{"cwd": dir, "mcpServers": servers}, &created); err != nil {
 			return turnResult{}, r.failure(ctx, s, err)
@@ -364,11 +372,24 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 			return turnResult{}, errors.New("the agent's session/new has no sessionId")
 		}
 		session = created.SessionID
+		if r.configured != nil {
+			r.configured(created.ConfigOptions)
+		}
+		if err := r.chooseModel(ctx, s, session, created.ConfigOptions); err != nil {
+			return turnResult{}, err
+		}
 	case !info.AgentCapabilities.LoadSession:
 		return turnResult{}, errors.New("the agent's process that asked the question has ended, and the agent cannot load a session to take the answer")
 	default:
-		if err := s.call(ctx, "session/load", map[string]any{"sessionId": session, "cwd": dir, "mcpServers": servers}, nil); err != nil {
+		var loaded struct {
+			ConfigOptions []acpConfigOption `json:"configOptions"`
+		}
+		if err := s.call(ctx, "session/load", map[string]any{"sessionId": session, "cwd": dir, "mcpServers": servers}, &loaded); err != nil {
 			return turnResult{}, r.failure(ctx, s, err)
+		}
+		// A new process may not restore the session's model.
+		if err := r.chooseModel(ctx, s, session, loaded.ConfigOptions); err != nil {
+			return turnResult{}, err
 		}
 	}
 	// What the agent sends from here on is this turn's: session/load
@@ -490,6 +511,95 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 		}
 	}
 	return result, nil
+}
+
+// acpConfigOption is one of a session's configuration options, which an
+// agent lists in its answer to session/new or session/load and sets with
+// session/set_config_option (ACP session config options).
+type acpConfigOption struct {
+	ID       string `json:"id"`
+	Category string `json:"category"`
+	Type     string `json:"type"`
+	// CurrentValue is a string for a select option, which a model is.
+	CurrentValue json.RawMessage  `json:"currentValue"`
+	Options      []acpConfigValue `json:"options"`
+}
+
+// acpConfigValue is one value of a select option, or a group of them.
+type acpConfigValue struct {
+	Value   string           `json:"value"`
+	Options []acpConfigValue `json:"options"`
+}
+
+// acpModelOption is the option that chooses a session's model: the first
+// of category model, else the one with id model; nil when none does.
+func acpModelOption(options []acpConfigOption) *acpConfigOption {
+	for _, match := range []func(acpConfigOption) bool{
+		func(o acpConfigOption) bool { return o.Category == "model" },
+		func(o acpConfigOption) bool { return o.ID == "model" },
+	} {
+		for i, o := range options {
+			if match(o) && (o.Type == "" || o.Type == "select") {
+				return &options[i]
+			}
+		}
+	}
+	return nil
+}
+
+// current is the option's value, "" when it is not a string.
+func (o *acpConfigOption) current() string {
+	var v string
+	json.Unmarshal(o.CurrentValue, &v)
+	return v
+}
+
+// values are the values the option offers, out of their groups.
+func (o *acpConfigOption) values() []string {
+	var values []string
+	var walk func([]acpConfigValue)
+	walk = func(vs []acpConfigValue) {
+		for _, v := range vs {
+			if len(v.Options) > 0 {
+				walk(v.Options)
+			} else if v.Value != "" {
+				values = append(values, v.Value)
+			}
+		}
+	}
+	walk(o.Options)
+	return values
+}
+
+// chooseModel sets session's model to the agent's (model) by its model
+// option, which options, from the session's setup, names. An agent that
+// listed no options is asked for the option model, which opencode and
+// Grok Build name so. The turn fails rather than run with another model.
+func (r *acpRuntime) chooseModel(ctx context.Context, s *acpSession, session string, options []acpConfigOption) error {
+	if r.model == "" {
+		return nil
+	}
+	name := s.info.name(r.command)
+	id := "model"
+	if options != nil {
+		o := acpModelOption(options)
+		if o == nil {
+			log.Printf("acp agent %s: its session lists no model option, so it cannot run with the model %s; choose the model in the agent's own settings and clear it with 'agentiscaled agent set -model='", r.command, r.model)
+			return fmt.Errorf("%s cannot run with the model this node chose for it; the node's log says why", name)
+		}
+		if o.current() == r.model {
+			return nil
+		}
+		if values := o.values(); len(values) > 0 && !slices.Contains(values, r.model) {
+			log.Printf("acp agent %s: it does not offer the model %s; it offers %s", r.command, r.model, strings.Join(values, ", "))
+			return fmt.Errorf("%s cannot run with the model this node chose for it; the node's log says why", name)
+		}
+		id = o.ID
+	}
+	if err := s.call(ctx, "session/set_config_option", map[string]any{"sessionId": session, "configId": id, "value": r.model}, nil); err != nil {
+		return r.failure(ctx, s, err)
+	}
+	return nil
 }
 
 // keptSession is an agent's process that waits, with its session open,

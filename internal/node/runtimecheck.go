@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/checkprompt"
 )
 
@@ -39,13 +40,17 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "=false checks the agent with the directory's instruction files turned off")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "=false checks the agent with the directory's skills turned off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "=false checks the agent with a configuration of its own")
+	model := fs.String("model", "", "Model each turn runs with, which the agent's sessions take by their model option (session/set_config_option)")
 	timeout := fs.Duration("timeout", 5*time.Minute, "How long each turn may take")
 	fs.SetOutput(out)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*command) == "" {
-		return errors.New(`usage: agentiscaled runtime check -command "my-agent acp" [-dir DIR] [-name NAME] [-owner-config=false] [-dir-instructions=false] [-dir-skills=false]`)
+		return errors.New(`usage: agentiscaled runtime check -command "my-agent acp" [-dir DIR] [-name NAME] [-model MODEL] [-owner-config=false] [-dir-instructions=false] [-dir-skills=false]`)
+	}
+	if !caller.ValidModel(*model) {
+		return fmt.Errorf("-model %q: use up to 128 letters, digits and ._:/@[]-, starting with a letter or digit", *model)
 	}
 	temp := func(p *string, pattern string) error {
 		if *p != "" {
@@ -94,7 +99,7 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	if checkDir != "" {
 		checkDir = *dir // absolute now
 	}
-	a := agentConfig{Name: *name, Command: program, Args: programArgs, Dir: *dir}
+	a := agentConfig{Name: *name, Command: program, Args: programArgs, Dir: *dir, Model: *model}
 	a.setPolicy(policy)
 	rt, err := newACPRuntime(ctx, a, *dataDir, checkDir)
 	if err != nil {
@@ -139,7 +144,15 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return res, int(steps.Load()), err
 	}
+	var options []acpConfigOption
+	configured := false
+	r.configured = func(o []acpConfigOption) { options, configured = o, true }
 	res, steps, err := turn(ctx, "runtime-check-result", checkDoneTask, "")
+	r.configured = nil
+	if configured {
+		result, detail := checkModelOption(options, *model)
+		report(result, "model", detail)
+	}
 	switch {
 	case err != nil:
 		report("FAIL", "turn", err.Error())
@@ -241,6 +254,37 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("%d checks failed", failed)
 	}
 	return nil
+}
+
+// checkModelOption reports the model option a new session listed, and
+// whether it offers model, the one the check runs with, if set.
+func checkModelOption(options []acpConfigOption, model string) (result, detail string) {
+	o := acpModelOption(options)
+	switch {
+	case options == nil && model == "":
+		return "INFO", "session/new lists no configuration options; -model would ask for the option model anyway"
+	case options == nil:
+		return "INFO", "session/new lists no configuration options; the turns asked for the option model"
+	case o == nil && model == "":
+		return "INFO", "no model option: the agent cannot run with -model"
+	case o == nil:
+		return "FAIL", "no model option: the agent cannot run with -model"
+	}
+	values := o.values()
+	offered := "offers " + strings.Join(values, ", ")
+	if len(values) > 20 {
+		offered = fmt.Sprintf("offers %s and %d more", strings.Join(values[:20], ", "), len(values)-20)
+	} else if len(values) == 0 {
+		offered = "lists no values"
+	}
+	detail = fmt.Sprintf("option %s, current %s, %s", o.ID, o.current(), offered)
+	switch {
+	case model == "":
+		return "INFO", detail
+	case len(values) > 0 && !slices.Contains(values, model):
+		return "FAIL", fmt.Sprintf("%s does not offer %s; %s", o.ID, model, detail)
+	}
+	return "PASS", fmt.Sprintf("the turns run with %s; %s", model, detail)
 }
 
 // checkHasWords accepts the requested words in any order or surrounding prose.

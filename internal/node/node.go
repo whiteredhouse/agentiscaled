@@ -132,6 +132,11 @@ type agentConfig struct {
 	// it only from the agent's state (definitionCopy), whatever directory
 	// this names.
 	Definition string `json:"definition,omitempty"`
+	// Model is the model the agent asks its runtime for (-model), which
+	// wins over its definition's; empty for the definition's or the
+	// runtime's default. An acp agent chooses it in each session by its
+	// model configuration option (acpRuntime.chooseModel).
+	Model string `json:"model,omitempty"`
 	// What the agent may not take from Dir or the owner; it takes all when
 	// these are unset (agentPolicy).
 	IgnoreDirInstructions bool `json:"ignore_dir_instructions,omitempty"`
@@ -419,12 +424,19 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 			return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 		}
 	}
+	if a.Model != "" {
+		mr, ok := rt.(modelRuntime)
+		if !ok {
+			return nil, fmt.Errorf("agent %s: %w", a.Name, errNoModel(a.Runtime))
+		}
+		mr.setModel(a.Model)
+	}
 	s, err := newAgentService(dir, rt, dataDir, name, a.stateKey())
 	if err != nil {
 		return nil, err
 	}
 	s.runtimeName = a.Runtime
-	s.model = def.modelOn(a.Runtime)
+	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description
 	if s.description == "" && def != nil {
 		s.description = def.Description

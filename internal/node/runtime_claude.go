@@ -41,6 +41,9 @@ type claudeRuntime struct {
 	policy      agentPolicy
 	// def, when set, is the agent's definition (-definition).
 	def *agentDefinition
+	// model, when set, is the model the owner chose (-model), which wins
+	// over the definition's.
+	model string
 	// noPermissionPrompts is set for a Claude Code without
 	// --permission-prompts, whose print mode denies what would prompt
 	// without being told.
@@ -50,6 +53,7 @@ type claudeRuntime struct {
 }
 
 func (r *claudeRuntime) setDefinition(d *agentDefinition) { r.def = d }
+func (r *claudeRuntime) setModel(m string)                { r.model = m }
 
 // claudeEnvCredentials are the variables Claude Code takes a credential
 // from before its sign-in. Only the owner's configuration may use them.
@@ -359,10 +363,10 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 			if len(d.DisallowedTools) > 0 {
 				args = append(args, "--disallowedTools", strings.Join(d.DisallowedTools, ","))
 			}
-			if d.Model != "" {
-				args = append(args, "--model", d.Model)
-			}
 		}
+	}
+	if model := runModel(r.model, r.def, "claude"); model != "" {
+		args = append(args, "--model", model)
 	}
 	if !r.policy.DirSkills {
 		args = append(args, "--disable-slash-commands")

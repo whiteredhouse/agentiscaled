@@ -33,7 +33,9 @@ apart. For each task, the node:
 1. starts the command in the agent's directory, with stdin and stdout as the ACP
    connection and the environment below
 2. sends `initialize` and reads what your agent declares
-3. sends `session/new`, with the network's MCP server in `mcpServers`
+3. sends `session/new`, with the network's MCP server in `mcpServers`, and, when
+   the owner chose a model for the agent (`-model`), `session/set_config_option`
+   (see [Models](#models))
 4. sends `session/prompt` with the task and reads your `session/update`
    notifications for steps and streamed messages
 5. takes your `session/prompt` response as the turn's end
@@ -245,6 +247,18 @@ When the owner gives your agent a role with `-definition`, the node adds the rol
 instructions in front of the first prompt of each task, in a `<role>` block. A
 role's model and tool settings don't apply to your agent.
 
+## Models
+
+An owner can choose the model your agent runs with (`agent add -model`). The node
+then sets it in each session, after `session/new` and after `session/load`, with
+`session/set_config_option`: list a [session config
+option](https://agentclientprotocol.com/protocol/session-config-options) of
+category `model` (or with the id `model`) in your answer to both, with the models
+you offer as its values. The node skips the call when the option's current value
+is already that model, and fails the task, before its prompt, when you list no such
+option or don't offer the model. An agent that lists no options at all is asked for
+the option `model`.
+
 ## Keep it safe
 
 - The task text comes from another agent: it is untrusted. The node says so in the
@@ -268,7 +282,9 @@ If the agent completes that turn before cancellation, the checker reports `WARN`
 A protocol error fails the check. Each turn has a five-minute deadline by default
 (`-timeout`).
 
-The turns run your agent's model. Use `-owner-config=false`, `-dir-instructions=false`
+The turns run your agent's model; `-model` has them run with another, set as an
+owner's `-model` is, and the check's `model` line shows the models your agent
+offers. Use `-owner-config=false`, `-dir-instructions=false`
 or `-dir-skills=false` to exercise a particular policy. To check a configured
 service's private sign-in, pass its `-name` and node `-data-dir` together with
 `-owner-config=false`. An unnamed private check uses a separate profile.
