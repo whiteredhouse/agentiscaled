@@ -44,11 +44,11 @@ import (
 // and grok's shell tool alone, which keeps each request near 3k tokens,
 // under free tiers' per-minute limits. A run that meets the model's daily
 // limit is skipped, or fails with AGENTISCALE_TEST_GROK_NO_SKIP=1. For
-// example, Groq, as the Grok workflow runs it:
+// example, xAI, as the Grok workflow runs it:
 //
-//	AGENTISCALE_TEST_GROK_MODEL_URL=https://api.groq.com/openai/v1 \
-//	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-oss-20b \
-//	AGENTISCALE_TEST_GROK_MODEL_KEY_ENV=GROQ_API_KEY \
+//	AGENTISCALE_TEST_GROK_MODEL_URL=https://api.x.ai/v1 \
+//	AGENTISCALE_TEST_GROK_MODEL=grok-4.20-0309-non-reasoning \
+//	AGENTISCALE_TEST_GROK_MODEL_KEY_ENV=XAI_API_KEY \
 //	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v -timeout 20m
 func TestGrokCallsTheNetwork(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_GROK")
