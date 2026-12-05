@@ -958,6 +958,8 @@ func runtimeTitle(rt string) string {
 		return "Codex"
 	case "agy":
 		return "Antigravity"
+	case "opencode":
+		return "OpenCode"
 	}
 	return rt
 }

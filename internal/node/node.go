@@ -152,6 +152,9 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	if a.Runtime == "acp" {
 		return newACPRuntime(ctx, a, dataDir, "")
 	}
+	if a.Runtime == "opencode" {
+		return newOpencodeRuntime(ctx, a.Command, a.Dir, a.policy())
+	}
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
 
