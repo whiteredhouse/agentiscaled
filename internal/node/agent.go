@@ -367,6 +367,8 @@ type agentRun struct {
 	cancel  context.CancelCauseFunc
 	begun   bool
 	started time.Time
+	// clock is the task's time up to this turn, which began at started.
+	clock taskClock
 }
 
 // waitingTask is a task that waits for the caller's answer to its agent's
@@ -376,9 +378,9 @@ type waitingTask struct {
 	session  string
 	question string
 	since    time.Time
-	// used is the task's running time so far, and questions the questions
-	// its agent has asked.
-	used      time.Duration
+	// clock is the task's time up to the question, and questions the
+	// questions its agent has asked.
+	clock     taskClock
 	questions int
 	// depth is how far the task had been delegated when it came, which
 	// its answers cannot change.
@@ -626,13 +628,23 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
 			return
 		}
-		runCtx, stopDeadline := context.WithTimeoutCause(runCtx, s.deadline-prior.used, context.DeadlineExceeded)
+		runCtx, stopDeadline := context.WithTimeoutCause(runCtx, s.deadline-run.clock.active, context.DeadlineExceeded)
 		defer stopDeadline()
 
 		s.mu.Lock()
 		run.begun = true
 		s.mu.Unlock()
-		started := time.Now()
+		started := run.started
+		// spent is the task's time once this turn has ended, as the
+		// metadata of the status that says so.
+		spent := func(meta map[string]any) map[string]any {
+			if meta == nil {
+				meta = map[string]any{}
+			}
+			now := time.Now()
+			meta[metaUsage] = usageMeta(run.clock.ended(started, now).usage(now))
+			return meta
+		}
 		// The run reports its steps while it works; the latest goes to the
 		// caller as the message of the working status, at most one every
 		// progressEvery and maxProgress in a turn, since each one stays in
@@ -650,7 +662,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		// with the turn: revoked when it ends, expired when its time is up.
 		release := func() {}
 		if s.network != nil && depth < maxDelegationDepth {
-			left := s.deadline - prior.used
+			left := s.deadline - run.clock.active
 			access, revoke, err := s.network.grant(runCtx, s.name, execCtx.TaskID, left, depth+1)
 			if err != nil {
 				log.Printf("agent %s: this turn of task %s runs without the network: %v", s.name, execCtx.TaskID, err)
@@ -705,29 +717,33 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			// Cancel has already ended the task.
 			return
 		case errors.Is(cause, context.Canceled):
-			end(a2a.TaskStateCanceled, "cancelled", "cancelled: the node is shutting down", map[string]any{metaExecutionBegun: true})
+			end(a2a.TaskStateCanceled, "cancelled", "cancelled: the node is shutting down", spent(map[string]any{metaExecutionBegun: true}))
 			return
 		case errors.Is(cause, context.DeadlineExceeded):
-			end(a2a.TaskStateFailed, "timeout", fmt.Sprintf("timed out after %s", s.deadline), nil)
+			end(a2a.TaskStateFailed, "timeout", fmt.Sprintf("timed out after %s", s.deadline), spent(nil))
 			return
 		}
 		if err != nil {
-			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), nil)
+			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), spent(nil))
 			return
 		}
 		if out.Question {
 			id := execCtx.TaskID
-			question, why := s.wait(runCtx, id, waitingTask{sender: sender, session: out.Session, question: out.Text, since: time.Now(),
-				used: prior.used + time.Since(started), questions: prior.questions + 1, depth: depth, contextID: execCtx.ContextID})
+			asked := time.Now()
+			clock := run.clock.ended(started, asked)
+			question, why := s.wait(runCtx, id, waitingTask{sender: sender, session: out.Session, question: out.Text, since: asked,
+				clock: clock, questions: prior.questions + 1, depth: depth, contextID: execCtx.ContextID})
 			if why != "" {
-				end(a2a.TaskStateFailed, "failed", "task failed: "+why, nil)
+				end(a2a.TaskStateFailed, "failed", "task failed: "+why, spent(nil))
 				return
 			}
 			// The wait owns the session now. Free the running slot before the
 			// caller learns of the question, so the answer finds it free.
 			waits = true
 			s.finish(run)
-			if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, agentText(execCtx, out.Text)), nil) {
+			ask := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, agentText(execCtx, out.Text))
+			ask.Metadata = map[string]any{metaUsage: usageMeta(clock.usage(asked))}
+			if !yield(ask, nil) {
 				s.mu.Lock()
 				if s.waiting[id] == question {
 					s.endWaitLocked(id, a2a.TaskStateCanceled, "cancelled: the question could not be delivered", "cancelled")
@@ -742,7 +758,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			return
 		}
 		ev := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil)
-		ev.Metadata = map[string]any{metaTerminal: "completed"}
+		ev.Metadata = spent(map[string]any{metaTerminal: "completed"})
 		yield(ev, nil)
 	}
 }
@@ -862,11 +878,16 @@ type taskEnd struct {
 	state    a2a.TaskState
 	text     string
 	terminal string
+	// usage is the time the task took, when it is known.
+	usage *caller.Usage
 }
 
 func (end *taskEnd) event() *a2a.TaskStatusUpdateEvent {
 	event := a2a.NewStatusUpdateEvent(end.task, end.state, agentText(end.task, end.text))
 	event.Metadata = map[string]any{metaTerminal: end.terminal, metaExecutionBegun: true}
+	if end.usage != nil {
+		event.Metadata[metaUsage] = usageMeta(*end.usage)
+	}
 	return event
 }
 
@@ -879,6 +900,11 @@ func (s *agentService) queueWaitEndLocked(id a2a.TaskID, state a2a.TaskState, te
 	}
 	task := a2a.TaskInfo{TaskID: id, ContextID: wait.contextID}
 	end := s.queueTaskEndLocked(task, state, text, terminal)
+	if wait.clock.turns > 0 {
+		now := time.Now()
+		usage := wait.clock.waitedUntil(wait.since, now).usage(now)
+		end.usage = &usage
+	}
 	s.removeWaitLocked(id)
 	return end
 }
@@ -1046,7 +1072,8 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		s.removeWaitLocked(execCtx.TaskID)
 	}
 	// An answer continues a task that already executed its previous turn.
-	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: time.Now()}
+	now := time.Now()
+	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now)}
 	return s.current, prior, "", nil
 }
 
@@ -1279,13 +1306,24 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 		// Expiry may have removed the waiting entry while the store still
 		// holds the question that proves the task already ran.
 		begun := execCtx.StoredTask != nil && execCtx.StoredTask.Status.State == a2a.TaskStateInputRequired
+		now := time.Now()
+		var usage *caller.Usage
 		if run := s.current; run != nil && run.taskID == execCtx.TaskID {
 			begun = begun || run.begun
 			run.cancel(errCancelledByCaller)
+			if run.begun {
+				u := run.clock.ended(run.started, now).usage(now)
+				usage = &u
+			}
 		}
 		id := execCtx.TaskID
 		waiting, pending := s.waiting[id], s.ending[id]
 		begun = begun || waiting != nil || pending != nil
+		// A task waiting for an answer has run already.
+		if waiting != nil {
+			u := waiting.clock.waitedUntil(waiting.since, now).usage(now)
+			usage = &u
+		}
 		text := "cancelled before the task started"
 		if begun {
 			text = "cancelled after the task had started; it was stopped"
@@ -1298,11 +1336,18 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 			s.endWaitLocked(id, a2a.TaskStateCanceled, text, "cancelled")
 		case pending != nil:
 			end := s.queueTaskEndLocked(pending.task, a2a.TaskStateCanceled, text, "cancelled")
+			end.usage = pending.usage
+			if usage == nil {
+				usage = pending.usage
+			}
 			go s.publishEnd(s.life, s.updates, end)
 		}
 		s.mu.Unlock()
 		ev := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCanceled, agentText(execCtx, text))
 		ev.Metadata = map[string]any{metaTerminal: "cancelled", metaExecutionBegun: begun}
+		if usage != nil {
+			ev.Metadata[metaUsage] = usageMeta(*usage)
+		}
 		yield(ev, nil)
 	}
 }
