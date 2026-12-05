@@ -626,8 +626,10 @@ func run(ctx context.Context, c config) error {
 	return halt(ctx, c.dataDir, *halted)
 }
 
-// startNodeAPI requires the owned Unix listener when local agent calls depend
-// on it. Mesh otherwise permits a TCP-only fallback when that socket is blocked.
+// startNodeAPI requires the owned Unix listener: the CLI, `agentiscaled mcp`,
+// local agent calls and `status` all reach the node there, so a node on TCP
+// alone, which Mesh would otherwise fall back to when the socket is blocked,
+// would run where none of them could see it.
 //
 // A TCP address that cannot be bound, typically a port another program
 // holds, only costs the node its Streamable HTTP: every local client reaches
@@ -646,9 +648,9 @@ func startNodeAPI(node *meshnode.AgentMeshNode, c config, token string) (*http.S
 	if err != nil {
 		return nil, err
 	}
-	if len(c.agents) > 0 && node.BoundSocketPath != socket {
+	if node.BoundSocketPath != socket {
 		server.Close()
-		return nil, fmt.Errorf("hosted agent requires the node API Unix socket at %s", socket)
+		return nil, fmt.Errorf("cannot serve the node API on its Unix socket at %s; see the log for why", socket)
 	}
 	st := httpAPIState{Addr: c.bindAddr, Error: notServed}
 	if notServed == "" {
