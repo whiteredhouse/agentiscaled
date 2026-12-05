@@ -121,7 +121,8 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 // streamed) whose model follows the script the task names: SCRIPT:list
 // runs the network's agent list, SCRIPT:send sends helper a task, and
 // SCRIPT:refused runs the agent list by a path the allow rule does not
-// name, and SCRIPT:owner an agentiscaled command the rules do not name. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
+// name, and SCRIPT:owner an agentiscaled command the rules do not name.
+// SCRIPT:card reads helper's card and answers with it. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
 // with what the command printed; SCRIPT:relay sends helper a task that asks
 // a question, answers it, and answers with the result; SCRIPT:cancel sends
 // helper a task that never ends, then runs sleep for as long as SLEEP:N
@@ -235,7 +236,7 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 				m.refused = true
 				m.mu.Unlock()
 				answer = map[string]string{"status": "done", "text": "ran"}
-			case strings.Contains(text, "SCRIPT:mesh"), strings.Contains(text, "SCRIPT:relay"), strings.Contains(text, "SCRIPT:cancel"):
+			case strings.Contains(text, "SCRIPT:mesh"), strings.Contains(text, "SCRIPT:relay"), strings.Contains(text, "SCRIPT:cancel"), strings.Contains(text, "SCRIPT:card"):
 				answer = map[string]string{"status": "done", "text": strings.TrimSpace(output)}
 			case strings.Contains(text, "SCRIPT:send"):
 				answer = map[string]string{"status": "needs_input", "text": "The command printed: " + strings.Join(strings.Fields(output), " ")}
@@ -274,6 +275,8 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 			run = cli + " agent list"
 		case strings.Contains(text, "SCRIPT:send"), strings.Contains(text, "SCRIPT:mesh"):
 			run = cli + ` task send -timeout 1m helper "say hello"`
+		case strings.Contains(text, "SCRIPT:card"):
+			run = cli + " network agent card helper"
 		case strings.Contains(text, "SCRIPT:relay"):
 			run = cli + ` task send -timeout 1m helper "STUB-ASK"`
 		case strings.Contains(text, "SCRIPT:cancel"):

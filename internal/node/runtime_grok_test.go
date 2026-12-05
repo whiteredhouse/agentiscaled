@@ -293,7 +293,7 @@ func TestGrokRuntimeNetworkOnBackgroundService(t *testing.T) {
 	}
 
 	// A network turn after an update to grok 2 fails before grok runs.
-	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "turn-bearer"}
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) { return "turn-bearer", func() {}, nil }}
 	r := &grokRuntime{command: command, cli: "/opt/agentiscaled"}
 	_, err = r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access})
 	wantErr(t, err)
@@ -381,13 +381,13 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 	t.Setenv(caller.NetworkTokenEnv, "outer-bearer")
 	dir := t.TempDir()
 	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
-	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "turn-bearer"}
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) { return "turn-bearer", func() {}, nil }}
 	r := &grokRuntime{command: command, cli: "/opt/agentiscale/bin/agentiscaled"}
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
 	}
 	args := grokArgs(t, record)
-	if allow := argsAfter(args, "--allow"); !slices.Equal(allow, []string{"Bash(/opt/agentiscale/bin/agentiscaled network agent list:*)", "Bash(/opt/agentiscale/bin/agentiscaled task:*)"}) {
+	if allow := argsAfter(args, "--allow"); !slices.Equal(allow, []string{"Bash(/opt/agentiscale/bin/agentiscaled network agent list:*)", "Bash(/opt/agentiscale/bin/agentiscaled network agent card:*)", "Bash(/opt/agentiscale/bin/agentiscaled task:*)"}) {
 		t.Errorf("--allow %q", allow)
 	}
 	if slices.Contains(args, "--agent") {
@@ -398,6 +398,9 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 		if !strings.Contains(env, want) {
 			t.Errorf("the run's environment lacks %q", want)
 		}
+	}
+	if strings.Contains(env, "task-bearer") {
+		t.Error("the task's bearer reached grok: a later turn would open the network to it")
 	}
 	if strings.Contains(env, "outer-bearer") || strings.Contains(env, "127.0.0.1:2") {
 		t.Error("the node's own turn reached grok")
@@ -432,7 +435,7 @@ func TestGrokRuntimeNetworkCLIPath(t *testing.T) {
 	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
 	cli := filepath.Join(t.TempDir(), "Application Support", "agentiscaled")
 	r := &grokRuntime{command: command, cli: cli}
-	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "turn-bearer"}
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) { return "turn-bearer", func() {}, nil }}
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
 	}

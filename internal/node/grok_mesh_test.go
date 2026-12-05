@@ -27,9 +27,9 @@ import (
 // helper with agentiscaled task send, as the turn's network lets it: so
 // grok's network commands reach a real node, a real peer and a real agent,
 // with no key and no quota. The subtests check that helper's answer comes
-// back to the sender (send); that grok answers a question helper asks
-// (question back); that the sender's answer to grok's own question
-// resumes grok's session (resume); and that cancelling the task midway
+// back to the sender (send); that grok reads helper's card (card); that
+// grok answers a question helper asks (question back); that the sender's
+// answer to grok's own question resumes grok's session (resume); and that cancelling the task midway
 // ends it and stops grok and the command it is running (cancel).
 //
 //	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokAcrossNodes -v
@@ -184,6 +184,14 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 	t.Run("send", func(t *testing.T) {
 		done := wait(t, send(t, "", "Follow script SCRIPT:mesh."))
 		if done.Terminal != "completed" || !strings.Contains(done.Result, "helped") {
+			t.Fatalf("grok's task: %+v\nnode A:\n%s", done, procA.output())
+		}
+	})
+
+	t.Run("card", func(t *testing.T) {
+		// The answer is what the command printed: helper's card.
+		done := wait(t, send(t, "", "Follow script SCRIPT:card."))
+		if done.Terminal != "completed" || !strings.Contains(done.Result, `"name"`) || !strings.Contains(done.Result, "helper") {
 			t.Fatalf("grok's task: %+v\nnode A:\n%s", done, procA.output())
 		}
 	})

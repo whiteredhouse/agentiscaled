@@ -279,7 +279,17 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 	cmd.Dir = dir
 	cmd.Env = r.environ(cmd)
 	if network != nil {
-		cmd.Env = append(cmd.Env, caller.NetworkURLEnv+"="+network.URL, caller.NetworkTokenEnv+"="+network.Token)
+		// The run's commands get a bearer of this turn's alone: a later
+		// turn of the task opens its network to another.
+		if network.turnBearer == nil {
+			return "", errors.New("the turn's network has no bearer for a run")
+		}
+		bearer, revoke, err := network.turnBearer()
+		if err != nil {
+			return "", fmt.Errorf("the turn's network: %w", err)
+		}
+		defer revoke()
+		cmd.Env = append(cmd.Env, caller.NetworkURLEnv+"="+network.URL, caller.NetworkTokenEnv+"="+bearer)
 	}
 	var events grokEvents
 	stdout := &lineWriter{line: func(line []byte) {
@@ -390,7 +400,7 @@ func (r *grokRuntime) prompt(req taskRequest, cli string) string {
 // line's beginning. agentiscaled itself refuses the rest in a turn
 // (caller.TurnCommand) too.
 func grokAllowRules(cli string) []string {
-	return []string{"Bash(" + cli + " network agent list:*)", "Bash(" + cli + " task:*)"}
+	return []string{"Bash(" + cli + " network agent list:*)", "Bash(" + cli + " network agent card:*)", "Bash(" + cli + " task:*)"}
 }
 
 // grokPlainPath is a path that a shell takes as one word as it is written,
@@ -423,6 +433,7 @@ func grokNetworkPrompt(cli string) string {
 	return `<network>
 You can call the other agents of your agentiscale network while this task runs, with these shell commands. Run each one on its own: no pipes, &&, ;, cd or redirection, and with the program's full path as written here, not in quotes.
 - ` + cli + ` network agent list -json lists the agents you can call: service is the name to pass as AGENT; one on another node also has a peer_id.
+- ` + cli + ` network agent card AGENT prints AGENT's card: what it does and the skills it has.
 - ` + cli + ` task send -timeout 2m AGENT "request" sends AGENT a task and prints its answer. Exit status 3 means it asks a question: answer with ` + cli + ` task send -task REF -- "answer", REF as printed. 4 means it timed out and was cancelled.
 - For a longer task: ` + cli + ` task send -no-wait AGENT "request" prints the task's reference REF; then ` + cli + ` task wait -timeout 2m REF, again until it ends; ` + cli + ` task cancel REF stops it.
 Call another agent only when it has something you do not, such as files or tools on its machine.

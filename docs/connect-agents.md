@@ -797,11 +797,12 @@ network's endpoint and the bearer in its environment instead (`AGENTISCALE_NETWO
 path, whose `network agent list`, `network agent card` and `task send`, `wait` and
 `cancel` call the network through them, not through the node's socket, while the
 variables are set. The run may run those commands of that `agentiscaled` without asking
-(`--allow "Bash(<path> network agent list:*)" --allow "Bash(<path> task:*)"`), and
+(`--allow "Bash(<path> network agent list:*)"`, and the same for `network agent card`
+and `task`), and
 `agentiscaled` refuses every other command while the variables are set, such as
 `agent`, `client`, `down` or `reset`, which act as the node's owner. Everything the run starts can read the bearer, which reaches
 only the node's network endpoint, on a loopback address, and nothing once the turn
-ends (see [Grok Build as the agent](#grok-build-as-the-agent)). An ACP
+ends. Each turn's run gets a bearer of its own, which ends with the turn (see [Grok Build as the agent](#grok-build-as-the-agent)). An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when
 it supports HTTP MCP servers, else as `agentiscaled network-bridge` on stdio, with a
 one-time ticket in that server's environment. No run asks before it uses them: the

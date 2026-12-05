@@ -53,6 +53,12 @@ type networkAccess struct {
 	// read (agy). revoke drops the ticket and that bearer; until then the
 	// bearer lasts as long as the grant.
 	ticket func() (ticket string, revoke func(), err error)
+	// turnBearer, when set, mints a bearer of its own that reaches the same
+	// grant as Token, for a run that hands its bearer to whatever it starts
+	// (grok's shell commands): revoke drops it when the turn ends, so a
+	// later turn of the task opens the grant to a bearer this turn never
+	// saw.
+	turnBearer func() (bearer string, revoke func(), err error)
 }
 
 // networkTicketTTL bounds how long a ticket waits for the bridge.
@@ -339,7 +345,7 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, task a2
 	if err != nil {
 		return nil, nil, err
 	}
-	access = &networkAccess{URL: n.url, Token: g.bearer, ticket: func() (string, func(), error) { return n.ticket(g) }}
+	access = n.access(g)
 	if ttl <= 0 {
 		return access, func() {}, errors.New("no running time left")
 	}
@@ -432,7 +438,7 @@ func (n *taskNetwork) open(token string, agent caller.AgentName, sent *sentTasks
 		panic(err)
 	}
 	end := g.begin(context.Background(), token, expires)
-	return &networkAccess{URL: n.url, Token: g.bearer, ticket: func() (string, func(), error) { return n.ticket(g) }}, func() {
+	return n.access(g), func() {
 		end()
 		n.mu.Lock()
 		delete(n.grants, sha256.Sum256([]byte(g.bearer)))
@@ -691,6 +697,40 @@ func (n *taskNetwork) wait() { n.calls.Wait() }
 // networkTicketPath is where the network bridge redeems its ticket, beside
 // the MCP endpoint.
 const networkTicketPath = "/ticket"
+
+// access is the way to g for a run.
+func (n *taskNetwork) access(g *networkGrant) *networkAccess {
+	return &networkAccess{
+		URL:        n.url,
+		Token:      g.bearer,
+		ticket:     func() (string, func(), error) { return n.ticket(g) },
+		turnBearer: func() (string, func(), error) { return n.alias(g) },
+	}
+}
+
+// alias mints a bearer of its own that reaches g while g lasts, until
+// revoke.
+func (n *taskNetwork) alias(g *networkGrant) (bearer string, revoke func(), err error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", nil, err
+	}
+	alias := hex.EncodeToString(b)
+	key := sha256.Sum256([]byte(alias))
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.grants[sha256.Sum256([]byte(g.bearer))] != g {
+		return "", nil, errors.New("the task's network has closed")
+	}
+	n.grants[key] = g
+	return alias, func() {
+		n.mu.Lock()
+		if n.grants[key] == g {
+			delete(n.grants, key)
+		}
+		n.mu.Unlock()
+	}, nil
+}
 
 // ticketURL is the ticket endpoint of the network whose MCP endpoint is
 // mcpURL.
