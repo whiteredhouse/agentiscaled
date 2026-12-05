@@ -29,12 +29,13 @@ import (
 // test's own instead, whose one model is AGENTISCALE_TEST_GROK_MODEL at
 // that OpenAI-compatible endpoint (chat completions), with the key in the
 // variable AGENTISCALE_TEST_GROK_MODEL_KEY_ENV names: no grok sign-in, and
-// nothing left in the owner's grok data. For GitHub Models:
+// nothing left in the owner's grok data. Its runs get a HOME of their own
+// and grok's shell tool alone, which keeps each request near 3k tokens,
+// under free tiers' per-minute limits. For example, Groq:
 //
-//	GITHUB_TOKEN=$(gh auth token) \
-//	AGENTISCALE_TEST_GROK_MODEL_URL=https://models.github.ai/inference \
-//	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-4.1 \
-//	AGENTISCALE_TEST_GROK_MODEL_KEY_ENV=GITHUB_TOKEN \
+//	AGENTISCALE_TEST_GROK_MODEL_URL=https://api.groq.com/openai/v1 \
+//	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-oss-120b \
+//	AGENTISCALE_TEST_GROK_MODEL_KEY_ENV=GROQ_API_KEY \
 //	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v
 func TestGrokCallsTheNetwork(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_GROK")
@@ -52,6 +53,13 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	grok := rt.(*grokRuntime)
 	grok.cli = cli
 	grok.extra = []string{"--permission-mode", "default"}
+	if os.Getenv("AGENTISCALE_TEST_GROK_MODEL_URL") != "" {
+		// Keep each request small enough for a free tier's per-minute
+		// token limit: the shell tool alone (grok's id run_terminal_cmd)
+		// and, with HOME (grokTestModel), none of the owner's skills,
+		// plugins or MCP servers.
+		grok.extra = append(grok.extra, "--tools", "run_terminal_cmd")
+	}
 
 	run := func(t *testing.T, text string) (turnResult, string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -114,5 +122,8 @@ api_backend = "chat_completions"
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return ownerSettings{"GROK_HOME": home}
+	// HOME of its own too: grok also finds skills, plugins and MCP servers
+	// under the owner's home, outside GROK_HOME. The test's commands go by
+	// absolute path.
+	return ownerSettings{"GROK_HOME": home, "HOME": t.TempDir()}
 }
