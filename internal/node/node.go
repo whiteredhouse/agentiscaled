@@ -650,7 +650,7 @@ func startNodeAPI(node *meshnode.AgentMeshNode, c config, token string) (*http.S
 		server.Close()
 		return nil, fmt.Errorf("hosted agent requires the node API Unix socket at %s", socket)
 	}
-	st := httpAPIState{Addr: c.bindAddr, Error: notServed, NoSocket: node.BoundSocketPath != socket}
+	st := httpAPIState{Addr: c.bindAddr, Error: notServed}
 	if notServed == "" {
 		st.Bound = node.BoundHTTPAddr
 	}

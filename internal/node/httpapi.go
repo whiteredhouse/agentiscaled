@@ -24,14 +24,12 @@ const legacyBindAddr = "127.0.0.1:8080"
 const httpAPIFile = "http-api.json"
 
 // httpAPIState is how the node's TCP API went at start: the address it was
-// given, the one it listens on (the port the system chose for port 0), or
-// why it could not listen; and whether its Unix socket is missing, which
-// leaves a node that hosts no agent on TCP alone.
+// given, and the one it listens on (the port the system chose for port 0)
+// or why it could not listen.
 type httpAPIState struct {
-	Addr     string `json:"addr"`
-	Bound    string `json:"bound,omitempty"`
-	Error    string `json:"error,omitempty"`
-	NoSocket bool   `json:"no_socket,omitempty"`
+	Addr  string `json:"addr"`
+	Bound string `json:"bound,omitempty"`
+	Error string `json:"error,omitempty"`
 }
 
 // saveHTTPAPIState records st for `status`. A node with no TCP address
@@ -73,49 +71,40 @@ func listenReason(err *net.OpError) string {
 }
 
 // httpAPIStatus is the HTTP API line of `status` for a node whose settings
-// give it bindAddr, where socketUp says a node answers on its socket: off;
+// give it bindAddr, where running says a node answers on its socket: off;
 // while the node runs, the endpoint it serves or why it could not listen
-// there; otherwise the address as configured.
-func httpAPIStatus(dataDir, bindAddr string, socketUp bool) string {
+// there, as it recorded when it started; otherwise the address as
+// configured. It never probes the TCP address, where any program may
+// listen once the node is gone.
+func httpAPIStatus(dataDir, bindAddr string, running bool) string {
 	st, ok := loadHTTPAPIState(dataDir)
 	current := ok && st.Addr == bindAddr
-	endpoint := bindAddr
-	if current && st.Bound != "" {
-		endpoint = st.Bound
-	}
 	switch {
 	case bindAddr == "":
 		return "off (the node API is on its Unix socket)"
-	case socketUp && current && st.Error != "":
+	case !running:
+		return bindAddr + " configured; the node is not running"
+	case current && st.Error != "":
 		return fmt.Sprintf("%s not served (%s); the node API is on its Unix socket", bindAddr, st.Error)
-	case socketUp && current:
-		return "http://" + endpoint + "/mcp"
-	case socketUp && ok:
+	case current && st.Bound != "":
+		return "http://" + st.Bound + "/mcp"
+	case current:
+		return "http://" + bindAddr + "/mcp"
+	case ok:
 		// Running with an address changed since it started: restarting
 		// it applies the new one.
 		return bindAddr + " configured; restart the node to serve it"
-	case socketUp:
-		return bindAddr + " configured"
-	case current && st.NoSocket && st.Bound != "" && answers("tcp", st.Bound):
-		// A node that could not bind its socket and hosts no agent runs
-		// on TCP alone.
-		return "http://" + endpoint + "/mcp; the node's Unix socket is unavailable"
 	default:
-		return bindAddr + " configured; the node is not running"
+		return bindAddr + " configured"
 	}
 }
 
 // nodeListening tells whether a node answers on its socket in dataDir. A
-// socket file left by a node that crashed does not count; one this process
-// may not connect to does.
+// socket file left by a node that crashed does not count.
 func nodeListening(dataDir string) bool {
-	return answers("unix", filepath.Join(dataDir, meshnode.DefaultSocketName))
-}
-
-func answers(network, addr string) bool {
-	conn, err := net.DialTimeout(network, addr, time.Second)
+	conn, err := net.DialTimeout("unix", filepath.Join(dataDir, meshnode.DefaultSocketName), time.Second)
 	if err != nil {
-		return errors.Is(err, os.ErrPermission)
+		return false
 	}
 	conn.Close()
 	return true

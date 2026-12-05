@@ -164,19 +164,16 @@ func TestHTTPAPIStatus(t *testing.T) {
 	if got := httpAPIStatus(dir, "127.0.0.1:0", running); got != "http://127.0.0.1:41234/mcp" {
 		t.Fatalf("port 0: %q", got)
 	}
-	// A node that could not bind its socket and hosts no agent runs on TCP
-	// alone, and is running while that endpoint answers.
+	// Nothing listening at the address counts while the socket is silent:
+	// the port may belong to any program once the node is gone.
 	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	saveHTTPAPIState(dir, httpAPIState{Addr: "127.0.0.1:0", Bound: tcp.Addr().String(), NoSocket: true})
-	if got := httpAPIStatus(dir, "127.0.0.1:0", false); got != "http://"+tcp.Addr().String()+"/mcp; the node's Unix socket is unavailable" {
-		t.Fatalf("TCP only: %q", got)
-	}
-	tcp.Close()
+	defer tcp.Close()
+	saveHTTPAPIState(dir, httpAPIState{Addr: "127.0.0.1:0", Bound: tcp.Addr().String()})
 	if got := httpAPIStatus(dir, "127.0.0.1:0", false); got != "127.0.0.1:0 configured; the node is not running" {
-		t.Fatalf("TCP only, stopped: %q", got)
+		t.Fatalf("foreign listener: %q", got)
 	}
 	// A node started without an address leaves no record.
 	saveHTTPAPIState(dir, httpAPIState{})
