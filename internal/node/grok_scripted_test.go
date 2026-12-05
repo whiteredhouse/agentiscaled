@@ -109,7 +109,11 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 // runs the network's agent list, SCRIPT:send sends helper a task, and
 // SCRIPT:refused runs the agent list by a path the allow rule does not
 // name. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
-// with what the command printed. It takes the command's path from the prompt's network
+// with what the command printed; SCRIPT:relay sends helper a task that asks
+// a question, answers it, and answers with the result; SCRIPT:cancel sends
+// helper a task that never ends and waits for it; SCRIPT:ask asks the
+// sender a question, and answers "resumed: X" in a later turn whose
+// request holds both SCRIPT:ask and the answer ANSWER:X. It takes the command's path from the prompt's network
 // instructions, runs the one command (grok's run_terminal_command), and
 // then answers with a JSON object made from its output. grok's side
 // requests (a session title, a status line) get a plain answer.
@@ -127,6 +131,15 @@ func (m *grokScriptedModel) sawRefusedOutput() bool {
 
 // grokScriptedCLI finds the network command's path in the prompt.
 var grokScriptedCLI = regexp.MustCompile(`(/[A-Za-z0-9_./+@%,=:-]*agentiscaled) network agent list -json`)
+
+// grokScriptedAnswerRef finds the task a question came from in task send's
+// output; grokScriptedWaitRef finds the task to wait for in task send
+// -no-wait's; grokScriptedAnswer finds the sender's answer to SCRIPT:ask.
+var (
+	grokScriptedAnswerRef = regexp.MustCompile(`-task (\S+) --`)
+	grokScriptedWaitRef   = regexp.MustCompile(`task wait (\S+)`)
+	grokScriptedAnswer    = regexp.MustCompile(`ANSWER:(\w+)`)
+)
 
 func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 	m := &grokScriptedModel{}
@@ -164,12 +177,49 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 		}
 		text := string(body)
 		last := req.Messages[len(req.Messages)-1]
+		cli := ""
+		if found := grokScriptedCLI.FindStringSubmatch(text); found != nil {
+			cli = found[1]
+		}
+		call := func(run string) {
+			args, _ := json.Marshal(map[string]string{"command": run, "description": "Run the scripted command"})
+			grokScriptedStream(w, req.Model, map[string]any{"tool_calls": []any{map[string]any{
+				"index": 0, "id": fmt.Sprintf("call_%d", len(req.Messages)), "type": "function",
+				"function": map[string]any{"name": "run_terminal_command", "arguments": string(args)},
+			}}}, "tool_calls")
+		}
+		answer := func(status, text string) {
+			b, _ := json.Marshal(map[string]string{"status": status, "text": text})
+			grokScriptedStream(w, req.Model, map[string]any{"content": string(b)}, "stop")
+		}
 		if last.Role == "tool" {
 			var output string
 			if json.Unmarshal(last.Content, &output) != nil {
 				output = string(last.Content)
 			}
 			t.Logf("scripted model: the command printed %q", output)
+			// SCRIPT:relay answers the question helper asks; SCRIPT:cancel
+			// waits for the task it sent.
+			if found := grokScriptedAnswerRef.FindStringSubmatch(output); found != nil && strings.Contains(text, "SCRIPT:relay") {
+				call(cli + " task send -timeout 1m -task " + found[1] + ` -- "blue"`)
+				return
+			}
+			tools := 0
+			for _, msg := range req.Messages {
+				if msg.Role == "tool" {
+					tools++
+				}
+			}
+			if strings.Contains(text, "SCRIPT:cancel") && tools == 1 {
+				ref := ""
+				if found := grokScriptedWaitRef.FindStringSubmatch(output); found != nil {
+					ref = found[1]
+				} else if fields := strings.Fields(output); len(fields) > 0 {
+					ref = fields[0]
+				}
+				call(cli + " task wait -timeout 2m " + ref)
+				return
+			}
 			var answer map[string]string
 			switch {
 			case strings.Contains(text, "SCRIPT:refused"):
@@ -177,7 +227,7 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 				m.refused = true
 				m.mu.Unlock()
 				answer = map[string]string{"status": "done", "text": "ran"}
-			case strings.Contains(text, "SCRIPT:mesh"):
+			case strings.Contains(text, "SCRIPT:mesh"), strings.Contains(text, "SCRIPT:relay"), strings.Contains(text, "SCRIPT:cancel"):
 				answer = map[string]string{"status": "done", "text": strings.TrimSpace(output)}
 			case strings.Contains(text, "SCRIPT:send"):
 				answer = map[string]string{"status": "needs_input", "text": "The command printed: " + strings.Join(strings.Fields(output), " ")}
@@ -190,9 +240,15 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 			grokScriptedStream(w, req.Model, map[string]any{"content": string(b)}, "stop")
 			return
 		}
-		cli := ""
-		if found := grokScriptedCLI.FindStringSubmatch(text); found != nil {
-			cli = found[1]
+		// SCRIPT:ask asks the sender a question, and answers once a later
+		// turn of the same session brings the answer.
+		if strings.Contains(text, "SCRIPT:ask") {
+			if found := grokScriptedAnswer.FindStringSubmatch(text); found != nil {
+				answer("done", "resumed: "+found[1])
+			} else {
+				answer("needs_input", "Which colour?")
+			}
+			return
 		}
 		var run string
 		switch {
@@ -206,14 +262,14 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 			run = "/" + cli + " network agent list -json"
 		case strings.Contains(text, "SCRIPT:send"), strings.Contains(text, "SCRIPT:mesh"):
 			run = cli + ` task send -timeout 1m helper "say hello"`
+		case strings.Contains(text, "SCRIPT:relay"):
+			run = cli + ` task send -timeout 1m helper "STUB-ASK"`
+		case strings.Contains(text, "SCRIPT:cancel"):
+			run = cli + ` task send -no-wait helper "STUB-HANG"`
 		default:
 			run = cli + " network agent list -json"
 		}
-		args, _ := json.Marshal(map[string]string{"command": run, "description": "Run the scripted command"})
-		grokScriptedStream(w, req.Model, map[string]any{"tool_calls": []any{map[string]any{
-			"index": 0, "id": fmt.Sprintf("call_%d", len(req.Messages)), "type": "function",
-			"function": map[string]any{"name": "run_terminal_command", "arguments": string(args)},
-		}}}, "tool_calls")
+		call(run)
 	}))
 	t.Cleanup(srv.Close)
 	m.url = srv.URL + "/v1"
