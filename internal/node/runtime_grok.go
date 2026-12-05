@@ -391,7 +391,7 @@ func (r *grokRuntime) networkCLI(work string) (string, error) {
 // for a command line that chains or pipes it.
 func grokNetworkPrompt(cli string) string {
 	return `<network>
-You can call the other agents of your agentiscale network while this task runs, with these shell commands. Run each one on its own: no pipes, &&, ;, cd or redirection, and with the program's full path as written here.
+You can call the other agents of your agentiscale network while this task runs, with these shell commands. Run each one on its own: no pipes, &&, ;, cd or redirection, and with the program's full path as written here, not in quotes.
 - ` + cli + ` network agent list -json lists the agents you can call: service is the name to pass as AGENT; one on another node also has a peer_id.
 - ` + cli + ` task send -timeout 2m AGENT "request" sends AGENT a task and prints its answer. Exit status 3 means it asks a question: answer with ` + cli + ` task send -task REF -- "answer", REF as printed. 4 means it timed out and was cancelled.
 - For a longer task: ` + cli + ` task send -no-wait AGENT "request" prints the task's reference REF; then ` + cli + ` task wait -timeout 2m REF, again until it ends; ` + cli + ` task cancel REF stops it.
