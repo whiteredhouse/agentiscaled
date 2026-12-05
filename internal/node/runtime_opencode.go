@@ -54,7 +54,9 @@ var opencodeVersion = regexp.MustCompile(`(?:^|[^0-9.])(\d+)\.(\d+)\.(\d+)`)
 // servers to start before a turn's first model request.
 var opencodeWaitsForMCP = [3]int{2, 2, 6}
 
-func newOpencodeRuntime(command, _ string, policy agentPolicy, _ ownerSettings) (runtime, error) {
+// newOpencodeRuntime checks opencode as a run in dir would find it, so a
+// launcher such as a mise shim picks the version that the agent's turns use.
+func newOpencodeRuntime(ctx context.Context, command, dir string, policy agentPolicy) (runtime, error) {
 	if command == "" {
 		command = "opencode"
 	}
@@ -83,7 +85,7 @@ func newOpencodeRuntime(command, _ string, policy agentPolicy, _ ownerSettings) 
 		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
 	}
 	r := &opencodeRuntime{command: path, bridge: bridge}
-	version, _, err := r.version(context.Background(), "")
+	version, _, err := r.version(ctx, dir)
 	if err != nil {
 		return nil, err
 	}

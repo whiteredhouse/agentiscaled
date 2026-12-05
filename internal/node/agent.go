@@ -208,9 +208,9 @@ var runtimes = map[string]struct {
 	// only with the owner's configuration (newAgyRuntime).
 	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, ownerPolicyOnly: true},
 	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false},
-	// opencode, like agy, runs only with the owner's configuration
-	// (newOpencodeRuntime).
-	"opencode": {new: newOpencodeRuntime, defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
+	// opencode, like agy, runs only with the owner's configuration. It is
+	// checked in the agent's directory (agentConfig.newRuntime).
+	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
 }
 
 // ownerSettings is an agent's own value of each variable that locates the

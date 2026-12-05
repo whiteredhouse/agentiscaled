@@ -230,14 +230,14 @@ func TestNewOpencodeRuntime(t *testing.T) {
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
 	for _, version := range []string{"2.4.4", "2.2.6", "1.19.6", "opencode v2.10.0-beta"} {
 		command, _ := fakeOpencode(t, t.TempDir(), version, "", "")
-		if _, err := newOpencodeRuntime(command, "", all, nil); err != nil {
+		if _, err := newOpencodeRuntime(context.Background(), command, dir, all); err != nil {
 			t.Fatalf("%s: %v", version, err)
 		}
 	}
 	// opencode 2 before 2.2.6 may start a turn before its MCP servers.
 	for _, version := range []string{"2.2.5", "2.0.32"} {
 		command, _ := fakeOpencode(t, t.TempDir(), version, "", "")
-		if _, err := newOpencodeRuntime(command, "", all, nil); err == nil || !strings.Contains(err.Error(), "2.2.6 or later") {
+		if _, err := newOpencodeRuntime(context.Background(), command, dir, all); err == nil || !strings.Contains(err.Error(), "2.2.6 or later") {
 			t.Errorf("%s: %v", version, err)
 		}
 	}
@@ -247,12 +247,12 @@ func TestNewOpencodeRuntime(t *testing.T) {
 		"no instructions": {DirSkills: true, OwnerConfig: true},
 		"no skills":       {DirInstructions: true, OwnerConfig: true},
 	} {
-		if _, err := newOpencodeRuntime(command, "", p, nil); err == nil {
+		if _, err := newOpencodeRuntime(context.Background(), command, dir, p); err == nil {
 			t.Errorf("%s: opencode accepted a policy it cannot enforce", name)
 		}
 	}
 	bad, _ := fakeOpencode(t, t.TempDir(), "dev", "", "")
-	if _, err := newOpencodeRuntime(bad, "", all, nil); err == nil {
+	if _, err := newOpencodeRuntime(context.Background(), bad, dir, all); err == nil {
 		t.Error("a version opencode does not say was accepted")
 	}
 }
@@ -392,7 +392,7 @@ func TestOpencodeRuntimeFollowsAnUpgrade(t *testing.T) {
 		return record
 	}
 	install("2.4.4")
-	rt, err := newOpencodeRuntime(command, "", agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, nil)
+	rt, err := newOpencodeRuntime(context.Background(), command, t.TempDir(), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,6 +439,24 @@ func TestOpencodeRuntimeFollowsALauncher(t *testing.T) {
 	launcher := filepath.Join(t.TempDir(), "opencode")
 	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec \"$(cat .pick)\" \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
+	}
+	// Registration checks the opencode that the agent's directory picks,
+	// whatever directory the node runs in.
+	old := t.TempDir()
+	cmdOld, _ := fakeOpencode(t, t.TempDir(), "2.0.32", opencode2Events, "")
+	if err := os.WriteFile(filepath.Join(old, ".pick"), []byte(cmdOld), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(old)
+	for dir, ok := range map[string]bool{v2: true, v1: true, old: false} {
+		a := agentConfig{Runtime: "opencode", Command: launcher, Dir: dir}
+		err := checkAgent(context.Background(), &a, t.TempDir(), false, nil)
+		if ok && err != nil {
+			t.Errorf("registering in %s: %v", dir, err)
+		}
+		if !ok && (err == nil || !strings.Contains(err.Error(), "2.2.6 or later")) {
+			t.Errorf("registering in %s with opencode 2.0.32: %v", dir, err)
+		}
 	}
 	r := &opencodeRuntime{command: launcher}
 	for _, tc := range []struct {
