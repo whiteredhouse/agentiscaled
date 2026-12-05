@@ -1,14 +1,17 @@
 name: Grok
 
 # Runs TestGrokCallsTheNetwork with the real Grok Build CLI against a hosted
-# OpenAI-compatible model (Groq's free tier), once a night and on demand. It
-# needs the repository secret GROQ_API_KEY; without it the job does nothing.
-# A run that meets the model's daily limit is skipped, not failed.
+# OpenAI-compatible model (Groq's free tier): once a night, on demand, and
+# when a pull request is given the label grok-integration. It needs the
+# repository secret GROQ_API_KEY; without it the job does nothing. A run that
+# meets the model's daily limit is skipped, not failed.
 
 on:
   schedule:
     - cron: '23 3 * * *'
   workflow_dispatch:
+  pull_request:
+    types: [labeled]
 
 permissions:
   contents: read
@@ -19,6 +22,7 @@ concurrency:
 
 jobs:
   grok:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'grok-integration'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
