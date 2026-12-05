@@ -19,8 +19,15 @@ you run the node with `-data-dir`, pass the same `-data-dir` to
 
 ## Claude Desktop (macOS)
 
-Open Settings, Developer, Edit Config, which opens
-`~/Library/Application Support/Claude/claude_desktop_config.json`, and add:
+`agentiscaled up` and `agentiscaled client connect claude-desktop` add the
+server for you. Claude Desktop rewrites this file while it is open and can drop
+a server added meanwhile, so they ask you to quit it first, and leave the file
+as it is when nobody is at the terminal to do so. After you open it again,
+`agentiscaled client list` shows whether it kept the server.
+
+To add it by hand, quit Claude Desktop (Cmd+Q), open
+`~/Library/Application Support/Claude/claude_desktop_config.json` in an editor
+(create it if it is not there), and add:
 
 ```json
 {
@@ -33,7 +40,7 @@ Open Settings, Developer, Edit Config, which opens
 }
 ```
 
-Quit and reopen Claude Desktop. The `agentiscale` server's tools
+Open Claude Desktop again. The `agentiscale` server's tools
 (`get_mesh_info`, `discover_remote_services`, `find_remote_tools`,
 `describe_remote_tool`, `call_remote_tool`, `list_local_services`, and the A2A
 agent tools `get_agent_card`, `send_task`, `get_task` and `cancel_task`) then appear in a new chat. Ask it to "show my agentiscale mesh info" to check the connection.

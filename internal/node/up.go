@@ -400,11 +400,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			}
 		}
 	}
-	settingsChanged := false
+	settingsChanged, nodeUp := false, false
 	// Once the store must be opened, recover only a service we actually stopped.
 	// Restore its settings before restarting it; surface recovery failures too.
 	defer func() {
-		if runErr == nil || !wasRunning || !haveSaved {
+		// Once the node is up, what fails after it, such as Ctrl-C while
+		// connecting a client, leaves the node as it is.
+		if runErr == nil || nodeUp || !wasRunning || !haveSaved {
 			return
 		}
 		if settingsChanged {
@@ -455,8 +457,9 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			fmt.Fprintln(out, "Run the node with:")
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
+		nodeUp = true
 		if opts.askClients || *clients != "none" {
-			nextSteps(ctx, out, *clients, c, exe, skill)
+			return nextSteps(ctx, out, ask, *clients, c, exe, skill)
 		}
 		return nil
 	}
@@ -466,6 +469,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 		return fmt.Errorf("start the background service: %w\nThe node has joined; run it yourself with:\n  %s run -data-dir %s", err, shellQuote(exe), shellQuote(c.dataDir))
 	}
+	nodeUp = true
 	fmt.Fprintf(out, "Started the background service %s; it starts again when you log in.\n", svc.name())
 	if hint := svc.hint(); hint != "" {
 		fmt.Fprintln(out, hint)
@@ -476,7 +480,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
 	if opts.askClients || *clients != "none" {
-		nextSteps(ctx, out, *clients, c, exe, skill)
+		return nextSteps(ctx, out, ask, *clients, c, exe, skill)
 	}
 	return nil
 }
@@ -542,25 +546,30 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 }
 
 // nextSteps connects the chosen agent clients to the node, or prints how
-// to, and takes the skill step, if any.
-func nextSteps(ctx context.Context, out io.Writer, clients string, c config, exe string, skill *skillStep) {
+// to, and takes the skill step, if any. It answers ctx's error when it was
+// stopped, as with Ctrl-C, while waiting for the owner.
+func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, exe string, skill *skillStep) error {
 	switch {
 	case clients == "none":
 		printNextSteps(out, exe, c.dataDir)
 	default:
-		connectClients(ctx, out, selectClients(clients), exe, c.dataDir)
+		var in *bufio.Reader
+		if ask != nil {
+			in = ask.in
+		}
+		connectClients(ctx, out, in, selectClients(clients), exe, c.dataDir)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if skill != nil {
 		skill.run(out)
 	}
-	dirFlag := ""
-	if realAbs(c.dataDir) != realAbs(defaultDataDir()) {
-		dirFlag = " -data-dir " + shellQuote(c.dataDir)
-	}
-	fmt.Fprintf(out, "\nConnect or disconnect agent clients later with 'agentiscaled client connect%s' or 'client disconnect'.\n", dirFlag)
+	fmt.Fprintf(out, "\nConnect or disconnect agent clients later with 'agentiscaled client connect%s' or 'client disconnect'.\n", dataDirFlag(c.dataDir))
 	if len(c.agents) == 0 {
 		fmt.Fprintln(out, "Offer an agent from this machine with 'agentiscaled agent add'.")
 	}
+	return nil
 }
 
 // checkAgent checks an agent's settings before anything is enrolled or

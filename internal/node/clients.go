@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,6 +14,8 @@ import (
 	goruntime "runtime"
 	"strings"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 )
 
 // mcpEntry is a client's MCP server entry that starts `agentiscaled mcp`.
@@ -168,8 +171,9 @@ func servesNode(e mcpEntry, dataDir string) bool {
 // connectClients adds this node to each client's MCP configuration. It never
 // changes an entry that is there: when this node already has one, or its name
 // is taken, or the configuration cannot be read, it says so and leaves the
-// step to the owner.
-func connectClients(ctx context.Context, out io.Writer, clients []agentClient, exe, dataDir string) {
+// step to the owner. in is the owner's answers, or nil when nobody may be
+// asked.
+func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, clients []agentClient, exe, dataDir string) {
 	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	fmt.Fprintln(out, "\nAgent clients:")
 	for _, c := range clients {
@@ -193,13 +197,96 @@ func connectClients(ctx context.Context, out io.Writer, clients []agentClient, e
 			fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
 			continue
 		}
+		app, hasApp := c.(openApp)
+		if hasApp {
+			retry := fmt.Sprintf("Quit it (Cmd+Q), then run 'agentiscaled client connect%s %s'.", dataDirFlag(dataDir), app.id())
+			open, err := app.open(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				// It may be open, and the server lost: write nothing.
+				fmt.Fprintf(out, "  %s: could not tell whether it is open (%v); left it as it is. %s\n", c.name(), err, retry)
+				continue
+			}
+			if open && !askToQuit(ctx, out, in, c.name(), app) {
+				if ctx.Err() != nil {
+					fmt.Fprintln(out)
+					return
+				}
+				fmt.Fprintf(out, "  %s: is open, or could not be checked again, and it rewrites its configuration while open, which can drop a server added meanwhile; left it as it is. %s\n", c.name(), retry)
+				continue
+			}
+		}
 		did, err := c.add(ctx, name, e)
 		if err != nil {
 			fmt.Fprintf(out, "  %s: %v. Connect it yourself:\n%s", c.name(), err, c.step(name, e))
 			continue
 		}
 		fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
+		if hasApp {
+			fmt.Fprintf(out, "  Open %s, then check that it kept the server with 'agentiscaled client list%s'.\n", c.name(), dataDirFlag(dataDir))
+		}
 	}
+}
+
+// openApp is a client app that may rewrite its configuration while it is
+// open, from what it read at start, and so drop a server added meanwhile:
+// Claude Desktop does.
+type openApp interface {
+	// id is the client's -clients name.
+	id() string
+	// open tells whether the app is open, or why that cannot be told.
+	open(ctx context.Context) (bool, error)
+}
+
+// askToQuit asks the owner to quit an open app before its configuration is
+// changed, and answers whether it is known to be closed now. With nobody to
+// ask (in is nil, as with -y or without a terminal), at the end of the input,
+// or once ctx is done, as on Ctrl-C, it answers false. Tests replace it.
+var askToQuit = func(ctx context.Context, out io.Writer, in *bufio.Reader, name string, app openApp) bool {
+	if in == nil {
+		return false
+	}
+	for range 3 {
+		fmt.Fprintf(out, "  %s is open. Quit it (Cmd+Q) so that it keeps the new server, then press Enter: ", name)
+		if !waitForEnter(ctx, in) {
+			fmt.Fprintln(out)
+			return false
+		}
+		if open, err := app.open(ctx); err != nil {
+			return false
+		} else if !open {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForEnter reads a line from in, and answers whether it got one before
+// ctx was done. A read still waiting when ctx is done is left to end with the
+// process, so that the command can return and release its locks.
+func waitForEnter(ctx context.Context, in *bufio.Reader) bool {
+	read := make(chan error, 1)
+	go func() {
+		_, err := in.ReadString('\n')
+		read <- err
+	}()
+	select {
+	case err := <-read:
+		return err == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// dataDirFlag is the -data-dir flag a command for the node in dataDir
+// needs, with a leading space, or "" for the default data directory.
+func dataDirFlag(dataDir string) string {
+	if realAbs(dataDir) == realAbs(defaultDataDir()) {
+		return ""
+	}
+	return " -data-dir " + shellQuote(dataDir)
 }
 
 // entryForNode is the name of an entry that serves the node: the first in
@@ -232,10 +319,13 @@ func backupFile(path string) (string, error) {
 type claudeDesktop struct {
 	path string   // claude_desktop_config.json
 	apps []string // where the app may be installed
+	// running tells whether the app is open, or why that cannot be
+	// told; nil is never open.
+	running func(context.Context) (bool, error)
 }
 
 func newClaudeDesktop() *claudeDesktop {
-	c := &claudeDesktop{apps: []string{"/Applications/Claude.app"}}
+	c := &claudeDesktop{apps: []string{"/Applications/Claude.app"}, running: claudeDesktopRunning}
 	if dir, err := os.UserConfigDir(); err == nil {
 		c.path = filepath.Join(dir, "Claude", "claude_desktop_config.json")
 	}
@@ -246,6 +336,37 @@ func newClaudeDesktop() *claudeDesktop {
 }
 
 func (c *claudeDesktop) name() string { return "Claude Desktop" }
+func (c *claudeDesktop) id() string   { return "claude-desktop" }
+func (c *claudeDesktop) open(ctx context.Context) (bool, error) {
+	if c.running == nil {
+		return false, nil
+	}
+	return c.running(ctx)
+}
+
+// claudeDesktopRunning tells whether Claude Desktop's main process runs, from
+// wherever the app is installed; its helpers run from elsewhere in the app.
+// Only pgrep's "no match" (exit status 1) means it does not: a missing pgrep,
+// a timeout or a failure to read the process list is an error.
+func claudeDesktopRunning(ctx context.Context) (bool, error) {
+	if goruntime.GOOS != "darwin" {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err := exec.CommandContext(ctx, "pgrep", "-q", "-f", `Claude\.app/Contents/MacOS/Claude( |$)`).Run()
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return true, nil
+	case ctx.Err() != nil:
+		return false, fmt.Errorf("pgrep: %w", ctx.Err())
+	case errors.As(err, &exit) && exit.ExitCode() == 1:
+		return false, nil
+	default:
+		return false, fmt.Errorf("pgrep: %w", err)
+	}
+}
 
 func (c *claudeDesktop) installed() bool {
 	if c.path == "" {
@@ -319,7 +440,7 @@ func (c *claudeDesktop) add(_ context.Context, name string, e mcpEntry) (string,
 	if backup != "" {
 		did += fmt.Sprintf(" (the file before: %s)", backup)
 	}
-	return did + ". Quit Claude Desktop (Cmd+Q) and open it again to load it.", nil
+	return did + ".", nil
 }
 
 func (c *claudeDesktop) remove(_ context.Context, name string) (string, error) {
@@ -374,7 +495,15 @@ func (c *claudeDesktop) write(top []field) (backup string, err error) {
 
 func (c *claudeDesktop) step(name string, e mcpEntry) string {
 	cfg, _ := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{name: e}}, "", "  ")
-	return fmt.Sprintf("    Settings > Developer > Edit Config, add to claude_desktop_config.json,\n    then restart Claude Desktop:\n%s\n", indent(string(cfg), "      "))
+	return fmt.Sprintf("    Quit Claude Desktop (Cmd+Q), add this to %s\n    in an editor, then open Claude Desktop again:\n%s\n", c.shownPath(), indent(string(cfg), "      "))
+}
+
+// shownPath is the configuration file as the owner may type it.
+func (c *claudeDesktop) shownPath() string {
+	if c.path == "" {
+		return "~/Library/Application Support/Claude/claude_desktop_config.json"
+	}
+	return cli.HomeRelative(c.path)
 }
 
 // codexClient is the Codex CLI, configured through its own `codex mcp`

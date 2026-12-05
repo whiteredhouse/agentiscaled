@@ -269,3 +269,31 @@ func TestUpStopsInstalledServiceBeforeStoreAccess(t *testing.T) {
 		t.Fatalf("service transitions: stops=%d starts=%d", supervisor.stops, supervisor.starts)
 	}
 }
+
+// Stopping up after the updated node has started, as with Ctrl-C at a
+// client's prompt, leaves that node running with its new settings.
+func TestUpStoppedAfterStartKeepsTheNewNode(t *testing.T) {
+	dir, saved := seededUpSettings(t)
+	supervisor := installTestSupervisor(t, dir, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	run := commandRunner
+	commandRunner = func(c context.Context, command string, args ...string) ([]byte, error) {
+		b, err := run(c, command, args...)
+		if supervisor.starts == 1 {
+			cancel()
+		}
+		return b, err
+	}
+	err := RunUp(ctx, []string{"-y", "-clients", "codex", "-log-level", "debug"}, io.Discard)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("up = %v, want it stopped", err)
+	}
+	got, loadErr := loadSettings(dir)
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if !supervisor.running || supervisor.starts != 1 || got.LogLevel != "debug" || reflect.DeepEqual(got, saved) {
+		t.Fatalf("rolled back the started node: running=%v starts=%d settings=%+v", supervisor.running, supervisor.starts, got)
+	}
+}
