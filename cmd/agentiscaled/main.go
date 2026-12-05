@@ -53,6 +53,14 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	node.ReleaseVersion = version
+	if caller.InTurn() {
+		// A hosted agent's turn may call the network through the turn,
+		// and nothing that acts as the node's owner.
+		if err := caller.TurnCommand(os.Args[1:]); err != nil {
+			log.Print(err)
+			os.Exit(caller.ExitCode(err))
+		}
+	}
 	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
 		var err error
 		switch cmd, args := os.Args[1], os.Args[2:]; cmd {

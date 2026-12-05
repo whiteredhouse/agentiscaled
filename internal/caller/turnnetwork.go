@@ -78,6 +78,36 @@ func inTurn() bool {
 	return os.Getenv(NetworkURLEnv) != "" || os.Getenv(NetworkTokenEnv) != ""
 }
 
+// InTurn says whether agentiscaled runs in a hosted agent's turn
+// (NetworkURLEnv, NetworkTokenEnv), whose commands must keep to the turn.
+func InTurn() bool { return inTurn() }
+
+// TurnCommand checks that args, agentiscaled's arguments, are a command a
+// hosted agent's turn may run: one that calls the network through the
+// turn (network agent list|card, task send|wait|cancel), or version or
+// help. Every other command acts on this machine's node with its owner's
+// credential, such as agent, client, up, down or reset, or serves it (mcp,
+// a node run without a command), which a turn must not do even when a
+// runtime lets it run agentiscaled without asking (grok's allow rule).
+func TurnCommand(args []string) error {
+	at := func(i int) string {
+		if i < len(args) {
+			return args[i]
+		}
+		return ""
+	}
+	switch {
+	case at(0) == "version", at(0) == "help":
+		return nil
+	case at(0) == "network" && at(1) == "agent" && (at(2) == "list" || at(2) == "card"):
+		return nil
+	case at(0) == "task" && (at(1) == "send" || at(1) == "wait" || at(1) == "cancel"):
+		return nil
+	}
+	command := strings.TrimSpace("agentiscaled " + strings.Join(args[:min(len(args), 3)], " "))
+	return fmt.Errorf("%s is not open to an agent's task: its run may use agentiscaled network agent list|card and task send|wait|cancel only", command)
+}
+
 // LoopbackEndpoint checks that endpoint is a node's network endpoint for a
 // run, on a loopback address, so that the run's credential never leaves
 // the machine.
