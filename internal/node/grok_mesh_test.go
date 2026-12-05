@@ -70,7 +70,7 @@ func TestGrokAcrossNodes(t *testing.T) {
 	script := `#!/bin/sh
 case "$1" in --version) echo 'codex-cli 0.169.0'; exit 0;; login) exit 0;; esac
 n=$(date +%s%N); printf '%s\n' "$@" > ` + runs + `/$n.args
-in=$(cat)
+in=$(cat); printf '%s' "$in" > ` + runs + `/$n.in
 case "$in" in *STUB-HANG*) exec sleep 120;; esac
 answer='{"status":"done","text":"helped"}'
 case "$in" in *STUB-ASK*) answer='{"status":"needs_input","text":"Which colour?"}';; esac
@@ -191,6 +191,16 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 		done := wait(t, send(t, "", "Follow script SCRIPT:relay."))
 		if done.Terminal != "completed" || !strings.Contains(done.Result, "helped after an answer") {
 			t.Fatalf("grok's task: %+v\nnode A:\n%s", done, procA.output())
+		}
+		// The answer helper got is the one grok gave.
+		answered := false
+		ins, _ := filepath.Glob(filepath.Join(runs, "*.in"))
+		for _, f := range ins {
+			b, _ := os.ReadFile(f)
+			answered = answered || strings.Contains(string(b), "<answer>\nblue\n</answer>")
+		}
+		if !answered {
+			t.Error("helper never got grok's answer")
 		}
 	})
 
