@@ -108,7 +108,8 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 // streamed) whose model follows the script the task names: SCRIPT:list
 // runs the network's agent list, SCRIPT:send sends helper a task, and
 // SCRIPT:refused runs the agent list by a path the allow rule does not
-// name. It takes the command's path from the prompt's network
+// name. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
+// with what the command printed. It takes the command's path from the prompt's network
 // instructions, runs the one command (grok's run_terminal_command), and
 // then answers with a JSON object made from its output. grok's side
 // requests (a session title, a status line) get a plain answer.
@@ -176,6 +177,8 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 				m.refused = true
 				m.mu.Unlock()
 				answer = map[string]string{"status": "done", "text": "ran"}
+			case strings.Contains(text, "SCRIPT:mesh"):
+				answer = map[string]string{"status": "done", "text": strings.TrimSpace(output)}
 			case strings.Contains(text, "SCRIPT:send"):
 				answer = map[string]string{"status": "needs_input", "text": "The command printed: " + strings.Join(strings.Fields(output), " ")}
 			case strings.Contains(output, "helper"):
@@ -201,7 +204,7 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 			// does not name. (grok runs commands it takes as harmless,
 			// such as ls or sleep, whatever the rules.)
 			run = "/" + cli + " network agent list -json"
-		case strings.Contains(text, "SCRIPT:send"):
+		case strings.Contains(text, "SCRIPT:send"), strings.Contains(text, "SCRIPT:mesh"):
 			run = cli + ` task send -timeout 1m helper "say hello"`
 		default:
 			run = cli + " network agent list -json"
