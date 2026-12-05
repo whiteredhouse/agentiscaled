@@ -127,6 +127,11 @@ func RunTool(ctx context.Context, args []string, stdin io.Reader, out, errOut io
 			return err
 		}
 	}
+	if inTurn() {
+		// A hosted agent's turn may call agents (task send), not the
+		// network's MCP tools: its token is for A2A calls only.
+		return errors.New("network tool is not open to an agent's task: its run may call other agents (agentiscaled task send) but not their MCP tools")
+	}
 	if err := nodestate.CheckHalt(*dir); err != nil {
 		return err
 	}

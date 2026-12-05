@@ -656,7 +656,7 @@ configuration or the directory can tell you.`
 // a new task. Every prompt names how the turn ends: the agent's own status
 // when it declares one, else an answer in turnSchema.
 func (r *acpRuntime) prompt(req taskRequest, status bool) string {
-	instructions := turnInstructions + "\nAnswer with only a JSON object of this schema: " + turnSchema
+	instructions := jsonTurnInstructions
 	if status {
 		instructions = acpTurnInstructions
 	}

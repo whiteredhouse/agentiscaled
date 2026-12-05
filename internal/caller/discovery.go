@@ -35,13 +35,16 @@ type AgentRow struct {
 }
 
 type AgentList struct {
+	// PeerID is this node's peer ID, which names its agents in a task's
+	// reference; empty when the node did not say.
+	PeerID string     `json:"peer_id,omitempty"`
 	Agents []AgentRow `json:"agents"`
 }
 
 // ListedAgents combines local services and the remote mesh catalog. Each
 // (name, peer) is separately addressable, even when peers share a name.
 func ListedAgents(info LocalInfo, self AgentName, providers []*api.DiscoveredProvider) AgentList {
-	out := AgentList{Agents: []AgentRow{}}
+	out := AgentList{PeerID: info.PeerID, Agents: []AgentRow{}}
 	seen := make(map[Target]bool)
 	add := func(row AgentRow) {
 		target := Target{Service: row.Service, PeerID: row.PeerID}

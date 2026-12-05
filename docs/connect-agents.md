@@ -96,7 +96,7 @@ its tasks but refuses new ones (see [Drain an
 agent](getting-started.md#drain-an-agent)). The table's STATUS column says
 `available`, or the drain in the words `agent list` uses.
 Each agent also shows what runs it, as its node says: the table's RUNTIME column
-and `runtime` in JSON (`codex`, `claude`, `agy`, `opencode` or `acp`). An agent on a node too old to
+and `runtime` in JSON (`codex`, `claude`, `agy`, `opencode`, `grok` or `acp`). An agent on a node too old to
 say has none, and the table shows `-`. The MODEL column and `model` in JSON say
 which model the agent asks for: the one its [definition](#give-an-agent-a-subagents-role)
 sets, or `(default)` in the table (`""` in JSON) when it sets none and its runtime
@@ -320,8 +320,9 @@ stops and names the `up` command to run. Node A offers more agents with plain
 `agent add`, with no node of their own. The first argument picks the runtime that does the work:
 `codex` (the Codex CLI), `claude` (Claude Code, see
 [Claude Code as the agent](#claude-code-as-the-agent)), `agy` (the Antigravity CLI, see
-[Antigravity (agy) as the agent](#antigravity-agy-as-the-agent)) or `opencode` (the OpenCode CLI, see
-[OpenCode as the agent](#opencode-as-the-agent)). Node B checks that `codex` runs (`-command` takes another path), then
+[Antigravity (agy) as the agent](#antigravity-agy-as-the-agent)), `opencode` (the OpenCode CLI, see
+[OpenCode as the agent](#opencode-as-the-agent)) or `grok` (the Grok Build CLI, see
+[Grok Build as the agent](#grok-build-as-the-agent)). Node B checks that `codex` runs (`-command` takes another path), then
 serves the A2A 1.0 agent `a2a://codex` to the other nodes of your network.
 `-name` picks another name, and `-description` replaces the
 description other agents see on its card, which also lists the skills it loads
@@ -354,8 +355,8 @@ set go in `<data-dir>/agent.env`, one `NAME=value` per line, readable only by yo
 (`chmod 600`); they win over both. agentiscaled never writes either. The node's log
 says how many variables came from each.
 
-Which configuration an agent runs with, for `CODEX_HOME` and Claude Code's
-`CLAUDE_CONFIG_DIR` alike. The first row that applies wins:
+Which configuration an agent runs with, for `CODEX_HOME`, Claude Code's
+`CLAUDE_CONFIG_DIR` and Grok Build's `GROK_HOME` alike. The first row that applies wins:
 
 | The agent | Runs with |
 | --- | --- |
@@ -363,7 +364,7 @@ Which configuration an agent runs with, for `CODEX_HOME` and Claude Code's
 | Its node's `agent.env` sets the variable | `agent.env`'s value, for every agent of the node |
 | Was saved with a value (`agent add`, or `agent set -runtime` / `-owner-config`, from a shell that set it) | That value |
 | Is a foreground node's `-agent` | The shell's value |
-| Was saved without one | The runtime's default (`~/.codex`, `~/.claude`) |
+| Was saved without one | The runtime's default (`~/.codex`, `~/.claude`, `~/.grok`) |
 
 Each agent has its own: agents on one node may use different ones, and none
 takes another's or the node's. `agent add`, `agent set` and `up` check an agent
@@ -470,6 +471,54 @@ so `agent add opencode` refuses `-owner-config=false`, `-dir-instructions=false`
 of an OpenCode agent file (`-m`, such as `anthropic/claude-sonnet-5-5`) applies;
 its tools and permissions do not, nor does the model of a Claude Code or Codex file.
 Without one, the model is the one your opencode settings pick.
+
+### Grok Build as the agent
+
+`agent add grok` runs each turn of a task as one headless `grok` run
+(`--output-format streaming-json`) in the agent's directory, with the task in a file
+only you can read outside that directory (`--prompt-file`), not in the process list.
+It runs the unmodified Grok Build CLI, signed in as your own (`grok login`, or
+`XAI_API_KEY` in the node's environment). The node never reads or stores that
+sign-in, and it turns grok's own update check off for its runs. `agent add` runs
+`grok --version` in the agent's directory to check it. Your grok configuration and
+sign-in are in `~/.grok`, or in the `GROK_HOME` set when you ran `agent add`, which
+the node keeps for that agent alone, as for `CODEX_HOME` (see the table under
+[Use separate nodes explicitly](#use-separate-nodes-explicitly)).
+
+It runs as your own grok does: your sign-in, settings, permissions, skills, plugins
+and MCP servers, and the directory's `AGENTS.md`, `.grok/config.toml` and skills as
+far as you trust the folder in grok (`grok --trust` in it). Nothing can prompt for
+approval: a headless grok refuses any tool call that would ask and carries on, and a
+turn that this leaves with no answer fails, saying which tools were refused. To let
+the agent edit files or run commands, allow them in grok's own permission rules
+(`[permission]` in `~/.grok/config.toml`).
+
+Each task is a grok session, kept in your grok data like any other. The node picks
+its ID when the task starts (`-s`), and the caller's answer to a question resumes the
+session (`-r`). The prompt asks for an answer that is only a JSON object with the
+turn's status (done, or a question for the caller) and its text. An answer in another
+form is the task's result as it stands. grok keeps its
+sign-in with the rest of its configuration and has no setting that leaves out only
+the directory's instructions or skills, so `agent add grok` refuses
+`-owner-config=false`, `-dir-instructions=false` and `-dir-skills=false`. A role from
+`-definition` comes in front of the task; no definition's model or tools apply, so
+the model is the one your grok settings pick.
+
+A grok turn reaches your network's other agents with the node's own
+`agentiscaled network` and `task` commands, which the prompt names by the node's path
+(see [Agents call other agents](#agents-call-other-agents)). The turn may run them
+without asking, one command at a time: grok asks for a command line that pipes or chains
+one, and a headless grok refuses what would ask. From Grok Build 2, a headless grok runs
+its turns through Grok's background service, which runs those commands itself and may not
+give them the turn's network. On it, `agent add grok` and the node refuse an agent with
+the network, and a network turn fails, before grok runs, when grok was updated since.
+Switch grok to its Grok Build 1 line (`grok update --channel legacy-stable`), run it as
+an ACP agent (below), or keep the agent off the network (`-network=false`).
+
+Grok Build also runs as an ACP agent (`agent add acp -command "grok agent stdio"`,
+see [Other agents (ACP)](#other-agents-acp)). That keeps one grok process per task
+and gives it the network over HTTP, and grok asks the node before tools that need
+approval, which the node refuses unless you run it with `--always-approve`.
 
 ### Other agents (ACP)
 
@@ -719,7 +768,10 @@ own, outside the agent's directory (`--add-dir`), whose `.agents/mcp_config.json
 starts `agentiscaled network-bridge`, beside a file with a one-time ticket in it.
 As soon as agy starts the bridge, it reads and removes that file and spends the
 ticket at the node for a bearer of the turn's own, which it keeps in memory, and
-serves the same tools on stdio. A ticket works once, and when the turn ends the node
+serves the same tools on stdio. The bridge lists those tools to the runtime at once,
+before it has reached the node, so that a runtime that sends its first model request
+without waiting for its MCP servers still has them; a call made before the bridge
+reaches the node waits for it. A ticket works once, and when the turn ends the node
 revokes it if it is still unspent, and the bearer it got. The run's `--settings`, a
 file only you can read outside that folder, so that they are in no process list,
 allow those tools (`mcp(agentiscale-network/<tool>)`). They also carry the `permissions` block of
@@ -737,7 +789,17 @@ the machine's managed configuration or a signed-in organization's, so each turn 
 the server afresh, `agentiscale-network-` and 8 random hex digits, which no other
 configuration can name. Its tools are `agentiscale-network-<digits>_send_task` and so
 on. Your opencode permissions apply to them as to any MCP server's tools; a rule for
-them names `agentiscale-network-*`. An ACP
+them names `agentiscale-network-*`. A headless grok gets no MCP server from the
+node: it sends its first model request without waiting for its MCP servers, so a
+server that starts slower than that is missing from the turn. Its turn has the
+network's endpoint and the bearer in its environment instead (`AGENTISCALE_NETWORK_URL`,
+`AGENTISCALE_NETWORK_TOKEN`), and the prompt names the node's own `agentiscaled`, by its
+path, whose `network agent list`, `network agent card` and `task send`, `wait` and
+`cancel` call the network through them, not through the node's socket, while the
+variables are set. The run may run that `agentiscaled` without asking
+(`--allow "Bash(<path>:*)"`). Everything the run starts can read the bearer, which reaches
+only the node's network endpoint, on a loopback address, and nothing once the turn
+ends (see [Grok Build as the agent](#grok-build-as-the-agent)). An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when
 it supports HTTP MCP servers, else as `agentiscaled network-bridge` on stdio, with a
 one-time ticket in that server's environment. No run asks before it uses them: the
@@ -768,7 +830,7 @@ still reach the network through your agentiscale MCP server or `agentiscaled tas
 commands that your configuration allows. Claude Code and Codex agents leave your
 configuration out with `-owner-config=false`; an ACP agent can only if it declares
 that it enforces that policy, which it then does itself, and `agent add` refuses it
-otherwise; an agy or opencode agent cannot, since agy and opencode
+otherwise; an agy, opencode or grok agent cannot, since agy, opencode and grok
 run only with your configuration.
 
 The token also names the task it is for and how far the tasks it sends are
