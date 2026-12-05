@@ -3,21 +3,19 @@ package node
 import (
 	"context"
 	"errors"
-	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // fakeGrok writes a grok script that records its arguments, its
-// environment, its working directory, the prompt file and the agent file it
-// is given, and the ticket file the agent file names, then prints events,
+// environment, its working directory and the prompt file it is given, then
+// prints events,
 // and stderr to stderr. --version prints FAKE_GROK_VERSION and records its
 // environment. Each run adds a line to record.runs.
 func fakeGrok(t *testing.T, dir, events, stderr string) (command, record string) {
@@ -30,16 +28,9 @@ echo run >> ` + record + `.runs
 printf '%s\0' "$@" > ` + record + `.args
 env > ` + record + `.env
 pwd > ` + record + `.pwd
-rm -f ` + record + `.agent ` + record + `.ticket ` + record + `.ticketfile
 while [ $# -gt 0 ]; do
   case "$1" in
     --prompt-file) cat "$2" > ` + record + `.prompt; printf '%s' "$2" > ` + record + `.promptfile; shift ;;
-    --agent)
-      cat "$2" > ` + record + `.agent
-      ticket=$(sed -n 's/.*"-ticket-file","\([^"]*\)".*/\1/p' "$2")
-      cat "$ticket" > ` + record + `.ticket
-      printf '%s' "$ticket" > ` + record + `.ticketfile
-      shift ;;
   esac
   shift
 done
@@ -79,7 +70,7 @@ func TestGrokRuntimeRunsATurn(t *testing.T) {
 	dir := t.TempDir()
 	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
 	var steps []string
-	r := &grokRuntime{command: command, bridge: "/bin/agentiscaled"}
+	r := &grokRuntime{command: command, cli: "/bin/agentiscaled"}
 	t.Setenv(networkTokenEnv, "leaked")
 	out, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Review main.go",
 		Progress: func(step string) { steps = append(steps, step) }})
@@ -105,7 +96,7 @@ func TestGrokRuntimeRunsATurn(t *testing.T) {
 	if _, err := os.Stat(promptFile); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the prompt file outlived the turn: %v", err)
 	}
-	if p := readRecord(t, record+".prompt"); p != r.prompt(taskRequest{Sender: testSender, Text: "Review main.go"}) {
+	if p := readRecord(t, record+".prompt"); p != r.prompt(taskRequest{Sender: testSender, Text: "Review main.go"}, "") {
 		t.Errorf("prompt %q", p)
 	}
 	if pwd := strings.TrimSpace(readRecord(t, record+".pwd")); pwd != dir {
@@ -170,7 +161,7 @@ func TestGrokRuntimeQuestion(t *testing.T) {
 func TestGrokRuntimePromptNamesTheAnswer(t *testing.T) {
 	r := &grokRuntime{}
 	for _, req := range []taskRequest{{Sender: testSender, Text: "Merge it"}, {Sender: testSender, Text: "main", Session: "s"}} {
-		if p := r.prompt(req); !strings.Contains(p, "Answer with only a JSON object of this schema: "+turnSchema) {
+		if p := r.prompt(req, ""); !strings.Contains(p, "Answer with only a JSON object of this schema: "+turnSchema) {
 			t.Errorf("prompt %q does not name the answer's JSON object", p)
 		}
 	}
@@ -223,10 +214,10 @@ func TestGrokRuntimeFailures(t *testing.T) {
 // A definition's instructions come in front of a new task only.
 func TestGrokRuntimeDefinition(t *testing.T) {
 	r := &grokRuntime{def: &agentDefinition{Instructions: "You review Go code.", Model: "grok-4.7", WrittenFor: "claude"}}
-	if p := r.prompt(taskRequest{Text: "Review main.go"}); !strings.HasPrefix(p, "<role>\nYou review Go code.\n</role>\n\n") {
+	if p := r.prompt(taskRequest{Text: "Review main.go"}, ""); !strings.HasPrefix(p, "<role>\nYou review Go code.\n</role>\n\n") {
 		t.Errorf("new task prompt %q", p)
 	}
-	if p := r.prompt(taskRequest{Text: "main", Session: "s"}); strings.Contains(p, "<role>") {
+	if p := r.prompt(taskRequest{Text: "main", Session: "s"}, ""); strings.Contains(p, "<role>") {
 		t.Errorf("answer prompt %q has the role again", p)
 	}
 	dir := t.TempDir()
@@ -270,16 +261,16 @@ func TestNewGrokRuntime(t *testing.T) {
 }
 
 // Grok Build 2 runs a headless turn through its background service, which
-// refuses the agent file that gives a turn the network: an agent with the
-// network is refused when it is added or started, and a network turn when
-// grok was updated since, before grok runs.
+// runs the turn's commands itself, perhaps without the turn's network: an
+// agent with the network is refused when it is added or started, and a
+// network turn when grok was updated since, before grok runs.
 func TestGrokRuntimeNetworkOnBackgroundService(t *testing.T) {
 	dir := t.TempDir()
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
 	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
 	wantErr := func(t *testing.T, err error) {
 		t.Helper()
-		for _, want := range []string{"grok 2.0.9 runs headless turns through Grok's background service", "grok update --channel legacy-stable", "-network=false"} {
+		for _, want := range []string{"grok 2.0.9 runs headless turns through Grok's background service", "grok update --channel legacy-stable", "grok-acp", "-network=false"} {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("error %v, want %q", err, want)
 			}
@@ -301,15 +292,13 @@ func TestGrokRuntimeNetworkOnBackgroundService(t *testing.T) {
 		t.Fatalf("grok 2 without the network: %v", err)
 	}
 
-	// A network turn after an update to grok 2 fails before grok runs, and
-	// mints no ticket.
-	minted := false
-	access := &networkAccess{URL: "http://127.0.0.1:1", ticket: func() (string, func(), error) { minted = true; return "t", func() {}, nil }}
-	r := &grokRuntime{command: command, bridge: "/opt/agentiscaled"}
+	// A network turn after an update to grok 2 fails before grok runs.
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "turn-bearer"}
+	r := &grokRuntime{command: command, cli: "/opt/agentiscaled"}
 	_, err = r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access})
 	wantErr(t, err)
-	if _, err := os.Stat(record + ".args"); !errors.Is(err, os.ErrNotExist) || minted {
-		t.Errorf("grok ran (%v) or a ticket was minted (%v)", err, minted)
+	if _, err := os.Stat(record + ".args"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("grok ran: %v", err)
 	}
 	// A turn without the network runs on grok 2.
 	if out, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil || out.Text != "No findings" {
@@ -383,72 +372,80 @@ func TestGrokProgress(t *testing.T) {
 	}
 }
 
-// With the network, the run's agent file names the bridge and a one-time
-// ticket in a file outside the agent's directory, never the run's bearer,
-// and the run may use the server's tools without asking.
+// With the network, the run may run this agentiscaled's network and task
+// commands without asking, and only those by this rule; its environment
+// has the turn's network for them, and the prompt names them. Without it,
+// none of that, also when the node itself runs in a turn's environment.
 func TestGrokRuntimeNetwork(t *testing.T) {
+	t.Setenv(caller.NetworkURLEnv, "http://127.0.0.1:2/mcp")
+	t.Setenv(caller.NetworkTokenEnv, "outer-bearer")
 	dir := t.TempDir()
 	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
-	network, _ := fakeNodeNetworkServer(t)
-	g, err := network.grantFor("caller", "t-grok")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer g.begin(context.Background(), "turn-token", time.Now().Add(time.Minute))()
-	access := &networkAccess{URL: network.url, Token: g.bearer, ticket: func() (string, func(), error) { return network.ticket(g) }}
-	r := &grokRuntime{command: command, bridge: "/opt/agentiscaled"}
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "turn-bearer"}
+	r := &grokRuntime{command: command, cli: "/opt/agentiscale/bin/agentiscaled"}
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
 	}
 	args := grokArgs(t, record)
-	agentFile, _ := argAfter(args, "--agent")
-	allow, _ := argAfter(args, "--allow")
-	m := regexp.MustCompile(`^MCPTool\((agentiscale-network-[0-9a-f]{8})__\*\)$`).FindStringSubmatch(allow)
-	if m == nil {
-		t.Fatalf("--allow %q, want MCPTool(agentiscale-network-<8 hex digits>__*)", allow)
+	if allow, _ := argAfter(args, "--allow"); allow != "Bash(/opt/agentiscale/bin/agentiscaled:*)" {
+		t.Errorf("--allow %q", allow)
 	}
-	name := m[1]
-	ticketFile := readRecord(t, record+".ticketfile")
-	agent := readRecord(t, record+".agent")
-	wantAgent := "---\nname: agentiscale\ndescription: The agentiscale network's run of grok\npromptMode: extend\nmcpServers:\n" +
-		`  - {"` + name + `":{"args":["network-bridge","-url","` + access.URL + `","-ticket-file","` + ticketFile + `"],"command":"/opt/agentiscaled","type":"stdio"}}` + "\n---\n"
-	if agent != wantAgent {
-		t.Errorf("agent file\n%s\nwant\n%s", agent, wantAgent)
+	if slices.Contains(args, "--agent") {
+		t.Errorf("a network run got an agent file: %q", args)
 	}
-	for _, f := range []string{agentFile, ticketFile} {
-		if strings.HasPrefix(f, dir) {
-			t.Errorf("%s is in the agent's directory", f)
+	env := readRecord(t, record+".env")
+	for _, want := range []string{caller.NetworkURLEnv + "=http://127.0.0.1:1/mcp\n", caller.NetworkTokenEnv + "=turn-bearer\n"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("the run's environment lacks %q", want)
 		}
 	}
-	if _, err := os.Stat(filepath.Dir(ticketFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the turn's folder outlived the turn: %v", err)
+	if strings.Contains(env, "outer-bearer") || strings.Contains(env, "127.0.0.1:2") {
+		t.Error("the node's own turn reached grok")
 	}
-	ticket := readRecord(t, record+".ticket")
-	if len(ticket) != 64 || strings.Contains(agent, ticket) || slices.ContainsFunc(args, func(a string) bool { return strings.Contains(a, ticket) }) {
-		t.Errorf("ticket %q: in a file of its own, not in the agent file or any argument", ticket)
-	}
-	if env := readRecord(t, record+".env"); strings.Contains(env, access.Token) {
-		t.Error("the run's bearer reached grok's environment")
-	}
-	// The fake grok never started the bridge: the turn's end revoked the
-	// ticket.
-	if _, err := redeemTicket(context.Background(), http.DefaultClient, ticketURL(access.URL), ticket); err == nil {
-		t.Error("an unspent ticket outlived its turn")
+	prompt := readRecord(t, record+".prompt")
+	for _, want := range []string{"<network>", "/opt/agentiscale/bin/agentiscaled network agent list -json", "/opt/agentiscale/bin/agentiscaled task send -timeout 2m AGENT", "no pipes"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("the prompt lacks %q:\n%s", want, prompt)
+		}
 	}
 
-	// Each turn's server has a fresh name.
-	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
-		t.Fatal(err)
-	}
-	if again, _ := argAfter(grokArgs(t, record), "--allow"); again == allow {
-		t.Errorf("the next turn's server is %s again", name)
-	}
-
-	// Without the network, the run has no agent file of the node's.
+	// Without the network, none of it.
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	if args := grokArgs(t, record); slices.Contains(args, "--agent") || slices.Contains(args, "--allow") {
+	if args := grokArgs(t, record); slices.Contains(args, "--allow") {
 		t.Errorf("a run without the network got %q", args)
+	}
+	if env := readRecord(t, record+".env"); strings.Contains(env, caller.NetworkURLEnv) || strings.Contains(env, caller.NetworkTokenEnv) {
+		t.Errorf("a run without the network got a network:\n%s", env)
+	}
+	if prompt := readRecord(t, record+".prompt"); strings.Contains(prompt, "<network>") {
+		t.Error("a run without the network was told of the network")
+	}
+}
+
+// grok's allow rule matches only a program written without quotes, so a
+// network turn of an agentiscaled whose path has a space runs it through a
+// link in the turn's own folder.
+func TestGrokRuntimeNetworkCLIPath(t *testing.T) {
+	dir := t.TempDir()
+	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
+	cli := filepath.Join(t.TempDir(), "Application Support", "agentiscaled")
+	r := &grokRuntime{command: command, cli: cli}
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "turn-bearer"}
+	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
+		t.Fatal(err)
+	}
+	allow, _ := argAfter(grokArgs(t, record), "--allow")
+	link := strings.TrimSuffix(strings.TrimPrefix(allow, "Bash("), ":*)")
+	if link == cli || !grokPlainPath.MatchString(link) || filepath.Base(link) != "agentiscaled" {
+		t.Fatalf("--allow %q for agentiscaled at %q", allow, cli)
+	}
+	if prompt := readRecord(t, record+".prompt"); !strings.Contains(prompt, link+" task send") {
+		t.Errorf("the prompt does not name %s:\n%s", link, prompt)
+	}
+	// The link went with the turn's folder.
+	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the link outlived the turn: %v", err)
 	}
 }

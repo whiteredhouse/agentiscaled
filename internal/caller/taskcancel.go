@@ -76,10 +76,11 @@ func RunTaskCancel(ctx context.Context, args []string, out, errOut io.Writer) er
 	}
 	ctx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
-	tasks, err := openClient(ctx, o.dataDir)
+	tasks, err := openNetwork(ctx, o.dataDir)
 	if err != nil {
 		return err
 	}
+	defer tasks.Close()
 	return safeError(cancelTasks(ctx, tasks, ids, o, out))
 }
 
@@ -92,7 +93,7 @@ type cancelled struct {
 
 // cancelTasks cancels each task its reference in refs names, all at once,
 // reporting each in order; it fails if any task could not be cancelled.
-func cancelTasks(ctx context.Context, tasks *Client, refs []string, o taskSendOptions, out io.Writer) error {
+func cancelTasks(ctx context.Context, tasks agentNetwork, refs []string, o taskSendOptions, out io.Writer) error {
 	shown := make([]cancelled, len(refs))
 	lines := make([]string, len(refs))
 	var wg sync.WaitGroup
@@ -140,7 +141,7 @@ func cancelTasks(ctx context.Context, tasks *Client, refs []string, o taskSendOp
 
 // cancelOne cancels task id, or finds that it has already ended, and says
 // which.
-func cancelOne(ctx context.Context, tasks *Client, target Target, id string) (Task, string, error) {
+func cancelOne(ctx context.Context, tasks agentNetwork, target Target, id string) (Task, string, error) {
 	task, cerr := tasks.Cancel(ctx, target, id)
 	if cerr == nil {
 		line := fmt.Sprintf("task %s cancelled", id)

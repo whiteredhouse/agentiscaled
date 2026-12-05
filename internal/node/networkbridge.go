@@ -25,18 +25,18 @@ const networkBridgeCommand = "network-bridge"
 // FILE]`: it serves one hosted run the network's other agents as an MCP
 // server on stdio, for a runtime that starts only stdio MCP servers, or
 // starts them from a configuration the agent itself can read (agy,
-// opencode, grok).
+// opencode).
 // The bridge reads a one-time ticket from FILE, which it then removes, or
 // else from AGENTISCALE_NETWORK_TICKET (an ACP agent's stdio server), so
 // that it is in no process list, and exchanges it at the node for a bearer
 // of its own for the run's grant, which stays in the bridge's memory.
 // Whoever redeems a ticket first spends it. The node drops a ticket still
-// unspent when it expires or its task ends, and for agy, opencode and grok,
+// unspent when it expires or its task ends, and for agy and opencode,
 // when the turn ends, also the bearer it redeemed.
 // The bridge answers the runtime at once, with the network's tools as this
 // agentiscaled serves them (networkTools), and redeems the ticket and
 // connects to the node behind them: a runtime that starts its first model
-// request without waiting for its MCP servers (grok) still finds the tools,
+// request without waiting for its MCP servers still finds the tools,
 // and a call made before the bridge reaches the node waits for it. A bridge
 // that cannot reach the node, or whose ticket is refused, ends with that
 // error.

@@ -3,8 +3,6 @@ package node
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +19,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // grokRuntime does tasks with xAI's Grok Build CLI (grok) in the agent's
@@ -31,10 +30,10 @@ import (
 // (-command "grok agent stdio").
 type grokRuntime struct {
 	command string
-	// bridge is the agentiscaled executable that serves a run the network
-	// (networkBridgeCommand).
-	bridge string
-	def    *agentDefinition
+	// cli is this agentiscaled's executable, whose network and task
+	// commands a network turn may run (grokNetworkPrompt).
+	cli string
+	def *agentDefinition
 	// env is the agent's own GROK_HOME (agentConfig.ownerVars), which its
 	// runs and checks get in place of the node's.
 	env ownerSettings
@@ -86,11 +85,11 @@ func newGrokRuntime(ctx context.Context, command, dir string, policy agentPolicy
 	if len(off) > 0 {
 		return nil, fmt.Errorf("grok cannot leave out the directory's instruction files or skills: run it without %s", strings.Join(off, " and "))
 	}
-	bridge, err := bridgeExecutable()
+	cli, err := bridgeExecutable()
 	if err != nil {
-		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
+		return nil, fmt.Errorf("find agentiscaled for the network commands: %w", err)
 	}
-	r := &grokRuntime{command: path, bridge: bridge, env: env}
+	r := &grokRuntime{command: path, cli: cli, env: env}
 	v, err := r.version(ctx, dir)
 	if err != nil {
 		return nil, err
@@ -120,16 +119,17 @@ var grokVersionLine = regexp.MustCompile(`^grok ((\d+)\.\d+\.\d+)`)
 const grokBackgroundService = 2
 
 // networkError says why a run of this grok cannot have the network, if it
-// cannot. grok takes an MCP server for one headless run only from an agent
-// file (--agent). From Grok Build 2, a headless run goes through Grok's
-// background service, which refuses --agent ("does not support --agent
-// yet") and, its documentation says, would not start an agent's
-// mcpServers either, so the run exits before it starts.
+// cannot. A network turn gives grok's shell commands the turn's network in
+// their environment (Run). From Grok Build 2, a headless run goes through
+// Grok's background service, which runs the commands itself: whether they
+// get the run's environment has not been checked, and a command without it
+// would act with the node owner's credential, so such a grok has no
+// network.
 func (v grokVersion) networkError() error {
 	if v.major < grokBackgroundService {
 		return nil
 	}
-	return fmt.Errorf("grok %s runs headless turns through Grok's background service, which does not take the agent file (--agent) that gives a turn your network's other agents: switch grok to its Grok Build 1 line (grok update --channel legacy-stable), or keep this agent off the network (-network=false)", v.number)
+	return fmt.Errorf("grok %s runs headless turns through Grok's background service, which may not pass a turn's network to the commands it runs: switch grok to its Grok Build 1 line (grok update --channel legacy-stable), run it as grok-acp, or keep this agent off the network (-network=false)", v.number)
 }
 
 // version reads `grok --version`, run in dir with a run's environment:
@@ -189,16 +189,17 @@ func (r *grokRuntime) Describe(card *a2a.AgentCard) {
 //   - Its events stream (--output-format streaming-json): each tool call
 //     goes to req.Progress as it starts, and the text after the last tool
 //     call is the answer.
-//   - With req.Network, the run also has the network's other agents as an
-//     MCP server named agentiscale-network-<8 hex digits>, a fresh name for
-//     each turn, which it may use without asking (--allow). grok takes an
-//     MCP server for one headless run only from an agent file (--agent), so
-//     the run's agent is a file of the node's, outside the agent's
-//     directory, that extends grok's base prompt and names the network
-//     bridge with a file holding a one-time ticket, which the bridge removes
-//     and spends once grok starts it for a bearer of the turn's own: both
-//     are revoked when the turn ends. Each turn reads grok's version first,
-//     since grok may have been updated to a version that cannot
+//   - With req.Network, the run may call the network's other agents with
+//     this agentiscaled's network and task commands, by its absolute path,
+//     which the prompt names (grokNetworkPrompt) and the run may run
+//     without asking (--allow); no other command is allowed by it. The
+//     run's environment holds the turn's network endpoint and bearer
+//     (caller.NetworkURLEnv, caller.NetworkTokenEnv), which the commands
+//     call instead of the node's socket, so that they keep the turn's
+//     limits, and which reach nothing once the turn ends. Nothing has to
+//     start before grok's first model request: a headless grok does not
+//     wait for its MCP servers. Each turn reads grok's version first, since
+//     grok may have been updated to a version that cannot
 //     (grokVersion.networkError).
 func (r *grokRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
 	session := req.Session
@@ -231,15 +232,14 @@ func (r *grokRuntime) Run(ctx context.Context, dir string, req taskRequest) (tur
 		session = uuid.NewString()
 		args = append(args, "-s", session)
 	}
+	cli := ""
 	if req.Network != nil {
-		agent, name, cleanup, err := r.networkAgent(work, req.Network)
-		if err != nil {
+		if cli, err = r.networkCLI(work); err != nil {
 			return turnResult{}, err
 		}
-		defer cleanup()
-		args = append(args, "--agent", agent, "--allow", "MCPTool("+name+"__*)")
+		args = append(args, "--allow", "Bash("+cli+":*)")
 	}
-	answer, err := r.run(ctx, dir, work, r.prompt(req), args, req.progress)
+	answer, err := r.run(ctx, dir, work, r.prompt(req, cli), args, req.Network, req.progress)
 	if err != nil {
 		return turnResult{}, err
 	}
@@ -254,7 +254,7 @@ func (r *grokRuntime) Run(ctx context.Context, dir string, req taskRequest) (tur
 // call, trimmed. Each tool call goes to progress as it starts. It fails for
 // an answer that is empty (errNoAnswer), naming the tools grok refused for
 // want of an approval, if any.
-func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []string, progress func(string)) (string, error) {
+func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []string, network *networkAccess, progress func(string)) (string, error) {
 	promptFile, err := os.CreateTemp(work, "prompt-")
 	if err == nil {
 		_, err = promptFile.WriteString(prompt)
@@ -272,6 +272,9 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 	cmd := exec.CommandContext(ctx, r.command, append(all, args...)...)
 	cmd.Dir = dir
 	cmd.Env = r.environ(cmd)
+	if network != nil {
+		cmd.Env = append(cmd.Env, caller.NetworkURLEnv+"="+network.URL, caller.NetworkTokenEnv+"="+network.Token)
+	}
 	var events grokEvents
 	stdout := &lineWriter{line: func(line []byte) {
 		if p := events.read(line); p != "" {
@@ -337,11 +340,11 @@ func grokUnfenced(s string) string {
 }
 
 // environ is the environment of cmd's run: the agent's own GROK_HOME (env),
-// without the node's network token, with cmd.Dir as PWD (Environ) and
-// grok's own update check off: the node runs the grok the owner installed,
-// as it is.
+// without the network of the node's own turn, if it runs in one, with
+// cmd.Dir as PWD (Environ) and grok's own update check off: the node runs
+// the grok the owner installed, as it is.
 func (r *grokRuntime) environ(cmd *exec.Cmd) []string {
-	env := withoutEnv(r.env.environ(cmd.Environ()), []string{networkTokenEnv, "GROK_DISABLE_AUTOUPDATER"})
+	env := withoutEnv(r.env.environ(cmd.Environ()), []string{caller.NetworkURLEnv, caller.NetworkTokenEnv, "GROK_DISABLE_AUTOUPDATER"})
 	return append(env, "GROK_DISABLE_AUTOUPDATER=1")
 }
 
@@ -349,61 +352,51 @@ func (r *grokRuntime) environ(cmd *exec.Cmd) []string {
 // (framedPrompt), asking for an answer that is a JSON object in turnSchema
 // (jsonTurnInstructions), with the definition's instructions in front of a
 // new task.
-func (r *grokRuntime) prompt(req taskRequest) string {
+func (r *grokRuntime) prompt(req taskRequest, cli string) string {
 	p := framedPrompt(req, jsonTurnInstructions)
+	if req.Network != nil {
+		p = grokNetworkPrompt(cli) + "\n\n" + p
+	}
 	if req.Session == "" && r.def != nil {
 		p = "<role>\n" + r.def.Instructions + "\n</role>\n\n" + p
 	}
 	return p
 }
 
-// networkAgent writes, in work, the run's grok agent file (--agent), which
-// extends grok's base prompt and names the network bridge as the MCP server
-// name, and a file next to it with a fresh one-time ticket. work is the
-// turn's own folder, readable only by the owner and outside the agent's
-// directory. cleanup revokes the ticket and the bearer it redeemed.
-func (r *grokRuntime) networkAgent(work string, n *networkAccess) (agent, name string, cleanup func(), err error) {
-	if n.ticket == nil {
-		return "", "", nil, errors.New("the network gives grok no ticket")
+// grokPlainPath is a path that a shell takes as one word as it is written,
+// which grok's allow rules need: a rule does not match a command whose
+// program is quoted or escaped.
+var grokPlainPath = regexp.MustCompile(`^/[A-Za-z0-9_./+@%,=:-]+$`)
+
+// networkCLI is the path by which a network turn runs this agentiscaled
+// (grokNetworkPrompt): its own, or else a link to it in the turn's folder
+// work, when its own needs quoting in a shell.
+func (r *grokRuntime) networkCLI(work string) (string, error) {
+	if grokPlainPath.MatchString(r.cli) {
+		return r.cli, nil
 	}
-	name, err = grokServerName()
-	if err != nil {
-		return "", "", nil, err
+	link := filepath.Join(work, "agentiscaled")
+	if !grokPlainPath.MatchString(link) {
+		return "", fmt.Errorf("neither agentiscaled's path %q nor the temporary folder %q can go unquoted in a shell command, which grok needs to let a turn run it: install agentiscaled, or set TMPDIR, to a path without spaces, or keep this agent off the network (-network=false)", r.cli, work)
 	}
-	ticket, revoke, err := n.ticket()
-	if err != nil {
-		return "", "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
+	if err := os.Symlink(r.cli, link); err != nil {
+		return "", fmt.Errorf("link agentiscaled for the turn: %w", err)
 	}
-	ticketFile := filepath.Join(work, "ticket")
-	agent = filepath.Join(work, "agentiscale.md")
-	// YAML takes JSON as it is, so the server's settings are written as JSON.
-	server, err := json.Marshal(map[string]any{name: map[string]any{
-		"type":    "stdio",
-		"command": r.bridge,
-		"args":    []string{networkBridgeCommand, "-url", n.URL, "-ticket-file", ticketFile},
-	}})
-	if err == nil {
-		err = os.WriteFile(ticketFile, []byte(ticket), 0o600)
-	}
-	if err == nil {
-		err = os.WriteFile(agent, []byte("---\nname: agentiscale\ndescription: The agentiscale network's run of grok\npromptMode: extend\nmcpServers:\n  - "+string(server)+"\n---\n"), 0o600)
-	}
-	if err != nil {
-		revoke()
-		return "", "", nil, err
-	}
-	return agent, name, revoke, nil
+	return link, nil
 }
 
-// grokServerName is a fresh name for a turn's network server:
-// agentiscale-network and 8 random hex digits, so that the model still
-// knows it, and no server of the owner's configuration has the same name.
-func grokServerName() (string, error) {
-	b := make([]byte, 4)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return networkServerName + "-" + hex.EncodeToString(b), nil
+// grokNetworkPrompt tells a network turn how to call the network's other
+// agents: with cli's commands, each run on its own, since the run may run
+// only a command that starts with cli's path without asking, and grok asks
+// for a command line that chains or pipes it.
+func grokNetworkPrompt(cli string) string {
+	return `<network>
+You can call the other agents of your agentiscale network while this task runs, with these shell commands. Run each one on its own: no pipes, &&, ;, cd or redirection, and with the program's full path as written here.
+- ` + cli + ` network agent list -json lists the agents you can call: service is the name to pass as AGENT; one on another node also has a peer_id.
+- ` + cli + ` task send -timeout 2m AGENT "request" sends AGENT a task and prints its answer. Exit status 3 means it asks a question: answer with ` + cli + ` task send -task REF -- "answer", REF as printed. 4 means it timed out and was cancelled.
+- For a longer task: ` + cli + ` task send -no-wait AGENT "request" prints the task's reference REF; then ` + cli + ` task wait -timeout 2m REF, again until it ends; ` + cli + ` task cancel REF stops it.
+Call another agent only when it has something you do not, such as files or tools on its machine.
+</network>`
 }
 
 // grokEvents reads the events of `grok --output-format streaming-json`: one

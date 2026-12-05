@@ -32,7 +32,7 @@ const networkServerName = "agentiscale-network"
 
 // networkTokenEnv carries a run's token to a runtime that reads its MCP
 // credential from the environment (Codex).
-const networkTokenEnv = "AGENTISCALE_NETWORK_TOKEN"
+const networkTokenEnv = caller.NetworkTokenEnv
 
 // networkTicketEnv is where an ACP agent's network bridge finds its
 // one-time ticket (RunNetworkBridge).

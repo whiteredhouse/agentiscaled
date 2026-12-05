@@ -504,13 +504,16 @@ the directory's instructions or skills, so `agent add grok` refuses
 `-definition` comes in front of the task; no definition's model or tools apply, so
 the model is the one your grok settings pick.
 
-From Grok Build 2, a headless grok runs its turns through Grok's background
-service, which does not yet take the agent file that gives a turn your network's
-other agents (see [Agents call other agents](#agents-call-other-agents)). On it,
-`agent add grok` and the node refuse an agent with the network, and a network turn
-fails, before grok runs, when grok was updated since. Switch grok to its Grok Build 1
-line (`grok update --channel legacy-stable`), or keep the agent off the network
-(`-network=false`).
+A grok turn reaches your network's other agents with the node's own
+`agentiscaled network` and `task` commands, which the prompt names by the node's path
+(see [Agents call other agents](#agents-call-other-agents)). The turn may run them
+without asking, one command at a time: grok asks for a command line that pipes or chains
+one, and a headless grok refuses what would ask. From Grok Build 2, a headless grok runs
+its turns through Grok's background service, which runs those commands itself and may not
+give them the turn's network. On it, `agent add grok` and the node refuse an agent with
+the network, and a network turn fails, before grok runs, when grok was updated since.
+Switch grok to its Grok Build 1 line (`grok update --channel legacy-stable`), run it as
+an ACP agent (below), or keep the agent off the network (`-network=false`).
 
 Grok Build also runs as an ACP agent (`agent add acp -command "grok agent stdio"`,
 see [Other agents (ACP)](#other-agents-acp)). That keeps one grok process per task
@@ -786,16 +789,17 @@ the machine's managed configuration or a signed-in organization's, so each turn 
 the server afresh, `agentiscale-network-` and 8 random hex digits, which no other
 configuration can name. Its tools are `agentiscale-network-<digits>_send_task` and so
 on. Your opencode permissions apply to them as to any MCP server's tools; a rule for
-them names `agentiscale-network-*`. A headless grok takes an MCP server for one run
-only from an agent file (`--agent`), so a grok turn runs with an agent file of the
-node's, in a folder only you can read outside the agent's directory, that extends
-grok's base prompt and names `agentiscaled network-bridge` with a one-time ticket file
-next to it, spent as for agy. The server gets a fresh name each turn, as for opencode,
-and the run may call its tools without asking
-(`--allow "MCPTool(agentiscale-network-<digits>__*)"`). That agent file takes the
-place of a default agent you set in grok's settings for network turns. From Grok Build
-2, grok's background service refuses that agent file, so a grok agent there has no
-network (see [Grok Build as the agent](#grok-build-as-the-agent)). An ACP
+them names `agentiscale-network-*`. A headless grok gets no MCP server from the
+node: it sends its first model request without waiting for its MCP servers, so a
+server that starts slower than that is missing from the turn. Its turn has the
+network's endpoint and the bearer in its environment instead (`AGENTISCALE_NETWORK_URL`,
+`AGENTISCALE_NETWORK_TOKEN`), and the prompt names the node's own `agentiscaled`, by its
+path, whose `network agent list`, `network agent card` and `task send`, `wait` and
+`cancel` call the network through them, not through the node's socket, while the
+variables are set. The run may run that `agentiscaled` without asking
+(`--allow "Bash(<path>:*)"`). Everything the run starts can read the bearer, which reaches
+only the node's network endpoint, on a loopback address, and nothing once the turn
+ends (see [Grok Build as the agent](#grok-build-as-the-agent)). An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when
 it supports HTTP MCP servers, else as `agentiscaled network-bridge` on stdio, with a
 one-time ticket in that server's environment. No run asks before it uses them: the
