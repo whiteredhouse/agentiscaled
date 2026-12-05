@@ -156,7 +156,7 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 		return newOpencodeRuntime(ctx, a.Command, a.Dir, a.policy())
 	}
 	if a.Runtime == "grok" {
-		return newGrokRuntime(ctx, a.Command, a.Dir, a.policy())
+		return newGrokRuntime(ctx, a.Command, a.Dir, a.policy(), !a.NoNetwork, env)
 	}
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }

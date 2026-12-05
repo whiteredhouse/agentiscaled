@@ -212,8 +212,9 @@ var runtimes = map[string]struct {
 	// checked in the agent's directory (agentConfig.newRuntime).
 	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
 	// grok, like opencode, runs only with the owner's configuration and is
-	// checked in the agent's directory. Its ACP agent runs on acp instead.
-	"grok": {defaultName: "grok", defaultCommand: "grok", ownerConfigDir: grokOwnerConfigDir, ownerPolicyOnly: true},
+	// checked in the agent's directory, with the agent's own GROK_HOME. Its
+	// ACP agent runs on acp instead.
+	"grok": {defaultName: "grok", defaultCommand: "grok", ownerConfigDir: grokOwnerConfigDir, ownerEnv: grokOwnerEnv, ownerPolicyOnly: true},
 }
 
 // ownerSettings is an agent's own value of each variable that locates the

@@ -18,20 +18,29 @@ import (
 // fakeGrok writes a grok script that records its arguments, its
 // environment, its working directory, the prompt file and the agent file it
 // is given, and the ticket file the agent file names, then prints events,
-// and stderr to stderr.
+// and stderr to stderr. --version prints FAKE_GROK_VERSION and records its
+// environment. A run asked whether the last answer asks a question
+// (grokAsksPrompt) records its arguments apart and prints the events in
+// record.asks.events (fakeGrokAsks).
 func fakeGrok(t *testing.T, dir, events, stderr string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
 	command = filepath.Join(dir, "grok")
+	fakeGrokAsks(t, record, `{"type":"text","data":"{\"question\":false}"}`)
 	script := `#!/bin/sh
-if [ "$1" = --version ]; then echo "${FAKE_GROK_VERSION:-grok 1.0.104 (c886b8920efa) [stable]}"; exit 0; fi
+if [ "$1" = --version ]; then env > ` + record + `.version.env; echo "${FAKE_GROK_VERSION:-grok 1.0.104 (c886b8920efa) [stable]}"; exit 0; fi
+if [ "$1" = --prompt-file ] && grep -q 'not in the form the task asked for' "$2"; then
+  printf '%s\0' "$@" > ` + record + `.asks.args
+  cat ` + record + `.asks.events
+  exit 0
+fi
 printf '%s\0' "$@" > ` + record + `.args
 env > ` + record + `.env
 pwd > ` + record + `.pwd
-rm -f ` + record + `.agent ` + record + `.ticket ` + record + `.ticketfile
+rm -f ` + record + `.agent ` + record + `.ticket ` + record + `.ticketfile ` + record + `.asks.args
 while [ $# -gt 0 ]; do
   case "$1" in
-    --prompt-file) cat "$2" > ` + record + `.prompt; shift ;;
+    --prompt-file) cat "$2" > ` + record + `.prompt; printf '%s' "$2" > ` + record + `.promptfile; shift ;;
     --agent)
       cat "$2" > ` + record + `.agent
       ticket=$(sed -n 's/.*"-ticket-file","\([^"]*\)".*/\1/p' "$2")
@@ -53,6 +62,15 @@ exit ${FAKE_GROK_EXIT:-0}
 		t.Fatal(err)
 	}
 	return command, record
+}
+
+// fakeGrokAsks sets what fakeGrok answers when asked whether the last
+// answer asks a question.
+func fakeGrokAsks(t *testing.T, record, events string) {
+	t.Helper()
+	if err := os.WriteFile(record+".asks.events", []byte(events+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func grokArgs(t *testing.T, record string) []string {
@@ -144,12 +162,81 @@ func TestGrokRuntimeResumesTheSession(t *testing.T) {
 
 func TestGrokRuntimeQuestion(t *testing.T) {
 	dir := t.TempDir()
-	events := `{"type":"text","data":"{\"status\":\"needs_input\",\"text\":\"Which branch?\"}"}
+	for name, answer := range map[string]string{
+		"json":   `{\"status\":\"needs_input\",\"text\":\"Which branch?\"}`,
+		"fenced": "```json\\n{\\\"status\\\":\\\"needs_input\\\",\\\"text\\\":\\\"Which branch?\\\"}\\n```",
+	} {
+		t.Run(name, func(t *testing.T) {
+			events := `{"type":"text","data":"` + answer + `"}
 {"type":"end","stopReason":"end_turn","sessionId":"x"}`
-	command, _ := fakeGrok(t, t.TempDir(), events, "")
-	out, err := (&grokRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Merge it"})
-	if err != nil || !out.Question || out.Text != "Which branch?" {
-		t.Fatalf("run: %+v, %v", out, err)
+			command, record := fakeGrok(t, t.TempDir(), events, "")
+			out, err := (&grokRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Merge it"})
+			if err != nil || !out.Question || out.Text != "Which branch?" {
+				t.Fatalf("run: %+v, %v", out, err)
+			}
+			if _, err := os.Stat(record + ".asks.args"); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("grok was asked about an answer in the schema: %v", err)
+			}
+		})
+	}
+}
+
+// The prompt names the JSON object the answer is, as grok takes no schema
+// for a run whose events stream.
+func TestGrokRuntimePromptNamesTheAnswer(t *testing.T) {
+	r := &grokRuntime{}
+	for _, req := range []taskRequest{{Sender: testSender, Text: "Merge it"}, {Sender: testSender, Text: "main", Session: "s"}} {
+		if p := r.prompt(req); !strings.Contains(p, "Answer with only a JSON object of this schema: "+turnSchema) {
+			t.Errorf("prompt %q does not name the answer's JSON object", p)
+		}
+	}
+}
+
+// An answer that is not in turnSchema is a question only when grok, asked
+// once more in the task's session, says so; its text stays as grok wrote
+// it.
+func TestGrokRuntimePlainAnswer(t *testing.T) {
+	dir := t.TempDir()
+	plain := func(text string) string {
+		return `{"type":"text","data":"` + text + `"}
+{"type":"end","stopReason":"end_turn","sessionId":"x"}`
+	}
+	for name, tc := range map[string]struct {
+		answer, asks string
+		question     bool
+	}{
+		"question": {"Which branch?", `{"type":"text","data":"{\"question\":true}"}` + "\n" + `{"type":"end","stopReason":"end_turn"}`, true},
+		"fenced":   {"Which branch?", `{"type":"text","data":"` + "```json\\n{\\\"question\\\": true}\\n```" + `"}`, true},
+		"result":   {"No findings.", `{"type":"text","data":"{\"question\":false}"}`, false},
+		// grok could not say: the answer is the result, as before.
+		"error":     {"Which branch?", `{"type":"error","message":"rate limited"}`, false},
+		"not json":  {"Which branch?", `{"type":"text","data":"Yes, it does."}`, false},
+		"no answer": {"Which branch?", `{"type":"text","data":"{\"status\":\"done\"}"}`, false},
+		"tool call": {"Which branch?", `{"type":"tool_call","kind":"read","toolName":"read_file","rawInput":{}}` + "\n" + `{"type":"end","stopReason":"max_turn_requests"}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			command, record := fakeGrok(t, t.TempDir(), plain(tc.answer), "")
+			fakeGrokAsks(t, record, tc.asks)
+			var steps []string
+			out, err := (&grokRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Merge it",
+				Progress: func(s string) { steps = append(steps, s) }})
+			if err != nil || out.Question != tc.question || out.Text != tc.answer {
+				t.Fatalf("run: %+v, %v; want question %v with %q", out, err, tc.question, tc.answer)
+			}
+			if len(steps) > 0 {
+				t.Errorf("the question about the answer reported steps %q", steps)
+			}
+			asks := strings.Split(strings.TrimSuffix(readRecord(t, record+".asks.args"), "\x00"), "\x00")
+			if got, _ := argAfter(asks, "-r"); got != out.Session {
+				t.Errorf("asked in session %q, want the task's %s", got, out.Session)
+			}
+			if got, _ := argAfter(asks, "--max-turns"); got != "1" {
+				t.Errorf("--max-turns %q, want 1", got)
+			}
+			if slices.Contains(asks, "--agent") || slices.Contains(asks, "-s") {
+				t.Errorf("asked with %q", asks)
+			}
+		})
 	}
 }
 
@@ -203,9 +290,9 @@ func TestNewGrokRuntime(t *testing.T) {
 	dir := t.TempDir()
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
 	command, _ := fakeGrok(t, t.TempDir(), "", "")
-	for _, version := range []string{"grok 1.0.104 (c886b8920efa) [stable]", "grok 2.0.9"} {
+	for _, version := range []string{"grok 1.0.104 (c886b8920efa) [stable]", "grok 2.0.9 (a43f92cc35ed) [unified]"} {
 		t.Setenv("FAKE_GROK_VERSION", version)
-		if _, err := newGrokRuntime(context.Background(), command, dir, all); err != nil {
+		if _, err := newGrokRuntime(context.Background(), command, dir, all, false, nil); err != nil {
 			t.Fatalf("%s: %v", version, err)
 		}
 	}
@@ -214,15 +301,110 @@ func TestNewGrokRuntime(t *testing.T) {
 		"no instructions": {DirSkills: true, OwnerConfig: true},
 		"no skills":       {DirInstructions: true, OwnerConfig: true},
 	} {
-		if _, err := newGrokRuntime(context.Background(), command, dir, p); err == nil {
+		if _, err := newGrokRuntime(context.Background(), command, dir, p, false, nil); err == nil {
 			t.Errorf("%s: grok accepted a policy it cannot enforce", name)
 		}
 	}
 	// Another program of that name, such as the grok of the JPEG 2000
 	// codec, is not taken for Grok Build.
-	t.Setenv("FAKE_GROK_VERSION", "1.2.3")
-	if _, err := newGrokRuntime(context.Background(), command, dir, all); err == nil {
-		t.Error("a program that does not say it is grok was accepted")
+	for _, version := range []string{"1.2.3", "grok version unknown"} {
+		t.Setenv("FAKE_GROK_VERSION", version)
+		if _, err := newGrokRuntime(context.Background(), command, dir, all, false, nil); err == nil {
+			t.Errorf("%q was taken for grok's version", version)
+		}
+	}
+}
+
+// Grok Build 2 runs a headless turn through its background service, which
+// refuses the agent file that gives a turn the network: an agent with the
+// network is refused when it is added or started, and a network turn when
+// grok was updated since, before grok runs.
+func TestGrokRuntimeNetworkOnBackgroundService(t *testing.T) {
+	dir := t.TempDir()
+	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
+	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
+	wantErr := func(t *testing.T, err error) {
+		t.Helper()
+		for _, want := range []string{"grok 2.0.9 runs headless turns through Grok's background service", "grok update --channel legacy-stable", "-network=false"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %v, want %q", err, want)
+			}
+		}
+	}
+
+	t.Setenv("FAKE_GROK_VERSION", "grok 1.0.104 (c886b8920efa) [stable]")
+	if _, err := newGrokRuntime(context.Background(), command, dir, all, true, nil); err != nil {
+		t.Fatalf("grok 1 with the network: %v", err)
+	}
+	t.Setenv("FAKE_GROK_VERSION", "grok 2.0.9 (a43f92cc35ed) [unified]")
+	_, err := newGrokRuntime(context.Background(), command, dir, all, true, nil)
+	wantErr(t, err)
+	a := agentConfig{Runtime: "grok", Command: command, Dir: dir}
+	_, err = a.newRuntime(context.Background(), t.TempDir(), nil)
+	wantErr(t, err)
+	a.NoNetwork = true
+	if _, err := a.newRuntime(context.Background(), t.TempDir(), nil); err != nil {
+		t.Fatalf("grok 2 without the network: %v", err)
+	}
+
+	// A network turn after an update to grok 2 fails before grok runs, and
+	// mints no ticket.
+	minted := false
+	access := &networkAccess{URL: "http://127.0.0.1:1", ticket: func() (string, func(), error) { minted = true; return "t", func() {}, nil }}
+	r := &grokRuntime{command: command, bridge: "/opt/agentiscaled"}
+	_, err = r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access})
+	wantErr(t, err)
+	if _, err := os.Stat(record + ".args"); !errors.Is(err, os.ErrNotExist) || minted {
+		t.Errorf("grok ran (%v) or a ticket was minted (%v)", err, minted)
+	}
+	// A turn without the network runs on grok 2.
+	if out, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil || out.Text != "No findings" {
+		t.Fatalf("grok 2 without the network: %+v, %v", out, err)
+	}
+}
+
+// The agent's own GROK_HOME, as `agent add` found it, reaches its checks
+// and its runs in place of the node's.
+func TestGrokRuntimeGrokHome(t *testing.T) {
+	dir := t.TempDir()
+	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
+	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
+	t.Setenv("GROK_HOME", "/node/grok")
+
+	if got := agentOwnerEnv("grok", all); !slices.Equal(got, []string{"GROK_HOME=/node/grok"}) {
+		t.Errorf("agent add keeps %q", got)
+	}
+	a := agentConfig{Runtime: "grok", Command: command, Dir: dir, Env: []string{"GROK_HOME=/agent/grok"}}
+	env := a.ownerVars(nil)
+	if env["GROK_HOME"] != "/agent/grok" {
+		t.Fatalf("ownerVars %v", env)
+	}
+	rt, err := a.newRuntime(context.Background(), t.TempDir(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{".version.env", ".env"} {
+		got := readRecord(t, record+f)
+		if !strings.Contains(got, "GROK_HOME=/agent/grok\n") || strings.Contains(got, "/node/grok") {
+			t.Errorf("%s: GROK_HOME is not the agent's:\n%s", f, got)
+		}
+	}
+
+	// An agent added without GROK_HOME uses grok's default, ~/.grok, not
+	// the node's.
+	a.Env = nil
+	rt, err = a.newRuntime(context.Background(), t.TempDir(), a.ownerVars(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRecord(t, record+".env"); strings.Contains(got, "GROK_HOME=") {
+		t.Errorf("GROK_HOME reached a run of an agent added without it:\n%s", got)
 	}
 }
 
