@@ -147,7 +147,9 @@ api_backend = %s
 // base, forwarding each request there without what grok adds that a
 // strict provider (Groq) refuses: model_id in each message (chat
 // completions), include (responses), and a model other than model, which
-// grok's own side requests (a session title) name.
+// grok's own side requests (a session title) name. It waits out the
+// provider's rate limits (waitOutRateLimits), which a free tier's per-minute
+// token limit reaches within one turn.
 func strictModel(t *testing.T, base, model string) string {
 	upstream, err := neturl.Parse(base)
 	if err != nil {
@@ -155,6 +157,7 @@ func strictModel(t *testing.T, base, model string) string {
 	}
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
+		Transport:     waitOutRateLimits{http.DefaultTransport},
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(upstream)
 			if r.In.Body == nil || r.In.Method != http.MethodPost {
@@ -190,4 +193,37 @@ func strictModel(t *testing.T, base, model string) string {
 	srv := httptest.NewServer(proxy)
 	t.Cleanup(srv.Close)
 	return srv.URL
+}
+
+// waitOutRateLimits sends a request again, after the time its answer asks
+// for (Retry-After, else 10s), for as long as the provider answers 429.
+type waitOutRateLimits struct{ next http.RoundTripper }
+
+func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body []byte
+	if req.Body != nil {
+		var err error
+		if body, err = io.ReadAll(req.Body); err != nil {
+			return nil, err
+		}
+		req.Body.Close()
+	}
+	for {
+		try := req.Clone(req.Context())
+		try.Body = io.NopCloser(bytes.NewReader(body))
+		resp, err := w.next.RoundTrip(try)
+		if err != nil || resp.StatusCode != http.StatusTooManyRequests {
+			return resp, err
+		}
+		wait := 10 * time.Second
+		if s, err := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64); err == nil && s >= 0 {
+			wait = time.Duration(s*float64(time.Second)) + 500*time.Millisecond
+		}
+		resp.Body.Close()
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(wait):
+		}
+	}
 }
