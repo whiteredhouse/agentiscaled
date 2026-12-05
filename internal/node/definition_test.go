@@ -451,3 +451,61 @@ func TestAgentModelComesFromItsDefinition(t *testing.T) {
 		t.Errorf("no rows for %v:\n%s", want, got)
 	}
 }
+
+// An agent's own model (-model) wins over its definition's, on every
+// runtime that takes a model, with or without a definition.
+func TestOwnModelWinsOverTheDefinitions(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	d, err := loadDefinition(writeDefinition(t, dir, "sec.md", claudeAgentFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command, record := fakeClaude(t, dir, "ok", false)
+	for _, def := range []*agentDefinition{d, nil} {
+		rt := &claudeRuntime{command: command, config: filepath.Join(dir, "cfg"), def: def}
+		rt.setModel("opus")
+		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		if args := readRecord(t, record+".args"); !strings.Contains(args, "--model\nopus\n") || strings.Count(args, "--model") != 1 {
+			t.Errorf("claude arguments %q", args)
+		}
+	}
+
+	codex, codexRecord := fakeCodexRecorder(t, dir)
+	cd, err := loadDefinition(writeDefinition(t, dir, "docs.toml", codexAgentFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, def := range []*agentDefinition{cd, nil} {
+		rt := &codexRuntime{command: codex, def: def, policy: agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}}
+		rt.setModel("gpt-5")
+		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		if args := strings.Split(readRecord(t, codexRecord), "\n"); argCount(args, "-m") != 1 || !strings.Contains(strings.Join(args, " "), "-m gpt-5 ") {
+			t.Errorf("codex arguments %q", args)
+		}
+	}
+
+	opencode, opencodeRecord := fakeOpencode(t, dir, "2.4.4", opencode2Events, "")
+	r := &opencodeRuntime{command: opencode, def: &agentDefinition{WrittenFor: "opencode", Model: "anthropic/claude-sonnet-5-5", Instructions: "x"}}
+	r.setModel("xai/grok-4")
+	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := argAfter(opencodeArgs(t, opencodeRecord), "-m"); got != "xai/grok-4" {
+		t.Errorf("opencode -m %q", got)
+	}
+}
+
+func argCount(args []string, arg string) int {
+	n := 0
+	for _, a := range args {
+		if a == arg {
+			n++
+		}
+	}
+	return n
+}

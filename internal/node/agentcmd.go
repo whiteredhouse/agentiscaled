@@ -70,7 +70,8 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	dir := fs.String("dir", "", "Directory the agent works in (default: a new workspace of its own)")
 	name := fs.String("name", "", "Name of the agent in your network (default: the runtime's)")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card (default: the runtime's)")
-	command := fs.String("command", "", "Command of the agent CLI (default: the runtime's, e.g. codex); for acp, the command line that starts the agent on stdio, split at spaces (required)")
+	command := fs.String("command", "", "Command of the agent CLI (default: the runtime's, e.g. codex); for acp, the command line that starts the agent on stdio, split at spaces (required, except for grok-acp: \"grok agent stdio\")")
+	model := fs.String("model", "", modelFlagUsage)
 	definition := fs.String("definition", "", "Subagent definition to give the agent its role: a Claude Code agent file (.claude/agents/NAME.md) or a Codex agent file (.codex/agents/NAME.toml). Either runtime runs either format: its instructions join the system prompt of each task. It also sets the default name, description and directory (the project it is in)")
 	var policy agentPolicy
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
@@ -81,7 +82,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	assumeYes := fs.Bool("y", false, "Ask nothing; take every default")
 	force := fs.Bool("force", false, "With -replace, replace the agent even while it has a task running or waiting for an answer, which the change cancels; and when the node must restart, which stops every agent, restart it even while one has")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: agentiscaled agent add [RUNTIME] [flags]\n\nRUNTIME is one of %s; in a terminal, without one, add asks.\nadd offers a new agent; it refuses a name this machine offers already unless -replace is given.\nChange an agent with 'agentiscaled agent set NAME'.\n\n", strings.Join(runtimeNames(), ", "))
+		fmt.Fprintf(fs.Output(), "usage: agentiscaled agent add [RUNTIME] [flags]\n\nRUNTIME is one of %s; in a terminal, without one, add asks.\ngrok-acp is acp with the command line \"grok agent stdio\".\nadd offers a new agent; it refuses a name this machine offers already unless -replace is given.\nChange an agent with 'agentiscaled agent set NAME'.\n\n", strings.Join(runtimeChoices(), ", "))
 		fs.PrintDefaults()
 	}
 	rest, err := parseInterleaved(fs, args)
@@ -131,8 +132,17 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	switch {
 	case len(rest) == 1:
 		rt := rest[0]
+		if preset, ok := acpPresets[rt]; ok {
+			rt = "acp"
+			if !set["command"] {
+				*command = preset
+			}
+		}
 		if _, ok := runtimes[rt]; !ok {
-			return fmt.Errorf("unknown runtime %q (have %s)", rt, strings.Join(runtimeNames(), ", "))
+			return fmt.Errorf("unknown runtime %q (have %s)", rt, strings.Join(runtimeChoices(), ", "))
+		}
+		if err := checkModel(rt, *model); err != nil {
+			return err
 		}
 		offer = &agentOffer{runtime: rt, name: *name, description: *description, agentDir: *dir, policy: policy}
 		if def != nil {
@@ -164,9 +174,9 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}
 	case ask != nil:
-		for _, f := range []string{"dir", "name", "description", "command", "definition"} {
+		for _, f := range []string{"dir", "name", "description", "command", "definition", "model"} {
 			if set[f] {
-				return fmt.Errorf("-%s needs a runtime: agentiscaled agent add %s -%s …", f, strings.Join(runtimeNames(), "|"), f)
+				return fmt.Errorf("-%s needs a runtime: agentiscaled agent add %s -%s …", f, strings.Join(runtimeChoices(), "|"), f)
 			}
 		}
 		if offer, err = ask.chooseAgent(false, policy, set); err != nil {
@@ -175,7 +185,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New("no agent offered")
 		}
 	default:
-		return fmt.Errorf("name the agent's runtime: agentiscaled agent add %s [-dir DIR]", strings.Join(runtimeNames(), "|"))
+		return fmt.Errorf("name the agent's runtime: agentiscaled agent add %s [-dir DIR]", strings.Join(runtimeChoices(), "|"))
 	}
 	// add makes a new agent; changing one is set's, so that a mistyped
 	// name never changes another agent, nor a reused one adds a second.
@@ -191,6 +201,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	}
 
 	offer.noNetwork = !*network
+	offer.model = *model
 	offer.command = *command
 	if offer.runtime == "acp" {
 		if offer.command, offer.args, err = splitACPCommand(*command); err != nil {
@@ -410,11 +421,19 @@ func shortPath(path string) string {
 }
 
 // savedAgentModel is the model a saved agent asks its runtime for, as agent
-// list shows it: the one its definition's copy sets (agentDefinition.modelOn),
-// "(default)" when it sets none, and "-" when the copy cannot be read or its
-// model is not one callers would see.
+// list shows it: its own (-model), else the one its definition's copy sets
+// (agentDefinition.modelOn), "(default)" when neither does, and "-" when the
+// copy cannot be read or the model is not one callers would see. The
+// owner's own choice shows whenever the agent can take it (checkModel),
+// even when callers would not see it.
 func savedAgentModel(dataDir string, a agentConfig) string {
 	var def *agentDefinition
+	if a.Model != "" {
+		if checkModel(a.Runtime, a.Model) != nil {
+			return "-"
+		}
+		return a.Model
+	}
 	if a.Definition != "" {
 		d, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition))
 		if err != nil {

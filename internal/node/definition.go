@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"go.yaml.in/yaml/v3"
@@ -341,6 +343,107 @@ func applyDefinition(rt runtime, path string) (*agentDefinition, error) {
 	}
 	dr.setDefinition(d)
 	return d, nil
+}
+
+// modelRuntime is a runtime that can run its tasks with a model the owner
+// chose for the agent (agentConfig.Model).
+type modelRuntime interface {
+	setModel(string)
+}
+
+// modelFlagUsage is -model's usage in agent add and agent set.
+const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an acp agent as its sessions' model option (session/set_config_option); agy cannot take one (default: the definition's, else the runtime's own)"
+
+// acpPresets are runtimes that are the acp runtime with a known command
+// line: 'agent add grok-acp' is 'agent add acp -command "grok agent stdio"',
+// and -command, given, replaces the line. The agent is saved as acp.
+var acpPresets = map[string]string{
+	// Grok Build asks before a step its permission settings do not allow,
+	// which the node refuses: add --always-approve to the command line to
+	// have it approve every step itself.
+	"grok-acp": "grok agent stdio",
+}
+
+// runtimeChoices are the runtimes and presets an owner can name.
+func runtimeChoices() []string {
+	names := runtimeNames()
+	for name := range acpPresets {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// takesModel reports whether an agent of runtime rt can run with a model
+// the owner chose (-model).
+func takesModel(rt string) bool { return rt != "agy" }
+
+// errNoModel is the error for a model given to an agent of runtime rt,
+// which cannot take one.
+func errNoModel(rt string) error {
+	return fmt.Errorf("the %s runtime cannot take a model (-model): choose it in %s's own settings", rt, rt)
+}
+
+// maxModelChoice bounds a model the owner gives an agent (-model), in
+// characters (code points), not bytes.
+const maxModelChoice = 256
+
+// validModelChoice reports whether an agent of runtime rt can take model
+// as the model the owner gives it (-model). An acp agent takes the model
+// as a value in JSON, so it may be any ID the agent advertises, such as
+// review[effort=fast], _review or "review model": up to 256 printable
+// characters. The other runtimes take it as a command-line argument: one
+// word that starts with a letter or digit, so that their CLI never reads
+// it as a flag. Both are wider than a model as callers see it
+// (caller.ValidModel): the agent runs with such a model, but its node does
+// not show it to callers.
+func validModelChoice(rt, model string) bool {
+	if model == "" || !utf8.ValidString(model) || utf8.RuneCountInString(model) > maxModelChoice {
+		return false
+	}
+	for i, r := range model {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+		if rt != "acp" && (unicode.IsSpace(r) || i == 0 && !unicode.IsLetter(r) && !unicode.IsDigit(r)) {
+			return false
+		}
+	}
+	return true
+}
+
+// errModelChoice is the error for a model an agent of runtime rt cannot
+// take (validModelChoice).
+func errModelChoice(rt, model string) error {
+	if rt == "acp" {
+		return fmt.Errorf("-model %q: use up to %d printable characters, as the agent lists the model", model, maxModelChoice)
+	}
+	return fmt.Errorf("-model %q: %s takes one word of up to %d printable characters, without spaces, starting with a letter or digit", model, rt, maxModelChoice)
+}
+
+// checkModel checks a model the owner gives an agent of runtime rt. Which
+// models the runtime offers is its own to say when it runs: an acp agent
+// lists them in its sessions (acpRuntime.chooseModel).
+func checkModel(rt, model string) error {
+	switch {
+	case model == "":
+		return nil
+	case !takesModel(rt):
+		return errNoModel(rt)
+	case !validModelChoice(rt, model):
+		return errModelChoice(rt, model)
+	}
+	return nil
+}
+
+// runModel is the model a run of runtime rt asks for: the owner's choice
+// (agentConfig.Model), else the one d sets for rt (modelOn), else "" for
+// the runtime's default.
+func runModel(model string, d *agentDefinition, rt string) string {
+	if model != "" {
+		return model
+	}
+	return d.modelOn(rt)
 }
 
 // modelOn is the model an agent of runtime rt with definition d asks its

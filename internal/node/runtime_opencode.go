@@ -32,11 +32,15 @@ type opencodeRuntime struct {
 	// (networkBridgeCommand).
 	bridge string
 	def    *agentDefinition
+	// model, when set, is the model the owner chose (-model), which wins
+	// over the definition's.
+	model string
 	// extra goes before the run's own options; tests use it.
 	extra []string
 }
 
 func (r *opencodeRuntime) setDefinition(d *agentDefinition) { r.def = d }
+func (r *opencodeRuntime) setModel(m string)                { r.model = m }
 
 // opencodeOwnerConfigDir is where opencode keeps the owner's settings: in
 // XDG_CONFIG_HOME, else ~/.config, on macOS too.
@@ -198,7 +202,7 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 		}
 		args = append(args, "-s", session)
 	}
-	if model := r.def.modelOn("opencode"); model != "" {
+	if model := runModel(r.model, r.def, "opencode"); model != "" {
 		args = append(args, "-m", model)
 	}
 	cmd := exec.CommandContext(ctx, r.command, args...)

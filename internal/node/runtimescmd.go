@@ -14,6 +14,7 @@ const runtimesUsage = `usage: agentiscaled runtime list
 
 list: List supported runtimes and look up their default commands on PATH.
 CONFIG DIR is the user config directory selected by the current shell.
+grok-acp is the acp runtime with its command line.
 
 check: Check that an agent that speaks ACP keeps the agentiscale runtime
 contract (docs/add-agentiscale-support.md).
@@ -53,6 +54,19 @@ func RunRuntimes(ctx context.Context, args []string, out io.Writer) error {
 			configDir = "unavailable"
 		}
 		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, spec.defaultCommand, executable, homeRelative(configDir))
+	}
+	for _, name := range runtimeChoices() {
+		preset, ok := acpPresets[name]
+		if !ok {
+			continue
+		}
+		program, _, _ := splitACPCommand(preset)
+		executable, err := exec.LookPath(program)
+		if err != nil {
+			executable = "not found on PATH"
+		}
+		// A preset is acp with a command line (acpPresets).
+		fmt.Fprintf(table, "%s\t%s\t%s\t-\n", name, preset, executable)
 	}
 	return table.Flush()
 }

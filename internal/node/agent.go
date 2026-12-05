@@ -1178,7 +1178,9 @@ func (a agentActivity) serviceMetadata() map[string]string {
 		md[caller.RuntimeMetadataKey] = a.Runtime
 	}
 	// "" says the agent runs its runtime's default model, so the key is
-	// there even then: only a node too old to say leaves it out.
+	// there even then: only a node too old to say leaves it out, and so
+	// does one whose agent runs with a model outside the form callers
+	// take (caller.ValidModel), which -model allows (validModelChoice).
 	if caller.ValidModel(a.Model) {
 		md[caller.ModelMetadataKey] = a.Model
 	}
