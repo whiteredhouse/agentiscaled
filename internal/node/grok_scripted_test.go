@@ -90,6 +90,19 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 		}
 	})
 
+	t.Run("owner command", func(t *testing.T) {
+		_, calls, err := run(t, "SCRIPT:owner")
+		if err == nil || !strings.Contains(err.Error(), "cancelled") {
+			t.Errorf("error %v: agentiscaled agent list must not run in a turn", err)
+		}
+		if calls != "" {
+			t.Errorf("the node got %q", calls)
+		}
+		if model.sawRefusedOutput() {
+			t.Error("the refused command's output reached the model")
+		}
+	})
+
 	t.Run("refused", func(t *testing.T) {
 		_, calls, err := run(t, "SCRIPT:refused")
 		if err == nil || !strings.Contains(err.Error(), "cancelled") {
@@ -108,7 +121,7 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 // streamed) whose model follows the script the task names: SCRIPT:list
 // runs the network's agent list, SCRIPT:send sends helper a task, and
 // SCRIPT:refused runs the agent list by a path the allow rule does not
-// name. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
+// name, and SCRIPT:owner an agentiscaled command the rules do not name. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
 // with what the command printed; SCRIPT:relay sends helper a task that asks
 // a question, answers it, and answers with the result; SCRIPT:cancel sends
 // helper a task that never ends, then runs sleep for as long as SLEEP:N
@@ -217,7 +230,7 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 			}
 			var answer map[string]string
 			switch {
-			case strings.Contains(text, "SCRIPT:refused"):
+			case strings.Contains(text, "SCRIPT:refused"), strings.Contains(text, "SCRIPT:owner"):
 				m.mu.Lock()
 				m.refused = true
 				m.mu.Unlock()
@@ -255,6 +268,10 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 			// does not name. (grok runs commands it takes as harmless,
 			// such as ls or sleep, whatever the rules.)
 			run = "/" + cli + " network agent list -json"
+		case strings.Contains(text, "SCRIPT:owner"):
+			// agentiscaled's own path, but a command that acts as the
+			// node's owner, which no allow rule names.
+			run = cli + " agent list"
 		case strings.Contains(text, "SCRIPT:send"), strings.Contains(text, "SCRIPT:mesh"):
 			run = cli + ` task send -timeout 1m helper "say hello"`
 		case strings.Contains(text, "SCRIPT:relay"):

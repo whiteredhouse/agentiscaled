@@ -387,7 +387,7 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := grokArgs(t, record)
-	if allow, _ := argAfter(args, "--allow"); allow != "Bash(/opt/agentiscale/bin/agentiscaled:*)" {
+	if allow := argsAfter(args, "--allow"); !slices.Equal(allow, []string{"Bash(/opt/agentiscale/bin/agentiscaled network agent list:*)", "Bash(/opt/agentiscale/bin/agentiscaled task:*)"}) {
 		t.Errorf("--allow %q", allow)
 	}
 	if slices.Contains(args, "--agent") {
@@ -437,7 +437,7 @@ func TestGrokRuntimeNetworkCLIPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	allow, _ := argAfter(grokArgs(t, record), "--allow")
-	link := strings.TrimSuffix(strings.TrimPrefix(allow, "Bash("), ":*)")
+	link := strings.TrimSuffix(strings.TrimPrefix(allow, "Bash("), " network agent list:*)")
 	if link == cli || !grokPlainPath.MatchString(link) || filepath.Base(link) != "agentiscaled" {
 		t.Fatalf("--allow %q for agentiscaled at %q", allow, cli)
 	}
@@ -448,4 +448,15 @@ func TestGrokRuntimeNetworkCLIPath(t *testing.T) {
 	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the link outlived the turn: %v", err)
 	}
+}
+
+// argsAfter is every value of flag in args.
+func argsAfter(args []string, flag string) []string {
+	var values []string
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag {
+			values = append(values, args[i+1])
+		}
+	}
+	return values
 }

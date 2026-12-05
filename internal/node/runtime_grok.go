@@ -241,7 +241,9 @@ func (r *grokRuntime) Run(ctx context.Context, dir string, req taskRequest) (tur
 		if cli, err = r.networkCLI(work); err != nil {
 			return turnResult{}, err
 		}
-		args = append(args, "--allow", "Bash("+cli+":*)")
+		for _, rule := range grokAllowRules(cli) {
+			args = append(args, "--allow", rule)
+		}
 	}
 	answer, err := r.run(ctx, dir, work, r.prompt(req, cli), args, req.Network, req.progress)
 	if err != nil {
@@ -380,6 +382,15 @@ func (r *grokRuntime) prompt(req taskRequest, cli string) string {
 		p = "<role>\n" + r.def.Instructions + "\n</role>\n\n" + p
 	}
 	return p
+}
+
+// grokAllowRules are the rules that let a network turn run, without
+// asking, the commands its prompt names (grokNetworkPrompt), by cli's path,
+// and no other agentiscaled command: grok's Bash rules match a command
+// line's beginning. agentiscaled itself refuses the rest in a turn
+// (caller.TurnCommand) too.
+func grokAllowRules(cli string) []string {
+	return []string{"Bash(" + cli + " network agent list:*)", "Bash(" + cli + " task:*)"}
 }
 
 // grokPlainPath is a path that a shell takes as one word as it is written,

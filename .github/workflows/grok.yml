@@ -10,11 +10,11 @@ name: Grok
 # A run fails, rather than skips, when the key is missing or the model's
 # limit is used up: a skip every night would hide a lost key.
 #
-# The job pinned is the grok the node's tests pin (ci.yml). Each night,
-# latest also runs the newest stable grok with the scripted model, without
-# failing the workflow, so that a grok release that changes what the node
-# relies on shows before the pin moves. It gets no secrets: its binary is
-# not checked against a known hash.
+# The job pinned is the grok the node's tests pin (.github/grok/pin.env).
+# Each night, latest also runs the newest stable grok with the scripted
+# model, so that a grok release that changes what the node relies on fails
+# a night's run before the pin moves. It gets no secrets: its binary is not
+# checked against a known hash.
 
 on:
   schedule:
@@ -29,10 +29,6 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
-
-env:
-  GROK_PINNED: 1.0.104
-  GROK_PINNED_SHA256: 04d1d6192c3e9f0f3ae1b646444309d79e6fa9ec02bbcc7ba57f384b8d0406b1
 
 jobs:
   pinned:
@@ -61,15 +57,8 @@ jobs:
       - name: Install Grok Build
         if: steps.key.outputs.present == 'true'
         run: |
-          install="$RUNNER_TEMP/grok-test"
-          mkdir -p "$install"
-          curl --fail --location --retry 3 --silent --show-error \
-            "https://x.ai/cli/grok-$GROK_PINNED-linux-x86_64" \
-            -o "$install/grok"
-          printf '%s  %s\n' "$GROK_PINNED_SHA256" "$install/grok" | sha256sum -c -
-          chmod +x "$install/grok"
-          "$install/grok" --version
-          echo "AGENTISCALE_TEST_GROK=$install/grok" >> "$GITHUB_ENV"
+          grok=$(.github/grok/install.sh "$RUNNER_TEMP/grok-test")
+          echo "AGENTISCALE_TEST_GROK=$grok" >> "$GITHUB_ENV"
       - name: Test
         if: steps.key.outputs.present == 'true'
         env:
@@ -82,7 +71,6 @@ jobs:
     # Its grok is whatever x.ai serves as stable today, unchecked: so it
     # runs the scripted model alone, with no secrets.
     if: github.event_name != 'pull_request'
-    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -92,6 +80,7 @@ jobs:
           go-version-file: go.mod
       - name: Install the latest stable Grok Build
         run: |
+          . .github/grok/pin.env
           version=$(curl --fail --location --retry 3 --silent --show-error https://x.ai/cli/stable)
           case "$version" in
             [0-9]*.[0-9]*.[0-9]*) ;;
