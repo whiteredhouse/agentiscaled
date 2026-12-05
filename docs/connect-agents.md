@@ -708,13 +708,15 @@ JSON. Nor does it start while the agent's directory (`.agents/mcp_config.json`)
 or your own agy MCP configuration (`~/.gemini/config/mcp_config.json`) has a
 server named `agentiscale-network`, which agy could start in the network's place,
 or is a file the node cannot read as JSON. opencode takes configuration for one run
-from `OPENCODE_CONFIG_CONTENT`, which comes after your own and the directory's, so
-a server of that name in either does not take the network's place; but the commands
-opencode runs get that variable too, so it names only `agentiscaled network-bridge`
-and a one-time ticket file in a folder of the node's outside the agent's directory,
-spent as for agy. A run does not start while the machine's managed opencode
-configuration (`/etc/opencode`, `/Library/Application Support/opencode`), which
-comes after the run's, names `agentiscale-network`. Your opencode permissions apply
+from `OPENCODE_CONFIG_CONTENT`; the commands opencode runs get that variable too, so
+it names only `agentiscaled network-bridge` and a one-time ticket file in a folder of
+the node's outside the agent's directory, spent as for agy. opencode merges servers of
+the same name field by field, so a run does not start while any configuration opencode
+reads names `agentiscale-network`: your own (`~/.config/opencode`, `OPENCODE_CONFIG`,
+`OPENCODE_CONFIG_DIR`), the agent's directory or one above it (`opencode.json`,
+`.opencode/`), or the machine's managed configuration (`/etc/opencode`,
+`/Library/Application Support/opencode`, and the `ai.opencode.managed` macOS managed
+preferences). Your opencode permissions apply
 to the network's tools as to any MCP server's (`agentiscale-network_send_task` and
 so on). An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when

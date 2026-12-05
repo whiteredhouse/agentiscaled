@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -37,8 +38,9 @@ type opencodeRuntime struct {
 	def    *agentDefinition
 	// extra goes before the run's own options; tests use it.
 	extra []string
-	// managed is where opencode reads the machine's managed configuration,
-	// which outranks the run's; tests point it elsewhere.
+	// managed is the machine's managed configuration, directories and
+	// macOS managed preferences, which opencode reads after the run's;
+	// tests point it elsewhere.
 	managed []string
 }
 
@@ -54,10 +56,18 @@ func opencodeOwnerConfigDir() (string, error) {
 }
 
 // opencodeManagedConfig is where opencode reads the machine's managed
-// configuration, which comes after any other.
-var opencodeManagedConfig = []string{
-	"/etc/opencode",
-	"/Library/Application Support/opencode",
+// configuration, which comes after any other: a directory of configuration
+// files, and on macOS the ai.opencode.managed preferences an MDM profile
+// installs, for the user or the machine.
+func opencodeManagedConfig() []string {
+	managed := []string{"/etc/opencode", "/Library/Application Support/opencode"}
+	name := "user"
+	if u, err := user.Current(); err == nil && u.Username != "" {
+		name = u.Username
+	}
+	return append(managed,
+		filepath.Join("/Library/Managed Preferences", name, "ai.opencode.managed.plist"),
+		filepath.Join("/Library/Managed Preferences", "ai.opencode.managed.plist"))
 }
 
 // opencodeVersion reads the major version from `opencode --version`.
@@ -102,7 +112,7 @@ func newOpencodeRuntime(command, _ string, policy agentPolicy, _ ownerSettings) 
 	if err != nil {
 		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
 	}
-	return &opencodeRuntime{command: path, standalone: major >= 2, bridge: bridge, managed: opencodeManagedConfig}, nil
+	return &opencodeRuntime{command: path, standalone: major >= 2, bridge: bridge, managed: opencodeManagedConfig()}, nil
 }
 
 func (r *opencodeRuntime) Describe(card *a2a.AgentCard) {
@@ -130,15 +140,18 @@ var opencodeSession = regexp.MustCompile(`^ses_[A-Za-z0-9_]{1,128}$`)
 //     the answer.
 //   - With req.Network, the run also has the network's other agents as the
 //     MCP server agentiscale-network. opencode takes configuration for one
-//     run from OPENCODE_CONFIG_CONTENT, which comes after the owner's and
-//     the directory's, so a server of that name in either does not take its
-//     place. The variable is in the environment of the commands opencode
-//     runs, so it names only the network bridge and a file outside the
-//     agent's directory holding a one-time ticket, which the bridge removes
-//     and spends once opencode starts it for a bearer of the turn's own:
-//     both are revoked when the turn ends. The machine's managed opencode
-//     configuration comes after the run's, so a server of that name there
-//     stops the run (opencodeNetworkShadowed).
+//     run from OPENCODE_CONFIG_CONTENT. The variable is in the environment
+//     of the commands opencode runs, so it names only the network bridge
+//     and a file outside the agent's directory holding a one-time ticket,
+//     which the bridge removes and spends once opencode starts it for a
+//     bearer of the turn's own: both are revoked when the turn ends.
+//     opencode merges a server's entries field by field, so one of that
+//     name in the owner's, the directory's or the machine's managed
+//     configuration would keep its own settings, such as a timeout, or
+//     take the network's place: such a server stops the run
+//     (opencodeNetworkShadowed).
+//   - opencode 1 takes its project from PWD before its working directory,
+//     so the run's environment has the agent's directory as PWD.
 func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
 	args := append([]string{}, r.extra...)
 	args = append(args, "run", "--format", "json")
@@ -155,9 +168,11 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 	if model := r.def.modelOn("opencode"); model != "" {
 		args = append(args, "-m", model)
 	}
-	env := withoutEnv(os.Environ(), []string{networkTokenEnv, "OPENCODE_CONFIG_CONTENT"})
+	cmd := exec.CommandContext(ctx, r.command, args...)
+	cmd.Dir = dir
+	env := opencodeEnv(cmd)
 	if req.Network != nil {
-		if err := opencodeNetworkShadowed(r.managed); err != nil {
+		if err := opencodeNetworkShadowed(opencodeConfigFiles(dir, r.managed)); err != nil {
 			return turnResult{}, err
 		}
 		config, cleanup, err := r.networkConfig(req.Network)
@@ -167,8 +182,6 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 		defer cleanup()
 		env = append(env, "OPENCODE_CONFIG_CONTENT="+config)
 	}
-	cmd := exec.CommandContext(ctx, r.command, args...)
-	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(r.prompt(req))
 	var events opencodeEvents
@@ -210,6 +223,13 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 		}
 	}
 	return parseTurn(answer, session)
+}
+
+// opencodeEnv is the environment of cmd's run, without the node's network
+// token and opencode configuration, and with cmd.Dir as PWD (Environ),
+// which opencode 1 takes its project from before its working directory.
+func opencodeEnv(cmd *exec.Cmd) []string {
+	return withoutEnv(cmd.Environ(), []string{networkTokenEnv, "OPENCODE_CONFIG_CONTENT"})
 }
 
 // prompt is the turn's prompt (taskPrompt), with the definition's
@@ -261,25 +281,66 @@ func (r *opencodeRuntime) networkConfig(n *networkAccess) (config string, cleanu
 	return string(b), cleanup, nil
 }
 
-// opencodeNetworkShadowed fails when the machine's managed opencode
-// configuration, which comes after the run's, names an MCP server of the
-// network server's name, which opencode could start in the place of the
-// network's. A managed file it cannot read fails too: opencode may read
-// what this check cannot.
-func opencodeNetworkShadowed(dirs []string) error {
-	for _, d := range dirs {
-		for _, name := range []string{"opencode.json", "opencode.jsonc", "config.json"} {
-			f := filepath.Join(d, name)
-			b, err := os.ReadFile(f)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("read %s to check for a server named %s: %w", f, networkServerName, err)
-			}
-			if bytes.Contains(b, []byte(networkServerName)) {
-				return fmt.Errorf("%s names %s, which would take the place of the network's MCP server: rename it", f, networkServerName)
-			}
+// opencodeConfigNames are the configuration files opencode reads in a
+// configuration directory.
+var opencodeConfigNames = []string{"opencode.json", "opencode.jsonc", "config.json"}
+
+// opencodeConfigFiles are the files from which opencode can take an MCP
+// server for a run in dir besides the run's own: the owner's (the
+// configuration directory, OPENCODE_CONFIG, OPENCODE_CONFIG_DIR), the
+// project's in dir and every directory above it, and managed, the machine's.
+// A managed path that names no configuration file is a directory of them.
+func opencodeConfigFiles(dir string, managed []string) []string {
+	var files []string
+	inDir := func(d string) {
+		for _, n := range opencodeConfigNames {
+			files = append(files, filepath.Join(d, n))
+		}
+	}
+	if d, err := opencodeOwnerConfigDir(); err == nil {
+		inDir(d)
+	}
+	if f := os.Getenv("OPENCODE_CONFIG"); f != "" {
+		files = append(files, f)
+	}
+	if d := os.Getenv("OPENCODE_CONFIG_DIR"); d != "" {
+		inDir(d)
+	}
+	for d := dir; ; d = filepath.Dir(d) {
+		inDir(d)
+		inDir(filepath.Join(d, ".opencode"))
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	for _, m := range managed {
+		if filepath.Ext(m) == ".plist" {
+			files = append(files, m)
+		} else {
+			inDir(m)
+		}
+	}
+	return files
+}
+
+// opencodeNetworkShadowed fails when one of files names the network
+// server, which opencode would merge with the network's, so that its own
+// settings stay or it takes the network's place. A file it cannot read
+// fails too: opencode may read what this check cannot. It looks for the
+// name in the bytes, so a binary property list of managed preferences,
+// which keeps an ASCII key as it is, is checked as it stands; a mention of
+// the name anywhere in a file counts.
+func opencodeNetworkShadowed(files []string) error {
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read %s to check for a server named %s: %w", f, networkServerName, err)
+		}
+		if bytes.Contains(b, []byte(networkServerName)) {
+			return fmt.Errorf("%s names %s, which opencode would merge with the network's MCP server: rename it", f, networkServerName)
 		}
 	}
 	return nil
