@@ -400,11 +400,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			}
 		}
 	}
-	settingsChanged := false
+	settingsChanged, nodeUp := false, false
 	// Once the store must be opened, recover only a service we actually stopped.
 	// Restore its settings before restarting it; surface recovery failures too.
 	defer func() {
-		if runErr == nil || !wasRunning || !haveSaved {
+		// Once the node is up, what fails after it, such as Ctrl-C while
+		// connecting a client, leaves the node as it is.
+		if runErr == nil || nodeUp || !wasRunning || !haveSaved {
 			return
 		}
 		if settingsChanged {
@@ -455,6 +457,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			fmt.Fprintln(out, "Run the node with:")
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
+		nodeUp = true
 		if opts.askClients || *clients != "none" {
 			return nextSteps(ctx, out, ask, *clients, c, exe, skill)
 		}
@@ -466,6 +469,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 		return fmt.Errorf("start the background service: %w\nThe node has joined; run it yourself with:\n  %s run -data-dir %s", err, shellQuote(exe), shellQuote(c.dataDir))
 	}
+	nodeUp = true
 	fmt.Fprintf(out, "Started the background service %s; it starts again when you log in.\n", svc.name())
 	if hint := svc.hint(); hint != "" {
 		fmt.Fprintln(out, hint)
