@@ -637,12 +637,11 @@ func startNodeAPI(node *meshnode.AgentMeshNode, c config, token string) (*http.S
 	socket := filepath.Join(c.dataDir, meshnode.DefaultSocketName)
 	server, err := meshnode.StartSidecarServer(node, c.bindAddr, socket, token, "", "", "")
 	var listenErr *net.OpError
+	var notServed string
 	if err != nil && c.bindAddr != "" && errors.As(err, &listenErr) && listenErr.Op == "listen" {
-		log.Printf("Streamable HTTP is off: cannot listen on %s: %v. The node API is on its Unix socket only.", c.bindAddr, listenReason(listenErr))
-		saveHTTPAPIState(c.dataDir, httpAPIState{Addr: c.bindAddr, Error: listenReason(listenErr)})
+		notServed = listenReason(listenErr)
+		log.Printf("Streamable HTTP is off: cannot listen on %s: %s. The node API is on its Unix socket only.", c.bindAddr, notServed)
 		server, err = meshnode.StartSidecarServer(node, "", socket, token, "", "", "")
-	} else if err == nil {
-		saveHTTPAPIState(c.dataDir, httpAPIState{Addr: c.bindAddr})
 	}
 	if err != nil {
 		return nil, err
@@ -651,6 +650,11 @@ func startNodeAPI(node *meshnode.AgentMeshNode, c config, token string) (*http.S
 		server.Close()
 		return nil, fmt.Errorf("hosted agent requires the node API Unix socket at %s", socket)
 	}
+	st := httpAPIState{Addr: c.bindAddr, Error: notServed, NoSocket: node.BoundSocketPath != socket}
+	if notServed == "" {
+		st.Bound = node.BoundHTTPAddr
+	}
+	saveHTTPAPIState(c.dataDir, st)
 	return server, nil
 }
 

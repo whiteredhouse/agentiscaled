@@ -6,6 +6,7 @@ import (
 	"flag"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,47 @@ func TestBindAddrDefaultsToSocketOnly(t *testing.T) {
 	}
 }
 
+// runTestNode runs a node with bindAddr against a mesh of its own until
+// the returned stop, which waits for the node to end.
+func runTestNode(t *testing.T, bindAddr string) (dir string, stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	mesh, err := standalone.New(standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mesh.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mesh.Close() })
+	joinToken := filepath.Join(t.TempDir(), "join-token")
+	if err := os.WriteFile(joinToken, []byte(mesh.JoinToken()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir = shortTempDir(t)
+	c := config{dataDir: dir, controlPlane: mesh.PublicURL(), bootstrapTokenPath: joinToken, bindAddr: bindAddr, listen: "/ip4/127.0.0.1/tcp/0", logLevel: "info", machineName: "http-api"}
+	if _, err := enrollOnly(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- run(runCtx, c) }()
+	for nodeReady(ctx, dir) != nil {
+		select {
+		case err := <-done:
+			t.Fatalf("node exited: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return dir, func() {
+		cancelRun()
+		if err := <-done; err != nil {
+			t.Fatalf("node stopped with %v", err)
+		}
+	}
+}
+
 // A TCP address another program holds costs the node its Streamable HTTP,
 // not its start: under launchd or systemd an exit would only restart it
 // into the same failure. `status` says why HTTP is not served.
@@ -35,55 +77,41 @@ func TestNodeRunsOnItsSocketWhenTCPAddressIsTaken(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a mesh and a node")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	mesh, err := standalone.New(standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := mesh.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer mesh.Close()
-	joinToken := filepath.Join(t.TempDir(), "join-token")
-	if err := os.WriteFile(joinToken, []byte(mesh.JoinToken()), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	taken, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer taken.Close()
 	addr := taken.Addr().String()
-
-	dir := shortTempDir(t)
-	c := config{dataDir: dir, controlPlane: mesh.PublicURL(), bootstrapTokenPath: joinToken, bindAddr: addr, listen: "/ip4/127.0.0.1/tcp/0", logLevel: "info", machineName: "taken-port"}
-	if _, err := enrollOnly(ctx, c); err != nil {
-		t.Fatal(err)
-	}
-	runCtx, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- run(runCtx, c) }()
-	for {
-		if err := nodeReady(ctx, dir); err == nil {
-			break
-		}
-		select {
-		case err := <-done:
-			t.Fatalf("node exited: %v", err)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
+	dir, stop := runTestNode(t, addr)
 	if got := httpAPIStatus(dir, addr, nodeListening(dir)); got != addr+" not served (address already in use); the node API is on its Unix socket" {
 		t.Fatalf("status HTTP API while running: %q", got)
 	}
 	stop()
-	if err := <-done; err != nil {
-		t.Fatalf("node stopped with %v", err)
-	}
 	if got := httpAPIStatus(dir, addr, nodeListening(dir)); got != addr+" configured; the node is not running" {
 		t.Fatalf("status HTTP API after stop: %q", got)
 	}
+}
+
+// `status` names the port the node listens on, which for port 0 the
+// system chose.
+func TestStatusNamesTheBoundPort(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("starts a mesh and a node")
+	}
+	dir, stop := runTestNode(t, "127.0.0.1:0")
+	defer stop()
+	got := httpAPIStatus(dir, "127.0.0.1:0", nodeListening(dir))
+	endpoint, ok := strings.CutPrefix(got, "http://")
+	if !ok || strings.HasPrefix(endpoint, "127.0.0.1:0/") {
+		t.Fatalf("status HTTP API: %q", got)
+	}
+	resp, err := http.Get("http://" + strings.TrimSuffix(endpoint, "/mcp") + "/healthz")
+	if err != nil {
+		t.Fatalf("%s does not answer: %v", got, err)
+	}
+	resp.Body.Close()
 }
 
 func TestHTTPAPIStatus(t *testing.T) {
@@ -130,6 +158,25 @@ func TestHTTPAPIStatus(t *testing.T) {
 	// Settings changed since the node started.
 	if got := httpAPIStatus(dir, "127.0.0.1:9090", running); got != "127.0.0.1:9090 configured; restart the node to serve it" {
 		t.Fatalf("changed address: %q", got)
+	}
+	// The port the system chose for port 0.
+	saveHTTPAPIState(dir, httpAPIState{Addr: "127.0.0.1:0", Bound: "127.0.0.1:41234"})
+	if got := httpAPIStatus(dir, "127.0.0.1:0", running); got != "http://127.0.0.1:41234/mcp" {
+		t.Fatalf("port 0: %q", got)
+	}
+	// A node that could not bind its socket and hosts no agent runs on TCP
+	// alone, and is running while that endpoint answers.
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saveHTTPAPIState(dir, httpAPIState{Addr: "127.0.0.1:0", Bound: tcp.Addr().String(), NoSocket: true})
+	if got := httpAPIStatus(dir, "127.0.0.1:0", false); got != "http://"+tcp.Addr().String()+"/mcp; the node's Unix socket is unavailable" {
+		t.Fatalf("TCP only: %q", got)
+	}
+	tcp.Close()
+	if got := httpAPIStatus(dir, "127.0.0.1:0", false); got != "127.0.0.1:0 configured; the node is not running" {
+		t.Fatalf("TCP only, stopped: %q", got)
 	}
 	// A node started without an address leaves no record.
 	saveHTTPAPIState(dir, httpAPIState{})
