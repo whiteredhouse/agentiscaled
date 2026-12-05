@@ -1,8 +1,15 @@
 package node
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,6 +121,9 @@ func grokTestModel(t *testing.T) ownerSettings {
 	if api == "" {
 		api = "chat_completions"
 	}
+	// grok's requests go through strictModel, which takes out what grok
+	// adds that a strict provider refuses.
+	url = strictModel(t, url, model)
 	home := t.TempDir()
 	config := fmt.Sprintf(`[models]
 default = "test"
@@ -131,4 +141,53 @@ api_backend = %s
 	// under the owner's home, outside GROK_HOME. The test's commands go by
 	// absolute path.
 	return ownerSettings{"GROK_HOME": home, "HOME": t.TempDir()}
+}
+
+// strictModel serves, for the test's grok, the OpenAI-compatible endpoint
+// base, forwarding each request there without what grok adds that a
+// strict provider (Groq) refuses: model_id in each message (chat
+// completions), include (responses), and a model other than model, which
+// grok's own side requests (a session title) name.
+func strictModel(t *testing.T, base, model string) string {
+	upstream, err := neturl.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{
+		FlushInterval: -1,
+		Rewrite: func(r *httputil.ProxyRequest) {
+			r.SetURL(upstream)
+			if r.In.Body == nil || r.In.Method != http.MethodPost {
+				return
+			}
+			body, err := io.ReadAll(r.In.Body)
+			if err != nil {
+				return
+			}
+			var req map[string]any
+			if json.Unmarshal(body, &req) == nil {
+				delete(req, "include")
+				if _, ok := req["model"]; ok {
+					req["model"] = model
+				}
+				for _, key := range []string{"messages", "input"} {
+					items, _ := req[key].([]any)
+					for _, item := range items {
+						if m, ok := item.(map[string]any); ok {
+							delete(m, "model_id")
+						}
+					}
+				}
+				if b, err := json.Marshal(req); err == nil {
+					body = b
+				}
+			}
+			r.Out.Body = io.NopCloser(bytes.NewReader(body))
+			r.Out.ContentLength = int64(len(body))
+			r.Out.Header.Set("Content-Length", strconv.Itoa(len(body)))
+		},
+	}
+	srv := httptest.NewServer(proxy)
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
