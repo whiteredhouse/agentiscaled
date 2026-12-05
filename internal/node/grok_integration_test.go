@@ -30,7 +30,7 @@ import (
 // command run, whatever the owner's grok settings allow. Each run leaves
 // grok sessions in the owner's grok data and uses their quota.
 //
-//	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v
+//	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v -timeout 20m
 //
 // With AGENTISCALE_TEST_GROK_MODEL_URL, grok runs with a GROK_HOME of the
 // test's own instead, whose one model is AGENTISCALE_TEST_GROK_MODEL at
@@ -44,7 +44,7 @@ import (
 //	AGENTISCALE_TEST_GROK_MODEL_URL=https://api.groq.com/openai/v1 \
 //	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-oss-120b \
 //	AGENTISCALE_TEST_GROK_MODEL_KEY_ENV=GROQ_API_KEY \
-//	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v
+//	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v -timeout 20m
 func TestGrokCallsTheNetwork(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_GROK")
 	if command == "" {
@@ -157,7 +157,7 @@ func strictModel(t *testing.T, base, model string) string {
 	}
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
-		Transport:     waitOutRateLimits{http.DefaultTransport},
+		Transport:     waitOutRateLimits{t, http.DefaultTransport},
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(upstream)
 			if r.In.Body == nil || r.In.Method != http.MethodPost {
@@ -196,8 +196,13 @@ func strictModel(t *testing.T, base, model string) string {
 }
 
 // waitOutRateLimits sends a request again, after the time its answer asks
-// for (Retry-After, else 10s), for as long as the provider answers 429.
-type waitOutRateLimits struct{ next http.RoundTripper }
+// for (Retry-After, else 10s), while the provider answers 429, for at most
+// two minutes in all: a longer wait (a daily limit) is passed on to grok.
+// It logs each request it forwards.
+type waitOutRateLimits struct {
+	t    *testing.T
+	next http.RoundTripper
+}
 
 func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) {
 	var body []byte
@@ -208,18 +213,34 @@ func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 		req.Body.Close()
 	}
+	var sent struct {
+		Model string `json:"model"`
+	}
+	_ = json.Unmarshal(body, &sent)
+	give := time.Now().Add(2 * time.Minute)
 	for {
 		try := req.Clone(req.Context())
 		try.Body = io.NopCloser(bytes.NewReader(body))
 		resp, err := w.next.RoundTrip(try)
-		if err != nil || resp.StatusCode != http.StatusTooManyRequests {
+		if err != nil {
+			w.t.Logf("model: %s %s (%s, %d bytes): %v", req.Method, req.URL.Path, sent.Model, len(body), err)
 			return resp, err
 		}
+		w.t.Logf("model: %s %s (%s, %d bytes): %s, retry-after %q", req.Method, req.URL.Path, sent.Model, len(body), resp.Status, resp.Header.Get("Retry-After"))
+		if resp.StatusCode != http.StatusTooManyRequests {
+			return resp, nil
+		}
+		refusal, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(refusal))
+		w.t.Logf("model: refused: %s", refusal)
 		wait := 10 * time.Second
 		if s, err := strconv.ParseFloat(resp.Header.Get("Retry-After"), 64); err == nil && s >= 0 {
 			wait = time.Duration(s*float64(time.Second)) + 500*time.Millisecond
 		}
-		resp.Body.Close()
+		if time.Now().Add(wait).After(give) {
+			return resp, nil
+		}
 		select {
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
