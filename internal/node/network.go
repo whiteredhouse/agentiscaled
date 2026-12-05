@@ -457,16 +457,9 @@ func (n *taskNetwork) newGrant(agent caller.AgentName, sent *sentTasks) (*networ
 		Self:    agent,
 		Sent:    sent,
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
-		&mcp.ServerOptions{Instructions: networkInstructions})
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_agents",
-		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listAgentsOut, error) {
+	server := newNetworkServer(func(ctx context.Context) (*mcp.CallToolResult, listAgentsOut, error) {
 		return n.listAgents(ctx, tasks)
-	})
-	caller.AddTools(server, tasks)
+	}, tasks)
 	// A call ends with its turn, also one waiting for a task to settle.
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -505,6 +498,23 @@ func (n *taskNetwork) newGrant(agent caller.AgentName, sent *sentTasks) (*networ
 	n.grants[sha256.Sum256([]byte(g.bearer))] = g
 	n.mu.Unlock()
 	return g, nil
+}
+
+// newNetworkServer is a run's network server: its name, instructions and
+// tools, which list agents with listAgents and reach tasks with tasks. The
+// network bridge serves the same tools (networkTools).
+func newNetworkServer(listAgents func(context.Context) (*mcp.CallToolResult, listAgentsOut, error), tasks *caller.Client) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
+		&mcp.ServerOptions{Instructions: networkInstructions})
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_agents",
+		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listAgentsOut, error) {
+		return listAgents(ctx)
+	})
+	caller.AddTools(server, tasks)
+	return server
 }
 
 // mint asks the node for its own credential narrowed to A2A calls until

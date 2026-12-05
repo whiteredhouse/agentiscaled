@@ -32,8 +32,14 @@ const networkBridgeCommand = "network-bridge"
 // of its own for the run's grant, which stays in the bridge's memory.
 // Whoever redeems a ticket first spends it. The node drops a ticket still
 // unspent when it expires or its task ends, and for agy, opencode and grok,
-// when the turn
-// ends, also the bearer it redeemed.
+// when the turn ends, also the bearer it redeemed.
+// The bridge answers the runtime at once, with the network's tools as this
+// agentiscaled serves them (networkTools), and redeems the ticket and
+// connects to the node behind them: a runtime that starts its first model
+// request without waiting for its MCP servers (grok) still finds the tools,
+// and a call made before the bridge reaches the node waits for it. A bridge
+// that cannot reach the node, or whose ticket is refused, ends with that
+// error.
 func RunNetworkBridge(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
 	fs := flag.NewFlagSet(networkBridgeCommand, flag.ContinueOnError)
 	endpoint := fs.String("url", "", "the run's network MCP endpoint on this node")
@@ -60,14 +66,7 @@ func RunNetworkBridge(ctx context.Context, args []string, stdin io.Reader, stdou
 	if ticket = strings.TrimSpace(ticket); ticket == "" {
 		return errors.New("no ticket: give -ticket-file or " + networkTicketEnv)
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	client := &http.Client{Timeout: 10 * time.Second, Transport: loopbackTransport(), CheckRedirect: noRedirect}
-	bearer, err := redeemTicket(ctx, client, ticketURL(*endpoint), ticket)
-	if err != nil {
-		return err
-	}
-	return bridgeNetwork(ctx, &mcp.IOTransport{Reader: io.NopCloser(stdin), Writer: nopWriteCloser{stdout}}, *endpoint, bearer)
+	return bridgeNetwork(ctx, &mcp.IOTransport{Reader: io.NopCloser(stdin), Writer: nopWriteCloser{stdout}}, *endpoint, ticket)
 }
 
 // loopbackEndpoint checks that endpoint is a node's network endpoint, on a
@@ -110,27 +109,112 @@ func redeemTicket(ctx context.Context, client *http.Client, endpoint, ticket str
 	return bearer, nil
 }
 
-// bridgeNetwork serves on the client transport every tool of the run's
-// network server at endpoint, reached with bearer, under the same name and
-// instructions, until the client closes.
-func bridgeNetwork(ctx context.Context, client mcp.Transport, endpoint, bearer string) error {
+// bridgeNetwork serves on the client transport the network's tools
+// (networkTools), under the network server's name and instructions, until
+// the client closes. Meanwhile it redeems ticket at the node's endpoint and
+// connects with the bearer it gets; each tool call waits for that, then
+// goes to the node. A failure to connect ends the bridge with it.
+func bridgeNetwork(ctx context.Context, client mcp.Transport, endpoint, ticket string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	tools, err := networkTools(ctx)
+	if err != nil {
+		return err
+	}
+	node := &bridgeNode{ready: make(chan struct{})}
+	go func() {
+		node.session, node.err = connectNode(ctx, endpoint, ticket)
+		close(node.ready)
+		if node.err != nil {
+			cancel()
+		}
+	}()
+	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
+		&mcp.ServerOptions{Instructions: networkInstructions})
+	for _, tool := range tools {
+		name := tool.Name
+		server.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			session, err := node.wait(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: req.Params.Arguments})
+		})
+	}
+	serveErr := caller.ServeUntilClosed(ctx, server, client)
+	// A client that closes before the bridge reached the node stops it.
+	cancel()
+	<-node.ready
+	if node.session != nil {
+		node.session.Close()
+	}
+	if node.err != nil {
+		return node.err
+	}
+	return serveErr
+}
+
+// bridgeNode is the bridge's connection to the node, once ready is closed:
+// session, or why there is none (err).
+type bridgeNode struct {
+	ready   chan struct{}
+	session *mcp.ClientSession
+	err     error
+}
+
+// wait waits for the connection to the node, or for ctx.
+func (n *bridgeNode) wait(ctx context.Context) (*mcp.ClientSession, error) {
+	select {
+	case <-n.ready:
+		return n.session, n.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// connectNode redeems ticket at the node's endpoint for the run's bearer,
+// and connects to the run's network server with it.
+func connectNode(ctx context.Context, endpoint, ticket string) (*mcp.ClientSession, error) {
+	client := &http.Client{Timeout: 10 * time.Second, Transport: loopbackTransport(), CheckRedirect: noRedirect}
+	bearer, err := redeemTicket(ctx, client, ticketURL(endpoint), ticket)
+	if err != nil {
+		return nil, err
+	}
 	httpClient := &http.Client{Transport: bearerTransport{bearer: bearer, next: loopbackTransport()}, CheckRedirect: noRedirect}
-	node, err := mcp.NewClient(&mcp.Implementation{Name: "agentiscaled-network-bridge", Version: "0.1.0"}, nil).
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "agentiscaled-network-bridge", Version: "0.1.0"}, nil).
 		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: httpClient}, nil)
 	if err != nil {
-		return fmt.Errorf("connect to the node: %w", err)
+		return nil, fmt.Errorf("connect to the node: %w", err)
 	}
-	defer node.Close()
-	var instructions string
-	if init := node.InitializeResult(); init != nil {
-		instructions = init.Instructions
+	return session, nil
+}
+
+// networkTools are the tools of a run's network server (newNetworkServer),
+// as this agentiscaled defines them, read from a copy of it that serves no
+// one.
+func networkTools(ctx context.Context) ([]*mcp.Tool, error) {
+	server := newNetworkServer(func(context.Context) (*mcp.CallToolResult, listAgentsOut, error) {
+		return nil, listAgentsOut{}, errors.New("not served")
+	}, &caller.Client{})
+	serverEnd, clientEnd := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(ctx, serverEnd, nil)
+	if err != nil {
+		return nil, err
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
-		&mcp.ServerOptions{Instructions: instructions})
-	if err := caller.ProxyTools(ctx, server, node, nil); err != nil {
-		return fmt.Errorf("list the network's tools: %w", err)
+	defer ss.Close()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "agentiscaled-network-bridge", Version: "0.1.0"}, nil).Connect(ctx, clientEnd, nil)
+	if err != nil {
+		return nil, err
 	}
-	return caller.ServeUntilClosed(ctx, server, client)
+	defer cs.Close()
+	var tools []*mcp.Tool
+	for tool, err := range cs.Tools(ctx, nil) {
+		if err != nil {
+			return nil, fmt.Errorf("list the network's tools: %w", err)
+		}
+		tools = append(tools, tool)
+	}
+	return tools, nil
 }
 
 // bearerTransport adds the run's bearer to each request to the node.

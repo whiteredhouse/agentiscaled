@@ -765,7 +765,10 @@ own, outside the agent's directory (`--add-dir`), whose `.agents/mcp_config.json
 starts `agentiscaled network-bridge`, beside a file with a one-time ticket in it.
 As soon as agy starts the bridge, it reads and removes that file and spends the
 ticket at the node for a bearer of the turn's own, which it keeps in memory, and
-serves the same tools on stdio. A ticket works once, and when the turn ends the node
+serves the same tools on stdio. The bridge lists those tools to the runtime at once,
+before it has reached the node, so that a runtime that sends its first model request
+without waiting for its MCP servers still has them; a call made before the bridge
+reaches the node waits for it. A ticket works once, and when the turn ends the node
 revokes it if it is still unspent, and the bearer it got. The run's `--settings`, a
 file only you can read outside that folder, so that they are in no process list,
 allow those tools (`mcp(agentiscale-network/<tool>)`). They also carry the `permissions` block of

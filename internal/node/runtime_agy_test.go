@@ -433,7 +433,10 @@ func TestNetworkBridgeFollowsNoRedirect(t *testing.T) {
 	defer node.Close()
 	ticketFile := filepath.Join(t.TempDir(), "ticket")
 	write(t, ticketFile, "secret-ticket")
-	if err := RunNetworkBridge(context.Background(), []string{"-url", node.URL + "/mcp", "-ticket-file", ticketFile}, strings.NewReader(""), io.Discard); err == nil {
+	// The runtime stays connected: the bridge ends on the node's answer.
+	stdin, client := io.Pipe()
+	defer client.Close()
+	if err := RunNetworkBridge(context.Background(), []string{"-url", node.URL + "/mcp", "-ticket-file", ticketFile}, stdin, io.Discard); err == nil {
 		t.Error("the bridge took a redirect as the bearer")
 	}
 	select {
@@ -624,11 +627,18 @@ func TestNetworkBridgeTicketFromTheEnvironment(t *testing.T) {
 	}))
 	defer node.Close()
 	t.Setenv(networkTicketEnv, "env-ticket")
-	if err := RunNetworkBridge(context.Background(), []string{"-url", node.URL + "/mcp"}, strings.NewReader(""), io.Discard); err == nil {
-		t.Error("the bridge ran on a refused ticket")
-	}
+	// The runtime stays connected until the bridge has offered its ticket.
+	stdin, client := io.Pipe()
+	defer client.Close()
+	done := make(chan error, 1)
+	go func() {
+		done <- RunNetworkBridge(context.Background(), []string{"-url", node.URL + "/mcp"}, stdin, io.Discard)
+	}()
 	if ticket := <-got; ticket != "env-ticket" {
 		t.Errorf("the node got ticket %q", ticket)
+	}
+	if err := <-done; err == nil {
+		t.Error("the bridge ran on a refused ticket")
 	}
 	if v, ok := os.LookupEnv(networkTicketEnv); ok {
 		t.Errorf("%s stayed set to %q", networkTicketEnv, v)
