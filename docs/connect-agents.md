@@ -497,9 +497,7 @@ Each task is a grok session, kept in your grok data like any other. The node pic
 its ID when the task starts (`-s`), and the caller's answer to a question resumes the
 session (`-r`). The prompt asks for an answer that is only a JSON object with the
 turn's status (done, or a question for the caller) and its text. An answer in another
-form is the task's result as it stands, unless grok, asked once more in the same
-session and with no tools, says that the answer asks the caller a question: then the
-task waits for the caller's answer, as for any question. grok keeps its
+form is the task's result as it stands. grok keeps its
 sign-in with the rest of its configuration and has no setting that leaves out only
 the directory's instructions or skills, so `agent add grok` refuses
 `-owner-config=false`, `-dir-instructions=false` and `-dir-skills=false`. A role from

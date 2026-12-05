@@ -182,11 +182,10 @@ func (r *grokRuntime) Describe(card *a2a.AgentCard) {
 //     other. The node picks its ID (-s) when the task starts, and the
 //     caller's answer to a question resumes it (-r).
 //   - The prompt asks for an answer that is only a JSON object in
-//     turnSchema (jsonTurnInstructions): grok's --json-schema replaces the
-//     event stream with one object at the end, and some sign-ins refuse it.
-//     An answer that is not in turnSchema is the result as it stands,
-//     unless grok, asked once more in the same session, says it asks the
-//     caller a question (grokAsks): then it is that question.
+//     turnSchema (jsonTurnInstructions), which may come in a code block:
+//     grok's --json-schema replaces the event stream with one object at the
+//     end, and some sign-ins refuse it. An answer that is not in turnSchema
+//     is the result as it stands, as parseTurn has it.
 //   - Its events stream (--output-format streaming-json): each tool call
 //     goes to req.Progress as it starts, and the text after the last tool
 //     call is the answer.
@@ -246,18 +245,6 @@ func (r *grokRuntime) Run(ctx context.Context, dir string, req taskRequest) (tur
 	}
 	if a, ok := grokTurnAnswer(answer); ok {
 		return a.result(session)
-	}
-	// A run that cannot ask anything more (its context ended, or grok
-	// fails) leaves the answer as the result, as parseTurn would.
-	asks, err := r.asks(ctx, dir, work, session)
-	if err != nil {
-		if ctx.Err() != nil {
-			return turnResult{}, ctx.Err()
-		}
-		log.Printf("grok: could not tell whether the agent's answer asks a question, so it is the result: %v", err)
-	}
-	if asks {
-		return turnResult{Text: answer, Question: true, Session: session}, nil
 	}
 	return turnResult{Text: answer, Session: session}, nil
 }
@@ -325,33 +312,6 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 		return "", errNoAnswer
 	}
 	return answer, nil
-}
-
-// grokAsksSchema is the JSON Schema of grok's answer to grokAsksPrompt.
-const grokAsksSchema = `{"type":"object","properties":{"question":{"type":"boolean"}},"required":["question"],"additionalProperties":false}`
-
-// grokAsksPrompt asks grok, in the session of an answer that was not in
-// turnSchema, whether that answer asks the task's sender a question.
-const grokAsksPrompt = `Your last message was not in the form the task asked for. Do not use any tool, and do not repeat or change that message.
-Say only whether that message asks the sender of the task a question that you need answered before you can go on.
-Answer with only a JSON object of this schema: ` + grokAsksSchema
-
-// asks resumes the task's session once, with no tool calls (--max-turns 1)
-// and without the network, to ask grok whether its last answer asks the
-// caller a question (grokAsksPrompt). The answer keeps its own text either
-// way: grok only says what it is.
-func (r *grokRuntime) asks(ctx context.Context, dir, work, session string) (bool, error) {
-	answer, err := r.run(ctx, dir, work, grokAsksPrompt, []string{"-r", session, "--max-turns", "1"}, func(string) {})
-	if err != nil {
-		return false, err
-	}
-	var a struct {
-		Question *bool `json:"question"`
-	}
-	if err := json.Unmarshal([]byte(grokUnfenced(answer)), &a); err != nil || a.Question == nil {
-		return false, fmt.Errorf("its answer %q is not in the schema", progressLine(answer))
-	}
-	return *a.Question, nil
 }
 
 // grokTurnAnswer reads an answer in turnSchema, alone or as the only

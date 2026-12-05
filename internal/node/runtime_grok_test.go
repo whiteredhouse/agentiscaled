@@ -19,25 +19,18 @@ import (
 // environment, its working directory, the prompt file and the agent file it
 // is given, and the ticket file the agent file names, then prints events,
 // and stderr to stderr. --version prints FAKE_GROK_VERSION and records its
-// environment. A run asked whether the last answer asks a question
-// (grokAsksPrompt) records its arguments apart and prints the events in
-// record.asks.events (fakeGrokAsks).
+// environment. Each run adds a line to record.runs.
 func fakeGrok(t *testing.T, dir, events, stderr string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
 	command = filepath.Join(dir, "grok")
-	fakeGrokAsks(t, record, `{"type":"text","data":"{\"question\":false}"}`)
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then env > ` + record + `.version.env; echo "${FAKE_GROK_VERSION:-grok 1.0.104 (c886b8920efa) [stable]}"; exit 0; fi
-if [ "$1" = --prompt-file ] && grep -q 'not in the form the task asked for' "$2"; then
-  printf '%s\0' "$@" > ` + record + `.asks.args
-  cat ` + record + `.asks.events
-  exit 0
-fi
+echo run >> ` + record + `.runs
 printf '%s\0' "$@" > ` + record + `.args
 env > ` + record + `.env
 pwd > ` + record + `.pwd
-rm -f ` + record + `.agent ` + record + `.ticket ` + record + `.ticketfile ` + record + `.asks.args
+rm -f ` + record + `.agent ` + record + `.ticket ` + record + `.ticketfile
 while [ $# -gt 0 ]; do
   case "$1" in
     --prompt-file) cat "$2" > ` + record + `.prompt; printf '%s' "$2" > ` + record + `.promptfile; shift ;;
@@ -62,15 +55,6 @@ exit ${FAKE_GROK_EXIT:-0}
 		t.Fatal(err)
 	}
 	return command, record
-}
-
-// fakeGrokAsks sets what fakeGrok answers when asked whether the last
-// answer asks a question.
-func fakeGrokAsks(t *testing.T, record, events string) {
-	t.Helper()
-	if err := os.WriteFile(record+".asks.events", []byte(events+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func grokArgs(t *testing.T, record string) []string {
@@ -174,8 +158,8 @@ func TestGrokRuntimeQuestion(t *testing.T) {
 			if err != nil || !out.Question || out.Text != "Which branch?" {
 				t.Fatalf("run: %+v, %v", out, err)
 			}
-			if _, err := os.Stat(record + ".asks.args"); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("grok was asked about an answer in the schema: %v", err)
+			if runs := readRecord(t, record+".runs"); runs != "run\n" {
+				t.Errorf("grok ran %d times", strings.Count(runs, "run"))
 			}
 		})
 	}
@@ -192,51 +176,21 @@ func TestGrokRuntimePromptNamesTheAnswer(t *testing.T) {
 	}
 }
 
-// An answer that is not in turnSchema is a question only when grok, asked
-// once more in the task's session, says so; its text stays as grok wrote
-// it.
+// An answer that is not in turnSchema is the result as it stands, from the
+// turn's one run of grok: nothing runs grok again to ask what it was.
 func TestGrokRuntimePlainAnswer(t *testing.T) {
 	dir := t.TempDir()
-	plain := func(text string) string {
-		return `{"type":"text","data":"` + text + `"}
+	for _, text := range []string{"No findings.", "Which branch?"} {
+		events := `{"type":"text","data":"` + text + `"}
 {"type":"end","stopReason":"end_turn","sessionId":"x"}`
-	}
-	for name, tc := range map[string]struct {
-		answer, asks string
-		question     bool
-	}{
-		"question": {"Which branch?", `{"type":"text","data":"{\"question\":true}"}` + "\n" + `{"type":"end","stopReason":"end_turn"}`, true},
-		"fenced":   {"Which branch?", `{"type":"text","data":"` + "```json\\n{\\\"question\\\": true}\\n```" + `"}`, true},
-		"result":   {"No findings.", `{"type":"text","data":"{\"question\":false}"}`, false},
-		// grok could not say: the answer is the result, as before.
-		"error":     {"Which branch?", `{"type":"error","message":"rate limited"}`, false},
-		"not json":  {"Which branch?", `{"type":"text","data":"Yes, it does."}`, false},
-		"no answer": {"Which branch?", `{"type":"text","data":"{\"status\":\"done\"}"}`, false},
-		"tool call": {"Which branch?", `{"type":"tool_call","kind":"read","toolName":"read_file","rawInput":{}}` + "\n" + `{"type":"end","stopReason":"max_turn_requests"}`, false},
-	} {
-		t.Run(name, func(t *testing.T) {
-			command, record := fakeGrok(t, t.TempDir(), plain(tc.answer), "")
-			fakeGrokAsks(t, record, tc.asks)
-			var steps []string
-			out, err := (&grokRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Merge it",
-				Progress: func(s string) { steps = append(steps, s) }})
-			if err != nil || out.Question != tc.question || out.Text != tc.answer {
-				t.Fatalf("run: %+v, %v; want question %v with %q", out, err, tc.question, tc.answer)
-			}
-			if len(steps) > 0 {
-				t.Errorf("the question about the answer reported steps %q", steps)
-			}
-			asks := strings.Split(strings.TrimSuffix(readRecord(t, record+".asks.args"), "\x00"), "\x00")
-			if got, _ := argAfter(asks, "-r"); got != out.Session {
-				t.Errorf("asked in session %q, want the task's %s", got, out.Session)
-			}
-			if got, _ := argAfter(asks, "--max-turns"); got != "1" {
-				t.Errorf("--max-turns %q, want 1", got)
-			}
-			if slices.Contains(asks, "--agent") || slices.Contains(asks, "-s") {
-				t.Errorf("asked with %q", asks)
-			}
-		})
+		command, record := fakeGrok(t, t.TempDir(), events, "")
+		out, err := (&grokRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Merge it"})
+		if err != nil || out.Question || out.Text != text {
+			t.Fatalf("run: %+v, %v; want the result %q", out, err, text)
+		}
+		if runs := readRecord(t, record+".runs"); runs != "run\n" {
+			t.Errorf("%q: grok ran %d times", text, strings.Count(runs, "run"))
+		}
 	}
 }
 
