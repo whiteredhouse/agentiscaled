@@ -14,10 +14,17 @@ name: Grok
 # failing the workflow, so that a grok release that changes what the node
 # relies on shows before the pin moves. It gets no secrets: its binary is
 # not checked against a known hash.
+#
+# Once a week (and on demand), xai runs the pinned grok against one of xAI's
+# own models, the cheapest by default (repository variable XAI_TEST_MODEL
+# names another), with the repository secret XAI_API_KEY: a paid key, so give
+# it a spending limit. About 45k tokens a run. Without the secret it is
+# skipped with a notice.
 
 on:
   schedule:
     - cron: '23 3 * * *'
+    - cron: '41 4 * * 1'
   workflow_dispatch:
   pull_request:
     types: [labeled]
@@ -35,7 +42,9 @@ env:
 
 jobs:
   pinned:
-    if: github.event_name != 'pull_request' || github.event.label.name == 'grok-integration'
+    if: >-
+      (github.event_name != 'pull_request' || github.event.label.name == 'grok-integration')
+      && github.event.schedule != '41 4 * * 1'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -77,10 +86,55 @@ jobs:
           AGENTISCALE_TEST_GROK_MODEL_KEY_ENV: GROQ_API_KEY
         run: go test ./internal/node -run TestGrokCallsTheNetwork -v -count=1 -timeout 25m
 
+  xai:
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event.schedule == '41 4 * * 1'
+      || (github.event_name == 'pull_request' && github.event.label.name == 'grok-integration')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+      AGENTISCALE_TEST_GROK_NO_SKIP: '1'
+    steps:
+      - name: Check for the model key
+        id: key
+        run: |
+          if [ -n "$XAI_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::XAI_API_KEY is not set: the run with xAI's model is skipped."
+          fi
+      - uses: actions/checkout@v7
+        if: steps.key.outputs.present == 'true'
+      - uses: actions/setup-go@v7.1.0
+        if: steps.key.outputs.present == 'true'
+        with:
+          go-version-file: go.mod
+      - name: Install Grok Build
+        if: steps.key.outputs.present == 'true'
+        run: |
+          install="$RUNNER_TEMP/grok-test"
+          mkdir -p "$install"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://x.ai/cli/grok-$GROK_PINNED-linux-x86_64" \
+            -o "$install/grok"
+          printf '%s  %s\n' "$GROK_PINNED_SHA256" "$install/grok" | sha256sum -c -
+          chmod +x "$install/grok"
+          "$install/grok" --version
+          echo "AGENTISCALE_TEST_GROK=$install/grok" >> "$GITHUB_ENV"
+      - name: Test
+        if: steps.key.outputs.present == 'true'
+        env:
+          AGENTISCALE_TEST_GROK_MODEL_URL: https://api.x.ai/v1
+          AGENTISCALE_TEST_GROK_MODEL: ${{ vars.XAI_TEST_MODEL || 'grok-4.20-0309-non-reasoning' }}
+          AGENTISCALE_TEST_GROK_MODEL_KEY_ENV: XAI_API_KEY
+        run: go test ./internal/node -run TestGrokCallsTheNetwork -v -count=1 -timeout 25m
+
   latest:
     # Its grok is whatever x.ai serves as stable today, unchecked: so it
     # runs the scripted model alone, with no secrets.
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.event.schedule != '41 4 * * 1'
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
