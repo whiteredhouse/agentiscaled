@@ -27,7 +27,8 @@ import (
 //
 // With AGENTISCALE_TEST_GROK_MODEL_URL, grok runs with a GROK_HOME of the
 // test's own instead, whose one model is AGENTISCALE_TEST_GROK_MODEL at
-// that OpenAI-compatible endpoint (chat completions), with the key in the
+// that OpenAI-compatible endpoint (grok's api_backend
+// AGENTISCALE_TEST_GROK_MODEL_API, else chat_completions), with the key in the
 // variable AGENTISCALE_TEST_GROK_MODEL_KEY_ENV names: no grok sign-in, and
 // nothing left in the owner's grok data. Its runs get a HOME of their own
 // and grok's shell tool alone, which keeps each request near 3k tokens,
@@ -109,6 +110,10 @@ func grokTestModel(t *testing.T) ownerSettings {
 	if model == "" || keyEnv == "" || os.Getenv(keyEnv) == "" {
 		t.Fatal("AGENTISCALE_TEST_GROK_MODEL_URL needs AGENTISCALE_TEST_GROK_MODEL and AGENTISCALE_TEST_GROK_MODEL_KEY_ENV, naming a variable that holds the key")
 	}
+	api := os.Getenv("AGENTISCALE_TEST_GROK_MODEL_API")
+	if api == "" {
+		api = "chat_completions"
+	}
 	home := t.TempDir()
 	config := fmt.Sprintf(`[models]
 default = "test"
@@ -117,8 +122,8 @@ default = "test"
 model = %s
 base_url = %s
 env_key = %s
-api_backend = "chat_completions"
-`, strconv.Quote(model), strconv.Quote(url), strconv.Quote(keyEnv))
+api_backend = %s
+`, strconv.Quote(model), strconv.Quote(url), strconv.Quote(keyEnv), strconv.Quote(api))
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
