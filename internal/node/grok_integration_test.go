@@ -42,7 +42,7 @@ import (
 // under free tiers' per-minute limits. For example, Groq:
 //
 //	AGENTISCALE_TEST_GROK_MODEL_URL=https://api.groq.com/openai/v1 \
-//	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-oss-120b \
+//	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-oss-20b \
 //	AGENTISCALE_TEST_GROK_MODEL_KEY_ENV=GROQ_API_KEY \
 //	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v -timeout 20m
 func TestGrokCallsTheNetwork(t *testing.T) {
