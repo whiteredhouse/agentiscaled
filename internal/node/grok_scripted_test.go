@@ -107,11 +107,11 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 // grokScriptedModel is an OpenAI-compatible endpoint (chat completions,
 // streamed) whose model follows the script the task names: SCRIPT:list
 // runs the network's agent list, SCRIPT:send sends helper a task, and
-// SCRIPT:refused runs a command the allow rule does not name. It takes the
-// command's path from the prompt's network instructions, runs the one
-// command (grok's run_terminal_command), and then answers with a JSON
-// object made from its output. grok's side requests (a session title, a
-// status line) get a plain answer.
+// SCRIPT:refused runs the agent list by a path the allow rule does not
+// name. It takes the command's path from the prompt's network
+// instructions, runs the one command (grok's run_terminal_command), and
+// then answers with a JSON object made from its output. grok's side
+// requests (a session title, a status line) get a plain answer.
 type grokScriptedModel struct {
 	url     string
 	mu      sync.Mutex
@@ -193,11 +193,14 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 		}
 		var run string
 		switch {
-		case strings.Contains(text, "SCRIPT:refused"):
-			run = "sleep 1"
 		case cli == "":
 			http.Error(w, "the prompt names no network command", http.StatusBadRequest)
 			return
+		case strings.Contains(text, "SCRIPT:refused"):
+			// The same program by another path, which the allow rule
+			// does not name. (grok runs commands it takes as harmless,
+			// such as ls or sleep, whatever the rules.)
+			run = "/" + cli + " network agent list -json"
 		case strings.Contains(text, "SCRIPT:send"):
 			run = cli + ` task send -timeout 1m helper "say hello"`
 		default:

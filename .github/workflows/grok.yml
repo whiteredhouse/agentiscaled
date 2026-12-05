@@ -5,14 +5,15 @@ name: Grok
 # when a pull request is given the label grok-integration. It needs the
 # repository secret GROQ_API_KEY.
 #
-# The nightly run is skipped, not failed, when the key is missing or the
-# model's daily limit is used up; a run started by hand or by the label
-# fails instead, so that it cannot pass by skipping.
+# A run fails, rather than skips, when the key is missing or the model's
+# daily limit is used up: a skip every night would hide a lost key or a
+# smaller free tier.
 #
 # The job pinned is the grok the node's tests pin (ci.yml). Each night,
-# latest also runs the newest stable grok, without failing the workflow,
-# so that a grok release that changes what the node relies on shows before
-# the pin moves.
+# latest also runs the newest stable grok with the scripted model, without
+# failing the workflow, so that a grok release that changes what the node
+# relies on shows before the pin moves. It gets no secrets: its binary is
+# not checked against a known hash.
 
 on:
   schedule:
@@ -39,18 +40,16 @@ jobs:
     timeout-minutes: 30
     env:
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      AGENTISCALE_TEST_GROK_NO_SKIP: ${{ github.event_name != 'schedule' && '1' || '' }}
+      AGENTISCALE_TEST_GROK_NO_SKIP: '1'
     steps:
       - name: Check for the model key
         id: key
         run: |
           if [ -n "$GROQ_API_KEY" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
-          elif [ "$AGENTISCALE_TEST_GROK_NO_SKIP" = 1 ]; then
-            echo "::error::GROQ_API_KEY is not set."
-            exit 1
           else
-            echo "::warning::GROQ_API_KEY is not set; skipping the grok test."
+            echo "::error::GROQ_API_KEY is not set: the grok test cannot run."
+            exit 1
           fi
       - uses: actions/checkout@v7
         if: steps.key.outputs.present == 'true'
@@ -79,17 +78,12 @@ jobs:
         run: go test ./internal/node -run TestGrokCallsTheNetwork -v -count=1 -timeout 25m
 
   latest:
-    # After pinned, so that the two do not share the model's per-minute
-    # limit. Its grok is whatever x.ai serves as stable today, unchecked.
-    # It runs the scripted test too: a grok release that breaks the node
-    # shows there without depending on the model.
-    needs: pinned
-    if: always() && github.event_name != 'pull_request'
+    # Its grok is whatever x.ai serves as stable today, unchecked: so it
+    # runs the scripted model alone, with no secrets.
+    if: github.event_name != 'pull_request'
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7.1.0
@@ -116,12 +110,5 @@ jobs:
           chmod +x "$install/grok"
           "$install/grok" --version
           echo "AGENTISCALE_TEST_GROK=$install/grok" >> "$GITHUB_ENV"
-      - name: Test with a scripted model
+      - name: Test
         run: go test ./internal/node -run TestGrokWithAScriptedModel -v -count=1
-      - name: Test with the hosted model
-        if: env.GROQ_API_KEY != ''
-        env:
-          AGENTISCALE_TEST_GROK_MODEL_URL: https://api.groq.com/openai/v1
-          AGENTISCALE_TEST_GROK_MODEL: openai/gpt-oss-20b
-          AGENTISCALE_TEST_GROK_MODEL_KEY_ENV: GROQ_API_KEY
-        run: go test ./internal/node -run TestGrokCallsTheNetwork -v -count=1 -timeout 25m
