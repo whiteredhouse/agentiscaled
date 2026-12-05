@@ -2,9 +2,11 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +24,18 @@ import (
 // grok sessions in the owner's grok data and uses their quota.
 //
 //	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v
+//
+// With AGENTISCALE_TEST_GROK_MODEL_URL, grok runs with a GROK_HOME of the
+// test's own instead, whose one model is AGENTISCALE_TEST_GROK_MODEL at
+// that OpenAI-compatible endpoint (chat completions), with the key in the
+// variable AGENTISCALE_TEST_GROK_MODEL_KEY_ENV names: no grok sign-in, and
+// nothing left in the owner's grok data. For GitHub Models:
+//
+//	GITHUB_TOKEN=$(gh auth token) \
+//	AGENTISCALE_TEST_GROK_MODEL_URL=https://models.github.ai/inference \
+//	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-4.1 \
+//	AGENTISCALE_TEST_GROK_MODEL_KEY_ENV=GITHUB_TOKEN \
+//	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v
 func TestGrokCallsTheNetwork(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_GROK")
 	if command == "" {
@@ -31,7 +45,7 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscaled").CombinedOutput(); err != nil {
 		t.Fatalf("build agentiscaled: %v\n%s", err, out)
 	}
-	rt, err := newGrokRuntime(context.Background(), command, t.TempDir(), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, true, nil)
+	rt, err := newGrokRuntime(context.Background(), command, t.TempDir(), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, true, grokTestModel(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,4 +87,32 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 			t.Errorf("the node got %q", calls)
 		}
 	})
+}
+
+// grokTestModel is the agent's own GROK_HOME for TestGrokCallsTheNetwork:
+// none (the owner's), or, with AGENTISCALE_TEST_GROK_MODEL_URL, one of the
+// test's own that names that endpoint's model as grok's only one.
+func grokTestModel(t *testing.T) ownerSettings {
+	url := os.Getenv("AGENTISCALE_TEST_GROK_MODEL_URL")
+	if url == "" {
+		return nil
+	}
+	model, keyEnv := os.Getenv("AGENTISCALE_TEST_GROK_MODEL"), os.Getenv("AGENTISCALE_TEST_GROK_MODEL_KEY_ENV")
+	if model == "" || keyEnv == "" || os.Getenv(keyEnv) == "" {
+		t.Fatal("AGENTISCALE_TEST_GROK_MODEL_URL needs AGENTISCALE_TEST_GROK_MODEL and AGENTISCALE_TEST_GROK_MODEL_KEY_ENV, naming a variable that holds the key")
+	}
+	home := t.TempDir()
+	config := fmt.Sprintf(`[models]
+default = "test"
+
+[model.test]
+model = %s
+base_url = %s
+env_key = %s
+api_backend = "chat_completions"
+`, strconv.Quote(model), strconv.Quote(url), strconv.Quote(keyEnv))
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return ownerSettings{"GROK_HOME": home}
 }
