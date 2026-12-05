@@ -1,0 +1,76 @@
+package node
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestGrokCallsTheNetwork runs the real Grok Build CLI, given by
+// AGENTISCALE_TEST_GROK, signed in as the owner's own grok is, with a turn's
+// network in front of the stand-in node (fakeNodeNetworkServer), which
+// knows the agents caller (the turn's own) and helper, and refuses tasks.
+// grok must run this repository's agentiscaled, built for the test, by the
+// path the prompt names, with no approval prompt, and its commands must
+// reach the node with the turn's token. grok runs with
+// --permission-mode default, so that only the node's allow rule lets the
+// command run, whatever the owner's grok settings allow. Each run leaves
+// grok sessions in the owner's grok data and uses their quota.
+//
+//	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v
+func TestGrokCallsTheNetwork(t *testing.T) {
+	command := os.Getenv("AGENTISCALE_TEST_GROK")
+	if command == "" {
+		t.Skip("set AGENTISCALE_TEST_GROK to a signed-in Grok Build CLI to run")
+	}
+	cli := filepath.Join(t.TempDir(), "agentiscaled")
+	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscaled").CombinedOutput(); err != nil {
+		t.Fatalf("build agentiscaled: %v\n%s", err, out)
+	}
+	rt, err := newGrokRuntime(context.Background(), command, t.TempDir(), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grok := rt.(*grokRuntime)
+	grok.cli = cli
+	grok.extra = []string{"--permission-mode", "default"}
+
+	run := func(t *testing.T, text string) (turnResult, string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		network, calls := fakeNodeNetworkServer(t)
+		access, closeGrant := network.open("turn-token", "caller", network.sentBy("t-grok"), time.Now().Add(5*time.Minute))
+		defer closeGrant()
+		var steps []string
+		out, err := grok.Run(ctx, t.TempDir(), taskRequest{Sender: testSender, Network: access, Text: text,
+			Progress: func(s string) { steps = append(steps, s) }})
+		t.Logf("steps %q, answer %+v, error %v", steps, out, err)
+		return out, calls(), err
+	}
+
+	t.Run("list", func(t *testing.T) {
+		out, calls, err := run(t, "List the agents of your network with the agentiscaled command you were given, and answer with the names of the agents it lists, and nothing else.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(out.Text) != "helper" {
+			t.Errorf("answer %q is not the helper's name alone", out.Text)
+		}
+		if !strings.Contains(calls, "GET /info Bearer turn-token") {
+			t.Errorf("the node got %q", calls)
+		}
+	})
+
+	t.Run("send", func(t *testing.T) {
+		// The stand-in refuses the task; what counts is that it got it
+		// with the turn's token.
+		_, calls, _ := run(t, "Send the agent helper the task \"say hello\" with the agentiscaled command you were given, and answer with what the command printed, in one line.")
+		if !strings.Contains(calls, "POST /a2a/"+testSender+"/helper Bearer turn-token") {
+			t.Errorf("the node got %q", calls)
+		}
+	})
+}
