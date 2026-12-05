@@ -381,10 +381,16 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 	t.Setenv(caller.NetworkTokenEnv, "outer-bearer")
 	dir := t.TempDir()
 	command, record := fakeGrok(t, t.TempDir(), grokTurnEvents, "")
-	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) { return "turn-bearer", func() {}, nil }}
+	revoked := false
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) {
+		return "turn-bearer", func() { revoked = true }, nil
+	}}
 	r := &grokRuntime{command: command, cli: "/opt/agentiscale/bin/agentiscaled"}
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
+	}
+	if !revoked {
+		t.Error("the turn's bearer outlived the turn")
 	}
 	args := grokArgs(t, record)
 	if allow := argsAfter(args, "--allow"); !slices.Equal(allow, []string{"Bash(/opt/agentiscale/bin/agentiscaled network agent list:*)", "Bash(/opt/agentiscale/bin/agentiscaled network agent card:*)", "Bash(/opt/agentiscale/bin/agentiscaled task:*)"}) {
