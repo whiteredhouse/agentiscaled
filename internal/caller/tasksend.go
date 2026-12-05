@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"regexp"
 	"slices"
@@ -144,10 +143,11 @@ func RunTaskSend(ctx context.Context, args []string, stdin io.Reader, out, errOu
 	deadline := time.Now().Add(o.timeout)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	tasks, err := openClient(ctx, o.dataDir)
+	tasks, err := openNetwork(ctx, o.dataDir)
 	if err != nil {
 		return timedOut(err, ctx, o.timeout)
 	}
+	defer tasks.Close()
 	if f, ok := out.(*os.File); ok {
 		o.terminal = cli.IsTerminal(f)
 	}
@@ -179,7 +179,7 @@ func readMessage(ctx context.Context, stdin io.Reader) ([]byte, error) {
 // sendAndFollow finds agent, sends it text and follows the task until it
 // settles or the deadline, which ends ctx, passes. An answer goes where its
 // task is, as the task's reference says.
-func sendAndFollow(ctx context.Context, deadline time.Time, tasks *Client, agent AgentName, text string, o taskSendOptions, out, errOut io.Writer) error {
+func sendAndFollow(ctx context.Context, deadline time.Time, tasks agentNetwork, agent AgentName, text string, o taskSendOptions, out, errOut io.Writer) error {
 	target, where := o.answer.Target, ""
 	if o.answer.ID == "" {
 		var err error
@@ -243,7 +243,7 @@ func sendAndFollow(ctx context.Context, deadline time.Time, tasks *Client, agent
 // followTask follows task until it ends or asks a question, the deadline
 // passes or ctx ends, printing each new step of the agent's on errOut, and
 // returns the task as last seen. Callers check ctx before the error.
-func followTask(ctx context.Context, tasks *Client, target Target, agent AgentName, task Task, deadline time.Time, errOut io.Writer) (Task, error) {
+func followTask(ctx context.Context, tasks agentNetwork, target Target, agent AgentName, task Task, deadline time.Time, errOut io.Writer) (Task, error) {
 	last := ""
 	notify := func(step string) {
 		if step = ProgressLine(terminalSafe(step)); step != "" && step != last {
@@ -314,7 +314,7 @@ func endedBy(ctx context.Context, timeout time.Duration) string {
 // stopTask cancels task once ctx is done, so that the agent stops when the
 // caller does, and reports how that went; cause is what the caller was
 // doing when it stopped, if it failed.
-func stopTask(ctx context.Context, tasks *Client, target Target, o taskSendOptions, out io.Writer, task Task, cause error) error {
+func stopTask(ctx context.Context, tasks agentNetwork, target Target, o taskSendOptions, out io.Writer, task Task, cause error) error {
 	why := endedBy(ctx, o.timeout)
 	if cause != nil {
 		why += fmt.Sprintf(" (%v)", cause)
@@ -368,11 +368,11 @@ func timedOut(err error, ctx context.Context, timeout time.Duration) error {
 // is draining counts only when no other agent of the name takes tasks:
 // the drained one then refuses the task with its owner's reason. A task
 // that exists already stays with its agent, drained or not.
-func findAgent(ctx context.Context, tasks *Client, agent AgentName, peer string, wait time.Duration, fresh bool) (Target, string, error) {
+func findAgent(ctx context.Context, tasks agentNetwork, agent AgentName, peer string, wait time.Duration, fresh bool) (Target, string, error) {
 	if peer != "" {
 		return Target{PeerID: peer, Service: agent}, "on node " + peer, nil
 	}
-	info, err := tasks.LocalInfo(ctx)
+	info, err := tasks.localAgents(ctx)
 	_, localDrained := info.Draining[agent]
 	local := err == nil && slices.Contains(info.Services, agent)
 	// This node's agent is named by this node's peer ID too, so that a
@@ -392,7 +392,7 @@ func findAgent(ctx context.Context, tasks *Client, agent AgentName, peer string,
 	}
 	var missing error
 	for {
-		peers, drained, err := discoverAgent(find, tasks.Mesh, tasks.BaseURL, agent, info.PeerID)
+		peers, drained, err := discoverAgent(find, tasks, agent, info.PeerID)
 		if err == nil && fresh && len(peers) > len(drained) {
 			peers = slices.DeleteFunc(peers, func(p string) bool { return slices.Contains(drained, p) })
 		} else if err == nil && local {
@@ -427,8 +427,8 @@ func findAgent(ctx context.Context, tasks *Client, agent AgentName, peer string,
 }
 
 // placeOf says where target's agent is, for the caller.
-func placeOf(ctx context.Context, tasks *Client, target Target) string {
-	if info, err := tasks.LocalInfo(ctx); err == nil && info.PeerID == target.PeerID {
+func placeOf(ctx context.Context, tasks agentNetwork, target Target) string {
+	if info, err := tasks.localAgents(ctx); err == nil && info.PeerID == target.PeerID {
 		return "on this node"
 	}
 	return "on node " + target.PeerID
@@ -436,12 +436,12 @@ func placeOf(ctx context.Context, tasks *Client, target Target) string {
 
 // discoverAgent lists the other nodes that offer A2A agent name, through
 // the node's discovery API, and those of them whose agent is draining.
-func discoverAgent(ctx context.Context, client *http.Client, base string, name AgentName, self string) (peers, drained []string, err error) {
-	found, err := readDiscovery(ctx, client, base, name.String())
+func discoverAgent(ctx context.Context, tasks agentNetwork, name AgentName, self string) (peers, drained []string, err error) {
+	found, err := tasks.remoteAgents(ctx, name, self)
 	if err != nil {
 		return nil, nil, fmt.Errorf("look for %s on the network: %w", name, err)
 	}
-	for _, row := range ListedAgents(LocalInfo{PeerID: self}, "", found).Agents {
+	for _, row := range found {
 		if row.Service == name {
 			peers = append(peers, row.PeerID)
 			if row.Draining != nil {
