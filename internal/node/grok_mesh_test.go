@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -69,7 +70,7 @@ func TestGrokAcrossNodes(t *testing.T) {
 	helper := filepath.Join(t.TempDir(), "codex")
 	script := `#!/bin/sh
 case "$1" in --version) echo 'codex-cli 0.169.0'; exit 0;; login) exit 0;; esac
-n=$(date +%s%N); printf '%s\n' "$@" > ` + runs + `/$n.args
+n=$$; printf '%s\n' "$@" > ` + runs + `/$n.args
 in=$(cat); printf '%s' "$in" > ` + runs + `/$n.in
 case "$in" in *STUB-HANG*) exec sleep 120;; esac
 answer='{"status":"done","text":"helped"}'
@@ -219,11 +220,15 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 	})
 
 	t.Run("cancel", func(t *testing.T) {
-		id := send(t, "", "Follow script SCRIPT:cancel.")
-		waiting := cli + " task wait"
-		for !slices.ContainsFunc(processes(t), func(p string) bool { return strings.Contains(p, waiting) }) {
+		// grok runs each tool command in a process group of its own: the
+		// sleep it runs here must stop with the cancelled turn too. Its
+		// length is unique to this run, to find it among the machine's
+		// processes.
+		sleep := fmt.Sprintf("sleep 600.%06d", time.Now().UnixNano()%1000000)
+		id := send(t, "", "Follow script SCRIPT:cancel SLEEP:"+strings.TrimPrefix(sleep, "sleep ")+".")
+		for !slices.ContainsFunc(processes(t), func(p string) bool { return strings.HasSuffix(p, sleep) }) {
 			if ctx.Err() != nil {
-				t.Fatalf("grok never ran task wait\nnode A:\n%s", procA.output())
+				t.Fatalf("grok never ran %s\nnode A:\n%s", sleep, procA.output())
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
@@ -234,10 +239,10 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 			t.Fatalf("grok's task after cancel: %+v", done)
 		}
 		// grok and the command it was running stop with the turn.
-		deadline := time.Now().Add(15 * time.Second)
+		deadline := time.Now().Add(20 * time.Second)
 		for {
 			left := slices.DeleteFunc(processes(t), func(p string) bool {
-				return !strings.Contains(p, waiting) && !(strings.Contains(p, command) && strings.Contains(p, "--prompt-file"))
+				return !strings.HasSuffix(p, sleep) && !(strings.Contains(p, command) && strings.Contains(p, "--prompt-file"))
 			})
 			if len(left) == 0 {
 				break

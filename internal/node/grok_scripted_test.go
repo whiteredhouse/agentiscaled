@@ -111,7 +111,8 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 // name. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
 // with what the command printed; SCRIPT:relay sends helper a task that asks
 // a question, answers it, and answers with the result; SCRIPT:cancel sends
-// helper a task that never ends and waits for it; SCRIPT:ask asks the
+// helper a task that never ends, then runs sleep for as long as SLEEP:N
+// says; SCRIPT:ask asks the
 // sender a question, and answers "resumed: X" in a later turn whose
 // request holds both SCRIPT:ask and the answer ANSWER:X. It takes the command's path from the prompt's network
 // instructions, runs the one command (grok's run_terminal_command), and
@@ -133,11 +134,11 @@ func (m *grokScriptedModel) sawRefusedOutput() bool {
 var grokScriptedCLI = regexp.MustCompile(`(/[A-Za-z0-9_./+@%,=:-]*agentiscaled) network agent list -json`)
 
 // grokScriptedAnswerRef finds the task a question came from in task send's
-// output; grokScriptedWaitRef finds the task to wait for in task send
-// -no-wait's; grokScriptedAnswer finds the sender's answer to SCRIPT:ask.
+// output; grokScriptedSleep finds how long SCRIPT:cancel sleeps;
+// grokScriptedAnswer finds the sender's answer to SCRIPT:ask.
 var (
 	grokScriptedAnswerRef = regexp.MustCompile(`-task (\S+) --`)
-	grokScriptedWaitRef   = regexp.MustCompile(`task wait (\S+)`)
+	grokScriptedSleep     = regexp.MustCompile(`SLEEP:([0-9.]+[0-9])`)
 	grokScriptedAnswer    = regexp.MustCompile(`ANSWER:(\w+)`)
 )
 
@@ -210,14 +211,8 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 					tools++
 				}
 			}
-			if strings.Contains(text, "SCRIPT:cancel") && tools == 1 {
-				ref := ""
-				if found := grokScriptedWaitRef.FindStringSubmatch(output); found != nil {
-					ref = found[1]
-				} else if fields := strings.Fields(output); len(fields) > 0 {
-					ref = fields[0]
-				}
-				call(cli + " task wait -timeout 2m " + ref)
+			if found := grokScriptedSleep.FindStringSubmatch(text); found != nil && strings.Contains(text, "SCRIPT:cancel") && tools == 1 {
+				call("sleep " + found[1])
 				return
 			}
 			var answer map[string]string

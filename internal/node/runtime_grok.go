@@ -114,6 +114,10 @@ type grokVersion struct {
 // such as "grok 1.0.104 (c886b8920efa) [stable]".
 var grokVersionLine = regexp.MustCompile(`^grok ((\d+)\.\d+\.\d+)`)
 
+// grokStopGrace is how long a cancelled grok run has to stop its tool
+// commands and itself before its process group is killed.
+const grokStopGrace = 5 * time.Second
+
 // grokBackgroundService is the first major version of Grok Build that runs
 // a headless turn through Grok's background service (its unified build).
 const grokBackgroundService = 2
@@ -283,12 +287,27 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 	}}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
-	// grok starts MCP servers and tool processes; end the whole process
-	// group with it.
+	// grok starts MCP servers and tool processes. It runs each tool command
+	// in a process group of its own, which a signal to grok's group does not
+	// reach, and stops them itself when it is asked to stop (SIGTERM). So a
+	// cancelled run is asked first, and its group killed after
+	// grokStopGrace: whatever grok left running in it then, and grok if it
+	// has not stopped.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 5 * time.Second
+	var kill *time.Timer
+	cmd.Cancel = func() error {
+		group := -cmd.Process.Pid
+		kill = time.AfterFunc(grokStopGrace, func() { _ = syscall.Kill(group, syscall.SIGKILL) })
+		return syscall.Kill(group, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 2 * grokStopGrace
 	runErr := cmd.Run()
+	if kill != nil {
+		// The group may outlive grok: kill what is left of it now, not
+		// later, when its ID may belong to another.
+		kill.Stop()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	stdout.Close()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
