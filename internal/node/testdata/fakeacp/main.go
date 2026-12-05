@@ -57,6 +57,7 @@ func fakeACPAgent(args []string) {
 	models := fs.String("models", "", "list a select option of these values (comma-separated, the first current) in session/new and session/load")
 	modelOption := fs.String("model-option", "model", "the id of that option, which is of category model only when it is model")
 	blindModel := fs.Bool("blind-model", false, "list no configuration options, but take any model by session/set_config_option of model")
+	ignoreModel := fs.Bool("ignore-model", false, "answer session/set_config_option with success but keep the model")
 	fs.Parse(args)
 
 	// model is the session's model; a new process starts at the first.
@@ -218,10 +219,20 @@ func fakeACPAgent(args []string) {
 				Value    string `json:"value"`
 			}
 			json.Unmarshal(msg.Params, &p)
-			if (*models != "" && p.ConfigID == *modelOption && slices.Contains(values, p.Value)) || (*blindModel && p.ConfigID == "model") {
+			if *models != "" && p.ConfigID == *modelOption && slices.Contains(values, p.Value) {
+				if !*ignoreModel {
+					model = p.Value
+					fmt.Fprintf(os.Stderr, "set model=%s\n", p.Value)
+				}
+				reply(setup(""))
+				continue
+			}
+			if *blindModel && p.ConfigID == "model" {
+				// The answer lists every option, the model too.
 				model = p.Value
 				fmt.Fprintf(os.Stderr, "set model=%s\n", p.Value)
-				reply(setup(""))
+				reply(map[string]any{"configOptions": []any{map[string]any{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": model,
+					"options": []map[string]string{{"value": model, "name": model}}}}})
 				continue
 			}
 			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})

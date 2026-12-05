@@ -425,6 +425,9 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		}
 	}
 	if a.Model != "" {
+		if !validModelChoice(a.Model) {
+			return nil, fmt.Errorf("agent %s: %w", a.Name, errModelChoice(a.Model))
+		}
 		mr, ok := rt.(modelRuntime)
 		if !ok {
 			return nil, fmt.Errorf("agent %s: %w", a.Name, errNoModel(a.Runtime))

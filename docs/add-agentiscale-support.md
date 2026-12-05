@@ -254,10 +254,13 @@ then sets it in each session, after `session/new` and after `session/load`, with
 `session/set_config_option`: list a [session config
 option](https://agentclientprotocol.com/protocol/session-config-options) of
 category `model` (or with the id `model`) in your answer to both, with the models
-you offer as its values. The node skips the call when the option's current value
+you offer as its values. A value can be any ID you take, options included, such as
+`review[effort=fast]`. The node skips the call when the option's current value
 is already that model, and fails the task, before its prompt, when you list no such
-option or don't offer the model. An agent that lists no options at all is asked for
-the option `model`.
+option or don't offer the model. Answer `session/set_config_option` with all your
+options and their values, as ACP asks: the node fails the task, before its prompt,
+when your answer doesn't show the model current. An agent that lists no options at
+all is asked for the option `model`, and its answer must show it all the same.
 
 ## Keep it safe
 
@@ -283,8 +286,10 @@ A protocol error fails the check. Each turn has a five-minute deadline by defaul
 (`-timeout`).
 
 The turns run your agent's model; `-model` has them run with another, set as an
-owner's `-model` is, and the check's `model` line shows the models your agent
-offers. Use `-owner-config=false`, `-dir-instructions=false`
+owner's `-model` is. The check's `model` line shows the models your agent
+offers and, with `-model`, whether your agent took it: when it doesn't, the line
+fails with the reason and the check stops there, since every turn would fail the
+same way. Use `-owner-config=false`, `-dir-instructions=false`
 or `-dir-skills=false` to exercise a particular policy. To check a configured
 service's private sign-in, pass its `-name` and node `-data-dir` together with
 `-owner-config=false`. An unnamed private check uses a separate profile.

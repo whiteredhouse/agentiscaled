@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/checkprompt"
 )
 
@@ -49,8 +48,8 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	if fs.NArg() > 0 || strings.TrimSpace(*command) == "" {
 		return errors.New(`usage: agentiscaled runtime check -command "my-agent acp" [-dir DIR] [-name NAME] [-model MODEL] [-owner-config=false] [-dir-instructions=false] [-dir-skills=false]`)
 	}
-	if !caller.ValidModel(*model) {
-		return fmt.Errorf("-model %q: use up to 128 letters, digits and ._:/@[]-, starting with a letter or digit", *model)
+	if *model != "" && !validModelChoice(*model) {
+		return errModelChoice(*model)
 	}
 	temp := func(p *string, pattern string) error {
 		if *p != "" {
@@ -144,14 +143,22 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return res, int(steps.Load()), err
 	}
+	// The model line says what the first session listed and, with -model,
+	// how choosing the model went, which is what the turns run with.
 	var options []acpConfigOption
 	configured := false
+	var chosen error
 	r.configured = func(o []acpConfigOption) { options, configured = o, true }
+	r.modelChosen = func(err error) { chosen = err }
 	res, steps, err := turn(ctx, "runtime-check-result", checkDoneTask, "")
-	r.configured = nil
+	r.configured, r.modelChosen = nil, nil
 	if configured {
-		result, detail := checkModelOption(options, *model)
+		result, detail := checkModelOption(options, *model, chosen)
 		report(result, "model", detail)
+		if result == "FAIL" {
+			// Every turn would fail the same way before its prompt.
+			return fmt.Errorf("the agent cannot run with -model %s, which the other checks need; run the check without -model to check the rest", *model)
+		}
 	}
 	switch {
 	case err != nil:
@@ -256,33 +263,35 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	return nil
 }
 
-// checkModelOption reports the model option a new session listed, and
-// whether it offers model, the one the check runs with, if set.
-func checkModelOption(options []acpConfigOption, model string) (result, detail string) {
+// checkModelOption reports the model option a new session listed and,
+// when the check runs with a model, whether choosing it worked: chosen is
+// chooseModel's outcome, nil once the session runs with model.
+func checkModelOption(options []acpConfigOption, model string, chosen error) (result, detail string) {
 	o := acpModelOption(options)
 	switch {
-	case options == nil && model == "":
-		return "INFO", "session/new lists no configuration options; -model would ask for the option model anyway"
 	case options == nil:
-		return "INFO", "session/new lists no configuration options; the turns asked for the option model"
-	case o == nil && model == "":
-		return "INFO", "no model option: the agent cannot run with -model"
+		detail = "session/new lists no configuration options"
 	case o == nil:
-		return "FAIL", "no model option: the agent cannot run with -model"
+		detail = "no model option"
+	default:
+		values := o.values()
+		offered := "offers " + strings.Join(values, ", ")
+		if len(values) > 20 {
+			offered = fmt.Sprintf("offers %s and %d more", strings.Join(values[:20], ", "), len(values)-20)
+		} else if len(values) == 0 {
+			offered = "lists no values"
+		}
+		detail = fmt.Sprintf("option %s starts at %s, %s", o.ID, o.current(), offered)
 	}
-	values := o.values()
-	offered := "offers " + strings.Join(values, ", ")
-	if len(values) > 20 {
-		offered = fmt.Sprintf("offers %s and %d more", strings.Join(values[:20], ", "), len(values)-20)
-	} else if len(values) == 0 {
-		offered = "lists no values"
-	}
-	detail = fmt.Sprintf("option %s, current %s, %s", o.ID, o.current(), offered)
 	switch {
+	case model == "" && options == nil:
+		return "INFO", detail + "; -model would ask for the option model anyway"
+	case model == "" && o == nil:
+		return "INFO", detail + ": the agent cannot run with -model"
 	case model == "":
 		return "INFO", detail
-	case len(values) > 0 && !slices.Contains(values, model):
-		return "FAIL", fmt.Sprintf("%s does not offer %s; %s", o.ID, model, detail)
+	case chosen != nil:
+		return "FAIL", fmt.Sprintf("cannot run with %s: %v; %s", model, chosen, detail)
 	}
 	return "PASS", fmt.Sprintf("the turns run with %s; %s", model, detail)
 }

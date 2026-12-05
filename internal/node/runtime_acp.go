@@ -84,6 +84,10 @@ type acpRuntime struct {
 	// configured, if set, takes the configuration options a new session
 	// listed, nil when it listed none; runtime check reports its models.
 	configured func([]acpConfigOption)
+	// modelChosen, if set, takes the outcome of each choice of the
+	// session's model (chooseModel): nil once the session runs with it.
+	// runtime check reports it.
+	modelChosen func(error)
 	// sessions holds every process until it is reaped. A running turn
 	// supplies its cancellation function; an idle process needs only EOF.
 	sessionsMu sync.Mutex
@@ -571,33 +575,66 @@ func (o *acpConfigOption) values() []string {
 	return values
 }
 
+// acpModelRefused is why a session cannot run with the agent's model, as
+// the node's log and runtime check say it.
+type acpModelRefused struct{ reason string }
+
+func (e *acpModelRefused) Error() string { return e.reason }
+
 // chooseModel sets session's model to the agent's (model) by its model
 // option, which options, from the session's setup, names. An agent that
 // listed no options is asked for the option model, which opencode and
-// Grok Build name so. The turn fails rather than run with another model.
+// Grok Build name so. The turn fails rather than run with another model:
+// the agent's answer to session/set_config_option, which lists every
+// option and its value, must show the model current.
 func (r *acpRuntime) chooseModel(ctx context.Context, s *acpSession, session string, options []acpConfigOption) error {
 	if r.model == "" {
 		return nil
 	}
-	name := s.info.name(r.command)
+	err := r.setSessionModel(ctx, s, session, options)
+	if r.modelChosen != nil {
+		r.modelChosen(err)
+	}
+	var refused *acpModelRefused
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &refused):
+		log.Printf("acp agent %s: %s; choose a model it offers with 'agentiscaled agent set -model', or clear it with -model= to run the agent's own", r.command, refused.reason)
+		return fmt.Errorf("%s cannot run with the model this node chose for it; the node's log says why", s.info.name(r.command))
+	}
+	return r.failure(ctx, s, err)
+}
+
+// setSessionModel is chooseModel's work: nil once session runs with the
+// agent's model, an *acpModelRefused when the agent cannot run with it,
+// and another error when its answer to session/set_config_option is one.
+func (r *acpRuntime) setSessionModel(ctx context.Context, s *acpSession, session string, options []acpConfigOption) error {
 	id := "model"
 	if options != nil {
 		o := acpModelOption(options)
 		if o == nil {
-			log.Printf("acp agent %s: its session lists no model option, so it cannot run with the model %s; choose the model in the agent's own settings and clear it with 'agentiscaled agent set -model='", r.command, r.model)
-			return fmt.Errorf("%s cannot run with the model this node chose for it; the node's log says why", name)
+			return &acpModelRefused{fmt.Sprintf("its session lists no model option, so it cannot run with the model %s", r.model)}
 		}
 		if o.current() == r.model {
 			return nil
 		}
 		if values := o.values(); len(values) > 0 && !slices.Contains(values, r.model) {
-			log.Printf("acp agent %s: it does not offer the model %s; it offers %s", r.command, r.model, strings.Join(values, ", "))
-			return fmt.Errorf("%s cannot run with the model this node chose for it; the node's log says why", name)
+			return &acpModelRefused{fmt.Sprintf("it does not offer the model %s; it offers %s", r.model, strings.Join(values, ", "))}
 		}
 		id = o.ID
 	}
-	if err := s.call(ctx, "session/set_config_option", map[string]any{"sessionId": session, "configId": id, "value": r.model}, nil); err != nil {
-		return r.failure(ctx, s, err)
+	var set struct {
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+	}
+	if err := s.call(ctx, "session/set_config_option", map[string]any{"sessionId": session, "configId": id, "value": r.model}, &set); err != nil {
+		return err
+	}
+	switch o := acpModelOption(set.ConfigOptions); {
+	case o == nil:
+		return &acpModelRefused{fmt.Sprintf("its answer to session/set_config_option lists no model option, so it does not show that the session runs with the model %s", r.model)}
+	case o.current() != r.model:
+		return &acpModelRefused{fmt.Sprintf("its answer to session/set_config_option shows the model %q, not %s", o.current(), r.model)}
 	}
 	return nil
 }

@@ -497,7 +497,15 @@ see [Add agentiscale support to your agent](add-agentiscale-support.md).
 
 `agent add grok-acp` offers Grok Build, xAI's coding agent CLI, this way: it is `agent add acp
 -command "grok agent stdio"`, saved as an acp agent named `grok`. Sign in first with
-`grok login` (or set `XAI_API_KEY`). Grok Build asks before the steps its permission
+`grok login`, or give the node an `XAI_API_KEY`. A node in the foreground
+(`agentiscaled run`) passes on the environment of the shell that started it. The
+node's background service (launchd or systemd) does not see a variable you exported
+only in the terminal where you ran `agent add`: it takes your login shell's
+variables when it starts, so export the key in your shell's startup file, or put
+`XAI_API_KEY=...` in the node's `agent.env` ([how the background service gets its
+environment](#use-separate-nodes-explicitly)). `agent add` only checks that Grok
+Build starts and answers `initialize`, so a missing key shows up later, when a
+task fails because Grok Build asks to sign in. Grok Build asks before the steps its permission
 settings don't allow, and the node refuses each such ask, as it does for any acp
 agent. Allow what the agent may do in Grok Build's settings, or have it approve
 every step itself with `-command "grok agent --always-approve stdio"`; a task's
@@ -517,9 +525,15 @@ agentiscaled agent set reviewer -model opus
 Claude Code takes it as `--model`, Codex and OpenCode as `-m`, and an acp agent
 as its sessions' model option: the node sets it with ACP's
 `session/set_config_option` after each `session/new` and `session/load`. A task
-fails rather than run with another model when the agent lists no model option or
-does not offer that model; the node's log lists the models it offers, and
-`agentiscaled runtime check -command "my-agent acp"` shows them too. `-model` wins
+fails rather than run with another model when the agent lists no model option,
+does not offer that model, or still shows another model current in its answer to
+`session/set_config_option`. `-model` takes any model the agent offers, such as
+an ID with options like `review[effort=fast]`; `agent list` shows it, but callers see only a
+model of up to 128 letters, digits and `._:/@[]-`, so `network agent list` shows `-`
+for another. The node's
+log lists the models the agent offers, and `agentiscaled runtime check -command
+"my-agent acp"` shows them too; with `-model`, its `model` line says whether the
+agent took the model. `-model` wins
 over a definition's model. Antigravity (agy) has no way to take a model, so `agent
 add agy` refuses `-model`.
 

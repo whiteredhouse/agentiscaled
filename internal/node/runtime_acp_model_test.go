@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"os"
 	"strings"
@@ -67,6 +68,18 @@ func TestACPRuntimeModelAlreadyCurrent(t *testing.T) {
 	}
 }
 
+// An acp agent runs with any model it offers, such as Grok Build's
+// review[effort=fast], which callers do not see.
+func TestACPRuntimeModelOffered(t *testing.T) {
+	t.Parallel()
+	r := newFakeACP(t, ownerPolicy, "-status", "-models", "fast,review[effort=fast]")
+	r.setModel("review[effort=fast]")
+	res, err := r.Run(context.Background(), t.TempDir(), taskRequest{Text: "do it"})
+	if err != nil || !strings.Contains(res.Text, "model=review[effort=fast] ") {
+		t.Fatalf("%q, %v", res.Text, err)
+	}
+}
+
 // An agent that lists no options is asked for the option model, which
 // opencode and Grok Build take without listing it.
 func TestACPRuntimeModelWithoutOptions(t *testing.T) {
@@ -93,6 +106,7 @@ func TestACPRuntimeModelRefused(t *testing.T) {
 		{"not offered", "huge", "it does not offer the model huge; it offers fast, smart", []string{"-models", "fast,smart"}},
 		{"no model option", "fast", "its session lists no model option", []string{"-models", "fast,smart", "-model-option", "effort"}},
 		{"refused by the agent", "fast", "session/set_config_option: agent error -32602", nil},
+		{"not taken", "smart", `its answer to session/set_config_option shows the model "fast", not smart`, []string{"-models", "fast,smart", "-ignore-model"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			logs.Reset()
@@ -141,20 +155,23 @@ func TestACPModelOption(t *testing.T) {
 func TestCheckModelOption(t *testing.T) {
 	t.Parallel()
 	options := []acpConfigOption{{ID: "model", Category: "model", CurrentValue: []byte(`"fast"`), Options: []acpConfigValue{{Value: "fast"}, {Value: "smart"}}}}
+	refused := &acpModelRefused{"it does not offer the model huge; it offers fast, smart"}
 	for _, tc := range []struct {
 		options      []acpConfigOption
-		model, want  string
-		detailPrefix string
+		model        string
+		chosen       error
+		want, detail string
 	}{
-		{options, "", "INFO", "option model, current fast, offers fast, smart"},
-		{options, "smart", "PASS", "the turns run with smart"},
-		{options, "huge", "FAIL", "model does not offer huge"},
-		{nil, "", "INFO", "session/new lists no configuration options"},
-		{[]acpConfigOption{}, "x", "FAIL", "no model option"},
+		{options, "", nil, "INFO", "option model starts at fast, offers fast, smart"},
+		{options, "smart", nil, "PASS", "the turns run with smart; option model starts at fast"},
+		{options, "huge", refused, "FAIL", "cannot run with huge: it does not offer the model huge"},
+		{nil, "", nil, "INFO", "session/new lists no configuration options; -model would"},
+		{nil, "x", errors.New("session/set_config_option: agent error -32602: invalid params"), "FAIL", "cannot run with x: session/set_config_option: agent error -32602"},
+		{[]acpConfigOption{}, "", nil, "INFO", "no model option: the agent cannot run with -model"},
 	} {
-		result, detail := checkModelOption(tc.options, tc.model)
-		if result != tc.want || !strings.HasPrefix(detail, tc.detailPrefix) {
-			t.Errorf("%v %q: %s %q, want %s %q…", tc.options != nil, tc.model, result, detail, tc.want, tc.detailPrefix)
+		result, detail := checkModelOption(tc.options, tc.model, tc.chosen)
+		if result != tc.want || !strings.HasPrefix(detail, tc.detail) {
+			t.Errorf("%v %q: %s %q, want %s %q…", tc.options != nil, tc.model, result, detail, tc.want, tc.detail)
 		}
 	}
 }
@@ -177,8 +194,16 @@ func TestRunModel(t *testing.T) {
 	if err := checkModel("agy", "x"); err == nil {
 		t.Error("agy took a model")
 	}
-	if err := checkModel("claude", "son net"); err == nil {
-		t.Error("an invalid model was taken")
+	for _, model := range []string{"son net", "-x", "--model", "a\tb", "a\x1b[31m", strings.Repeat("a", maxModelChoice+1)} {
+		if err := checkModel("claude", model); err == nil {
+			t.Errorf("the invalid model %q was taken", model)
+		}
+	}
+	// IDs an acp agent offers need not be ones callers see.
+	for _, model := range []string{"review[effort=fast]", "us.anthropic.claude-x-v1:0", "a,b", "grok-4", strings.Repeat("a", maxModelChoice)} {
+		if err := checkModel("acp", model); err != nil {
+			t.Errorf("%q: %v", model, err)
+		}
 	}
 	for _, rt := range []string{"acp", "claude", "codex", "opencode"} {
 		if err := checkModel(rt, "x"); err != nil {
