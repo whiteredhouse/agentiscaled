@@ -48,8 +48,8 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	if fs.NArg() > 0 || strings.TrimSpace(*command) == "" {
 		return errors.New(`usage: agentiscaled runtime check -command "my-agent acp" [-dir DIR] [-name NAME] [-model MODEL] [-owner-config=false] [-dir-instructions=false] [-dir-skills=false]`)
 	}
-	if *model != "" && !validModelChoice(*model) {
-		return errModelChoice(*model)
+	if err := checkModel("acp", *model); err != nil {
+		return err
 	}
 	temp := func(p *string, pattern string) error {
 		if *p != "" {

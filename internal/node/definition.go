@@ -387,31 +387,37 @@ func errNoModel(rt string) error {
 // maxModelChoice bounds a model the owner gives an agent (-model).
 const maxModelChoice = 256
 
-// validModelChoice reports whether model can be a model the owner gives an
-// agent (-model): one word of up to 256 printable characters that starts
-// with a letter or digit, so that no runtime's command line reads it as a
-// flag. It is wider than a model as callers see it (caller.ValidModel),
-// because an acp agent may offer any ID, such as review[effort=fast]: the
-// agent runs with such a model, but its node does not show it to callers.
-func validModelChoice(model string) bool {
+// validModelChoice reports whether an agent of runtime rt can take model
+// as the model the owner gives it (-model). An acp agent takes the model
+// as a value in JSON, so it may be any ID the agent advertises, such as
+// review[effort=fast], _review or "review model": up to 256 printable
+// characters. The other runtimes take it as a command-line argument: one
+// word that starts with a letter or digit, so that their CLI never reads
+// it as a flag. Both are wider than a model as callers see it
+// (caller.ValidModel): the agent runs with such a model, but its node does
+// not show it to callers.
+func validModelChoice(rt, model string) bool {
 	if model == "" || len(model) > maxModelChoice || !utf8.ValidString(model) {
 		return false
 	}
 	for i, r := range model {
-		if i == 0 && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		if !unicode.IsPrint(r) {
 			return false
 		}
-		if unicode.IsSpace(r) || !unicode.IsPrint(r) {
+		if rt != "acp" && (unicode.IsSpace(r) || i == 0 && !unicode.IsLetter(r) && !unicode.IsDigit(r)) {
 			return false
 		}
 	}
 	return true
 }
 
-// errModelChoice is the error for a model that is not a valid choice
-// (validModelChoice).
-func errModelChoice(model string) error {
-	return fmt.Errorf("-model %q: use one word of up to %d printable characters, without spaces, starting with a letter or digit", model, maxModelChoice)
+// errModelChoice is the error for a model an agent of runtime rt cannot
+// take (validModelChoice).
+func errModelChoice(rt, model string) error {
+	if rt == "acp" {
+		return fmt.Errorf("-model %q: use up to %d printable characters, as the agent lists the model", model, maxModelChoice)
+	}
+	return fmt.Errorf("-model %q: %s takes one word of up to %d printable characters, without spaces, starting with a letter or digit", model, rt, maxModelChoice)
 }
 
 // checkModel checks a model the owner gives an agent of runtime rt. Which
@@ -421,10 +427,10 @@ func checkModel(rt, model string) error {
 	switch {
 	case model == "":
 		return nil
-	case !validModelChoice(model):
-		return errModelChoice(model)
 	case !takesModel(rt):
 		return errNoModel(rt)
+	case !validModelChoice(rt, model):
+		return errModelChoice(rt, model)
 	}
 	return nil
 }

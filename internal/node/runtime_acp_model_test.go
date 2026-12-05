@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 // An acp agent's model is set in every session it runs a task in: a new
@@ -68,15 +69,17 @@ func TestACPRuntimeModelAlreadyCurrent(t *testing.T) {
 	}
 }
 
-// An acp agent runs with any model it offers, such as Grok Build's
-// review[effort=fast], which callers do not see.
+// An acp agent runs with any model it offers, as it lists it, such as
+// Grok Build's review[effort=fast], _review or "review model".
 func TestACPRuntimeModelOffered(t *testing.T) {
 	t.Parallel()
-	r := newFakeACP(t, ownerPolicy, "-status", "-models", "fast,review[effort=fast]")
-	r.setModel("review[effort=fast]")
-	res, err := r.Run(context.Background(), t.TempDir(), taskRequest{Text: "do it"})
-	if err != nil || !strings.Contains(res.Text, "model=review[effort=fast] ") {
-		t.Fatalf("%q, %v", res.Text, err)
+	for _, model := range []string{"review[effort=fast]", "_review", "review model"} {
+		r := newFakeACP(t, ownerPolicy, "-status", "-models", "fast,review[effort=fast],_review,review+model")
+		r.setModel(model)
+		res, err := r.Run(context.Background(), t.TempDir(), taskRequest{Text: "do it"})
+		if err != nil || !strings.Contains(res.Text, "model="+model+" ") {
+			t.Fatalf("%s: %q, %v", model, res.Text, err)
+		}
 	}
 }
 
@@ -129,6 +132,63 @@ func TestACPRuntimeModelRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An agent may switch the model itself and say so (config_option_update),
+// as one that falls back on rate limits does. A turn during which it
+// switches fails; a switch between turns, in a kept process, has the node
+// set the model again before the next prompt.
+func TestACPRuntimeModelFallback(t *testing.T) {
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	t.Run("in turn", func(t *testing.T) {
+		logs := &syncBuffer{}
+		log.SetOutput(logs)
+		r := newFakeACP(t, ownerPolicy, "-status", "-models", "fast,smart", "-fallback", "in-turn")
+		r.setModel("smart")
+		res, err := r.Run(context.Background(), t.TempDir(), taskRequest{Text: "do it"})
+		if err == nil {
+			t.Fatalf("the turn passed on the fallback model: %q", res.Text)
+		}
+		if want := `its session switched to the model "fast" during the turn`; !strings.Contains(logs.String(), want) {
+			t.Errorf("log %q lacks %q", logs.String(), want)
+		}
+	})
+
+	t.Run("between turns", func(t *testing.T) {
+		logs := &syncBuffer{}
+		log.SetOutput(logs)
+		r := newFakeACP(t, ownerPolicy, "-status", "-models", "fast,smart", "-fallback", "after-turn")
+		r.setModel("smart")
+		dir := t.TempDir()
+		q, err := r.Run(context.Background(), dir, taskRequest{Text: "ASK-ME", Task: "task-1"})
+		if err != nil || !q.Question {
+			t.Fatalf("question: %+v, %v", q, err)
+		}
+		// The agent reports the fallback right after its answer.
+		r.sessionsMu.Lock()
+		s := r.kept["task-1"].s
+		r.sessionsMu.Unlock()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			s.mu.Lock()
+			gen := s.configGen
+			s.mu.Unlock()
+			if gen > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the fallback was not reported")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		a, err := r.Run(context.Background(), dir, taskRequest{Text: "blue", Task: "task-1", Session: q.Session})
+		if err != nil || !strings.Contains(a.Text, "model=smart ") {
+			t.Fatalf("answer: %q, %v", a.Text, err)
+		}
+		if want := `its session switched to the model "fast" (config_option_update); the node sets the model smart again`; !strings.Contains(logs.String(), want) {
+			t.Errorf("log %q lacks %q", logs.String(), want)
+		}
+	})
 }
 
 func TestACPModelOption(t *testing.T) {
@@ -194,15 +254,26 @@ func TestRunModel(t *testing.T) {
 	if err := checkModel("agy", "x"); err == nil {
 		t.Error("agy took a model")
 	}
-	for _, model := range []string{"son net", "-x", "--model", "a\tb", "a\x1b[31m", strings.Repeat("a", maxModelChoice+1)} {
+	// A command line's model is one word that no CLI reads as a flag.
+	for _, model := range []string{"son net", "-x", "--model", "_review", "review model", "a\tb", "a\x1b[31m", strings.Repeat("a", maxModelChoice+1)} {
 		if err := checkModel("claude", model); err == nil {
 			t.Errorf("the invalid model %q was taken", model)
 		}
 	}
-	// IDs an acp agent offers need not be ones callers see.
-	for _, model := range []string{"review[effort=fast]", "us.anthropic.claude-x-v1:0", "a,b", "grok-4", strings.Repeat("a", maxModelChoice)} {
+	for _, model := range []string{"review[effort=fast]", "us.anthropic.claude-x-v1:0", "a,b", "grok-4"} {
+		if err := checkModel("codex", model); err != nil {
+			t.Errorf("codex %q: %v", model, err)
+		}
+	}
+	// An acp agent takes the IDs it advertises, as it advertises them.
+	for _, model := range []string{"review[effort=fast]", "_review", "review model", "-x", "a,b", strings.Repeat("a", maxModelChoice)} {
 		if err := checkModel("acp", model); err != nil {
-			t.Errorf("%q: %v", model, err)
+			t.Errorf("acp %q: %v", model, err)
+		}
+	}
+	for _, model := range []string{"a\tb", "a\nb", "a\x1b[31m", strings.Repeat("a", maxModelChoice+1)} {
+		if err := checkModel("acp", model); err == nil {
+			t.Errorf("acp took the invalid model %q", model)
 		}
 	}
 	for _, rt := range []string{"acp", "claude", "codex", "opencode"} {

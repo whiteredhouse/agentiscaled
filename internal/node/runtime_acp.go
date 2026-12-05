@@ -396,6 +396,11 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 			return turnResult{}, err
 		}
 	}
+	// The agent may have switched the model since: in a kept process,
+	// at the end of the turn that asked the question.
+	if err := r.holdModel(ctx, s, session); err != nil {
+		return turnResult{}, err
+	}
 	// What the agent sends from here on is this turn's: session/load
 	// replays the session's history before it answers.
 	s.begin(session)
@@ -463,6 +468,18 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 	}
 	if r.stopped != nil {
 		r.stopped(prompted.StopReason)
+	}
+	s.mu.Lock()
+	moved := s.movedModel
+	s.mu.Unlock()
+	if moved != "" {
+		// The turn ran, in part at least, with another model: it fails,
+		// as it does when the model cannot be chosen.
+		refused := &acpModelRefused{fmt.Sprintf("its session switched to the model %s during the turn (config_option_update), so the turn did not run with the model %s", moved, r.model)}
+		if r.modelChosen != nil {
+			r.modelChosen(refused)
+		}
+		return turnResult{}, r.modelRefusal(s, refused)
 	}
 	if prompted.StopReason != "end_turn" {
 		reason := "an unknown reason"
@@ -600,10 +617,55 @@ func (r *acpRuntime) chooseModel(ctx context.Context, s *acpSession, session str
 	case err == nil:
 		return nil
 	case errors.As(err, &refused):
-		log.Printf("acp agent %s: %s; choose a model it offers with 'agentiscaled agent set -model', or clear it with -model= to run the agent's own", r.command, refused.reason)
-		return fmt.Errorf("%s cannot run with the model this node chose for it; the node's log says why", s.info.name(r.command))
+		return r.modelRefusal(s, refused)
 	}
 	return r.failure(ctx, s, err)
+}
+
+// modelRefusal logs why the agent cannot run with its model and is the
+// error the caller gets, which says no more than that.
+func (r *acpRuntime) modelRefusal(s *acpSession, refused *acpModelRefused) error {
+	log.Printf("acp agent %s: %s; choose a model it offers with 'agentiscaled agent set -model', or clear it with -model= to run the agent's own", r.command, refused.reason)
+	return fmt.Errorf("%s cannot run with the model this node chose for it; the node's log says why", s.info.name(r.command))
+}
+
+// holdModel makes sure, before a prompt, that session still runs with the
+// agent's model: when the agent has reported another since the node last
+// checked (config_option_update), the node sets the model again, once,
+// and the turn fails if the agent moves away from it again.
+func (r *acpRuntime) holdModel(ctx context.Context, s *acpSession, session string) error {
+	if r.model == "" {
+		return nil
+	}
+	for restored := false; ; restored = true {
+		s.mu.Lock()
+		gen, checked, options := s.configGen, s.checkedGen, s.config
+		mine := s.configSession == session
+		s.checkedGen = gen
+		s.mu.Unlock()
+		if gen == checked || !mine {
+			return nil
+		}
+		o := acpModelOption(options)
+		if o != nil && o.current() == r.model {
+			continue
+		}
+		current := "no model option"
+		if o != nil {
+			current = fmt.Sprintf("the model %q", o.current())
+		}
+		if restored {
+			refused := &acpModelRefused{fmt.Sprintf("its session switched to %s again after the node set the model %s", current, r.model)}
+			if r.modelChosen != nil {
+				r.modelChosen(refused)
+			}
+			return r.modelRefusal(s, refused)
+		}
+		log.Printf("acp agent %s: its session switched to %s (config_option_update); the node sets the model %s again", r.command, current, r.model)
+		if err := r.chooseModel(ctx, s, session, options); err != nil {
+			return err
+		}
+	}
 }
 
 // setSessionModel is chooseModel's work: nil once session runs with the
@@ -906,6 +968,15 @@ type acpSession struct {
 	session  string
 	promptID int64
 	messages acpTurnMessages
+	// config is the configuration the agent last reported for
+	// configSession by config_option_update, its configGen'th report;
+	// checkedGen is the report up to which the node has checked the
+	// session's model (holdModel). movedModel is a model other than the
+	// agent's that a report during the turn showed.
+	configSession         string
+	config                []acpConfigOption
+	configGen, checkedGen int
+	movedModel            string
 	// readErr is why the connection ended.
 	readErr error
 	done    chan struct{}
@@ -1218,6 +1289,7 @@ func (s *acpSession) begin(session string) {
 	s.mu.Lock()
 	s.session = session
 	s.messages = acpTurnMessages{}
+	s.movedModel = ""
 	s.mu.Unlock()
 	s.order.Lock()
 	s.promptSent, s.cancelled = false, false
@@ -1318,20 +1390,28 @@ func (s *acpSession) update(params json.RawMessage) {
 	if json.Unmarshal(params, &n) != nil {
 		return
 	}
-	s.mu.Lock()
-	ours := s.promptID != 0 && n.SessionID == s.session
-	s.mu.Unlock()
-	if !ours {
-		return
-	}
 	// content is one block in a message chunk but a list in a tool call,
 	// so it is read only for a chunk.
 	var u struct {
-		SessionUpdate string          `json:"sessionUpdate"`
-		MessageID     *string         `json:"messageId"`
-		Content       json.RawMessage `json:"content"`
+		SessionUpdate string            `json:"sessionUpdate"`
+		MessageID     *string           `json:"messageId"`
+		Content       json.RawMessage   `json:"content"`
+		ConfigOptions []acpConfigOption `json:"configOptions"`
 	}
 	if json.Unmarshal(n.Update, &u) != nil {
+		return
+	}
+	s.mu.Lock()
+	ours := s.promptID != 0 && n.SessionID == s.session
+	s.mu.Unlock()
+	if u.SessionUpdate == "config_option_update" {
+		// The agent changed its configuration, the model maybe, as one
+		// that falls back to another on rate limits does. The report
+		// lists every option, at any time, in or out of a turn.
+		s.reportConfig(n.SessionID, u.ConfigOptions, ours)
+		return
+	}
+	if !ours {
 		return
 	}
 	if u.SessionUpdate == "agent_message_chunk" {
@@ -1361,6 +1441,25 @@ func (s *acpSession) update(params json.RawMessage) {
 		if line := acpProgress(n.Update); line != "" {
 			progress(line)
 		}
+	}
+}
+
+// reportConfig takes the agent's report of session's configuration
+// (config_option_update). A report during the turn (inTurn) that shows
+// another model than the one the node chose marks the turn's model moved.
+func (s *acpSession) reportConfig(session string, options []acpConfigOption, inTurn bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.configSession, s.config = session, options
+	s.configGen++
+	if !inTurn || s.owner == nil || s.owner.model == "" || s.movedModel != "" {
+		return
+	}
+	switch o := acpModelOption(options); {
+	case o == nil:
+		s.movedModel = "(no model option)"
+	case o.current() != s.owner.model:
+		s.movedModel = fmt.Sprintf("%q", o.current())
 	}
 }
 

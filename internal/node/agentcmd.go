@@ -424,12 +424,12 @@ func shortPath(path string) string {
 // list shows it: its own (-model), else the one its definition's copy sets
 // (agentDefinition.modelOn), "(default)" when neither does, and "-" when the
 // copy cannot be read or the model is not one callers would see. The
-// owner's own choice shows whenever it is valid (validModelChoice), even
-// when callers would not see it.
+// owner's own choice shows whenever the agent can take it (checkModel),
+// even when callers would not see it.
 func savedAgentModel(dataDir string, a agentConfig) string {
 	var def *agentDefinition
 	if a.Model != "" {
-		if !validModelChoice(a.Model) {
+		if checkModel(a.Runtime, a.Model) != nil {
 			return "-"
 		}
 		return a.Model

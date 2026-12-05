@@ -254,13 +254,18 @@ then sets it in each session, after `session/new` and after `session/load`, with
 `session/set_config_option`: list a [session config
 option](https://agentclientprotocol.com/protocol/session-config-options) of
 category `model` (or with the id `model`) in your answer to both, with the models
-you offer as its values. A value can be any ID you take, options included, such as
-`review[effort=fast]`. The node skips the call when the option's current value
+you offer as its values. A value can be any ID you take, and the node sends it as
+you list it, such as `review[effort=fast]`, `_review` or `review model`. The node skips the call when the option's current value
 is already that model, and fails the task, before its prompt, when you list no such
 option or don't offer the model. Answer `session/set_config_option` with all your
 options and their values, as ACP asks: the node fails the task, before its prompt,
 when your answer doesn't show the model current. An agent that lists no options at
 all is asked for the option `model`, and its answer must show it all the same.
+
+If you switch the model yourself, falling back on rate limits for example, report
+it with a `config_option_update`. When the report comes between turns, the node
+sets the owner's model again before the next prompt; when it comes during a turn,
+the node fails that turn, since it did not run with the owner's model.
 
 ## Keep it safe
 

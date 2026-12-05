@@ -522,20 +522,23 @@ agentiscaled agent add grok-acp -model MODEL
 agentiscaled agent set reviewer -model opus
 ```
 
-Claude Code takes it as `--model`, Codex and OpenCode as `-m`, and an acp agent
-as its sessions' model option: the node sets it with ACP's
-`session/set_config_option` after each `session/new` and `session/load`. A task
-fails rather than run with another model when the agent lists no model option,
-does not offer that model, or still shows another model current in its answer to
-`session/set_config_option`. `-model` takes any model the agent offers, such as
-an ID with options like `review[effort=fast]`; `agent list` shows it, but callers see only a
-model of up to 128 letters, digits and `._:/@[]-`, so `network agent list` shows `-`
-for another. The node's
-log lists the models the agent offers, and `agentiscaled runtime check -command
-"my-agent acp"` shows them too; with `-model`, its `model` line says whether the
-agent took the model. `-model` wins
-over a definition's model. Antigravity (agy) has no way to take a model, so `agent
-add agy` refuses `-model`.
+Claude Code takes it as `--model`, Codex and OpenCode as `-m`: one word that
+starts with a letter or digit. An acp agent takes it as its sessions' model
+option, written exactly as the agent lists it, such as `review[effort=fast]`,
+`_review` or `review model`: the node sets it with ACP's `session/set_config_option`
+after each `session/new` and `session/load`. A task fails rather than run with
+another model when the agent lists no model option, does not offer that model, or
+still shows another model current in its answer to `session/set_config_option`.
+An agent may also switch models itself, falling back on rate limits for example,
+and report it (`config_option_update`): between turns, the node sets the model
+again before the next prompt; during a turn, the turn fails.
+
+`agent list` shows the model you gave, but callers see only a model of up to 128
+letters, digits and `._:/@[]-`, so `network agent list` shows `-` for another. The
+node's log lists the models an acp agent offers, and `agentiscaled runtime check
+-command "my-agent acp"` shows them too; with `-model`, its `model` line says whether
+the agent took the model. `-model` wins over a definition's model. Antigravity (agy)
+has no way to take a model, so `agent add agy` refuses `-model`.
 
 ### Skills on the agent's card
 
