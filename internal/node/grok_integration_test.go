@@ -21,7 +21,9 @@ import (
 )
 
 // TestGrokCallsTheNetwork runs the real Grok Build CLI, given by
-// AGENTISCALE_TEST_GROK, signed in as the owner's own grok is, with a turn's
+// AGENTISCALE_TEST_GROK, with a real model: signed in as the owner's own grok
+// is (with AGENTISCALE_TEST_GROK_SIGNED_IN=1), or a hosted one (below). It
+// gives grok a turn's
 // network in front of the stand-in node (fakeNodeNetworkServer), which
 // knows the agents caller (the turn's own) and helper, and refuses tasks.
 // grok must run this repository's agentiscaled, built for the test, by the
@@ -31,7 +33,7 @@ import (
 // command run, whatever the owner's grok settings allow. Each run leaves
 // grok sessions in the owner's grok data and uses their quota.
 //
-//	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v -timeout 20m
+//	AGENTISCALE_TEST_GROK_SIGNED_IN=1 AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v -timeout 20m
 //
 // With AGENTISCALE_TEST_GROK_MODEL_URL, grok runs with a GROK_HOME of the
 // test's own instead, whose one model is AGENTISCALE_TEST_GROK_MODEL at
@@ -40,7 +42,9 @@ import (
 // variable AGENTISCALE_TEST_GROK_MODEL_KEY_ENV names: no grok sign-in, and
 // nothing left in the owner's grok data. Its runs get a HOME of their own
 // and grok's shell tool alone, which keeps each request near 3k tokens,
-// under free tiers' per-minute limits. For example, Groq:
+// under free tiers' per-minute limits. A run that meets the model's daily
+// limit is skipped, or fails with AGENTISCALE_TEST_GROK_NO_SKIP=1. For
+// example, Groq, as the Grok workflow runs it:
 //
 //	AGENTISCALE_TEST_GROK_MODEL_URL=https://api.groq.com/openai/v1 \
 //	AGENTISCALE_TEST_GROK_MODEL=openai/gpt-oss-20b \
@@ -48,8 +52,8 @@ import (
 //	AGENTISCALE_TEST_GROK=$(command -v grok) go test ./internal/node -run TestGrokCallsTheNetwork -v -timeout 20m
 func TestGrokCallsTheNetwork(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_GROK")
-	if command == "" {
-		t.Skip("set AGENTISCALE_TEST_GROK to a signed-in Grok Build CLI to run")
+	if command == "" || os.Getenv("AGENTISCALE_TEST_GROK_MODEL_URL") == "" && os.Getenv("AGENTISCALE_TEST_GROK_SIGNED_IN") != "1" {
+		t.Skip("set AGENTISCALE_TEST_GROK to a Grok Build CLI and AGENTISCALE_TEST_GROK_MODEL_URL (or AGENTISCALE_TEST_GROK_SIGNED_IN=1) to run")
 	}
 	cli := filepath.Join(t.TempDir(), "agentiscaled")
 	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscaled").CombinedOutput(); err != nil {
@@ -81,7 +85,11 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 			Progress: func(s string) { steps = append(steps, s) }})
 		t.Logf("steps %q, answer %+v, error %v", steps, out, err)
 		if err != nil && grokModelSpent.Load() {
-			t.Skip("the test's model refused for the rest of its daily limit")
+			const spent = "the test's model refused for the rest of its daily limit"
+			if os.Getenv("AGENTISCALE_TEST_GROK_NO_SKIP") == "1" {
+				t.Fatal(spent)
+			}
+			t.Skip(spent)
 		}
 		return out, calls(), err
 	}
@@ -128,6 +136,15 @@ func grokTestModel(t *testing.T) ownerSettings {
 	// grok's requests go through strictModel, which takes out what grok
 	// adds that a strict provider refuses.
 	url = strictModel(t, url, model)
+	return grokModelHome(t, model, url, "env_key = "+strconv.Quote(keyEnv), api)
+}
+
+// grokModelHome is a GROK_HOME whose one model is model at the
+// OpenAI-compatible endpoint url, with key (a TOML line: env_key or
+// api_key) and grok's api_backend api, and a HOME of its own too: grok also
+// finds skills, plugins and MCP servers under the owner's home, outside
+// GROK_HOME. The tests' commands go by absolute path.
+func grokModelHome(t *testing.T, model, url, key, api string) ownerSettings {
 	home := t.TempDir()
 	config := fmt.Sprintf(`[models]
 default = "test"
@@ -135,15 +152,12 @@ default = "test"
 [model.test]
 model = %s
 base_url = %s
-env_key = %s
+%s
 api_backend = %s
-`, strconv.Quote(model), strconv.Quote(url), strconv.Quote(keyEnv), strconv.Quote(api))
+`, strconv.Quote(model), strconv.Quote(url), key, strconv.Quote(api))
 	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// HOME of its own too: grok also finds skills, plugins and MCP servers
-	// under the owner's home, outside GROK_HOME. The test's commands go by
-	// absolute path.
 	return ownerSettings{"GROK_HOME": home, "HOME": t.TempDir()}
 }
 

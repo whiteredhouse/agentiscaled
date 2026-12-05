@@ -56,6 +56,18 @@ jobs:
           test -x "$install/codex-resources/bwrap"
           test "$("$install/bin/codex" --version)" = 'codex-cli 0.163.0'
           echo "AGENTISCALE_TEST_CODEX=$install/bin/codex" >> "$GITHUB_ENV"
+      - name: Prepare real Grok Build tests
+        run: |
+          # TestGrokWithAScriptedModel runs it with a scripted model: no key.
+          install="$RUNNER_TEMP/grok-test"
+          mkdir -p "$install"
+          curl --fail --location --retry 3 --silent --show-error \
+            https://x.ai/cli/grok-1.0.104-linux-x86_64 \
+            -o "$install/grok"
+          printf '%s  %s\n' 04d1d6192c3e9f0f3ae1b646444309d79e6fa9ec02bbcc7ba57f384b8d0406b1 "$install/grok" | sha256sum -c -
+          chmod +x "$install/grok"
+          test "$("$install/grok" --version)" = 'grok 1.0.104 (c886b8920efa)'
+          echo "AGENTISCALE_TEST_GROK=$install/grok" >> "$GITHUB_ENV"
       - name: Test
         run: go test -race ./...
 

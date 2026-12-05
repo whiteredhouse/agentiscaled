@@ -3,8 +3,16 @@ name: Grok
 # Runs TestGrokCallsTheNetwork with the real Grok Build CLI against a hosted
 # OpenAI-compatible model (Groq's free tier): once a night, on demand, and
 # when a pull request is given the label grok-integration. It needs the
-# repository secret GROQ_API_KEY; without it the job does nothing. A run that
-# meets the model's daily limit is skipped, not failed.
+# repository secret GROQ_API_KEY.
+#
+# The nightly run is skipped, not failed, when the key is missing or the
+# model's daily limit is used up; a run started by hand or by the label
+# fails instead, so that it cannot pass by skipping.
+#
+# The job pinned is the grok the node's tests pin (ci.yml). Each night,
+# latest also runs the newest stable grok, without failing the workflow,
+# so that a grok release that changes what the node relies on shows before
+# the pin moves.
 
 on:
   schedule:
@@ -20,21 +28,29 @@ concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
 
+env:
+  GROK_PINNED: 1.0.104
+  GROK_PINNED_SHA256: 04d1d6192c3e9f0f3ae1b646444309d79e6fa9ec02bbcc7ba57f384b8d0406b1
+
 jobs:
-  grok:
+  pinned:
     if: github.event_name != 'pull_request' || github.event.label.name == 'grok-integration'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      AGENTISCALE_TEST_GROK_NO_SKIP: ${{ github.event_name != 'schedule' && '1' || '' }}
     steps:
       - name: Check for the model key
         id: key
         run: |
           if [ -n "$GROQ_API_KEY" ]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
+          elif [ "$AGENTISCALE_TEST_GROK_NO_SKIP" = 1 ]; then
+            echo "::error::GROQ_API_KEY is not set."
+            exit 1
           else
-            echo "::notice::GROQ_API_KEY is not set; skipping the grok test."
+            echo "::warning::GROQ_API_KEY is not set; skipping the grok test."
           fi
       - uses: actions/checkout@v7
         if: steps.key.outputs.present == 'true'
@@ -48,14 +64,62 @@ jobs:
           install="$RUNNER_TEMP/grok-test"
           mkdir -p "$install"
           curl --fail --location --retry 3 --silent --show-error \
-            https://x.ai/cli/grok-1.0.104-linux-x86_64 \
+            "https://x.ai/cli/grok-$GROK_PINNED-linux-x86_64" \
             -o "$install/grok"
-          printf '%s  %s\n' 04d1d6192c3e9f0f3ae1b646444309d79e6fa9ec02bbcc7ba57f384b8d0406b1 "$install/grok" | sha256sum -c -
+          printf '%s  %s\n' "$GROK_PINNED_SHA256" "$install/grok" | sha256sum -c -
           chmod +x "$install/grok"
           "$install/grok" --version
           echo "AGENTISCALE_TEST_GROK=$install/grok" >> "$GITHUB_ENV"
       - name: Test
         if: steps.key.outputs.present == 'true'
+        env:
+          AGENTISCALE_TEST_GROK_MODEL_URL: https://api.groq.com/openai/v1
+          AGENTISCALE_TEST_GROK_MODEL: openai/gpt-oss-20b
+          AGENTISCALE_TEST_GROK_MODEL_KEY_ENV: GROQ_API_KEY
+        run: go test ./internal/node -run TestGrokCallsTheNetwork -v -count=1 -timeout 25m
+
+  latest:
+    # After pinned, so that the two do not share the model's per-minute
+    # limit. Its grok is whatever x.ai serves as stable today, unchecked.
+    # It runs the scripted test too: a grok release that breaks the node
+    # shows there without depending on the model.
+    needs: pinned
+    if: always() && github.event_name != 'pull_request'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install the latest stable Grok Build
+        run: |
+          version=$(curl --fail --location --retry 3 --silent --show-error https://x.ai/cli/stable)
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::x.ai/cli/stable answered '$version'"; exit 1 ;;
+          esac
+          if [ "$version" = "$GROK_PINNED" ]; then
+            echo "::notice::The latest stable grok is the pinned one, $version."
+          else
+            echo "::warning::The latest stable grok is $version; the node's tests pin $GROK_PINNED."
+          fi
+          install="$RUNNER_TEMP/grok-latest"
+          mkdir -p "$install"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://x.ai/cli/grok-$version-linux-x86_64" \
+            -o "$install/grok"
+          sha256sum "$install/grok"
+          chmod +x "$install/grok"
+          "$install/grok" --version
+          echo "AGENTISCALE_TEST_GROK=$install/grok" >> "$GITHUB_ENV"
+      - name: Test with a scripted model
+        run: go test ./internal/node -run TestGrokWithAScriptedModel -v -count=1
+      - name: Test with the hosted model
+        if: env.GROQ_API_KEY != ''
         env:
           AGENTISCALE_TEST_GROK_MODEL_URL: https://api.groq.com/openai/v1
           AGENTISCALE_TEST_GROK_MODEL: openai/gpt-oss-20b
