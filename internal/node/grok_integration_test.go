@@ -228,6 +228,9 @@ func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) 
 		}
 		w.t.Logf("model: %s %s (%s, %d bytes): %s, retry-after %q", req.Method, req.URL.Path, sent.Model, len(body), resp.Status, resp.Header.Get("Retry-After"))
 		if resp.StatusCode != http.StatusTooManyRequests {
+			if resp.StatusCode == http.StatusOK && req.Method == http.MethodPost {
+				resp.Body = &streamSummary{t: w.t, ReadCloser: resp.Body}
+			}
 			return resp, nil
 		}
 		refusal, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
@@ -247,4 +250,62 @@ func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) 
 		case <-time.After(wait):
 		}
 	}
+}
+
+// streamSummary logs, when grok closes it, what a streamed chat
+// completion answered: its text, the length of its reasoning, the tools it
+// called and why it finished.
+type streamSummary struct {
+	io.ReadCloser
+	t    *testing.T
+	seen bytes.Buffer
+	once bool
+}
+
+func (s *streamSummary) Read(p []byte) (int, error) {
+	n, err := s.ReadCloser.Read(p)
+	s.seen.Write(p[:n])
+	return n, err
+}
+
+func (s *streamSummary) Close() error {
+	if !s.once {
+		s.once = true
+		var text, tools, finish strings.Builder
+		reasoning := 0
+		for _, line := range strings.Split(s.seen.String(), "\n") {
+			data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+			if !ok {
+				continue
+			}
+			var chunk struct {
+				Choices []struct {
+					Delta struct {
+						Content   string `json:"content"`
+						Reasoning string `json:"reasoning"`
+						ToolCalls []struct {
+							Function struct {
+								Name      string `json:"name"`
+								Arguments string `json:"arguments"`
+							} `json:"function"`
+						} `json:"tool_calls"`
+					} `json:"delta"`
+					FinishReason string `json:"finish_reason"`
+				} `json:"choices"`
+			}
+			if json.Unmarshal([]byte(strings.TrimSpace(data)), &chunk) != nil {
+				continue
+			}
+			for _, c := range chunk.Choices {
+				text.WriteString(c.Delta.Content)
+				reasoning += len(c.Delta.Reasoning)
+				for _, call := range c.Delta.ToolCalls {
+					tools.WriteString(call.Function.Name + call.Function.Arguments)
+				}
+				finish.WriteString(c.FinishReason)
+			}
+		}
+		s.t.Logf("model: answered text %q, reasoning %d bytes, tool calls %q, finish %q (%d bytes)", text.String(), reasoning, tools.String(), finish.String(), s.seen.Len())
+	}
+	return s.ReadCloser.Close()
 }

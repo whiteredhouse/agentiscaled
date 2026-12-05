@@ -396,6 +396,7 @@ You can call the other agents of your agentiscale network while this task runs, 
 - ` + cli + ` task send -timeout 2m AGENT "request" sends AGENT a task and prints its answer. Exit status 3 means it asks a question: answer with ` + cli + ` task send -task REF -- "answer", REF as printed. 4 means it timed out and was cancelled.
 - For a longer task: ` + cli + ` task send -no-wait AGENT "request" prints the task's reference REF; then ` + cli + ` task wait -timeout 2m REF, again until it ends; ` + cli + ` task cancel REF stops it.
 Call another agent only when it has something you do not, such as files or tools on its machine.
+Other commands may not be allowed, and one that is refused ends your task: to wait for a task, run task wait, never sleep.
 </network>`
 }
 
