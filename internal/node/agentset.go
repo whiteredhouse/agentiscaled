@@ -29,7 +29,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent set", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
 	name := fs.String("name", "", "New name of the agent in your network; callers that use the old name must use this one")
-	runtimeFlag := fs.String("runtime", "", "Runtime that runs the agent's tasks ("+strings.Join(runtimeChoices(), ", ")+"); a new runtime takes its own default command unless -command is given, and grok is acp with \"grok agent stdio\"")
+	runtimeFlag := fs.String("runtime", "", "Runtime that runs the agent's tasks ("+strings.Join(runtimeChoices(), ", ")+"); a new runtime takes its own default command unless -command is given, and grok-acp is acp with \"grok agent stdio\"")
 	dir := fs.String("dir", "", "Directory the agent works in")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card; -description= takes the runtime's")
 	command := fs.String("command", "", "Command of the agent CLI; for acp, the command line that starts the agent on stdio, split at spaces; -command= takes the runtime's")

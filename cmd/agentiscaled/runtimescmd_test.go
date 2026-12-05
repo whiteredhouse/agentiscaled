@@ -53,7 +53,7 @@ func TestRuntimesList(t *testing.T) {
 			if got := strings.Join(strings.Fields(lines[5]), " "); got != "opencode opencode not found on PATH ~/.config/opencode" {
 				t.Errorf("OpenCode row: %s", lines[5])
 			}
-			if got := strings.Join(strings.Fields(lines[6]), " "); got != "grok grok agent stdio not found on PATH -" {
+			if got := strings.Join(strings.Fields(lines[6]), " "); got != "grok-acp grok agent stdio not found on PATH -" {
 				t.Errorf("Grok row: %s", lines[6])
 			}
 		})

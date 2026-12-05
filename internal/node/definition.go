@@ -354,13 +354,13 @@ type modelRuntime interface {
 const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an acp agent as its sessions' model option (session/set_config_option); agy cannot take one (default: the definition's, else the runtime's own)"
 
 // acpPresets are runtimes that are the acp runtime with a known command
-// line: 'agent add grok' is 'agent add acp -command "grok agent stdio"',
+// line: 'agent add grok-acp' is 'agent add acp -command "grok agent stdio"',
 // and -command, given, replaces the line. The agent is saved as acp.
 var acpPresets = map[string]string{
 	// Grok Build asks before a step its permission settings do not allow,
 	// which the node refuses: add --always-approve to the command line to
 	// have it approve every step itself.
-	"grok": "grok agent stdio",
+	"grok-acp": "grok agent stdio",
 }
 
 // runtimeChoices are the runtimes and presets an owner can name.

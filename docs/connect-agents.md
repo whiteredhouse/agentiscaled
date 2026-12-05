@@ -495,7 +495,7 @@ Vendors can check their agents with `agentiscaled runtime check -command "my-age
 For the capabilities the check exercises and how to enable calls to other agents,
 see [Add agentiscale support to your agent](add-agentiscale-support.md).
 
-`agent add grok` offers Grok Build, xAI's coding agent CLI, this way: it is `agent add acp
+`agent add grok-acp` offers Grok Build, xAI's coding agent CLI, this way: it is `agent add acp
 -command "grok agent stdio"`, saved as an acp agent named `grok`. Sign in first with
 `grok login` (or set `XAI_API_KEY`). Grok Build asks before the steps its permission
 settings don't allow, and the node refuses each such ask, as it does for any acp
@@ -510,7 +510,7 @@ are happy for any caller to use.
 (`-model=` takes it away again):
 
 ```sh
-agentiscaled agent add grok -model MODEL
+agentiscaled agent add grok-acp -model MODEL
 agentiscaled agent set reviewer -model opus
 ```
 

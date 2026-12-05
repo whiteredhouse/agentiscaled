@@ -14,7 +14,7 @@ const runtimesUsage = `usage: agentiscaled runtime list
 
 list: List supported runtimes and look up their default commands on PATH.
 CONFIG DIR is the user config directory selected by the current shell.
-grok is the acp runtime with its command line.
+grok-acp is the acp runtime with its command line.
 
 check: Check that an agent that speaks ACP keeps the agentiscale runtime
 contract (docs/add-agentiscale-support.md).

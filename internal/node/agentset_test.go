@@ -901,9 +901,9 @@ func TestAgentModelSetting(t *testing.T) {
 	}
 }
 
-// agent add grok is agent add acp -command "grok agent stdio", and agent
-// set -runtime grok gives an agent that command line.
-func TestGrokPreset(t *testing.T) {
+// agent add grok-acp is agent add acp -command "grok agent stdio", and agent
+// set -runtime grok-acp gives an agent that command line.
+func TestGrokACPPreset(t *testing.T) {
 	def, command := agentSetNode(t)
 	ctx := context.Background()
 	bin := t.TempDir()
@@ -913,7 +913,7 @@ func TestGrokPreset(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok", "-y", "-dir", t.TempDir(), "-model", "grok-code-fast"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok-acp", "-y", "-dir", t.TempDir(), "-model", "grok-code-fast"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	s, _ := loadSettings(def)
@@ -921,7 +921,7 @@ func TestGrokPreset(t *testing.T) {
 		t.Fatalf("grok agent: %+v", a)
 	}
 	// -command replaces the preset's line.
-	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok", "-y", "-name", "brave", "-dir", t.TempDir(), "-command", "grok agent --always-approve stdio"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok-acp", "-y", "-name", "brave", "-dir", t.TempDir(), "-command", "grok agent --always-approve stdio"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ = loadSettings(def); !slices.Equal(s.Agents[1].Args, []string{"agent", "--always-approve", "stdio"}) {
@@ -930,12 +930,12 @@ func TestGrokPreset(t *testing.T) {
 	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-runtime", "grok"}, io.Discard); err != nil {
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-runtime", "grok-acp"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	s, _ = loadSettings(def)
 	if a := s.Agents[2]; a.Runtime != "acp" || filepath.Base(a.Command) != "grok" || !slices.Equal(a.Args, []string{"agent", "stdio"}) {
-		t.Fatalf("after set -runtime grok: %+v", a)
+		t.Fatalf("after set -runtime grok-acp: %+v", a)
 	}
 	var out bytes.Buffer
 	if err := RunRuntimes(ctx, []string{"list"}, &out); err != nil || !strings.Contains(out.String(), "grok agent stdio") {
