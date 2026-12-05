@@ -263,9 +263,11 @@ when your answer doesn't show the model current. An agent that lists no options 
 all is asked for the option `model`, and its answer must show it all the same.
 
 If you switch the model yourself, falling back on rate limits for example, report
-it with a `config_option_update`. When the report comes between turns, the node
-sets the owner's model again before the next prompt; when it comes during a turn,
-the node fails that turn, since it did not run with the owner's model.
+it with a `config_option_update`. The node takes your replies and reports in the
+order they come, so a reply that shows the model current supersedes an earlier
+report. When your last report before a prompt shows another model, the node sets
+the owner's model again; a report of another model from then until the turn ends
+fails the turn, since it did not run with the owner's model.
 
 ## Keep it safe
 

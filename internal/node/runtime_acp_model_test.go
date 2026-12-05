@@ -149,7 +149,7 @@ func TestACPRuntimeModelFallback(t *testing.T) {
 		if err == nil {
 			t.Fatalf("the turn passed on the fallback model: %q", res.Text)
 		}
-		if want := `its session switched to the model "fast" during the turn`; !strings.Contains(logs.String(), want) {
+		if want := `its session switched to the model "fast" before the turn ended`; !strings.Contains(logs.String(), want) {
 			t.Errorf("log %q lacks %q", logs.String(), want)
 		}
 	})
@@ -171,9 +171,9 @@ func TestACPRuntimeModelFallback(t *testing.T) {
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			s.mu.Lock()
-			gen := s.configGen
+			o := acpModelOption(s.config)
 			s.mu.Unlock()
-			if gen > 0 {
+			if o != nil && o.current() == "fast" {
 				break
 			}
 			if time.Now().After(deadline) {
@@ -189,6 +189,64 @@ func TestACPRuntimeModelFallback(t *testing.T) {
 			t.Errorf("log %q lacks %q", logs.String(), want)
 		}
 	})
+}
+
+// Replies and notifications apply in the order they come: a reply that
+// shows the model current supersedes a notification before it that showed
+// another, on session/set_config_option and on session/load alike.
+func TestACPRuntimeModelReportOrder(t *testing.T) {
+	logs := &syncBuffer{}
+	log.SetOutput(logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	r := newFakeACP(t, ownerPolicy, "-load", "-status", "-models", "fast,smart", "-early-report")
+	r.setModel("smart")
+	dir := t.TempDir()
+	q, err := r.Run(context.Background(), dir, taskRequest{Text: "ASK-ME", Task: "task-1"})
+	if err != nil || !q.Question {
+		t.Fatalf("question: %+v, %v", q, err)
+	}
+	r.release("task-1")
+	a, err := r.Run(context.Background(), dir, taskRequest{Text: "blue", Task: "task-1", Session: q.Session})
+	if err != nil || !strings.Contains(a.Text, "model=smart ") {
+		t.Fatalf("answer: %q, %v", a.Text, err)
+	}
+	if strings.Contains(logs.String(), "switched") {
+		t.Errorf("a report older than a reply counted as a switch:\n%s", logs)
+	}
+}
+
+// From the check before the prompt until the prompt's reply, a report of
+// another model fails the turn, also one that comes before the prompt is
+// sent; replies and reports outside that window do not.
+func TestACPHoldModel(t *testing.T) {
+	t.Parallel()
+	options := func(current string) []acpConfigOption {
+		return []acpConfigOption{{ID: "model", Category: "model", Type: "select", CurrentValue: []byte(`"` + current + `"`), Options: []acpConfigValue{{Value: "fast"}, {Value: "smart"}}}}
+	}
+	r := &acpRuntime{model: "smart"}
+	s := &acpSession{owner: r}
+	s.recordConfig("sess-1", options("fast"), true)
+	s.recordConfig("sess-1", options("smart"), false)
+	if err := r.holdModel(context.Background(), s, "sess-1"); err != nil {
+		t.Fatal(err)
+	}
+	if !s.holding || s.movedModel != "" {
+		t.Fatalf("holding %v, moved %q", s.holding, s.movedModel)
+	}
+	s.recordConfig("sess-1", options("smart"), true)
+	s.recordConfig("sess-2", options("fast"), true)
+	if s.movedModel != "" {
+		t.Fatalf("moved %q by a report of the model or of another session", s.movedModel)
+	}
+	s.recordConfig("sess-1", options("fast"), true)
+	if s.movedModel != `"fast"` {
+		t.Fatalf("moved %q, want \"fast\"", s.movedModel)
+	}
+	s.holding, s.movedModel = false, ""
+	s.recordConfig("sess-1", options("fast"), true)
+	if s.movedModel != "" {
+		t.Errorf("a report after the turn moved its model: %q", s.movedModel)
+	}
 }
 
 func TestACPModelOption(t *testing.T) {
@@ -271,7 +329,11 @@ func TestRunModel(t *testing.T) {
 			t.Errorf("acp %q: %v", model, err)
 		}
 	}
-	for _, model := range []string{"a\tb", "a\nb", "a\x1b[31m", strings.Repeat("a", maxModelChoice+1)} {
+	// The limit counts characters, not bytes.
+	if err := checkModel("acp", strings.Repeat("é", maxModelChoice)); err != nil {
+		t.Errorf("acp: %d two-byte characters: %v", maxModelChoice, err)
+	}
+	for _, model := range []string{"a\tb", "a\nb", "a\x1b[31m", strings.Repeat("a", maxModelChoice+1), strings.Repeat("é", maxModelChoice+1)} {
 		if err := checkModel("acp", model); err == nil {
 			t.Errorf("acp took the invalid model %q", model)
 		}

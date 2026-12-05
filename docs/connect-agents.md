@@ -530,8 +530,9 @@ after each `session/new` and `session/load`. A task fails rather than run with
 another model when the agent lists no model option, does not offer that model, or
 still shows another model current in its answer to `session/set_config_option`.
 An agent may also switch models itself, falling back on rate limits for example,
-and report it (`config_option_update`): between turns, the node sets the model
-again before the next prompt; during a turn, the turn fails.
+and report it (`config_option_update`): before a prompt, the node sets the model
+again when the agent's last report shows another; a report of another model from
+then until the turn ends fails the turn.
 
 `agent list` shows the model you gave, but callers see only a model of up to 128
 letters, digits and `._:/@[]-`, so `network agent list` shows `-` for another. The

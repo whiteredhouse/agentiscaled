@@ -58,6 +58,7 @@ func fakeACPAgent(args []string) {
 	modelOption := fs.String("model-option", "model", "the id of that option, which is of category model only when it is model")
 	blindModel := fs.Bool("blind-model", false, "list no configuration options, but take any model by session/set_config_option of model")
 	ignoreModel := fs.Bool("ignore-model", false, "answer session/set_config_option with success but keep the model")
+	earlyReport := fs.Bool("early-report", false, "report the configuration as it is (config_option_update) right before answering session/load and session/set_config_option")
 	fallback := fs.String("fallback", "", "fall back to the first model by config_option_update: in-turn, once a prompt comes; after-turn, right after answering one")
 	fs.Parse(args)
 
@@ -230,17 +231,24 @@ func fakeACPAgent(args []string) {
 			chunk(p.SessionID, "OLD QUESTION")
 			update(p.SessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "old", "title": "old", "kind": "read", "locations": []map[string]string{{"path": "/old/replayed.go"}}})
 			if *models != "" {
+				if *earlyReport {
+					update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
+				}
 				reply(setup(""))
 			} else {
 				reply(nil)
 			}
 		case "session/set_config_option":
 			var p struct {
-				ConfigID string `json:"configId"`
-				Value    string `json:"value"`
+				SessionID string `json:"sessionId"`
+				ConfigID  string `json:"configId"`
+				Value     string `json:"value"`
 			}
 			json.Unmarshal(msg.Params, &p)
 			if *models != "" && p.ConfigID == *modelOption && slices.Contains(values, p.Value) {
+				if *earlyReport {
+					update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
+				}
 				if !*ignoreModel {
 					setModel(p.Value)
 					fmt.Fprintf(os.Stderr, "set model=%s\n", p.Value)

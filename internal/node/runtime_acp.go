@@ -475,7 +475,7 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 	if moved != "" {
 		// The turn ran, in part at least, with another model: it fails,
 		// as it does when the model cannot be chosen.
-		refused := &acpModelRefused{fmt.Sprintf("its session switched to the model %s during the turn (config_option_update), so the turn did not run with the model %s", moved, r.model)}
+		refused := &acpModelRefused{fmt.Sprintf("its session switched to the model %s before the turn ended (config_option_update), so the turn did not run with the model %s", moved, r.model)}
 		if r.modelChosen != nil {
 			r.modelChosen(refused)
 		}
@@ -630,9 +630,12 @@ func (r *acpRuntime) modelRefusal(s *acpSession, refused *acpModelRefused) error
 }
 
 // holdModel makes sure, before a prompt, that session still runs with the
-// agent's model: when the agent has reported another since the node last
-// checked (config_option_update), the node sets the model again, once,
-// and the turn fails if the agent moves away from it again.
+// agent's model: when the agent's last report of the session's
+// configuration (recordConfig), a reply or a notification, shows another,
+// the node sets the model again, once, and the turn fails if the agent
+// moves away from it again. From the check that passes until the prompt's
+// reply, the node holds the model: a notification that shows another fails
+// the turn (movedModel).
 func (r *acpRuntime) holdModel(ctx context.Context, s *acpSession, session string) error {
 	if r.model == "" {
 		return nil
@@ -642,14 +645,13 @@ func (r *acpRuntime) holdModel(ctx context.Context, s *acpSession, session strin
 		gen, checked, options := s.configGen, s.checkedGen, s.config
 		mine := s.configSession == session
 		s.checkedGen = gen
-		s.mu.Unlock()
-		if gen == checked || !mine {
+		o := acpModelOption(options)
+		if gen == checked || !mine || o != nil && o.current() == r.model {
+			s.holding, s.holdSession, s.movedModel = true, session, ""
+			s.mu.Unlock()
 			return nil
 		}
-		o := acpModelOption(options)
-		if o != nil && o.current() == r.model {
-			continue
-		}
+		s.mu.Unlock()
 		current := "no model option"
 		if o != nil {
 			current = fmt.Sprintf("the model %q", o.current())
@@ -894,13 +896,14 @@ func (r *acpRuntime) start(ctx context.Context, dir string, progress func(string
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	s := &acpSession{
 		owner: r, cmd: cmd, progress: progress,
-		pending:      make(map[int64]chan acpResponse),
-		out:          make(chan acpWrite),
-		dead:         make(chan struct{}),
-		broken:       make(chan struct{}),
-		done:         make(chan struct{}),
-		exitObserved: make(chan struct{}),
-		closed:       make(chan struct{}),
+		pending:       make(map[int64]chan acpResponse),
+		configReplies: map[int64]string{},
+		out:           make(chan acpWrite),
+		dead:          make(chan struct{}),
+		broken:        make(chan struct{}),
+		done:          make(chan struct{}),
+		exitObserved:  make(chan struct{}),
+		closed:        make(chan struct{}),
 	}
 	cmd.Stderr = &s.stderr
 	// A detached helper can retain stderr after the agent exits. Give
@@ -969,14 +972,22 @@ type acpSession struct {
 	promptID int64
 	messages acpTurnMessages
 	// config is the configuration the agent last reported for
-	// configSession by config_option_update, its configGen'th report;
-	// checkedGen is the report up to which the node has checked the
-	// session's model (holdModel). movedModel is a model other than the
-	// agent's that a report during the turn showed.
+	// configSession, its configGen'th report, in the order the reports
+	// came: the replies to configReplies' requests (session/new,
+	// session/load, session/set_config_option) and config_option_update
+	// notifications. checkedGen is the report up to which the node has
+	// checked the session's model (holdModel).
 	configSession         string
 	config                []acpConfigOption
 	configGen, checkedGen int
-	movedModel            string
+	configReplies         map[int64]string
+	// holding says the node checked holdSession's model for the turn
+	// (holdModel), and the turn's prompt has no reply yet: a notification
+	// meanwhile that shows another model sets movedModel, and the turn
+	// fails.
+	holding     bool
+	holdSession string
+	movedModel  string
 	// readErr is why the connection ended.
 	readErr error
 	done    chan struct{}
@@ -1053,6 +1064,12 @@ func (s *acpSession) request(ctx context.Context, method string, params any, wri
 	s.pending[id] = ch
 	if method == "session/prompt" {
 		s.promptID = id
+	}
+	switch method {
+	case "session/new", "session/load", "session/set_config_option":
+		// The reply lists the session's configuration (recordReply).
+		session, _ := params.(map[string]any)["sessionId"].(string)
+		s.configReplies[id] = session
 	}
 	s.mu.Unlock()
 	if err := s.send(ctx, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}, written); err != nil {
@@ -1233,8 +1250,16 @@ func (s *acpSession) read(stdout io.Reader) {
 				// not yet consumed the reply on ch.
 				s.promptID = 0
 				s.messages.named = nil // Keep only the final message for Run.
+				s.holding = false
 			}
+			session, config := s.configReplies[id]
+			delete(s.configReplies, id)
 			s.mu.Unlock()
+			if config && ch != nil && msg.Error == nil {
+				// Before Run reads the reply, so that what came before
+				// it is older.
+				s.recordReply(session, msg.Result)
+			}
 			if ch != nil {
 				resp := acpResponse{result: msg.Result}
 				if msg.Error != nil {
@@ -1289,7 +1314,6 @@ func (s *acpSession) begin(session string) {
 	s.mu.Lock()
 	s.session = session
 	s.messages = acpTurnMessages{}
-	s.movedModel = ""
 	s.mu.Unlock()
 	s.order.Lock()
 	s.promptSent, s.cancelled = false, false
@@ -1408,7 +1432,7 @@ func (s *acpSession) update(params json.RawMessage) {
 		// The agent changed its configuration, the model maybe, as one
 		// that falls back to another on rate limits does. The report
 		// lists every option, at any time, in or out of a turn.
-		s.reportConfig(n.SessionID, u.ConfigOptions, ours)
+		s.recordConfig(n.SessionID, u.ConfigOptions, true)
 		return
 	}
 	if !ours {
@@ -1444,15 +1468,33 @@ func (s *acpSession) update(params json.RawMessage) {
 	}
 }
 
-// reportConfig takes the agent's report of session's configuration
-// (config_option_update). A report during the turn (inTurn) that shows
-// another model than the one the node chose marks the turn's model moved.
-func (s *acpSession) reportConfig(session string, options []acpConfigOption, inTurn bool) {
+// recordReply takes the configuration a reply to session/new,
+// session/load or session/set_config_option lists for session (session/new's
+// own when session is ""). A reply that lists none leaves it as it was.
+func (s *acpSession) recordReply(session string, result json.RawMessage) {
+	var r struct {
+		SessionID     string            `json:"sessionId"`
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+	}
+	if json.Unmarshal(result, &r) != nil || r.ConfigOptions == nil {
+		return
+	}
+	if session == "" {
+		session = r.SessionID
+	}
+	s.recordConfig(session, r.ConfigOptions, false)
+}
+
+// recordConfig takes the agent's report of session's configuration, which
+// lists every option: a reply's, or a notification's (config_option_update).
+// A notification while the node holds the session's model for the turn
+// (holding) that shows another model marks the turn's model moved.
+func (s *acpSession) recordConfig(session string, options []acpConfigOption, notification bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.configSession, s.config = session, options
 	s.configGen++
-	if !inTurn || s.owner == nil || s.owner.model == "" || s.movedModel != "" {
+	if !notification || !s.holding || session != s.holdSession || s.movedModel != "" || s.owner == nil || s.owner.model == "" {
 		return
 	}
 	switch o := acpModelOption(options); {

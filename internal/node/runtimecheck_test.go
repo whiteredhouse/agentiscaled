@@ -94,7 +94,7 @@ func TestRuntimeCheckModel(t *testing.T) {
 		{"not offered", "huge", "FAIL  model: cannot run with huge: it does not offer the model huge", models, false},
 		{"not taken", "smart", `FAIL  model: cannot run with smart: its answer to session/set_config_option shows the model "fast", not smart`, append([]string{"-ignore-model"}, models...), false},
 		{"refused", "fast", "FAIL  model: cannot run with fast: session/set_config_option: agent error -32602", nil, false},
-		{"fallback", "smart", `FAIL  model: cannot run with smart: its session switched to the model "fast" during the turn`, append([]string{"-fallback", "in-turn"}, models...), false},
+		{"fallback", "smart", `FAIL  model: cannot run with smart: its session switched to the model "fast" before the turn ended`, append([]string{"-fallback", "in-turn"}, models...), false},
 		{"advertised as is", "_review", "PASS  model: the turns run with _review;", []string{"-models", "fast,_review"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

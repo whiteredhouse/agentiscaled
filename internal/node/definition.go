@@ -384,7 +384,8 @@ func errNoModel(rt string) error {
 	return fmt.Errorf("the %s runtime cannot take a model (-model): choose it in %s's own settings", rt, rt)
 }
 
-// maxModelChoice bounds a model the owner gives an agent (-model).
+// maxModelChoice bounds a model the owner gives an agent (-model), in
+// characters (code points), not bytes.
 const maxModelChoice = 256
 
 // validModelChoice reports whether an agent of runtime rt can take model
@@ -397,7 +398,7 @@ const maxModelChoice = 256
 // (caller.ValidModel): the agent runs with such a model, but its node does
 // not show it to callers.
 func validModelChoice(rt, model string) bool {
-	if model == "" || len(model) > maxModelChoice || !utf8.ValidString(model) {
+	if model == "" || !utf8.ValidString(model) || utf8.RuneCountInString(model) > maxModelChoice {
 		return false
 	}
 	for i, r := range model {
