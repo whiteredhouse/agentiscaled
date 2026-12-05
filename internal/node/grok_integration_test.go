@@ -229,7 +229,7 @@ func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) 
 		w.t.Logf("model: %s %s (%s, %d bytes): %s, retry-after %q", req.Method, req.URL.Path, sent.Model, len(body), resp.Status, resp.Header.Get("Retry-After"))
 		if resp.StatusCode != http.StatusTooManyRequests {
 			if resp.StatusCode == http.StatusOK && req.Method == http.MethodPost {
-				resp.Body = &streamSummary{t: w.t, ReadCloser: resp.Body}
+				resp.Body = &streamSummary{t: w.t, ReadCloser: answerNotJSONTool(w.t, resp.Body)}
 			}
 			return resp, nil
 		}
@@ -252,6 +252,63 @@ func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 }
 
+// answerNotJSONTool mends a gpt-oss quirk on Groq: asked for an answer
+// that is a JSON object, the model may address it to a tool named "json",
+// which Groq refuses mid-stream with tool_use_failed, so grok asks again,
+// over and over. It reads the whole stream and, when it ends in that
+// refusal, sends grok the refused JSON as the answer's text instead.
+func answerNotJSONTool(t *testing.T, body io.ReadCloser) io.ReadCloser {
+	all, err := io.ReadAll(body)
+	body.Close()
+	keep := io.NopCloser(bytes.NewReader(all))
+	if err != nil {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(all), errReader{err}))
+	}
+	for _, line := range strings.Split(string(all), "\n") {
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+		if !ok {
+			continue
+		}
+		var refused struct {
+			Error struct {
+				Code             string `json:"code"`
+				FailedGeneration string `json:"failed_generation"`
+			} `json:"error"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(data)), &refused) != nil || refused.Error.Code != "tool_use_failed" {
+			continue
+		}
+		var call struct {
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
+		}
+		if json.Unmarshal([]byte(refused.Error.FailedGeneration), &call) != nil || !strings.EqualFold(call.Name, "json") || len(call.Arguments) == 0 {
+			return keep
+		}
+		text := string(call.Arguments)
+		var quoted string
+		if json.Unmarshal(call.Arguments, &quoted) == nil {
+			text = quoted
+		}
+		chunk := func(delta map[string]any, finish any) string {
+			b, _ := json.Marshal(map[string]any{
+				"id": "mended", "object": "chat.completion.chunk",
+				"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}},
+			})
+			return "data: " + string(b) + "\n\n"
+		}
+		t.Logf("model: answered through a %q tool call; passing it on as text", call.Name)
+		mended := chunk(map[string]any{"role": "assistant", "content": text}, nil) +
+			chunk(map[string]any{}, "stop") + "data: [DONE]\n\n"
+		return io.NopCloser(strings.NewReader(mended))
+	}
+	return keep
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
 // streamSummary logs, when grok closes it, what a streamed chat
 // completion answered: its text, the length of its reasoning, the tools it
 // called and why it finished.
@@ -271,12 +328,15 @@ func (s *streamSummary) Read(p []byte) (int, error) {
 func (s *streamSummary) Close() error {
 	if !s.once {
 		s.once = true
-		var text, tools, finish strings.Builder
+		var text, tools, finish, other strings.Builder
 		reasoning := 0
 		for _, line := range strings.Split(s.seen.String(), "\n") {
 			data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
 			if !ok {
 				continue
+			}
+			if e := strings.TrimSpace(data); !strings.Contains(e, `"choices"`) && e != "[DONE]" {
+				other.WriteString(e + "\n")
 			}
 			var chunk struct {
 				Choices []struct {
@@ -306,6 +366,16 @@ func (s *streamSummary) Close() error {
 			}
 		}
 		s.t.Logf("model: answered text %q, reasoning %d bytes, tool calls %q, finish %q (%d bytes)", text.String(), reasoning, tools.String(), finish.String(), s.seen.Len())
+		if other.Len() > 0 {
+			s.t.Logf("model: stream also sent: %s", other.String())
+		}
+		if finish.Len() == 0 {
+			tail := s.seen.String()
+			if len(tail) > 1500 {
+				tail = tail[len(tail)-1500:]
+			}
+			s.t.Logf("model: stream ended without a finish reason; last bytes: %q", tail)
+		}
 	}
 	return s.ReadCloser.Close()
 }
