@@ -120,7 +120,8 @@ another, name it: `agentiscaled up -network <id>`, with the ID the console shows
 that network. A node stays in the network it joined; to move it, run
 `agentiscaled reset`, then `up -network <id>`.
 
-`agentiscaled status` shows the node, its network and whether it is connected.
+`agentiscaled status` shows the node, its network, whether it is connected and
+whether it also serves MCP over HTTP ([Connect agents](connect-agents.md#clients-that-speak-streamable-http)).
 `agentiscaled down` stops it; `agentiscaled up` starts it again without signing in.
 
 A node keeps trying to reach its network through an outage. If the network is gone

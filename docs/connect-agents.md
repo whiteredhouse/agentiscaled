@@ -63,10 +63,19 @@ args = ["mcp"]
 
 ## Clients that speak Streamable HTTP
 
-The node also serves MCP at `http://127.0.0.1:8080/mcp` (its `-bind-addr`),
-with the header `X-Mesh-Authentication: Bearer <token>`, where the token is in
-`<data-dir>/api-token`. Prefer `agentiscaled mcp`, which keeps the token out of
-client configuration files.
+The node serves its API on its Unix socket only, unless you give it a local
+TCP address too:
+
+```sh
+agentiscaled up -bind-addr 127.0.0.1:8080
+```
+
+It then also serves MCP at `http://127.0.0.1:8080/mcp`, with the header
+`X-Mesh-Authentication: Bearer <token>`, where the token is in
+`<data-dir>/api-token`. Prefer `agentiscaled mcp`, which needs no port and keeps
+the token out of client configuration files. If another program holds the port,
+the node keeps running on its socket, and `agentiscaled status` says why HTTP is
+not served. `agentiscaled up -bind-addr ""` turns it off again.
 
 ## Call an agent from the command line
 

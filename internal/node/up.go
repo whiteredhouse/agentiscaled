@@ -289,17 +289,19 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			}
 		}
 		c.agents = slices.Clone(saved.Agents)
+		// Nodes once served Streamable HTTP on 127.0.0.1:8080 by default,
+		// and kept it in their settings. Nothing of agentiscale's own uses
+		// it, and when another program holds the port it only gets in the
+		// way, so `up` turns it off unless asked for it again.
+		if saved.BindAddr == legacyBindAddr && !set["bind-addr"] {
+			c.bindAddr = ""
+			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run '%s -bind-addr %s'.\n", legacyBindAddr, upCommand(c.dataDir), legacyBindAddr)
+		}
 	}
 	// A second node on the machine must not take the first one's ports, so
-	// unless told otherwise it listens on free ones and serves its API on its
-	// Unix socket only.
-	if c.dataDir != defaultDataDir() && errors.Is(err, os.ErrNotExist) {
-		if !set["listen"] {
-			c.listen = "/ip4/0.0.0.0/udp/0/quic-v1,/ip4/0.0.0.0/tcp/0"
-		}
-		if !set["bind-addr"] {
-			c.bindAddr = ""
-		}
+	// unless told otherwise it listens on free ones.
+	if c.dataDir != defaultDataDir() && errors.Is(err, os.ErrNotExist) && !set["listen"] {
+		c.listen = "/ip4/0.0.0.0/udp/0/quic-v1,/ip4/0.0.0.0/tcp/0"
 	}
 	for i := range c.agents {
 		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
@@ -872,6 +874,7 @@ func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
 		}
 		fmt.Fprintf(out, "Agent:    %s (%s) in %s\n", name, a.Runtime, a.Dir)
 	}
+	fmt.Fprintf(out, "HTTP API: %s\n", httpAPIStatus(dir, s.BindAddr))
 	if svc := newService(dir); svc != nil {
 		state, serviceRuns := svc.state(context.Background())
 		fmt.Fprintf(out, "Service:  %s, %s\n", svc.name(), state)
