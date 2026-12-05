@@ -228,14 +228,21 @@ func TestParseOpencodeDefinition(t *testing.T) {
 func TestNewOpencodeRuntime(t *testing.T) {
 	dir := t.TempDir()
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
-	for version, standalone := range map[string]bool{"2.4.4": true, "1.19.6": false, "opencode v2.10.0-beta": true} {
+	for version, want := range map[string]struct{ standalone, early bool }{
+		"2.4.4":                 {true, false},
+		"2.2.6":                 {true, false},
+		"2.2.5":                 {true, true},
+		"2.0.32":                {true, true},
+		"1.19.6":                {false, false},
+		"opencode v2.10.0-beta": {true, false},
+	} {
 		command, _ := fakeOpencode(t, t.TempDir(), version, "", "")
 		rt, err := newOpencodeRuntime(command, "", all, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", version, err)
 		}
-		if got := rt.(*opencodeRuntime).standalone; got != standalone {
-			t.Errorf("%s: standalone %v, want %v", version, got, standalone)
+		if r := rt.(*opencodeRuntime); r.standalone != want.standalone || r.earlyMCP != want.early {
+			t.Errorf("%s: standalone %v, earlyMCP %v, want %+v", version, r.standalone, r.earlyMCP, want)
 		}
 	}
 	command, _ := fakeOpencode(t, dir, "2.4.4", "", "")
@@ -362,5 +369,26 @@ func TestOpencodeRuntimeNetwork(t *testing.T) {
 	}
 	if _, same := again.MCP[name]; same || len(again.MCP) != 1 {
 		t.Errorf("the next turn's servers %v, want one other than %s", slices.Collect(maps.Keys(again.MCP)), name)
+	}
+}
+
+// An opencode 2 that may send the first model request before its MCP
+// servers start fails a turn with the network, and runs one without.
+func TestOpencodeRuntimeEarlyMCP(t *testing.T) {
+	dir := t.TempDir()
+	command, record := fakeOpencode(t, dir, "2.0.32", opencode2Events, "")
+	r := &opencodeRuntime{command: command, standalone: true, earlyMCP: true, bridge: "/opt/agentiscaled"}
+	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", ticket: func() (string, func(), error) {
+		t.Error("a ticket was minted for a turn that cannot use it")
+		return "", func() {}, errors.New("no")
+	}}
+	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err == nil || !strings.Contains(err.Error(), "2.2.6 or later") {
+		t.Errorf("network turn: %v", err)
+	}
+	if _, err := os.Stat(record + ".args"); err == nil {
+		t.Error("the turn ran")
+	}
+	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
+		t.Errorf("turn without the network: %v", err)
 	}
 }

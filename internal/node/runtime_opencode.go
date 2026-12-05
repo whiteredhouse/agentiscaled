@@ -33,6 +33,11 @@ type opencodeRuntime struct {
 	// service, which has its own environment and so none of the run's
 	// configuration. opencode 1 always does.
 	standalone bool
+	// earlyMCP says the turn's first model request may go out before its
+	// MCP servers have started, so without the network's tools: opencode 2
+	// before 2.2.6, which began waiting for them (opencodeWaitsForMCP).
+	// opencode 1 waits for them.
+	earlyMCP bool
 	// bridge is the agentiscaled executable that serves a run the network
 	// (networkBridgeCommand).
 	bridge string
@@ -52,8 +57,12 @@ func opencodeOwnerConfigDir() (string, error) {
 	return ownerSettings(nil).configDir("", filepath.Join(".config", "opencode"))
 }
 
-// opencodeVersion reads the major version from `opencode --version`.
-var opencodeVersion = regexp.MustCompile(`(?:^|[^0-9.])(\d+)\.\d+\.\d+`)
+// opencodeVersion reads the version from `opencode --version`.
+var opencodeVersion = regexp.MustCompile(`(?:^|[^0-9.])(\d+)\.(\d+)\.(\d+)`)
+
+// opencodeWaitsForMCP is the first opencode 2 that waits for its MCP
+// servers to start before a turn's first model request.
+var opencodeWaitsForMCP = [3]int{2, 2, 6}
 
 func newOpencodeRuntime(command, _ string, policy agentPolicy, _ ownerSettings) (runtime, error) {
 	if command == "" {
@@ -88,13 +97,20 @@ func newOpencodeRuntime(command, _ string, policy agentPolicy, _ ownerSettings) 
 	if m == nil {
 		return nil, fmt.Errorf("%s --version: no version in %q", path, progressLine(version))
 	}
-	major, _ := strconv.Atoi(m[1])
+	var v [3]int
+	for i := range v {
+		v[i], _ = strconv.Atoi(m[i+1])
+	}
 	log.Printf("opencode runtime uses opencode %s", progressLine(version))
+	early := v[0] >= 2 && slices.Compare(v[:], opencodeWaitsForMCP[:]) < 0
+	if early {
+		log.Printf("opencode %d.%d.%d can start a turn before the network's tools are ready, so its turns with the network fail: update it (opencode upgrade) to %d.%d.%d or later", v[0], v[1], v[2], opencodeWaitsForMCP[0], opencodeWaitsForMCP[1], opencodeWaitsForMCP[2])
+	}
 	bridge, err := bridgeExecutable()
 	if err != nil {
 		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
 	}
-	return &opencodeRuntime{command: path, standalone: major >= 2, bridge: bridge}, nil
+	return &opencodeRuntime{command: path, standalone: v[0] >= 2, earlyMCP: early, bridge: bridge}, nil
 }
 
 func (r *opencodeRuntime) Describe(card *a2a.AgentCard) {
@@ -155,6 +171,11 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 	cmd.Dir = dir
 	env := opencodeEnv(cmd)
 	if req.Network != nil {
+		if r.earlyMCP {
+			// A model that answers at once would never see the network's
+			// tools, and the caller would not know.
+			return turnResult{}, fmt.Errorf("this opencode can start a turn before the network's tools are ready: update it (opencode upgrade) to %d.%d.%d or later, or give the agent -network=false", opencodeWaitsForMCP[0], opencodeWaitsForMCP[1], opencodeWaitsForMCP[2])
+		}
 		config, cleanup, err := r.networkConfig(req.Network)
 		if err != nil {
 			return turnResult{}, err
