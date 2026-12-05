@@ -9,6 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
+
+	meshnode "github.com/google/agentmesh/export/node"
 )
 
 // legacyBindAddr is where nodes served their API over TCP by default before
@@ -66,14 +69,35 @@ func listenReason(err *net.OpError) string {
 }
 
 // httpAPIStatus is the HTTP API line of `status` for a node whose settings
-// give it bindAddr: off, the address, or the address with why the node,
-// when it last started, could not listen there.
-func httpAPIStatus(dataDir, bindAddr string) string {
-	if bindAddr == "" {
+// give it bindAddr: off; while the node runs, the endpoint it serves or why
+// it could not listen there; otherwise the address as configured.
+func httpAPIStatus(dataDir, bindAddr string, running bool) string {
+	switch st, ok := loadHTTPAPIState(dataDir); {
+	case bindAddr == "":
 		return "off (the node API is on its Unix socket)"
-	}
-	if st, ok := loadHTTPAPIState(dataDir); ok && st.Addr == bindAddr && st.Error != "" {
+	case !running:
+		return bindAddr + " configured; the node is not running"
+	case ok && st.Addr == bindAddr && st.Error != "":
 		return fmt.Sprintf("%s not served (%s); the node API is on its Unix socket", bindAddr, st.Error)
+	case ok && st.Addr == bindAddr:
+		return "http://" + bindAddr + "/mcp"
+	case ok:
+		// Running with an address changed since it started: restarting
+		// it applies the new one.
+		return bindAddr + " configured; restart the node to serve it"
+	default:
+		return bindAddr + " configured"
 	}
-	return "http://" + bindAddr + "/mcp"
+}
+
+// nodeListening tells whether a node answers on its socket in dataDir. A
+// socket file left by a node that crashed does not count; one this process
+// may not connect to does.
+func nodeListening(dataDir string) bool {
+	conn, err := net.DialTimeout("unix", filepath.Join(dataDir, meshnode.DefaultSocketName), time.Second)
+	if err != nil {
+		return errors.Is(err, os.ErrPermission)
+	}
+	conn.Close()
+	return true
 }

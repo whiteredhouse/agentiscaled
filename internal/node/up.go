@@ -33,12 +33,15 @@ import (
 // It holds no secret: the node's key and credential stay in its store, and the
 // owner's sign-in is never written.
 type settings struct {
-	Control      string `json:"control"`
-	ConfigFile   string `json:"config,omitempty"`
-	BindAddr     string `json:"bind_addr"`
-	APITokenPath string `json:"api_token_path,omitempty"`
-	Listen       string `json:"listen"`
-	LogLevel     string `json:"log_level"`
+	Control    string `json:"control"`
+	ConfigFile string `json:"config,omitempty"`
+	BindAddr   string `json:"bind_addr"`
+	// BindAddrChosen says the owner gave BindAddr with -bind-addr, rather
+	// than the node keeping the default it once had (legacyBindAddr).
+	BindAddrChosen bool   `json:"bind_addr_chosen,omitempty"`
+	APITokenPath   string `json:"api_token_path,omitempty"`
+	Listen         string `json:"listen"`
+	LogLevel       string `json:"log_level"`
 	// Agents are the agents the node offers, which `agent add` and
 	// `agent remove` change.
 	Agents      []agentConfig `json:"agents,omitempty"`
@@ -293,7 +296,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		// and kept it in their settings. Nothing of agentiscale's own uses
 		// it, and when another program holds the port it only gets in the
 		// way, so `up` turns it off unless asked for it again.
-		if saved.BindAddr == legacyBindAddr && !set["bind-addr"] {
+		if saved.BindAddr == legacyBindAddr && !saved.BindAddrChosen && !set["bind-addr"] {
 			c.bindAddr = ""
 			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run '%s -bind-addr %s'.\n", legacyBindAddr, upCommand(c.dataDir), legacyBindAddr)
 		}
@@ -432,21 +435,23 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintf(out, "This node is %s in network %s.\n", j.peerID, j.networkID)
 	}
 	s := settings{
-		Control:      c.control,
-		ConfigFile:   c.configFile,
-		BindAddr:     c.bindAddr,
-		APITokenPath: c.apiTokenPath,
-		Listen:       c.listen,
-		LogLevel:     c.logLevel,
-		Agents:       c.agents,
-		MachineName:  c.machineName,
-		Path:         os.Getenv("PATH"),
-		Clients:      *clients,
-		Foreground:   *noService,
-		NoSkill:      noSkill,
-		PeerID:       joined.peerID,
-		NetworkID:    joined.networkID,
-		MeshURL:      joined.meshURL,
+		Control:    c.control,
+		ConfigFile: c.configFile,
+		BindAddr:   c.bindAddr,
+		// An address given now, or kept from one given before.
+		BindAddrChosen: c.bindAddr != "" && (set["bind-addr"] || haveSaved && saved.BindAddrChosen),
+		APITokenPath:   c.apiTokenPath,
+		Listen:         c.listen,
+		LogLevel:       c.logLevel,
+		Agents:         c.agents,
+		MachineName:    c.machineName,
+		Path:           os.Getenv("PATH"),
+		Clients:        *clients,
+		Foreground:     *noService,
+		NoSkill:        noSkill,
+		PeerID:         joined.peerID,
+		NetworkID:      joined.networkID,
+		MeshURL:        joined.meshURL,
 	}
 	if err := saveSettings(c.dataDir, s); err != nil {
 		return fmt.Errorf("save settings: %w", err)
@@ -874,7 +879,7 @@ func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
 		}
 		fmt.Fprintf(out, "Agent:    %s (%s) in %s\n", name, a.Runtime, a.Dir)
 	}
-	fmt.Fprintf(out, "HTTP API: %s\n", httpAPIStatus(dir, s.BindAddr))
+	fmt.Fprintf(out, "HTTP API: %s\n", httpAPIStatus(dir, s.BindAddr, nodeListening(dir)))
 	if svc := newService(dir); svc != nil {
 		state, serviceRuns := svc.state(context.Background())
 		fmt.Fprintf(out, "Service:  %s, %s\n", svc.name(), state)
