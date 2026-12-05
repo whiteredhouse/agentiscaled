@@ -425,9 +425,10 @@ to Google under your account.
 
 `agent add opencode` runs each turn of a task as one `opencode run --format json` in
 the agent's directory, with the task on stdin, not in the process list. It runs the
-unmodified OpenCode CLI, 1.x or 2.x (2.2.6 or later for turns with the
-[network](#agents-call-other-agents): earlier 2.x releases can send the first model
-request before the network's tools are ready, so those turns fail and say to update), with the providers you signed in to
+unmodified OpenCode CLI, 1.x or 2.2.6 or later (earlier 2.x releases can send a
+turn's first model request before its MCP servers, the network's included, are
+ready). The node reads opencode's version again whenever the executable changes,
+so an upgrade takes effect at the next turn without a restart. It runs opencode with the providers you signed in to
 (`opencode auth login`). The node never reads or stores that sign-in. OpenCode 2 runs
 the turn with a server of its own (`--standalone`), not your background service,
 whose environment would leave out the run's own configuration.

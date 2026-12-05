@@ -228,21 +228,21 @@ func TestParseOpencodeDefinition(t *testing.T) {
 func TestNewOpencodeRuntime(t *testing.T) {
 	dir := t.TempDir()
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
-	for version, want := range map[string]struct{ standalone, early bool }{
-		"2.4.4":                 {true, false},
-		"2.2.6":                 {true, false},
-		"2.2.5":                 {true, true},
-		"2.0.32":                {true, true},
-		"1.19.6":                {false, false},
-		"opencode v2.10.0-beta": {true, false},
-	} {
+	for version, standalone := range map[string]bool{"2.4.4": true, "2.2.6": true, "1.19.6": false, "opencode v2.10.0-beta": true} {
 		command, _ := fakeOpencode(t, t.TempDir(), version, "", "")
 		rt, err := newOpencodeRuntime(command, "", all, nil)
 		if err != nil {
 			t.Fatalf("%s: %v", version, err)
 		}
-		if r := rt.(*opencodeRuntime); r.standalone != want.standalone || r.earlyMCP != want.early {
-			t.Errorf("%s: standalone %v, earlyMCP %v, want %+v", version, r.standalone, r.earlyMCP, want)
+		if got := rt.(*opencodeRuntime).standalone; got != standalone {
+			t.Errorf("%s: standalone %v, want %v", version, got, standalone)
+		}
+	}
+	// opencode 2 before 2.2.6 may start a turn before its MCP servers.
+	for _, version := range []string{"2.2.5", "2.0.32"} {
+		command, _ := fakeOpencode(t, t.TempDir(), version, "", "")
+		if _, err := newOpencodeRuntime(command, "", all, nil); err == nil || !strings.Contains(err.Error(), "2.2.6 or later") {
+			t.Errorf("%s: %v", version, err)
 		}
 	}
 	command, _ := fakeOpencode(t, dir, "2.4.4", "", "")
@@ -372,23 +372,56 @@ func TestOpencodeRuntimeNetwork(t *testing.T) {
 	}
 }
 
-// An opencode 2 that may send the first model request before its MCP
-// servers start fails a turn with the network, and runs one without.
-func TestOpencodeRuntimeEarlyMCP(t *testing.T) {
+// An opencode upgraded or replaced while the node runs takes effect at the
+// next turn: its version is read again.
+func TestOpencodeRuntimeFollowsAnUpgrade(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeOpencode(t, dir, "2.0.32", opencode2Events, "")
-	r := &opencodeRuntime{command: command, standalone: true, earlyMCP: true, bridge: "/opt/agentiscaled"}
-	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", ticket: func() (string, func(), error) {
-		t.Error("a ticket was minted for a turn that cannot use it")
-		return "", func() {}, errors.New("no")
-	}}
-	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err == nil || !strings.Contains(err.Error(), "2.2.6 or later") {
-		t.Errorf("network turn: %v", err)
+	bin := t.TempDir()
+	command := filepath.Join(bin, "opencode")
+	install := func(version string) (record string) {
+		t.Helper()
+		// A new file, as an installer writes, in the place of the old.
+		fake, record := fakeOpencode(t, t.TempDir(), version, opencode2Events, "")
+		b, err := os.ReadFile(fake)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := command + ".new"
+		if err := os.WriteFile(tmp, b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, command); err != nil {
+			t.Fatal(err)
+		}
+		return record
 	}
-	if _, err := os.Stat(record + ".args"); err == nil {
-		t.Error("the turn ran")
+	install("2.4.4")
+	rt, err := newOpencodeRuntime(command, "", agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
-		t.Errorf("turn without the network: %v", err)
+	r := rt.(*opencodeRuntime)
+	for _, tc := range []struct {
+		version, want string
+		standalone    bool
+	}{
+		{"1.19.6", "", false},
+		{"2.0.32", "2.2.6 or later", false},
+		{"2.2.6", "", true},
+	} {
+		record := install(tc.version)
+		_, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"})
+		if tc.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%s: %v, want %q", tc.version, err, tc.want)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.version, err)
+		}
+		if got := slices.Contains(opencodeArgs(t, record), "--standalone"); got != tc.standalone {
+			t.Errorf("%s: --standalone %v, want %v", tc.version, got, tc.standalone)
+		}
 	}
 }

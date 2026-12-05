@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,16 +29,18 @@ import (
 // unmodified opencode binary; the node never reads or stores its sign-in.
 type opencodeRuntime struct {
 	command string
+	// mu guards stamp and standalone, which follow the executable at
+	// command: an upgrade of opencode while the node runs takes effect at
+	// the next turn (current).
+	mu sync.Mutex
+	// stamp is the executable as it was when its version was read
+	// (opencodeStamp).
+	stamp string
 	// standalone says opencode runs its server in the run's process
 	// (--standalone, opencode 2) rather than through the owner's background
 	// service, which has its own environment and so none of the run's
 	// configuration. opencode 1 always does.
 	standalone bool
-	// earlyMCP says the turn's first model request may go out before its
-	// MCP servers have started, so without the network's tools: opencode 2
-	// before 2.2.6, which began waiting for them (opencodeWaitsForMCP).
-	// opencode 1 waits for them.
-	earlyMCP bool
 	// bridge is the agentiscaled executable that serves a run the network
 	// (networkBridgeCommand).
 	bridge string
@@ -88,29 +91,71 @@ func newOpencodeRuntime(command, _ string, policy agentPolicy, _ ownerSettings) 
 	if len(off) > 0 {
 		return nil, fmt.Errorf("opencode cannot leave out the directory's instruction files or skills: run it without %s", strings.Join(off, " and "))
 	}
-	out, err := exec.Command(path, "--version").Output()
+	bridge, err := bridgeExecutable()
 	if err != nil {
-		return nil, fmt.Errorf("%s --version: %w", path, err)
+		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
+	}
+	r := &opencodeRuntime{command: path, bridge: bridge}
+	if _, err := r.current(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// opencodeStamp tells one executable at path from another: its real path,
+// device, inode, size and modification time. "" when it cannot be read.
+func opencodeStamp(path string) string {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ""
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return ""
+	}
+	stamp := fmt.Sprintf("%s\x00%d\x00%d", real, fi.Size(), fi.ModTime().UnixNano())
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		stamp += fmt.Sprintf("\x00%d\x00%d", st.Dev, st.Ino)
+	}
+	return stamp
+}
+
+// current reads opencode's version again when the executable changed since
+// it last did, such as by an upgrade, and says whether it runs standalone
+// (opencode 2). It refuses opencode 2 before 2.2.6.
+func (r *opencodeRuntime) current() (standalone bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	stamp := opencodeStamp(r.command)
+	if stamp != "" && stamp == r.stamp {
+		return r.standalone, nil
+	}
+	out, err := exec.Command(r.command, "--version").Output()
+	if err != nil {
+		return false, fmt.Errorf("%s --version: %w", r.command, err)
 	}
 	version := strings.TrimSpace(string(out))
 	m := opencodeVersion.FindStringSubmatch(version)
 	if m == nil {
-		return nil, fmt.Errorf("%s --version: no version in %q", path, progressLine(version))
+		return false, fmt.Errorf("%s --version: no version in %q", r.command, progressLine(version))
 	}
 	var v [3]int
 	for i := range v {
 		v[i], _ = strconv.Atoi(m[i+1])
 	}
-	log.Printf("opencode runtime uses opencode %s", progressLine(version))
-	early := v[0] >= 2 && slices.Compare(v[:], opencodeWaitsForMCP[:]) < 0
-	if early {
-		log.Printf("opencode %d.%d.%d can start a turn before the network's tools are ready, so its turns with the network fail: update it (opencode upgrade) to %d.%d.%d or later", v[0], v[1], v[2], opencodeWaitsForMCP[0], opencodeWaitsForMCP[1], opencodeWaitsForMCP[2])
+	// opencode 2 before 2.2.6 can send a turn's first model request before
+	// its MCP servers have started, so a model that answers at once never
+	// sees the network's tools, and the caller does not know.
+	if v[0] >= 2 && slices.Compare(v[:], opencodeWaitsForMCP[:]) < 0 {
+		return false, fmt.Errorf("opencode %d.%d.%d can start a turn before the network's tools are ready: update it (opencode upgrade) to %d.%d.%d or later", v[0], v[1], v[2], opencodeWaitsForMCP[0], opencodeWaitsForMCP[1], opencodeWaitsForMCP[2])
 	}
-	bridge, err := bridgeExecutable()
-	if err != nil {
-		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
+	if r.stamp != "" {
+		log.Printf("opencode changed: the opencode runtime now uses opencode %s", progressLine(version))
+	} else {
+		log.Printf("opencode runtime uses opencode %s", progressLine(version))
 	}
-	return &opencodeRuntime{command: path, standalone: v[0] >= 2, earlyMCP: early, bridge: bridge}, nil
+	r.stamp, r.standalone = stamp, v[0] >= 2
+	return r.standalone, nil
 }
 
 func (r *opencodeRuntime) Describe(card *a2a.AgentCard) {
@@ -152,9 +197,13 @@ var opencodeSession = regexp.MustCompile(`^ses_[A-Za-z0-9_]{1,128}$`)
 //   - opencode 1 takes its project from PWD before its working directory,
 //     so the run's environment has the agent's directory as PWD.
 func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
+	standalone, err := r.current()
+	if err != nil {
+		return turnResult{}, err
+	}
 	args := append([]string{}, r.extra...)
 	args = append(args, "run", "--format", "json")
-	if r.standalone {
+	if standalone {
 		args = append(args, "--standalone")
 	}
 	session := req.Session
@@ -171,11 +220,6 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 	cmd.Dir = dir
 	env := opencodeEnv(cmd)
 	if req.Network != nil {
-		if r.earlyMCP {
-			// A model that answers at once would never see the network's
-			// tools, and the caller would not know.
-			return turnResult{}, fmt.Errorf("this opencode can start a turn before the network's tools are ready: update it (opencode upgrade) to %d.%d.%d or later, or give the agent -network=false", opencodeWaitsForMCP[0], opencodeWaitsForMCP[1], opencodeWaitsForMCP[2])
-		}
 		config, cleanup, err := r.networkConfig(req.Network)
 		if err != nil {
 			return turnResult{}, err
