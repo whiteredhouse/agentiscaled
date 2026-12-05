@@ -37,7 +37,7 @@ import (
 // -agent-network (an agent given on the node's command line), whose
 // command calls the owner-config flag ownerConfigFlag.
 func networkFlagUsage(ownerConfigFlag string) string {
-	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy and opencode cannot"
+	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy, opencode and grok cannot"
 }
 
 // The bounds on hosted agents' tasks.
@@ -211,6 +211,9 @@ var runtimes = map[string]struct {
 	// opencode, like agy, runs only with the owner's configuration. It is
 	// checked in the agent's directory (agentConfig.newRuntime).
 	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
+	// grok, like opencode, runs only with the owner's configuration and is
+	// checked in the agent's directory. Its ACP agent runs on acp instead.
+	"grok": {defaultName: "grok", defaultCommand: "grok", ownerConfigDir: grokOwnerConfigDir, ownerPolicyOnly: true},
 }
 
 // ownerSettings is an agent's own value of each variable that locates the

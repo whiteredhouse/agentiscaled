@@ -63,7 +63,7 @@ token](docs/getting-started.md#nodes-that-join-with-a-workload-token).
 | --- | --- |
 | `agentiscaled up` | Sign in if needed and join; in a terminal, then ask which agent apps to connect, whether to install the agentiscale skill and whether to offer an agent; start the node as a background service |
 | `agentiscaled client list\|connect\|disconnect` | Connect your agent apps (Claude Desktop, Codex CLI) to the node, or disconnect them |
-| `agentiscaled agent add\|remove\|list` | Offer an agent (Codex, Claude Code, Antigravity, OpenCode, or any agent that speaks ACP) from this machine to your network, or stop offering it |
+| `agentiscaled agent add\|remove\|list` | Offer an agent (Codex, Claude Code, Antigravity, OpenCode, Grok Build, or any agent that speaks ACP) from this machine to your network, or stop offering it |
 | `agentiscaled agent set\|rename` | Change an agent's settings, such as its name, runtime or directory, keeping the rest and its state ([Change an agent](docs/getting-started.md#change-an-agent)) |
 | `agentiscaled agent drain\|undrain` | Let an agent finish its tasks but take no new ones, for example before maintenance, and let it take tasks again ([Drain an agent](docs/getting-started.md#drain-an-agent)) |
 | `agentiscaled runtime list` | List supported agent runtimes, their executables on `PATH`, and their config directories for the current shell |

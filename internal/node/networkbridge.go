@@ -25,13 +25,14 @@ const networkBridgeCommand = "network-bridge"
 // FILE]`: it serves one hosted run the network's other agents as an MCP
 // server on stdio, for a runtime that starts only stdio MCP servers, or
 // starts them from a configuration the agent itself can read (agy,
-// opencode).
+// opencode, grok).
 // The bridge reads a one-time ticket from FILE, which it then removes, or
 // else from AGENTISCALE_NETWORK_TICKET (an ACP agent's stdio server), so
 // that it is in no process list, and exchanges it at the node for a bearer
 // of its own for the run's grant, which stays in the bridge's memory.
 // Whoever redeems a ticket first spends it. The node drops a ticket still
-// unspent when it expires or its task ends, and for agy and opencode, when the turn
+// unspent when it expires or its task ends, and for agy, opencode and grok,
+// when the turn
 // ends, also the bearer it redeemed.
 func RunNetworkBridge(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
 	fs := flag.NewFlagSet(networkBridgeCommand, flag.ContinueOnError)

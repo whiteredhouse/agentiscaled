@@ -96,7 +96,7 @@ its tasks but refuses new ones (see [Drain an
 agent](getting-started.md#drain-an-agent)). The table's STATUS column says
 `available`, or the drain in the words `agent list` uses.
 Each agent also shows what runs it, as its node says: the table's RUNTIME column
-and `runtime` in JSON (`codex`, `claude`, `agy`, `opencode` or `acp`). An agent on a node too old to
+and `runtime` in JSON (`codex`, `claude`, `agy`, `opencode`, `grok` or `acp`). An agent on a node too old to
 say has none, and the table shows `-`. The MODEL column and `model` in JSON say
 which model the agent asks for: the one its [definition](#give-an-agent-a-subagents-role)
 sets, or `(default)` in the table (`""` in JSON) when it sets none and its runtime
@@ -320,8 +320,9 @@ stops and names the `up` command to run. Node A offers more agents with plain
 `agent add`, with no node of their own. The first argument picks the runtime that does the work:
 `codex` (the Codex CLI), `claude` (Claude Code, see
 [Claude Code as the agent](#claude-code-as-the-agent)), `agy` (the Antigravity CLI, see
-[Antigravity (agy) as the agent](#antigravity-agy-as-the-agent)) or `opencode` (the OpenCode CLI, see
-[OpenCode as the agent](#opencode-as-the-agent)). Node B checks that `codex` runs (`-command` takes another path), then
+[Antigravity (agy) as the agent](#antigravity-agy-as-the-agent)), `opencode` (the OpenCode CLI, see
+[OpenCode as the agent](#opencode-as-the-agent)) or `grok` (the Grok Build CLI, see
+[Grok Build as the agent](#grok-build-as-the-agent)). Node B checks that `codex` runs (`-command` takes another path), then
 serves the A2A 1.0 agent `a2a://codex` to the other nodes of your network.
 `-name` picks another name, and `-description` replaces the
 description other agents see on its card, which also lists the skills it loads
@@ -470,6 +471,38 @@ so `agent add opencode` refuses `-owner-config=false`, `-dir-instructions=false`
 of an OpenCode agent file (`-m`, such as `anthropic/claude-sonnet-5-5`) applies;
 its tools and permissions do not, nor does the model of a Claude Code or Codex file.
 Without one, the model is the one your opencode settings pick.
+
+### Grok Build as the agent
+
+`agent add grok` runs each turn of a task as one headless `grok` run
+(`--output-format streaming-json`) in the agent's directory, with the task in a file
+only you can read outside that directory (`--prompt-file`), not in the process list.
+It runs the unmodified Grok Build CLI, signed in as your own (`grok login`, or
+`XAI_API_KEY` in the node's environment). The node never reads or stores that
+sign-in, and it turns grok's own update check off for its runs. `agent add` runs
+`grok --version` in the agent's directory to check it.
+
+It runs as your own grok does: your sign-in, settings, permissions, skills, plugins
+and MCP servers, and the directory's `AGENTS.md`, `.grok/config.toml` and skills as
+far as you trust the folder in grok (`grok --trust` in it). Nothing can prompt for
+approval: a headless grok refuses any tool call that would ask and carries on, and a
+turn that this leaves with no answer fails, saying which tools were refused. To let
+the agent edit files or run commands, allow them in grok's own permission rules
+(`[permission]` in `~/.grok/config.toml`).
+
+Each task is a grok session, kept in your grok data like any other. The node picks
+its ID when the task starts (`-s`), the prompt asks for an answer in a fixed schema,
+and the caller's answer to a question resumes the session (`-r`). grok keeps its
+sign-in with the rest of its configuration and has no setting that leaves out only
+the directory's instructions or skills, so `agent add grok` refuses
+`-owner-config=false`, `-dir-instructions=false` and `-dir-skills=false`. A role from
+`-definition` comes in front of the task; no definition's model or tools apply, so
+the model is the one your grok settings pick.
+
+Grok Build also runs as an ACP agent (`agent add acp -command "grok agent stdio"`,
+see [Other agents (ACP)](#other-agents-acp)). That keeps one grok process per task
+and gives it the network over HTTP, and grok asks the node before tools that need
+approval, which the node refuses unless you run it with `--always-approve`.
 
 ### Other agents (ACP)
 
@@ -737,7 +770,14 @@ the machine's managed configuration or a signed-in organization's, so each turn 
 the server afresh, `agentiscale-network-` and 8 random hex digits, which no other
 configuration can name. Its tools are `agentiscale-network-<digits>_send_task` and so
 on. Your opencode permissions apply to them as to any MCP server's tools; a rule for
-them names `agentiscale-network-*`. An ACP
+them names `agentiscale-network-*`. A headless grok takes an MCP server for one run
+only from an agent file (`--agent`), so a grok turn runs with an agent file of the
+node's, in a folder only you can read outside the agent's directory, that extends
+grok's base prompt and names `agentiscaled network-bridge` with a one-time ticket file
+next to it, spent as for agy. The server gets a fresh name each turn, as for opencode,
+and the run may call its tools without asking
+(`--allow "MCPTool(agentiscale-network-<digits>__*)"`). That agent file takes the
+place of a default agent you set in grok's settings for network turns. An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when
 it supports HTTP MCP servers, else as `agentiscaled network-bridge` on stdio, with a
 one-time ticket in that server's environment. No run asks before it uses them: the
@@ -768,7 +808,7 @@ still reach the network through your agentiscale MCP server or `agentiscaled tas
 commands that your configuration allows. Claude Code and Codex agents leave your
 configuration out with `-owner-config=false`; an ACP agent can only if it declares
 that it enforces that policy, which it then does itself, and `agent add` refuses it
-otherwise; an agy or opencode agent cannot, since agy and opencode
+otherwise; an agy, opencode or grok agent cannot, since agy, opencode and grok
 run only with your configuration.
 
 The token also names the task it is for and how far the tasks it sends are
