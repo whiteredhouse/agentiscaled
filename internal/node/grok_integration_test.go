@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -79,6 +80,9 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 		out, err := grok.Run(ctx, t.TempDir(), taskRequest{Sender: testSender, Network: access, Text: text,
 			Progress: func(s string) { steps = append(steps, s) }})
 		t.Logf("steps %q, answer %+v, error %v", steps, out, err)
+		if err != nil && grokModelSpent.Load() {
+			t.Skip("the test's model refused for the rest of its daily limit")
+		}
 		return out, calls(), err
 	}
 
@@ -195,6 +199,11 @@ func strictModel(t *testing.T, base, model string) string {
 	return srv.URL
 }
 
+// grokModelSpent is whether the test's model refused for the rest of a
+// daily limit (waitOutRateLimits): a run that ends so is skipped, not
+// failed, so that a used-up free tier does not fail a scheduled check.
+var grokModelSpent atomic.Bool
+
 // waitOutRateLimits sends a request again, after the time its answer asks
 // for (Retry-After, else 10s), while the provider answers 429, for at most
 // two minutes in all: a longer wait (a daily limit) is passed on to grok.
@@ -242,6 +251,9 @@ func (w waitOutRateLimits) RoundTrip(req *http.Request) (*http.Response, error) 
 			wait = time.Duration(s*float64(time.Second)) + 500*time.Millisecond
 		}
 		if time.Now().Add(wait).After(give) {
+			if bytes.Contains(refusal, []byte("per day")) {
+				grokModelSpent.Store(true)
+			}
 			return resp, nil
 		}
 		select {

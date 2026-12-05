@@ -1,0 +1,59 @@
+name: Grok
+
+# Runs TestGrokCallsTheNetwork with the real Grok Build CLI against a hosted
+# OpenAI-compatible model (Groq's free tier), once a night and on demand. It
+# needs the repository secret GROQ_API_KEY; without it the job does nothing.
+# A run that meets the model's daily limit is skipped, not failed.
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  grok:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - name: Check for the model key
+        id: key
+        run: |
+          if [ -n "$GROQ_API_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::GROQ_API_KEY is not set; skipping the grok test."
+          fi
+      - uses: actions/checkout@v7
+        if: steps.key.outputs.present == 'true'
+      - uses: actions/setup-go@v7.1.0
+        if: steps.key.outputs.present == 'true'
+        with:
+          go-version-file: go.mod
+      - name: Install Grok Build
+        if: steps.key.outputs.present == 'true'
+        run: |
+          install="$RUNNER_TEMP/grok-test"
+          mkdir -p "$install"
+          curl --fail --location --retry 3 --silent --show-error \
+            https://x.ai/cli/grok-1.0.104-linux-x86_64 \
+            -o "$install/grok"
+          printf '%s  %s\n' 04d1d6192c3e9f0f3ae1b646444309d79e6fa9ec02bbcc7ba57f384b8d0406b1 "$install/grok" | sha256sum -c -
+          chmod +x "$install/grok"
+          "$install/grok" --version
+          echo "AGENTISCALE_TEST_GROK=$install/grok" >> "$GITHUB_ENV"
+      - name: Test
+        if: steps.key.outputs.present == 'true'
+        env:
+          AGENTISCALE_TEST_GROK_MODEL_URL: https://api.groq.com/openai/v1
+          AGENTISCALE_TEST_GROK_MODEL: openai/gpt-oss-20b
+          AGENTISCALE_TEST_GROK_MODEL_KEY_ENV: GROQ_API_KEY
+        run: go test ./internal/node -run TestGrokCallsTheNetwork -v -count=1 -timeout 25m
