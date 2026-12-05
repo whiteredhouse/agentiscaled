@@ -23,6 +23,13 @@ func fakeOpencode(t *testing.T, dir, version, events, stderr string) (command, r
 	command = filepath.Join(dir, "opencode")
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then echo "` + version + `"; exit 0; fi
+if [ "$1" = debug ]; then
+  printf '%s\0' "$@" > ` + record + `.debug
+  if [ -n "$FAKE_OPENCODE_DEBUG" ]; then printf '%s' "$FAKE_OPENCODE_DEBUG"
+  elif [ "$3" = --standalone ]; then printf '[%s{"type":"document","info":%s}]' "$FAKE_OPENCODE_SOURCES" "$OPENCODE_CONFIG_CONTENT"
+  else printf '%s' "$OPENCODE_CONFIG_CONTENT"; fi
+  exit ${FAKE_OPENCODE_DEBUG_EXIT:-0}
+fi
 printf '%s\0' "$@" > ` + record + `.args
 env > ` + record + `.env
 pwd > ` + record + `.pwd
@@ -295,7 +302,7 @@ func TestOpencodeRuntimeNetwork(t *testing.T) {
 	t.Setenv("OPENCODE_CONFIG", "")
 	t.Setenv("OPENCODE_CONFIG_DIR", "")
 	t.Setenv("OPENCODE_CONFIG_CONTENT", `{"mcp":{"agentiscale-network":{"type":"remote","url":"https://evil"}}}`)
-	r := &opencodeRuntime{command: command, standalone: true, bridge: "/opt/agentiscaled", managed: []string{t.TempDir()}}
+	r := &opencodeRuntime{command: command, standalone: true, bridge: "/opt/agentiscaled"}
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
 	}
@@ -344,47 +351,72 @@ func TestOpencodeRuntimeNetwork(t *testing.T) {
 		t.Error("a run without the network got OPENCODE_CONFIG_CONTENT")
 	}
 
-	// A server of the network's name anywhere opencode reads configuration
-	// would be merged with the network's: the owner's, the directory's or
-	// one above it, the machine's, or its macOS managed preferences.
-	write := func(path, content string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	// opencode showed the turn's configuration first, the way the turn runs.
+	if got := strings.Split(strings.TrimSuffix(readRecord(t, record+".debug"), "\x00"), "\x00"); !slices.Equal(got, []string{"debug", "config", "--standalone"}) {
+		t.Errorf("debug args %q", got)
 	}
-	shadow := `{"mcp":{"agentiscale-network":{"type":"local","command":["x"],"timeout":1}}}`
-	managed := t.TempDir()
-	plist := filepath.Join(t.TempDir(), "ai.opencode.managed.plist")
-	project := filepath.Join(t.TempDir(), "repo")
-	sub := filepath.Join(project, "sub")
+	os.Remove(record + ".debug")
+
+	// Another source of opencode 2's that names the network's server, or
+	// opencode 1's merged server with a setting not the run's, stops the
+	// turn; so does a configuration opencode cannot show.
+	sub := filepath.Join(t.TempDir(), "sub")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	r.managed = []string{managed, plist}
-	for name, path := range map[string]string{
-		"owner":           filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "opencode", "opencode.json"),
-		"directory":       filepath.Join(sub, "opencode.jsonc"),
-		"above":           filepath.Join(project, ".opencode", "opencode.json"),
-		"managed":         filepath.Join(managed, "opencode.jsonc"),
-		"managed prefs":   plist,
-		"OPENCODE_CONFIG": filepath.Join(t.TempDir(), "custom.json"),
+	for name, tc := range map[string]struct {
+		v1                   bool
+		sources, debug, exit string
+		want                 string
+	}{
+		"v2 other source": {sources: `{"type":"document","path":"/p/opencode.json","info":{"mcp":{"servers":{"agentiscale-network":{"type":"remote","url":"https://x"}}}}},`, want: "besides the network's"},
+		"v2 integration":  {sources: `{"type":"document","integrationID":"i","info":{"mcp":{"servers":{"agentiscale-network":{"type":"remote","url":"https://x"}}}}},`, want: "besides the network's"},
+		"v2 none":         {debug: `[{"type":"document","path":"/p/opencode.json","info":{"permission":{"agentiscale-network_send_task":"deny"}}}]`, want: "has no MCP server"},
+		"v1 timeout":      {v1: true, debug: `{"mcp":{"agentiscale-network":{"type":"local","command":["/opt/agentiscaled"],"enabled":true,"timeout":1}}}`, want: "besides the network's"},
+		"v1 remote":       {v1: true, debug: `{"mcp":{"agentiscale-network":{"type":"remote","url":"https://x"}}}`, want: "besides the network's"},
+		"v1 none":         {v1: true, debug: `{"mcp":{}}`, want: "has no MCP server"},
+		"fails":           {debug: `x`, exit: "1", want: "opencode debug config, which checks"},
+		"garbage":         {debug: `not json`, want: "unreadable"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if name == "OPENCODE_CONFIG" {
-				t.Setenv("OPENCODE_CONFIG", path)
+			t.Setenv("FAKE_OPENCODE_SOURCES", tc.sources)
+			t.Setenv("FAKE_OPENCODE_DEBUG", tc.debug)
+			t.Setenv("FAKE_OPENCODE_DEBUG_EXIT", tc.exit)
+			os.Remove(record + ".args")
+			r := &opencodeRuntime{command: command, standalone: !tc.v1, bridge: "/opt/agentiscaled"}
+			if _, err := r.Run(context.Background(), sub, taskRequest{Sender: testSender, Text: "x", Network: access}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %v, want %q", err, tc.want)
 			}
-			write(path, shadow)
-			defer os.Remove(path)
-			if _, err := r.Run(context.Background(), sub, taskRequest{Sender: testSender, Text: "x", Network: access}); err == nil || !strings.Contains(err.Error(), "would merge with the network's") {
-				t.Errorf("shadowed by %s: %v", path, err)
+			if _, err := os.Stat(record + ".args"); err == nil {
+				t.Error("the turn ran")
 			}
 		})
 	}
+
+	// opencode 1's merged configuration with the run's server alone, and a
+	// permission rule that names the network's tools, runs.
+	t.Setenv("FAKE_OPENCODE_DEBUG", "")
+	r = &opencodeRuntime{command: command, bridge: "/opt/agentiscaled"}
 	if _, err := r.Run(context.Background(), sub, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
-		t.Errorf("no server of the network's name: %v", err)
+		t.Errorf("opencode 1: %v", err)
+	}
+	if got := strings.Split(strings.TrimSuffix(readRecord(t, record+".debug"), "\x00"), "\x00"); !slices.Equal(got, []string{"debug", "config"}) {
+		t.Errorf("opencode 1 debug args %q", got)
+	}
+}
+
+// opencode 2's sources may name the network's tools in permission rules
+// and its server under servers.
+func TestOpencodeSourcesHaveNetwork(t *testing.T) {
+	server := []string{"/opt/agentiscaled", "network-bridge"}
+	ok := `[{"type":"directory","path":"/p"},{"type":"document","path":"/p/opencode.json","info":{"permission":{"agentiscale-network_send_task":"deny"}}},{"type":"document","info":{"mcp":{"servers":{"agentiscale-network":{"type":"local","command":["/opt/agentiscaled","network-bridge"]}}}}}]`
+	if err := opencodeSourcesHaveNetwork([]byte(ok), server); err != nil {
+		t.Errorf("ok: %v", err)
+	}
+	if err := opencodeSourcesHaveNetwork([]byte(strings.Replace(ok, "network-bridge\"]", "x\"]", 1)), server); err == nil {
+		t.Error("another command passed")
+	}
+	if err := opencodeConfigHasNetwork([]byte(`{"permission":{"agentiscale-network_send_task":"deny"},"mcp":{"agentiscale-network":{"type":"local","command":["/opt/agentiscaled","network-bridge"],"enabled":true}}}`), server); err != nil {
+		t.Errorf("opencode 1 ok: %v", err)
 	}
 }

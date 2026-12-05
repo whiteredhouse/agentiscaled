@@ -711,12 +711,12 @@ or is a file the node cannot read as JSON. opencode takes configuration for one 
 from `OPENCODE_CONFIG_CONTENT`; the commands opencode runs get that variable too, so
 it names only `agentiscaled network-bridge` and a one-time ticket file in a folder of
 the node's outside the agent's directory, spent as for agy. opencode merges servers of
-the same name field by field, so a run does not start while any configuration opencode
-reads names `agentiscale-network`: your own (`~/.config/opencode`, `OPENCODE_CONFIG`,
-`OPENCODE_CONFIG_DIR`), the agent's directory or one above it (`opencode.json`,
-`.opencode/`), or the machine's managed configuration (`/etc/opencode`,
-`/Library/Application Support/opencode`, and the `ai.opencode.managed` macOS managed
-preferences). Your opencode permissions apply
+the same name field by field, and some of its configuration, such as the machine's
+managed configuration or a signed-in organization's, comes after the run's. So before
+each turn with the network, the node has opencode show the configuration that turn will
+have (`opencode debug config`, run the same way), and the turn does not start unless
+the `agentiscale-network` server there is the run's alone. A permission rule that names
+its tools, such as `agentiscale-network_send_task`, is fine. Your opencode permissions apply
 to the network's tools as to any MCP server's (`agentiscale-network_send_task` and
 so on). An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when

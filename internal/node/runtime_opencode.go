@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -38,10 +37,6 @@ type opencodeRuntime struct {
 	def    *agentDefinition
 	// extra goes before the run's own options; tests use it.
 	extra []string
-	// managed is the machine's managed configuration, directories and
-	// macOS managed preferences, which opencode reads after the run's;
-	// tests point it elsewhere.
-	managed []string
 }
 
 func (r *opencodeRuntime) setDefinition(d *agentDefinition) { r.def = d }
@@ -53,21 +48,6 @@ func opencodeOwnerConfigDir() (string, error) {
 		return filepath.Join(dir, "opencode"), nil
 	}
 	return ownerSettings(nil).configDir("", filepath.Join(".config", "opencode"))
-}
-
-// opencodeManagedConfig is where opencode reads the machine's managed
-// configuration, which comes after any other: a directory of configuration
-// files, and on macOS the ai.opencode.managed preferences an MDM profile
-// installs, for the user or the machine.
-func opencodeManagedConfig() []string {
-	managed := []string{"/etc/opencode", "/Library/Application Support/opencode"}
-	name := "user"
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		name = u.Username
-	}
-	return append(managed,
-		filepath.Join("/Library/Managed Preferences", name, "ai.opencode.managed.plist"),
-		filepath.Join("/Library/Managed Preferences", "ai.opencode.managed.plist"))
 }
 
 // opencodeVersion reads the major version from `opencode --version`.
@@ -112,7 +92,7 @@ func newOpencodeRuntime(command, _ string, policy agentPolicy, _ ownerSettings) 
 	if err != nil {
 		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
 	}
-	return &opencodeRuntime{command: path, standalone: major >= 2, bridge: bridge, managed: opencodeManagedConfig()}, nil
+	return &opencodeRuntime{command: path, standalone: major >= 2, bridge: bridge}, nil
 }
 
 func (r *opencodeRuntime) Describe(card *a2a.AgentCard) {
@@ -145,11 +125,12 @@ var opencodeSession = regexp.MustCompile(`^ses_[A-Za-z0-9_]{1,128}$`)
 //     and a file outside the agent's directory holding a one-time ticket,
 //     which the bridge removes and spends once opencode starts it for a
 //     bearer of the turn's own: both are revoked when the turn ends.
-//     opencode merges a server's entries field by field, so one of that
-//     name in the owner's, the directory's or the machine's managed
-//     configuration would keep its own settings, such as a timeout, or
-//     take the network's place: such a server stops the run
-//     (opencodeNetworkShadowed).
+//     opencode merges a server's entries field by field, and more
+//     configuration than the node can read comes after the run's, such as
+//     the managed configuration or a signed-in organization's. So before the
+//     turn, opencode shows the configuration the turn will have (opencode
+//     debug config), and the turn does not start unless the network's
+//     server there is the run's alone (checkNetwork).
 //   - opencode 1 takes its project from PWD before its working directory,
 //     so the run's environment has the agent's directory as PWD.
 func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
@@ -172,15 +153,15 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 	cmd.Dir = dir
 	env := opencodeEnv(cmd)
 	if req.Network != nil {
-		if err := opencodeNetworkShadowed(opencodeConfigFiles(dir, r.managed)); err != nil {
-			return turnResult{}, err
-		}
-		config, cleanup, err := r.networkConfig(req.Network)
+		config, server, cleanup, err := r.networkConfig(req.Network)
 		if err != nil {
 			return turnResult{}, err
 		}
 		defer cleanup()
 		env = append(env, "OPENCODE_CONFIG_CONTENT="+config)
+		if err := r.checkNetwork(ctx, dir, env, server); err != nil {
+			return turnResult{}, err
+		}
 	}
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(r.prompt(req))
@@ -248,27 +229,28 @@ func (r *opencodeRuntime) prompt(req taskRequest) string {
 // outside the agent's directory. cleanup revokes the ticket and the bearer
 // it redeemed, and removes the folder. The configuration has opencode 1's
 // form, which opencode 2 also reads.
-func (r *opencodeRuntime) networkConfig(n *networkAccess) (config string, cleanup func(), err error) {
+func (r *opencodeRuntime) networkConfig(n *networkAccess) (config string, server []string, cleanup func(), err error) {
 	if n.ticket == nil {
-		return "", nil, errors.New("the network gives opencode no ticket")
+		return "", nil, nil, errors.New("the network gives opencode no ticket")
 	}
 	ticket, revoke, err := n.ticket()
 	if err != nil {
-		return "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
+		return "", nil, nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
 	}
 	root, err := os.MkdirTemp("", "agentiscale-opencode-")
 	if err != nil {
 		revoke()
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	cleanup = func() {
 		revoke()
 		os.RemoveAll(root)
 	}
 	ticketFile := filepath.Join(root, "ticket")
+	server = []string{r.bridge, networkBridgeCommand, "-url", n.URL, "-ticket-file", ticketFile}
 	b, err := json.Marshal(map[string]any{"mcp": map[string]any{networkServerName: map[string]any{
 		"type":    "local",
-		"command": []string{r.bridge, networkBridgeCommand, "-url", n.URL, "-ticket-file", ticketFile},
+		"command": server,
 		"enabled": true,
 	}}})
 	if err == nil {
@@ -276,74 +258,150 @@ func (r *opencodeRuntime) networkConfig(n *networkAccess) (config string, cleanu
 	}
 	if err != nil {
 		cleanup()
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	return string(b), cleanup, nil
+	return string(b), server, cleanup, nil
 }
 
-// opencodeConfigNames are the configuration files opencode reads in a
-// configuration directory.
-var opencodeConfigNames = []string{"opencode.json", "opencode.jsonc", "config.json"}
+// opencodeCheckTimeout bounds opencode debug config.
+const opencodeCheckTimeout = time.Minute
 
-// opencodeConfigFiles are the files from which opencode can take an MCP
-// server for a run in dir besides the run's own: the owner's (the
-// configuration directory, OPENCODE_CONFIG, OPENCODE_CONFIG_DIR), the
-// project's in dir and every directory above it, and managed, the machine's.
-// A managed path that names no configuration file is a directory of them.
-func opencodeConfigFiles(dir string, managed []string) []string {
-	var files []string
-	inDir := func(d string) {
-		for _, n := range opencodeConfigNames {
-			files = append(files, filepath.Join(d, n))
+// checkNetwork has opencode show, in dir with the turn's environment env,
+// the configuration the turn will have (opencode debug config), and fails
+// unless the network's server there is exactly the run's, with command
+// server: no other configuration names a server of its name, which opencode
+// would merge with it field by field (a timeout, say) or put in its place.
+// opencode 1 shows the configuration as it merged it; opencode 2 shows each
+// source, so the run's must be the only one to name the server.
+func (r *opencodeRuntime) checkNetwork(ctx context.Context, dir string, env, server []string) error {
+	ctx, cancel := context.WithTimeout(ctx, opencodeCheckTimeout)
+	defer cancel()
+	args := append(append([]string{}, r.extra...), "debug", "config")
+	if r.standalone {
+		args = append(args, "--standalone")
+	}
+	cmd := exec.CommandContext(ctx, r.command, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("opencode debug config, which checks the network's MCP server before the turn: %w", ctx.Err())
 		}
+		return fmt.Errorf("opencode debug config, which checks the network's MCP server before the turn: %v: %s", err, failureLines(opencodeStderr(stderr.String()), 3))
 	}
-	if d, err := opencodeOwnerConfigDir(); err == nil {
-		inDir(d)
+	if r.standalone {
+		return opencodeSourcesHaveNetwork(stdout.Bytes(), server)
 	}
-	if f := os.Getenv("OPENCODE_CONFIG"); f != "" {
-		files = append(files, f)
-	}
-	if d := os.Getenv("OPENCODE_CONFIG_DIR"); d != "" {
-		inDir(d)
-	}
-	for d := dir; ; d = filepath.Dir(d) {
-		inDir(d)
-		inDir(filepath.Join(d, ".opencode"))
-		if filepath.Dir(d) == d {
-			break
-		}
-	}
-	for _, m := range managed {
-		if filepath.Ext(m) == ".plist" {
-			files = append(files, m)
-		} else {
-			inDir(m)
-		}
-	}
-	return files
+	return opencodeConfigHasNetwork(stdout.Bytes(), server)
 }
 
-// opencodeNetworkShadowed fails when one of files names the network
-// server, which opencode would merge with the network's, so that its own
-// settings stay or it takes the network's place. A file it cannot read
-// fails too: opencode may read what this check cannot. It looks for the
-// name in the bytes, so a binary property list of managed preferences,
-// which keeps an ASCII key as it is, is checked as it stands; a mention of
-// the name anywhere in a file counts.
-func opencodeNetworkShadowed(files []string) error {
-	for _, f := range files {
-		b, err := os.ReadFile(f)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-			continue
+// errOpencodeNetworkShadowed says how to fix a server of the network's name
+// in opencode's configuration.
+var errOpencodeNetworkShadowed = fmt.Errorf("opencode's configuration has an MCP server named %s besides the network's, which opencode would merge with it or put in its place: rename it, or remove it from your, the directory's, the managed or your organization's opencode configuration", networkServerName)
+
+// opencodeConfigHasNetwork checks opencode 1's merged configuration: the
+// network's server is the run's, with no setting of another's.
+func opencodeConfigHasNetwork(out []byte, server []string) error {
+	var config struct {
+		MCP map[string]json.RawMessage `json:"mcp"`
+	}
+	if err := json.Unmarshal(out, &config); err != nil {
+		return fmt.Errorf("opencode debug config: unreadable configuration: %v", err)
+	}
+	raw, ok := config.MCP[networkServerName]
+	if !ok {
+		return fmt.Errorf("opencode's configuration has no MCP server %s: a configuration that comes after the run's took it out", networkServerName)
+	}
+	var entry map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return errOpencodeNetworkShadowed
+	}
+	var kind string
+	var command []string
+	enabled := true
+	for key, v := range entry {
+		var err error
+		switch key {
+		case "type":
+			err = json.Unmarshal(v, &kind)
+		case "command":
+			err = json.Unmarshal(v, &command)
+		case "enabled":
+			err = json.Unmarshal(v, &enabled)
+		default:
+			// A setting the run did not give it, such as a timeout, is
+			// another configuration's.
+			return errOpencodeNetworkShadowed
 		}
 		if err != nil {
-			return fmt.Errorf("read %s to check for a server named %s: %w", f, networkServerName, err)
-		}
-		if bytes.Contains(b, []byte(networkServerName)) {
-			return fmt.Errorf("%s names %s, which opencode would merge with the network's MCP server: rename it", f, networkServerName)
+			return errOpencodeNetworkShadowed
 		}
 	}
+	if kind != "local" || !enabled || !slices.Equal(command, server) {
+		return errOpencodeNetworkShadowed
+	}
 	return nil
+}
+
+// opencodeSourcesHaveNetwork checks opencode 2's configuration sources:
+// the run's, which has no path, is the only one to name the network's
+// server.
+func opencodeSourcesHaveNetwork(out []byte, server []string) error {
+	var entries []struct {
+		Type string `json:"type"`
+		Path string `json:"path"`
+		Info struct {
+			MCP map[string]json.RawMessage `json:"mcp"`
+		} `json:"info"`
+	}
+	if err := json.Unmarshal(out, &entries); err != nil {
+		return fmt.Errorf("opencode debug config: unreadable configuration sources: %v", err)
+	}
+	own := 0
+	for _, e := range entries {
+		if e.Type != "document" || !opencodeNamesNetwork(e.Info.MCP) {
+			continue
+		}
+		type localServer struct {
+			Type    string   `json:"type"`
+			Command []string `json:"command"`
+		}
+		var servers map[string]localServer
+		if raw, ok := e.Info.MCP["servers"]; ok {
+			json.Unmarshal(raw, &servers)
+		}
+		s, ok := servers[networkServerName]
+		if !ok {
+			json.Unmarshal(e.Info.MCP[networkServerName], &s)
+		}
+		if e.Path != "" || own > 0 || s.Type != "local" || !slices.Equal(s.Command, server) {
+			return errOpencodeNetworkShadowed
+		}
+		own++
+	}
+	if own == 0 {
+		return fmt.Errorf("opencode's configuration has no MCP server %s: opencode did not take the run's configuration", networkServerName)
+	}
+	return nil
+}
+
+// opencodeNamesNetwork says whether an mcp block names the network's
+// server: under servers, or directly as opencode 1 writes it.
+func opencodeNamesNetwork(mcp map[string]json.RawMessage) bool {
+	if _, ok := mcp[networkServerName]; ok {
+		return true
+	}
+	var servers map[string]json.RawMessage
+	if raw, ok := mcp["servers"]; ok && json.Unmarshal(raw, &servers) == nil {
+		_, ok := servers[networkServerName]
+		return ok
+	}
+	return false
 }
 
 // opencodeEvents reads the events of `opencode run --format json`, which
