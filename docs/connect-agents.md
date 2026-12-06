@@ -757,8 +757,12 @@ from its own credential (`/oauth/token` on its local API) and seals: it allows o
 A2A calls (`a2a://*`), names the node, so it works only through it, and expires
 when the task's running time is up. The agent's run reaches it as one more MCP
 server, `agentiscale-network`, on a loopback port of the node, with a bearer
-credential of its own: a secret of that server's, the same over the task's turns,
-which is no credential anywhere else and whose tools run only while a turn runs. The server holds the turn's token and makes the calls with it: `--mcp-config` in a file only you can read, outside the
+credential of its own: a secret of that server's, which is no credential anywhere
+else and whose tools run only while a turn runs. A Claude Code, Codex or grok run
+gets a bearer of that run's own, which the node revokes when the run ends, so a
+bearer seen in one turn does not work in the task's later turns. An ACP agent that
+takes the server over HTTP, whose process may stay for the task's next turn, gets the
+task's bearer, the same over the task's turns. The server holds the turn's token and makes the calls with it: `--mcp-config` in a file only you can read, outside the
 agent's directory, with its tools allowed, for Claude Code; `-c mcp_servers.agentiscale-network.*`
 with the bearer in `AGENTISCALE_NETWORK_TOKEN`, which the commands Codex runs do not
 get, and its tools approved, for Codex. agy takes an MCP server for one run only

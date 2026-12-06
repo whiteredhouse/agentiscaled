@@ -29,7 +29,8 @@ import (
 
 // A hosted Claude Code run gets the network as an MCP server whose
 // configuration, token included, is in an owner-only file that is gone when
-// the run ends, and may use its tools.
+// the run ends, and may use its tools. The token is the run's own, revoked
+// when the run ends, not the task's.
 func TestClaudeRuntimeNetwork(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -41,14 +42,17 @@ func TestClaudeRuntimeNetwork(t *testing.T) {
 	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	access := &networkAccess{URL: "http://127.0.0.1:1234/mcp", Token: "task-token"}
 	for _, policy := range []agentPolicy{{}, {OwnerConfig: true}} {
+		access, revoked := runBearerAccess("http://127.0.0.1:1234/mcp", "task-token", "run-token")
 		rt := &claudeRuntime{command: command, config: filepath.Join(dir, "cfg"), policy: policy}
 		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 			t.Fatal(err)
 		}
+		if !*revoked {
+			t.Error("the run's token outlived the run")
+		}
 		args := " " + strings.ReplaceAll(readRecord(t, record+".args"), "\n", " ")
-		if !strings.Contains(args, " --allowedTools mcp__agentiscale-network ") || strings.Contains(args, "task-token") {
+		if !strings.Contains(args, " --allowedTools mcp__agentiscale-network ") || strings.Contains(args, "task-token") || strings.Contains(args, "run-token") {
 			t.Errorf("claude arguments %q", args)
 		}
 		var config struct {
@@ -61,7 +65,7 @@ func TestClaudeRuntimeNetwork(t *testing.T) {
 			t.Fatal(err)
 		}
 		server := config.MCPServers[networkServerName]
-		if len(config.MCPServers) != 1 || server.Type != "http" || server.URL != access.URL || server.Headers["Authorization"] != "Bearer task-token" {
+		if len(config.MCPServers) != 1 || server.Type != "http" || server.URL != access.URL || server.Headers["Authorization"] != "Bearer run-token" {
 			t.Errorf("MCP configuration %+v", config)
 		}
 		if mode := readRecord(t, record+".mode"); !strings.HasPrefix(mode, "-rw-------") {
@@ -85,7 +89,8 @@ func TestClaudeRuntimeNetwork(t *testing.T) {
 }
 
 // A hosted Codex run gets the network as an MCP server whose token is only in
-// Codex's environment, never on its command line.
+// Codex's environment, never on its command line. The token is the run's
+// own, revoked when the run ends, not the task's.
 func TestCodexRuntimeNetwork(t *testing.T) {
 	dir := t.TempDir()
 	record := filepath.Join(dir, "rec")
@@ -96,11 +101,14 @@ func TestCodexRuntimeNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv(networkTokenEnv, "previous-task-token-7e1c")
-	access := &networkAccess{URL: "http://127.0.0.1:1234/mcp", Token: "task-token"}
 	for _, policy := range []agentPolicy{{}, {OwnerConfig: true}} {
+		access, revoked := runBearerAccess("http://127.0.0.1:1234/mcp", "task-token", "run-token")
 		rt := &codexRuntime{command: command, home: filepath.Join(dir, "home"), policy: policy}
 		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 			t.Fatal(err)
+		}
+		if !*revoked {
+			t.Error("the run's token outlived the run")
 		}
 		args := strings.ReplaceAll(readRecord(t, record+".args"), "\n", " ")
 		for _, want := range []string{`-c mcp_servers.agentiscale-network.url="http://127.0.0.1:1234/mcp"`, `-c mcp_servers.agentiscale-network.bearer_token_env_var="AGENTISCALE_NETWORK_TOKEN"`, `-c shell_environment_policy.inherit="core"`, `-c mcp_servers.agentiscale-network.default_tools_approval_mode="approve"`} {
@@ -108,13 +116,47 @@ func TestCodexRuntimeNetwork(t *testing.T) {
 				t.Errorf("codex arguments %q lack %q", args, want)
 			}
 		}
-		if strings.Contains(args, "task-token") {
+		if strings.Contains(args, "task-token") || strings.Contains(args, "run-token") {
 			t.Errorf("the token is on the command line: %q", args)
 		}
 		env := readRecord(t, record+".env")
-		if !strings.Contains(env, networkTokenEnv+"=task-token\n") || strings.Contains(env, "previous-task-token-7e1c") {
+		if !strings.Contains(env, networkTokenEnv+"=run-token\n") || strings.Contains(env, "task-token") || strings.Contains(env, "previous-task-token-7e1c") {
 			t.Errorf("codex environment %q", env)
 		}
+	}
+}
+
+// runBearerAccess is a network whose runs get bearer, not the task's token;
+// *revoked tells whether bearer was revoked.
+func runBearerAccess(url, token, bearer string) (access *networkAccess, revoked *bool) {
+	revoked = new(bool)
+	return &networkAccess{URL: url, Token: token, turnBearer: func() (string, func(), error) {
+		*revoked = false
+		return bearer, func() { *revoked = true }, nil
+	}}, revoked
+}
+
+// A Codex or Claude Code run is not started with the task's own token when
+// its network has no bearer for the run.
+func TestRunNeedsItsOwnBearer(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	command := filepath.Join(dir, "agent")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\ntouch "+started+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	access := &networkAccess{URL: "http://127.0.0.1:1234/mcp", Token: "task-token"}
+	for name, rt := range map[string]runtime{
+		"codex":  &codexRuntime{command: command, home: filepath.Join(dir, "home")},
+		"claude": &claudeRuntime{command: command, config: filepath.Join(dir, "cfg")},
+	} {
+		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err == nil || !strings.Contains(err.Error(), "no bearer for a run") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(started); !errors.Is(err, os.ErrNotExist) {
+		t.Error("a run started with the task's token")
 	}
 }
 

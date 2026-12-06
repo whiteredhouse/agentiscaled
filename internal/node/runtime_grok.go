@@ -281,12 +281,9 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 	if network != nil {
 		// The run's commands get a bearer of this turn's alone: a later
 		// turn of the task opens its network to another.
-		if network.turnBearer == nil {
-			return "", errors.New("the turn's network has no bearer for a run")
-		}
-		bearer, revoke, err := network.turnBearer()
+		bearer, revoke, err := network.runBearer()
 		if err != nil {
-			return "", fmt.Errorf("the turn's network: %w", err)
+			return "", err
 		}
 		defer revoke()
 		cmd.Env = append(cmd.Env, caller.NetworkURLEnv+"="+network.URL, caller.NetworkTokenEnv+"="+bearer)

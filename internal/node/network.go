@@ -54,11 +54,26 @@ type networkAccess struct {
 	// bearer lasts as long as the grant.
 	ticket func() (ticket string, revoke func(), err error)
 	// turnBearer, when set, mints a bearer of its own that reaches the same
-	// grant as Token, for a run that hands its bearer to whatever it starts
-	// (grok's shell commands): revoke drops it when the turn ends, so a
-	// later turn of the task opens the grant to a bearer this turn never
-	// saw.
+	// grant as Token, for a run that hands its bearer to a process of the
+	// turn (Codex, Claude Code, grok and the commands they start): revoke
+	// drops it when the turn ends, so a later turn of the task opens the
+	// grant to a bearer this turn never saw.
 	turnBearer func() (bearer string, revoke func(), err error)
+}
+
+// runBearer is the bearer of one run of the turn, which the run's
+// processes get in place of Token: revoke, when the run has ended, drops
+// it, so that what saw it in this turn cannot reach the network in a later
+// turn of the task.
+func (n *networkAccess) runBearer() (bearer string, revoke func(), err error) {
+	if n.turnBearer == nil {
+		return "", nil, errors.New("the turn's network has no bearer for a run")
+	}
+	bearer, revoke, err = n.turnBearer()
+	if err != nil {
+		return "", nil, fmt.Errorf("the turn's network: %w", err)
+	}
+	return bearer, revoke, nil
 }
 
 // networkTicketTTL bounds how long a ticket waits for the bridge.
