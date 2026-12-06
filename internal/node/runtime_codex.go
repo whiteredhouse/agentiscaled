@@ -361,6 +361,8 @@ func (r *codexRuntime) skillRules() codexSkillRules {
 //   - With req.Network, the run also has the network's other agents as the
 //     MCP server agentiscale-network; its token is in the environment of
 //     Codex only (AGENTISCALE_NETWORK_TOKEN), not of the commands it runs.
+//     The token is the run's own (runBearer), revoked when the run ends, so
+//     a later turn of the task does not take it.
 //   - Each task is a Codex session, kept in the run's CODEX_HOME like any
 //     other. The run ends with an answer in turnSchema (--output-schema),
 //     and the caller's answer to a question resumes the session.
@@ -464,7 +466,12 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		cmd.Env = codexEnv(os.Environ(), r.home)
 	}
 	if req.Network != nil {
-		cmd.Env = append(withoutEnv(cmd.Env, []string{networkTokenEnv}), networkTokenEnv+"="+req.Network.Token)
+		bearer, revoke, err := req.Network.runBearer()
+		if err != nil {
+			return turnResult{}, err
+		}
+		defer revoke()
+		cmd.Env = append(withoutEnv(cmd.Env, []string{networkTokenEnv}), networkTokenEnv+"="+bearer)
 	}
 	cmd.Stdin = strings.NewReader(taskPrompt(req))
 	// Its events stream on stdout: each step goes to req.Progress as it
