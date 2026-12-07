@@ -110,7 +110,7 @@ type reloadRequest struct {
 
 func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, src localAgentSource, dataDir string) (*http.Server, error) {
 	activity := src.activity
-	authorization := nodeclient.SocketClient(filepath.Join(dataDir, meshnode.DefaultSocketName))
+	authorization := nodeclient.SocketClient(filepath.Join(dataDir, nodeclient.MeshSocketName))
 	authorization.Timeout = 5 * time.Second
 	authorization.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	go func() { <-ctx.Done(); authorization.CloseIdleConnections() }()

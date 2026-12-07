@@ -25,6 +25,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
@@ -547,7 +548,7 @@ func run(ctx context.Context, c config) error {
 	if len(agents) > 0 {
 		// The agents' tasks reach the network's other agents through the
 		// node's API and the local agent API, both started below.
-		network, err := serveTaskNetwork(nodeCtx, filepath.Join(c.dataDir, meshnode.DefaultSocketName), filepath.Join(c.dataDir, localAgentSocketName),
+		network, err := serveTaskNetwork(nodeCtx, filepath.Join(c.dataDir, nodeclient.MeshSocketName), filepath.Join(c.dataDir, localAgentSocketName),
 			func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
 				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, "")
 			})
@@ -639,7 +640,7 @@ func run(ctx context.Context, c config) error {
 // it on the socket, and a node that exited instead would be restarted into
 // the same failure by its background service, again and again.
 func startNodeAPI(node *meshnode.AgentMeshNode, c config, token string) (*http.Server, error) {
-	socket := filepath.Join(c.dataDir, meshnode.DefaultSocketName)
+	socket := filepath.Join(c.dataDir, nodeclient.MeshSocketName)
 	server, err := meshnode.StartSidecarServer(node, c.bindAddr, socket, token, "", "", "")
 	var listenErr *net.OpError
 	var notServed string

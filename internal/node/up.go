@@ -837,7 +837,7 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	// Nodes started directly with flags have an enrollment (and, while they
 	// run, a socket) but no saved settings. With neither there is no node here.
 	if !saved && h == nil && !exists(filepath.Join(dir, meshnode.StoreFile)) &&
-		!exists(filepath.Join(dir, meshnode.DefaultSocketName)) {
+		!exists(filepath.Join(dir, nodeclient.MeshSocketName)) {
 		fmt.Fprintf(out, "No node set up in %s. Run 'agentiscaled up'.\n", dir)
 		return nil
 	}
@@ -900,7 +900,7 @@ func exists(path string) bool {
 // nodeReady asks the running node, over its Unix socket, whether it holds an
 // authenticated connection to its network's router.
 func nodeReady(ctx context.Context, dataDir string) error {
-	socket := filepath.Join(dataDir, meshnode.DefaultSocketName)
+	socket := filepath.Join(dataDir, nodeclient.MeshSocketName)
 	if _, err := os.Stat(socket); err != nil {
 		return errNodeNotRunning
 	}

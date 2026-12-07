@@ -78,8 +78,15 @@ class UnixHTTP(http.client.HTTPConnection):
         self.sock.connect(str(self.path))
 
 
+def node_socket(data):
+    # Releases name the node API socket mesh.sock; older ones agentmesh.sock.
+    # An upgrade pair runs both, so take the current name once it exists.
+    current = data / "mesh.sock"
+    return current if current.exists() else data / "agentmesh.sock"
+
+
 def node_request(data, path):
-    connection = UnixHTTP(data / "agentmesh.sock")
+    connection = UnixHTTP(node_socket(data))
     try:
         connection.request("GET", path)
         response = connection.getresponse()
