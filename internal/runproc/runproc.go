@@ -16,6 +16,17 @@
 // the same way before it is reaped, so that no signal can reach a process
 // that took a freed ID.
 //
+// A process gets SIGTERM once: a second one could end it before its grace
+// period is over, such as one whose handler for the first restores the
+// default while it saves its state.
+//
+// A signal goes to a process by its ID once its start time shows that the
+// ID is still the listed process's: on Linux through a pidfd, which then
+// names that process alone. Where there are no pidfds (macOS, or Linux
+// kernels without them), the ID could pass to another process between that
+// check and the signal: the listed process would have to exit, be reaped by
+// its parent, and the ID come round again, all within that moment.
+//
 // A process that both starts a session of its own and outlives its parent
 // before the run is stopped is out of reach: only a cgroup (Linux) can hold
 // such a process.
@@ -40,6 +51,8 @@ type Run struct {
 	// seen are the run's processes found while the agent still ran, by
 	// PID, with their start times, for those that left its session.
 	seen map[int]uint64
+	// asked are the processes sent SIGTERM, by PID and start time.
+	asked map[proc]bool
 	// deadline, once a stop has begun, is when what is left is killed.
 	deadline time.Time
 	timer    *time.Timer
@@ -54,7 +67,7 @@ type Run struct {
 // or, to watch for the agent's exit yourself (WaitExit), EndLeftovers and
 // then Reap.
 func New(cmd *exec.Cmd, grace time.Duration) *Run {
-	r := &Run{cmd: cmd, grace: grace, seen: map[int]uint64{}}
+	r := &Run{cmd: cmd, grace: grace, seen: map[int]uint64{}, asked: map[proc]bool{}}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error {
@@ -156,10 +169,18 @@ func (r *Run) end() {
 }
 
 // signalLocked sends sig to each of the run's live processes, the agent
-// included while it runs, and says how many there were.
+// included while it runs, and says how many there were. SIGTERM goes only
+// to those not asked to stop before.
 func (r *Run) signalLocked(sig syscall.Signal) int {
 	members := r.membersLocked()
 	for _, p := range members {
+		if sig == syscall.SIGTERM {
+			key := proc{pid: p.pid, start: p.start}
+			if r.asked[key] {
+				continue
+			}
+			r.asked[key] = true
+		}
 		send(p, sig)
 	}
 	return len(members)

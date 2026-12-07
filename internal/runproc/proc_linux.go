@@ -54,6 +54,9 @@ func readStat(pid int) (proc, bool) {
 	return proc{pid: pid, ppid: ppid, sid: sid, start: start, zombie: f[0][0] == 'Z' || f[0][0] == 'X'}, true
 }
 
+// pidfdOpen is unix.PidfdOpen; tests take pidfds away.
+var pidfdOpen = unix.PidfdOpen
+
 // send sends sig to p if p is still the process that was listed: through
 // a pidfd, which names that process alone once its start time is checked,
 // where the kernel has them.
@@ -62,19 +65,27 @@ func send(p proc, sig unix.Signal) {
 		_ = unix.Kill(p.pid, sig)
 		return
 	}
-	fd, err := unix.PidfdOpen(p.pid, 0)
+	fd, err := pidfdOpen(p.pid, 0)
 	if errors.Is(err, unix.ESRCH) {
 		return // Gone.
 	}
 	if err != nil {
 		// No pidfds here (an older kernel, or a filter that refuses
-		// them): the ID was p's when listed.
-		_ = unix.Kill(p.pid, sig)
+		// them): the ID is checked just before the signal (see the
+		// package doc).
+		if same(p) {
+			_ = unix.Kill(p.pid, sig)
+		}
 		return
 	}
 	defer unix.Close(fd)
-	if now, ok := readStat(p.pid); !ok || now.start != p.start {
-		return // Another process has the ID now.
+	if same(p) {
+		_ = unix.PidfdSendSignal(fd, sig, nil, 0)
 	}
-	_ = unix.PidfdSendSignal(fd, sig, nil, 0)
+}
+
+// same says whether p's ID still names p, which started at p.start.
+func same(p proc) bool {
+	now, ok := readStat(p.pid)
+	return ok && now.start == p.start
 }

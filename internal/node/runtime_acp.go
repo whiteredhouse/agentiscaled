@@ -313,6 +313,10 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 		if kept {
 			return
 		}
+		// close bounds its own wait for the agent, and then gives what
+		// the agent left a whole grace period: the turn's watchdog
+		// must not kill them while they stop.
+		stopWatch()
 		s.close()
 		if r.stderr != nil {
 			r.stderr(s.stderr.String())
@@ -1299,14 +1303,16 @@ func (s *acpSession) close() {
 		// until we kill any remaining group members avoids signaling a
 		// new group that happens to reuse the same ID.
 		<-s.exitObserved
-		if !s.processExited {
+		switch {
+		case !s.processExited:
 			<-s.dead
-		} else {
-			// What it left running gets the same grace to stop.
+		case timer.Stop():
+			// What it left running gets a whole grace period of its
+			// own to stop, however long the agent took to exit.
 			s.run.EndLeftovers()
 		}
+		// Else the timer has killed every process of the run.
 		s.kill()
-		timer.Stop()
 		s.run.Reap()
 		s.owner.sessionsMu.Lock()
 		delete(s.owner.sessions, s)

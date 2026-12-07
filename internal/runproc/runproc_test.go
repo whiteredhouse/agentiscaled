@@ -20,6 +20,8 @@ import (
 //
 //	ignore-term  ignore SIGTERM
 //	note-term    on SIGTERM, note it in RUNPROC_NOTES, then exit
+//	slow-term    note each SIGTERM, and exit half a grace period after
+//	             the first
 //	group        start a tool in a process group of its own, as grok does
 //	session      start a tool in a session of its own, as a detached
 //	             Node.js child is
@@ -58,6 +60,16 @@ func helper(words []string) {
 			<-c
 			note(fmt.Sprintf("term %d", os.Getpid()))
 			os.Exit(0)
+		}()
+	}
+	if slices.Contains(words, "slow-term") {
+		c := make(chan os.Signal, 8)
+		signal.Notify(c, syscall.SIGTERM)
+		go func() {
+			for range c {
+				note(fmt.Sprintf("term %d", os.Getpid()))
+				time.AfterFunc(testGrace/2, func() { os.Exit(0) })
+			}
 		}()
 	}
 	var tools []int
@@ -232,4 +244,55 @@ func TestLeftoversEndWithTheRun(t *testing.T) {
 	h := startHelper(t, t.Context(), "group,exit,tool:,ignore-term")
 	h.wait(testGrace + 5*time.Second)
 	h.expectToolsGone()
+}
+
+// A process is asked to stop once: the run asks again only processes it
+// has not asked, also when the agent exits and what it left is stopped.
+func TestStopAsksOnce(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	h := startHelper(t, ctx, "note-term,group,tool:,slow-term")
+	cancel()
+	h.wait(testGrace + 5*time.Second)
+	tool := h.noted("tool")[0]
+	if asked := slices.Index(h.noted("term"), tool); asked < 0 || slices.Contains(h.noted("term")[asked+1:], tool) {
+		t.Errorf("the tool was not asked to stop exactly once: %q", h.read())
+	}
+	h.expectToolsGone()
+}
+
+// A signal goes to a listed process only while its ID is still that
+// process's, also without pidfds.
+func TestSendLeavesAnotherProcessAlone(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	procs, err := list()
+	if err != nil {
+		t.Skip("no process table here:", err)
+	}
+	i := slices.IndexFunc(procs, func(p proc) bool { return p.pid == cmd.Process.Pid })
+	if i < 0 {
+		t.Fatal("the process is not listed")
+	}
+	for _, pidfds := range withAndWithoutPidfds(t) {
+		pidfds()
+		// The same ID with another start time is another process.
+		other := procs[i]
+		other.start++
+		send(other, syscall.SIGKILL)
+		time.Sleep(100 * time.Millisecond)
+		if !Running(cmd.Process.Pid) {
+			t.Fatal("a signal for a process that had exited reached the one that took its ID")
+		}
+	}
+	send(procs[i], syscall.SIGKILL)
+	if err := cmd.Wait(); err == nil {
+		t.Error("the listed process was not signalled")
+	}
 }
