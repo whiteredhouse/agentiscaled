@@ -11,7 +11,9 @@
 // session it is in.
 //
 // A stop asks first (SIGTERM, so that an agent can stop its own tools) and
-// kills (SIGKILL) whatever is left after the grace period. The agent's exit
+// kills (SIGKILL) whatever is left after the grace period. Over the grace
+// period it looks for processes again, and asks those it finds first, such
+// as a tool started while the agent stops, so that none is killed unasked. The agent's exit
 // is observed without reaping it, and whatever it left running is stopped
 // the same way before it is reaped, so that no signal can reach a process
 // that took a freed ID.
@@ -55,7 +57,6 @@ type Run struct {
 	asked map[proc]bool
 	// deadline, once a stop has begun, is when what is left is killed.
 	deadline time.Time
-	timer    *time.Timer
 	// over is set once the agent is about to be reaped: from then on its
 	// ID, and its session's, may be another's.
 	over bool
@@ -108,17 +109,42 @@ func (r *Run) Reap() error {
 	return r.cmd.Wait()
 }
 
-// Stop asks the run's processes to stop, and kills what is left of them
-// after the grace period. Only the first stop counts.
+// Stop asks the run's processes to stop, also those found later, and kills
+// what is left of them after the grace period. Only the first stop counts.
 func (r *Run) Stop() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.over || !r.deadline.IsZero() {
+		r.mu.Unlock()
 		return
 	}
 	r.deadline = time.Now().Add(r.grace)
+	deadline := r.deadline
 	r.signalLocked(syscall.SIGTERM)
-	r.timer = time.AfterFunc(r.grace, r.Kill)
+	r.mu.Unlock()
+	go r.ask(deadline)
+}
+
+// ask asks the run's processes found from now on to stop, until deadline,
+// and then kills what is left: until no process is left, or the agent is
+// about to be reaped. It says whether it had to kill.
+func (r *Run) ask(deadline time.Time) bool {
+	for {
+		r.mu.Lock()
+		if r.over {
+			r.mu.Unlock()
+			return false
+		}
+		left := r.signalLocked(syscall.SIGTERM)
+		r.mu.Unlock()
+		if left == 0 {
+			return false
+		}
+		if !time.Now().Before(deadline) {
+			r.Kill()
+			return true
+		}
+		time.Sleep(min(pollEvery, time.Until(deadline)))
+	}
 }
 
 // Kill kills the run's processes now.
@@ -145,17 +171,8 @@ func (r *Run) EndLeftovers() {
 		deadline = time.Now().Add(r.grace)
 		r.deadline = deadline
 	}
-	left := r.signalLocked(syscall.SIGTERM)
 	r.mu.Unlock()
-	for left > 0 && time.Now().Before(deadline) {
-		time.Sleep(pollEvery)
-		r.mu.Lock()
-		left = len(r.membersLocked())
-		r.mu.Unlock()
-	}
-	if left > 0 {
-		r.Kill()
-	}
+	r.ask(deadline)
 }
 
 // end marks the agent as about to be reaped.
@@ -163,14 +180,12 @@ func (r *Run) end() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.over = true
-	if r.timer != nil {
-		r.timer.Stop()
-	}
 }
 
 // signalLocked sends sig to each of the run's live processes, the agent
 // included while it runs, and says how many there were. SIGTERM goes only
-// to those not asked to stop before.
+// to those not asked to stop before: a second one could end a process
+// before its grace period is over.
 func (r *Run) signalLocked(sig syscall.Signal) int {
 	members := r.membersLocked()
 	for _, p := range members {

@@ -17,3 +17,10 @@ func withAndWithoutPidfds(t *testing.T) []func() {
 		},
 	}
 }
+
+// refusePidfdSignals makes signals through pidfds fail, as a filter that
+// lets pidfds be opened but not signalled through does.
+func refusePidfdSignals(t *testing.T) {
+	pidfdSendSignal = func(int, unix.Signal, *unix.Siginfo, int) error { return unix.EPERM }
+	t.Cleanup(func() { pidfdSendSignal = unix.PidfdSendSignal })
+}

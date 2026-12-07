@@ -22,6 +22,10 @@ import (
 //	note-term    on SIGTERM, note it in RUNPROC_NOTES, then exit
 //	slow-term    note each SIGTERM, and exit half a grace period after
 //	             the first
+//	spawn-on-term  on SIGTERM, keep running, and a moment later start a
+//	             shell that notes its PID as "late", and on SIGTERM notes
+//	             it as note-term does and exits, as an agent may start a
+//	             tool while it stops
 //	group        start a tool in a process group of its own, as grok does
 //	session      start a tool in a session of its own, as a detached
 //	             Node.js child is
@@ -69,6 +73,20 @@ func helper(words []string) {
 			for range c {
 				note(fmt.Sprintf("term %d", os.Getpid()))
 				time.AfterFunc(testGrace/2, func() { os.Exit(0) })
+			}
+		}()
+	}
+	if slices.Contains(words, "spawn-on-term") {
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, syscall.SIGTERM)
+		go func() {
+			<-c
+			time.Sleep(100 * time.Millisecond)
+			// A shell starts at once, where this binary may take a
+			// second under -race.
+			cmd := exec.Command("sh", "-c", `trap 'echo "term $$" >> "$0"; exit 0' TERM; echo "late $$" >> "$0"; while :; do sleep 0.05; done`, notes)
+			if err := cmd.Start(); err != nil {
+				os.Exit(4)
 			}
 		}()
 	}
@@ -294,5 +312,62 @@ func TestSendLeavesAnotherProcessAlone(t *testing.T) {
 	send(procs[i], syscall.SIGKILL)
 	if err := cmd.Wait(); err == nil {
 		t.Error("the listed process was not signalled")
+	}
+}
+
+// A process found while the run stops, such as a tool started as the agent
+// stops, is asked to stop too before it is killed: while the agent runs on,
+// and once it has exited, leaving the process's parent behind.
+func TestStopAsksProcessesFoundLater(t *testing.T) {
+	t.Parallel()
+	for _, words := range []string{
+		"spawn-on-term",
+		"note-term,group,tool:,spawn-on-term",
+	} {
+		t.Run(words, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			h := startHelper(t, ctx, words)
+			cancel()
+			h.wait(testGrace + 5*time.Second)
+			late := h.noted("late")
+			for _, pid := range late {
+				t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			}
+			if len(late) != 1 {
+				t.Fatalf("the late process did not start: %q", h.read())
+			}
+			if !slices.Contains(h.noted("term"), late[0]) {
+				t.Errorf("the late process was killed without being asked to stop: %q", h.read())
+			}
+		})
+	}
+}
+
+// A signal still goes through when the pidfd refuses it.
+func TestSendWhenThePidfdRefuses(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	procs, err := list()
+	if err != nil {
+		t.Skip("no process table here:", err)
+	}
+	i := slices.IndexFunc(procs, func(p proc) bool { return p.pid == cmd.Process.Pid })
+	if i < 0 {
+		t.Fatal("the process is not listed")
+	}
+	refusePidfdSignals(t)
+	send(procs[i], syscall.SIGKILL)
+	for deadline := time.Now().Add(2 * time.Second); Running(cmd.Process.Pid) && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if Running(cmd.Process.Pid) {
+		t.Error("the process was not signalled")
 	}
 }
