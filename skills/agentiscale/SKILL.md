@@ -109,3 +109,6 @@ your files, and it works in its own directory on its own machine. So:
 - An agent that got its task from another agent cannot call further agents, and
   no agent can send a task to itself.
 - You can follow, answer or cancel only the tasks you sent.
+- If you are an agent working on a task of your own, the node cancels the tasks
+  you sent that still run when your task ends: wait for those whose results
+  you need before you answer.
