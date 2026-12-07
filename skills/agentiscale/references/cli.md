@@ -27,12 +27,15 @@ agentiscaled network agent card AGENT            # its current card: what it doe
 ```sh
 agentiscaled task send AGENT "request"           # answer on stdout, steps on stderr
 git diff | agentiscaled task send AGENT -        # request from standard input
-agentiscaled task send -json AGENT "request"     # ref, task_id, state, message, result as JSON
+agentiscaled task send -json AGENT "request"     # ref, task_id, state, message, result, usage as JSON
 ```
 
 1. `task send` waits until the task ends or asks a question, printing the
    agent's steps (such as `Running go` or `Editing main.go`) on standard error;
-   tell the person what it is doing on a long task.
+   tell the person what it is doing on a long task. When the task ends or
+   asks, one more line there says how long it took, such as
+   `done in 3m12s (active 3m10s)`; with `-json` the same is in `usage`
+   (`turns`, `active_ms`, `waiting_ms`, `wall_ms`).
 2. `-timeout 5m` gives up and cancels the task after that long. The default is
    longer than most tool-call limits, so set it when your shell call has one.
 3. For a long task, or to run several at once, `-no-wait` prints the task's
