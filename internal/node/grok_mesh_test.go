@@ -115,7 +115,7 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	b, _, _ := node("node-b", []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: helper, Env: []string{"CODEX_HOME=" + codexHome}}},
+	b, _, procB := node("node-b", []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: helper, Env: []string{"CODEX_HOME=" + codexHome}}},
 		func(dir string) *nodeProcess { return startNode(t, dir) })
 	a, peerA, procA := node("node-a", []agentConfig{{Runtime: "grok", Name: "grok", Dir: t.TempDir(), Command: command, Env: []string{"GROK_HOME=" + grokHome["GROK_HOME"]}}},
 		func(dir string) *nodeProcess { return startNodeProgram(t, dir, cli, "HOME="+grokHome["HOME"]) })
@@ -135,7 +135,7 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 			break
 		}
 		if ctx.Err() != nil {
-			t.Fatalf("A never listed B's helper: %s", out.String())
+			t.Fatalf("A never listed B's helper: %s\nnode A:\n%s\nnode B:\n%s", out.String(), procA.output(), procB.output())
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -149,7 +149,7 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 			}
 		}
 		if ctx.Err() != nil {
-			t.Fatalf("B never reached A's grok: %v", err)
+			t.Fatalf("B never reached A's grok: %v\nnode A:\n%s\nnode B:\n%s", err, procA.output(), procB.output())
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
