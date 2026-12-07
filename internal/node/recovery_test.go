@@ -40,6 +40,11 @@ func TestMain(m *testing.M) {
 	// and no agentiscale skill to install or update, whatever this
 	// machine's home has.
 	skillTargets = func() []skillTarget { return nil }
+	// A tool that an agent stub starts (TestCancelledRunStopsItsTools).
+	if pidFile := os.Getenv("AGENTISCALED_TEST_TOOL"); pidFile != "" {
+		runTestTool(pidFile)
+		return
+	}
 	if os.Getenv("AGENTISCALED_TEST_MCP") == "1" {
 		if err := caller.RunMCP(context.Background(), os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)

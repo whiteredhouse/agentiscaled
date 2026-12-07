@@ -17,10 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // The agentiscale runtime contract for agents that speak the Agent Client
@@ -682,9 +682,8 @@ func (r *acpRuntime) start(ctx context.Context, dir string, progress func(string
 	cmd := exec.Command(r.command, r.args...)
 	cmd.Dir = dir
 	cmd.Env = r.env()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	s := &acpSession{
-		owner: r, cmd: cmd, progress: progress,
+		owner: r, cmd: cmd, run: runproc.New(cmd, acpCancelGrace), progress: progress,
 		pending:      make(map[int64]chan acpResponse),
 		out:          make(chan acpWrite),
 		dead:         make(chan struct{}),
@@ -732,6 +731,7 @@ type acpSession struct {
 	// info is what the agent declared at this process's initialize.
 	info     acpAgent
 	cmd      *exec.Cmd
+	run      *runproc.Run
 	stdin    io.WriteCloser
 	stderr   tailBuffer
 	progress func(string)
@@ -1255,7 +1255,7 @@ func (s *acpSession) cancel(session string) {
 // observeExit reaps a process that has exited while waiting for an answer.
 // An active turn still owns stdout until it has read the final response.
 func (s *acpSession) observeExit() {
-	s.processExited = waitACPExit(s.cmd.Process.Pid)
+	s.processExited = runproc.WaitExit(s.cmd.Process.Pid)
 	close(s.exitObserved)
 	if s.processExited {
 		r := s.owner
@@ -1285,10 +1285,7 @@ func (s *acpSession) exited() bool {
 func (s *acpSession) kill() {
 	s.killOnce.Do(func() {
 		close(s.dead)
-		if p := s.cmd.Process; p != nil {
-			syscall.Kill(-p.Pid, syscall.SIGKILL)
-			_ = p.Kill() // The agent may have moved out of its original group.
-		}
+		s.run.Kill()
 	})
 }
 
@@ -1304,10 +1301,13 @@ func (s *acpSession) close() {
 		<-s.exitObserved
 		if !s.processExited {
 			<-s.dead
+		} else {
+			// What it left running gets the same grace to stop.
+			s.run.EndLeftovers()
 		}
 		s.kill()
 		timer.Stop()
-		s.cmd.Wait()
+		s.run.Reap()
 		s.owner.sessionsMu.Lock()
 		delete(s.owner.sessions, s)
 		s.owner.sessionsMu.Unlock()

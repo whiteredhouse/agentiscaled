@@ -695,7 +695,11 @@ answer that comes while another task runs is refused with the question
 repeated, so send it again), 15 minutes of running time per task over all its
 turns, five questions per task, an hour to answer each, and a request whose token
 says it was delegated more than once is refused. Tasks waiting for answers do not survive a
-restart of the node. With your configuration the agent can also send tasks through your
+restart of the node. A cancelled turn, or one past its time, asks the agent and
+everything it started to stop (SIGTERM) and kills what is left five seconds later
+(SIGKILL); whatever a run leaves running when it ends is stopped the same way. The
+node runs each agent in a session of its own, so this reaches tools in process
+groups of their own too. With your configuration the agent can also send tasks through your
 own agentiscale MCP server, if your configuration has it; those calls carry your
 rights and count as a person's (depth zero), so use `-owner-config=false` where that
 must not happen.

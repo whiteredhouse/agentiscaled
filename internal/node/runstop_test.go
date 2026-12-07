@@ -1,0 +1,163 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
+)
+
+// runTestTool is a tool an agent started in a process group of its own, as
+// grok runs each command: a signal to the agent's group does not reach it.
+// It notes its PID in pidFile and runs until it is stopped.
+func runTestTool(pidFile string) {
+	if err := syscall.Setpgid(0, 0); err != nil {
+		os.Exit(3)
+	}
+	tmp := pidFile + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		os.Exit(4)
+	}
+	if err := os.Rename(tmp, pidFile); err != nil {
+		os.Exit(5)
+	}
+	time.Sleep(time.Hour)
+	os.Exit(0)
+}
+
+// agentWithTool writes an agent CLI that, for a turn, starts runTestTool and
+// works until it is stopped. It answers --version with version.
+func agentWithTool(t *testing.T, name, version string) (command, pidFile string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := shortTempDir(t)
+	command, pidFile = filepath.Join(dir, name), filepath.Join(dir, "tool.pid")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = --version ]; then echo %q; exit 0; fi
+cat > /dev/null
+AGENTISCALED_TEST_TOOL=%q GORACE=atexit_sleep_ms=0 %q &
+sleep 600
+`, version, pidFile, exe)
+	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return command, pidFile
+}
+
+// A cancelled turn stops what its agent started, also in process groups of
+// its own, for each runtime.
+func TestCancelledRunStopsItsTools(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, version string
+		runtime       func(command, dir string) runtime
+	}{
+		{"claude", "9.9.9 (Claude Code)", func(command, dir string) runtime {
+			return &claudeRuntime{command: command, config: filepath.Join(dir, "config")}
+		}},
+		{"codex", "codex-cli 9.9.9", func(command, dir string) runtime {
+			return &codexRuntime{command: command, home: filepath.Join(dir, "home")}
+		}},
+		{"agy", "9.9.9", func(command, dir string) runtime { return &agyRuntime{command: command} }},
+		{"opencode", "2.4.4", func(command, dir string) runtime { return &opencodeRuntime{command: command} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			command, pidFile := agentWithTool(t, tc.name, tc.version)
+			dir := t.TempDir()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ended := make(chan error, 1)
+			go func() {
+				_, err := tc.runtime(command, dir).Run(ctx, dir, taskRequest{Sender: testSender, Text: "x"})
+				ended <- err
+			}()
+			tool := waitForPID(t, pidFile, ended)
+			t.Cleanup(func() { _ = syscall.Kill(tool, syscall.SIGKILL) })
+			cancel()
+			select {
+			case err := <-ended:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("the cancelled turn: %v", err)
+				}
+			case <-time.After(runStopGrace + 10*time.Second):
+				t.Fatal("the cancelled turn did not end")
+			}
+			expectGone(t, tool)
+		})
+	}
+}
+
+// waitForPID waits for the PID in pidFile, while the turn that writes it
+// has not ended.
+func waitForPID(t *testing.T, pidFile string, ended chan error) int {
+	t.Helper()
+	deadline := time.After(30 * time.Second)
+	for {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return pid
+		}
+		select {
+		case err := <-ended:
+			t.Fatalf("the turn ended before its tool started: %v", err)
+		case <-deadline:
+			t.Fatal("the tool never started")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// expectGone fails unless pid stops running within a moment.
+func expectGone(t *testing.T, pid int) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); runproc.Running(pid) && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if runproc.Running(pid) {
+		t.Errorf("tool %d still runs after its turn was cancelled", pid)
+	}
+}
+
+// An ACP agent's process ends with its task, and what it started in process
+// groups of their own with it.
+func TestACPRunStopsItsTools(t *testing.T) {
+	t.Parallel()
+	pidFile := filepath.Join(shortTempDir(t), "tool.pid")
+	r := newFakeACP(t, ownerPolicy, "-status", "-tool", pidFile)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := r.Run(ctx, t.TempDir(), taskRequest{Text: "SLOW"})
+		ended <- err
+	}()
+	tool := waitForPID(t, pidFile, ended)
+	t.Cleanup(func() { _ = syscall.Kill(tool, syscall.SIGKILL) })
+	cancel()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("the cancelled turn: %v", err)
+		}
+	case <-time.After(acpCancelGrace + 10*time.Second):
+		t.Fatal("the cancelled turn did not end")
+	}
+	// The task has ended: its agent's process goes.
+	r.releaseAll()
+	expectGone(t, tool)
+}
