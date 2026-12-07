@@ -584,7 +584,7 @@ func run(ctx context.Context, c config) error {
 			}
 			// The tasks they ended may have sent tasks to other agents,
 			// which go on working for no one until cancelled.
-			ctx, cancel := context.WithTimeout(context.Background(), caller.SendOutlivesTurn+sentCancelTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), sentCancelTimeout)
 			defer cancel()
 			network.settle(ctx)
 		})

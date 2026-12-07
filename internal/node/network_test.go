@@ -205,10 +205,8 @@ type localMesh struct {
 	owner *caller.Client
 }
 
-// newLocalMesh starts a node hosting runtimes until ctx ends. front, if
-// set, may put a server of its own in front of each agent: it takes the
-// agent's URL and gives the one the node is to use.
-func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentName]runtime, front func(caller.AgentName, string) string) *localMesh {
+// newLocalMesh starts a node hosting runtimes until ctx ends.
+func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentName]runtime) *localMesh {
 	t.Helper()
 	dir := shortTempDir(t)
 	mesh := newStandInMesh(t, "fine")
@@ -258,9 +256,6 @@ func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentNa
 		if targets[name], _, err = serveAgent(ctx, svc, name.String()); err != nil {
 			t.Fatal(err)
 		}
-		if front != nil {
-			targets[name] = front(name, targets[name])
-		}
 		if err := node.RegisterService(ctx, &api.RegisterServiceRequest{Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_A2A, Name: name.String()}, Backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: targets[name]}}); err != nil {
 			t.Fatal(err)
 		}
@@ -292,7 +287,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	defer cancel()
 	helperRT := newFixture()
 	callerRT := &callingRuntime{helper: helperRT, tokens: make(chan string, 1)}
-	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT}, nil)
+	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT})
 	pid, socket, agentSocket, network := m.pid, m.socket, m.agentSocket, m.network
 
 	// The owner asks the caller, which asks the helper.

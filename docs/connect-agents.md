@@ -818,10 +818,8 @@ cancels each task it sent that is still running, such as one sent with
 `task send -no-wait` or `send_task` and never waited for: only the task that sent it
 could follow it or take its result, so it would otherwise keep its agent busy for no
 one. The node sends each cancel as that task, with a token it mints for the cancels
-alone. A send still on its way when the task ends keeps waiting, for up to 30
-seconds, for the answer that names the task it made, which is then cancelled too.
-When the node stops, it waits up to a minute for these sends and cancels before it
-closes its API.
+alone, and a send that comes back after the end is cancelled too. When the node
+stops, it waits up to 30 seconds for these cancels before it closes its API.
 
 With `-owner-config=false` this server is the run's only way into the network: the
 run has no MCP server of yours and cannot reach the node's socket or credential in

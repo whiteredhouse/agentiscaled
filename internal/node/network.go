@@ -238,10 +238,8 @@ type sentTasks struct {
 	// them.
 	claim string
 	// ended, once the task that sent these has ended, cancels a task whose
-	// send comes back after that; no new send is let out. settled learns
-	// of each send that was on its way then, once it has come back.
-	ended   func(claim string, t sentTask)
-	settled func()
+	// send comes back after that; no new send is let out.
+	ended func(claim string, t sentTask)
 }
 
 // sentTask names a task by the agent it went to and the ID that agent gave
@@ -274,9 +272,6 @@ func (s *sentTasks) Reserve() (sent func(id string, target caller.Target), drop 
 			defer s.mu.Unlock()
 			s.sending--
 			record()
-			if s.settled != nil {
-				s.settled()
-			}
 		})
 	}
 	return func(id string, target caller.Target) {
@@ -300,16 +295,14 @@ func (s *sentTasks) named(claim string) {
 
 // end marks the task that sent these as ended, and gives the tasks it sent
 // and the sender they went out as, to cancel. A task whose send comes back
-// later goes to cancel then. pending learns, before any of them comes back,
-// how many sends are still on their way, and settled of each once it has.
-func (s *sentTasks) end(cancel func(claim string, t sentTask), pending func(int), settled func()) (tasks []sentTask, claim string) {
+// later goes to cancel then.
+func (s *sentTasks) end(cancel func(claim string, t sentTask)) (tasks []sentTask, claim string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended != nil {
 		return nil, s.claim
 	}
-	s.ended, s.settled = cancel, settled
-	pending(s.sending)
+	s.ended = cancel
 	return slices.Collect(maps.Keys(s.tasks)), s.claim
 }
 
@@ -498,11 +491,7 @@ func (n *taskNetwork) cancelSent(sent *sentTasks) {
 	cancel := func(claim string, tasks ...sentTask) {
 		n.cancelling.Go(func() { n.cancelTasks(claim, tasks) })
 	}
-	// The sends on their way count as cancels to wait for (settle) until
-	// they come back, each queuing its own cancel, if any, before it
-	// stops counting.
-	tasks, claim := sent.end(func(claim string, t sentTask) { cancel(claim, t) }, n.cancelling.Add, n.cancelling.Done)
-	if len(tasks) > 0 {
+	if tasks, claim := sent.end(func(claim string, t sentTask) { cancel(claim, t) }); len(tasks) > 0 {
 		cancel(claim, tasks...)
 	}
 }
@@ -557,8 +546,7 @@ func cancelSentTask(ctx context.Context, c *caller.Client, t sentTask) error {
 }
 
 // settle waits, until ctx ends, for the cancels of the tasks that ended
-// tasks sent, also of those whose sends have yet to come back. Call it once
-// no task can end any more.
+// tasks sent. Call it once no task can end any more.
 func (n *taskNetwork) settle(ctx context.Context) {
 	done := make(chan struct{})
 	go func() {
@@ -805,18 +793,7 @@ func (t grantToken) RoundTrip(r *http.Request) (*http.Response, error) {
 	if !time.Now().Before(turn.expires) {
 		return nil, errors.New("the turn the request was made for has ended")
 	}
-	life := turn.life
-	if caller.OutlivesTurn(r.Context()) {
-		// A send goes out only while its turn runs, but its answer, which
-		// names the task it made, is read also once the turn has ended:
-		// that task is cancelled with the task that sent it (cancelSent).
-		// The request's own deadline bounds it.
-		if turn.life.Err() != nil {
-			return nil, errors.New("the turn the request was made for has ended")
-		}
-		life = context.Background()
-	}
-	return meshToken{t.next, turn.token, life}.RoundTrip(r)
+	return meshToken{t.next, turn.token, turn.life}.RoundTrip(r)
 }
 
 // bodyThen calls then once the body is closed.
