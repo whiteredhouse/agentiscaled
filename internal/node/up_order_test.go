@@ -15,6 +15,7 @@ import (
 
 	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 // upNewNode runs `up` in a terminal for a node that has not joined, with an
@@ -131,6 +132,6 @@ func TestHasIdentityDoesNotWaitForARunningNode(t *testing.T) {
 	}
 	// Starting: the store is locked, with no socket or settings yet.
 	check("starting")
-	write(t, filepath.Join(dir, meshnode.DefaultSocketName), "")
+	write(t, filepath.Join(dir, nodeclient.MeshSocketName), "")
 	check("ready")
 }

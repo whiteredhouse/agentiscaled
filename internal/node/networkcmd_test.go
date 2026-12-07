@@ -20,6 +20,7 @@ import (
 	"github.com/google/agentmesh/api"
 	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 func serveDiscoveryFixture(t *testing.T, dir, socket string, handler http.HandlerFunc) {
@@ -54,7 +55,7 @@ func TestNetworkAgentListIncludesLocalAndRemote(t *testing.T) {
 	for i := range 125 {
 		providers = append(providers, &api.DiscoveredProvider{SrvName: fmt.Sprintf("agent-%03d", i), PeerId: first})
 	}
-	serveDiscoveryFixture(t, dir, meshnode.DefaultSocketName, func(w http.ResponseWriter, r *http.Request) {
+	serveDiscoveryFixture(t, dir, nodeclient.MeshSocketName, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if r.URL.Path != "/mesh/service/discover" || q.Get("type") != "a2a" || q.Get("name") != "" {
 			t.Errorf("unexpected discovery route %s", r.URL)
@@ -103,7 +104,7 @@ func TestNetworkAgentListShowsDrains(t *testing.T) {
 	serveDiscoveryFixture(t, dir, localAgentSocketName, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(localAgentInfo{PeerID: local, Services: []caller.AgentName{"helper", "open"}, Draining: map[caller.AgentName]drainMark{"helper": {Reason: "re-login", Since: since, By: "node", Drained: true}}})
 	})
-	serveDiscoveryFixture(t, dir, meshnode.DefaultSocketName, func(w http.ResponseWriter, r *http.Request) {
+	serveDiscoveryFixture(t, dir, nodeclient.MeshSocketName, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode([]*api.DiscoveredProvider{
 			{SrvName: "reviewer", PeerId: remote, SrvDescription: "reviews", SrvMetadata: map[string]string{caller.DrainMetadataKey: `{"reason":"reboot","since":"2026-01-02T03:04:05Z","by":"node"}`}},
 			{SrvName: "idle", PeerId: remote, SrvMetadata: map[string]string{caller.DrainMetadataKey: `{"since":"2026-01-02T03:04:05Z","by":"node","drained":true}`}},
@@ -167,7 +168,7 @@ func TestNetworkAgentListShowsRuntime(t *testing.T) {
 		// A raw document, as a node of any version could send it.
 		fmt.Fprintf(w, `{"peer_id":%q,"services":["helper","plain"],"runtimes":{"helper":"claude","plain":"Not A Word","Bad/Name":"codex"}}`, local)
 	})
-	serveDiscoveryFixture(t, dir, meshnode.DefaultSocketName, func(w http.ResponseWriter, r *http.Request) {
+	serveDiscoveryFixture(t, dir, nodeclient.MeshSocketName, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode([]*api.DiscoveredProvider{
 			{SrvName: "reviewer", PeerId: remote, SrvMetadata: map[string]string{caller.RuntimeMetadataKey: "codex"}},
 			{SrvName: "odd", PeerId: remote, SrvMetadata: map[string]string{caller.RuntimeMetadataKey: "codex\x1b[2J"}},
@@ -222,7 +223,7 @@ func TestNetworkAgentListShowsModel(t *testing.T) {
 		// A raw document, as a node of any version could send it.
 		fmt.Fprintf(w, `{"peer_id":%q,"services":["helper","plain","old-local","null-local"],"models":{"helper":"sonnet","plain":"","old-local":7,"null-local":null,"Bad/Name":"opus"}}`, local)
 	})
-	serveDiscoveryFixture(t, dir, meshnode.DefaultSocketName, func(w http.ResponseWriter, r *http.Request) {
+	serveDiscoveryFixture(t, dir, nodeclient.MeshSocketName, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode([]*api.DiscoveredProvider{
 			{SrvName: "reviewer", PeerId: remote, SrvMetadata: map[string]string{caller.ModelMetadataKey: "gpt-5.1-codex"}},
 			{SrvName: "bedrock", PeerId: remote, SrvMetadata: map[string]string{caller.ModelMetadataKey: "us.anthropic.claude-opus-4-1-20250805-v1:0"}},

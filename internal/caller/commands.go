@@ -10,7 +10,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
@@ -34,7 +33,7 @@ func ProgressLine(s string) string {
 const nodeStartWait = 45 * time.Second
 
 func readySocket(ctx context.Context, dataDir string) (string, error) {
-	socket := filepath.Join(dataDir, meshnode.DefaultSocketName)
+	socket := filepath.Join(dataDir, nodeclient.MeshSocketName)
 	if err := nodeclient.WaitForSocket(ctx, socket, nodeStartWait); err != nil {
 		if errors.Is(err, nodeclient.ErrSocketDenied) {
 			return "", fmt.Errorf("cannot connect to agentiscaled at %s: a sandbox may block its socket (%w)", socket, err)

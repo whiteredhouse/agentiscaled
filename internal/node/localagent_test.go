@@ -63,7 +63,7 @@ func localAgentsFixture(t *testing.T, role *api.PolicyRole, expiry time.Time, cf
 	if err := n.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	sidecar, err := meshnode.StartSidecarServer(n, "", filepath.Join(dir, meshnode.DefaultSocketName), "", "", "", "")
+	sidecar, err := meshnode.StartSidecarServer(n, "", filepath.Join(dir, nodeclient.MeshSocketName), "", "", "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,7 +355,7 @@ func TestLocalAgentTransportStreamsAndRejectsTCP(t *testing.T) {
 	defer backend.Close()
 	target := strings.Replace(backend.URL, "http://", "http://:backend-secret@", 1)
 	dir := shortTempDir(t)
-	if err := os.Symlink(filepath.Join(authDir, meshnode.DefaultSocketName), filepath.Join(dir, meshnode.DefaultSocketName)); err != nil {
+	if err := os.Symlink(filepath.Join(authDir, nodeclient.MeshSocketName), filepath.Join(dir, nodeclient.MeshSocketName)); err != nil {
 		t.Fatal(err)
 	}
 	server, err := serveLocalAgent(ctx, n, &meshnode.NodeConfigComplete{}, map[caller.AgentName]string{"helper": target}, dir, nil, nil)
@@ -479,7 +479,7 @@ func TestLocalAgentRequiresMeshAuthorization(t *testing.T) {
 	for _, mode := range []string{"allow", "deny", "unavailable", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			n, _, tasks, dir := localAgentFixture(t, localAgentRole(), time.Now().Add(time.Hour), &meshnode.NodeConfigComplete{})
-			path := filepath.Join(dir, meshnode.DefaultSocketName)
+			path := filepath.Join(dir, nodeclient.MeshSocketName)
 			// Move any real fixture listener out of the way before the first call.
 			if err := os.Rename(path, path+".real"); err != nil && !os.IsNotExist(err) {
 				t.Fatal(err)
@@ -572,7 +572,7 @@ func TestNodeAPIRequiresSocket(t *testing.T) {
 		t.Run(fmt.Sprint(hosted), func(t *testing.T) {
 			n, _, _, _ := localAgentFixture(t, localAgentRole(), time.Now().Add(time.Hour), &meshnode.NodeConfigComplete{})
 			dir := shortTempDir(t)
-			path := filepath.Join(dir, meshnode.DefaultSocketName)
+			path := filepath.Join(dir, nodeclient.MeshSocketName)
 			if err := os.WriteFile(path, []byte("keep"), 0600); err != nil {
 				t.Fatal(err)
 			}

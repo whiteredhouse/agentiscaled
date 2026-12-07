@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 const (
@@ -77,7 +77,7 @@ func fakeNode(t *testing.T, rows []RemoteTool) (dir string, calls map[string][]m
 		b, _ := json.Marshal(args["arguments"])
 		return text("reviewed " + string(b))
 	})
-	ln, err := net.Listen("unix", filepath.Join(dir, meshnode.DefaultSocketName))
+	ln, err := net.Listen("unix", filepath.Join(dir, nodeclient.MeshSocketName))
 	if err != nil {
 		t.Fatal(err)
 	}

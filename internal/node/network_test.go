@@ -225,7 +225,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err := node.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	socket, agentSocket := filepath.Join(dir, meshnode.DefaultSocketName), filepath.Join(dir, localAgentSocketName)
+	socket, agentSocket := filepath.Join(dir, nodeclient.MeshSocketName), filepath.Join(dir, localAgentSocketName)
 	network, err := serveTaskNetwork(ctx, socket, agentSocket, func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
 		return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, "")
 	})

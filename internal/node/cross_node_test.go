@@ -90,7 +90,7 @@ func TestTaskTokensAcrossNodes(t *testing.T) {
 	a, _ := node("node-a", nil)
 	dirB, peerB := node("node-b", []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: helper, Env: []string{"CODEX_HOME=" + codexHome}}})
 
-	socketA, agentSocketA := filepath.Join(a, "agentmesh.sock"), filepath.Join(a, localAgentSocketName)
+	socketA, agentSocketA := filepath.Join(a, nodeclient.MeshSocketName), filepath.Join(a, localAgentSocketName)
 	minter := &taskNetwork{node: nodeclient.SocketClient(socketA)}
 	mint := func(claim string, ttl time.Duration) string {
 		t.Helper()

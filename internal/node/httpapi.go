@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 // legacyBindAddr is where nodes served their API over TCP by default before
@@ -102,7 +102,7 @@ func httpAPIStatus(dataDir, bindAddr string, running bool) string {
 // nodeListening tells whether a node answers on its socket in dataDir. A
 // socket file left by a node that crashed does not count.
 func nodeListening(dataDir string) bool {
-	conn, err := net.DialTimeout("unix", filepath.Join(dataDir, meshnode.DefaultSocketName), time.Second)
+	conn, err := net.DialTimeout("unix", filepath.Join(dataDir, nodeclient.MeshSocketName), time.Second)
 	if err != nil {
 		return false
 	}

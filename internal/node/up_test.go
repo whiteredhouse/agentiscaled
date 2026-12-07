@@ -18,6 +18,7 @@ import (
 	"time"
 
 	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 func TestStatusWithoutSavedSettings(t *testing.T) {
@@ -41,7 +42,7 @@ func TestStatusWithoutSavedSettings(t *testing.T) {
 				}
 			}
 			if tc.readyCode > 0 {
-				listener, err := net.Listen("unix", filepath.Join(dir, meshnode.DefaultSocketName))
+				listener, err := net.Listen("unix", filepath.Join(dir, nodeclient.MeshSocketName))
 				if err != nil {
 					t.Fatal(err)
 				}

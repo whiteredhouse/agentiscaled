@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/google/agentmesh/export/standalone"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 // Streamable HTTP is opt-in: a node serves its API on its Unix socket only
@@ -129,7 +129,7 @@ func TestHTTPAPIStatus(t *testing.T) {
 		t.Fatalf("stopped: %q", got)
 	}
 	// A socket file a crashed node left behind is not a running node.
-	socket := filepath.Join(dir, meshnode.DefaultSocketName)
+	socket := filepath.Join(dir, nodeclient.MeshSocketName)
 	l, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
