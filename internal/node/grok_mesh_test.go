@@ -139,7 +139,7 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	socketB := filepath.Join(b, "agentmesh.sock")
+	socketB := filepath.Join(b, nodeclient.MeshSocketName)
 	for {
 		resp, err := nodeclient.SocketClient(socketB).Get("http://agentiscaled/mesh/" + peerA + "/a2a/grok/.well-known/agent-card.json")
 		if err == nil {
