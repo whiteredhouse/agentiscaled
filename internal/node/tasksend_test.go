@@ -367,7 +367,7 @@ type fakeNetwork struct {
 
 func newFakeNetwork(t *testing.T) *fakeNetwork {
 	n := &fakeNetwork{dir: shortTempDir(t), routes: map[string]http.Handler{}}
-	ln, err := net.Listen("unix", filepath.Join(n.dir, meshnode.DefaultSocketName))
+	ln, err := net.Listen("unix", filepath.Join(n.dir, nodeclient.MeshSocketName))
 	if err != nil {
 		t.Fatal(err)
 	}

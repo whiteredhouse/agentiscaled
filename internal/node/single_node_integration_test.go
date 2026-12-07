@@ -91,7 +91,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		if err := node.RegisterService(ctx, &api.RegisterServiceRequest{Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_A2A, Name: a.Name}, Backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: targetURL}}); err != nil {
 			t.Fatal(err)
 		}
-		sidecar, err := meshnode.StartSidecarServer(node, "", filepath.Join(dir, meshnode.DefaultSocketName), "", "", "", "")
+		sidecar, err := meshnode.StartSidecarServer(node, "", filepath.Join(dir, nodeclient.MeshSocketName), "", "", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -103,12 +103,12 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 				t.Fatal("router not admitted")
 			}
 		}
-		client := nodeclient.SocketClient(filepath.Join(dir, meshnode.DefaultSocketName))
+		client := nodeclient.SocketClient(filepath.Join(dir, nodeclient.MeshSocketName))
 		toBridge, fromClient := io.Pipe()
 		toClient, fromBridge := io.Pipe()
 		bridged := make(chan error, 1)
 		go func() {
-			bridged <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: toBridge, Writer: fromBridge}, filepath.Join(dir, meshnode.DefaultSocketName))
+			bridged <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: toBridge, Writer: fromBridge}, filepath.Join(dir, nodeclient.MeshSocketName))
 		}()
 		session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, &mcp.IOTransport{Reader: toClient, Writer: fromClient}, nil)
 		if err != nil {
@@ -245,7 +245,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		deep := &caller.Client{Mesh: meshTokenClient(ctx, filepath.Join(dir, meshnode.DefaultSocketName), deepToken), BaseURL: "http://agentiscaled", Local: meshTokenClient(ctx, filepath.Join(dir, localAgentSocketName), deepToken)}
+		deep := &caller.Client{Mesh: meshTokenClient(ctx, filepath.Join(dir, nodeclient.MeshSocketName), deepToken), BaseURL: "http://agentiscaled", Local: meshTokenClient(ctx, filepath.Join(dir, localAgentSocketName), deepToken)}
 		_, rejected, err := deep.SendTool(ctx, nil, caller.SendInput{Target: target, Text: "nested"})
 		if err != nil {
 			t.Fatal(err)

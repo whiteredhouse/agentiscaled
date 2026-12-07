@@ -14,9 +14,10 @@ import (
 // AgentSocketName is the local agent API socket in the node's data directory.
 const AgentSocketName = "agent.sock"
 
-// MeshSocketName is the Agent Mesh node's local API socket in the node's
-// data directory. It equals the mesh library's default socket name; the
-// caller commands name it here so that they do not link the mesh node.
+// MeshSocketName is the node API socket in the node's data directory: the
+// node serves its Agent Mesh API there, and the caller commands and MCP
+// server connect to it. agentiscaled chooses the name; the mesh library only
+// serves the path it is given.
 const MeshSocketName = "agentmesh.sock"
 
 // ErrSocketDenied reports that this process may not connect to the node's
