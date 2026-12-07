@@ -23,9 +23,9 @@ import (
 //	slow-term    note each SIGTERM, and exit half a grace period after
 //	             the first
 //	spawn-on-term  on SIGTERM, keep running, and a moment later start a
-//	             shell that notes its PID as "late", and on SIGTERM notes
-//	             it as note-term does and exits, as an agent may start a
-//	             tool while it stops
+//	             shell, noting its PID as "late", that on SIGTERM notes it
+//	             as note-term does and exits, as an agent may start a tool
+//	             while it stops
 //	group        start a tool in a process group of its own, as grok does
 //	session      start a tool in a session of its own, as a detached
 //	             Node.js child is
@@ -84,9 +84,14 @@ func helper(words []string) {
 			time.Sleep(100 * time.Millisecond)
 			// A shell starts at once, where this binary may take a
 			// second under -race.
-			cmd := exec.Command("sh", "-c", `trap 'echo "term $$" >> "$0"; exit 0' TERM; echo "late $$" >> "$0"; while :; do sleep 0.05; done`, notes)
+			cmd := exec.Command("sh", "-c", `trap 'echo "term $$" >> "$0"; exit 0' TERM; while :; do sleep 0.05; done`, notes)
 			if err := cmd.Start(); err != nil {
 				os.Exit(4)
+			}
+			note(fmt.Sprintf("late %d", cmd.Process.Pid))
+			// A SIGTERM may come before the shell has set its trap.
+			if cmd.Wait(); cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() == syscall.SIGTERM {
+				note(fmt.Sprintf("term %d", cmd.Process.Pid))
 			}
 		}()
 	}
