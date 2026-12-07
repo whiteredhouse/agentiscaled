@@ -298,6 +298,14 @@ func (t *Client) Send(ctx context.Context, target Target, text, taskID string) (
 	}
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text))
 	msg.TaskID = a2a.TaskID(taskID)
+	if t.Sent != nil {
+		// A hosted agent's send that its turn ends during still gets its
+		// answer, so that the task it made is known and can be cancelled
+		// with the task that sent it.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithValue(context.WithoutCancel(ctx), outlivesTurnKey{}, true), SendOutlivesTurn)
+		defer cancel()
+	}
 	res, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
 	if err != nil {
 		return Task{}, unreachable(target, err)
@@ -310,6 +318,20 @@ func (t *Client) Send(ctx context.Context, target Target, text, taskID string) (
 		sent(string(task.ID), target)
 	}
 	return DescribeTask(task), nil
+}
+
+// SendOutlivesTurn bounds a hosted agent's send once it has gone out, also
+// past the end of the turn that made it (OutlivesTurn).
+const SendOutlivesTurn = 30 * time.Second
+
+type outlivesTurnKey struct{}
+
+// OutlivesTurn says whether a request is a hosted agent's send that has
+// gone out, whose answer the node waits for also once the turn that made it
+// has ended.
+func OutlivesTurn(ctx context.Context) bool {
+	v, _ := ctx.Value(outlivesTurnKey{}).(bool)
+	return v
 }
 
 // Watch waits up to wait for task id to settle, passes each new step of

@@ -1,9 +1,16 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,7 +36,7 @@ func (h *hangingRuntime) Run(ctx context.Context, _ string, req taskRequest) (tu
 // sendingRuntime sends the helper a task without waiting for it, as
 // `task send -no-wait` does, and then ends its turn, or works on until its
 // task is cancelled when the task's text is "stay".
-type sendingRuntime struct{ sent chan string }
+type sendingRuntime struct{ sending, sent chan string }
 
 func (s *sendingRuntime) Describe(card *a2a.AgentCard) { card.Description = "sends" }
 
@@ -41,8 +48,20 @@ func (s *sendingRuntime) Run(ctx context.Context, _ string, req taskRequest) (tu
 	if err != nil {
 		return turnResult{}, err
 	}
-	defer session.Close()
+	defer func() {
+		if ctx.Err() != nil {
+			// A call still served holds a client's close for seconds;
+			// a cancelled runtime's process would just be gone.
+			go session.Close()
+			return
+		}
+		session.Close()
+	}()
+	s.sending <- req.Text
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "send_task", Arguments: map[string]any{"service": "helper", "text": req.Text}})
+	if ctx.Err() != nil {
+		return turnResult{}, ctx.Err()
+	}
 	if err != nil {
 		return turnResult{}, err
 	}
@@ -67,9 +86,17 @@ func TestEndedTaskCancelsTheTasksItSent(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	helper := &hangingRuntime{started: make(chan string, 2), stopped: make(chan string, 2)}
-	sender := &sendingRuntime{sent: make(chan string, 2)}
-	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helper, "caller": sender})
+	helper := &hangingRuntime{started: make(chan string, 3), stopped: make(chan string, 3)}
+	sender := &sendingRuntime{sending: make(chan string, 3), sent: make(chan string, 3)}
+	// The helper's answers to tasks sent to it can be held back, as
+	// though lost on their way.
+	var hold atomic.Pointer[heldAnswer]
+	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helper, "caller": sender}, func(name caller.AgentName, target string) string {
+		if name != "helper" {
+			return target
+		}
+		return holdingFront(t, target, &hold)
+	})
 	callerTarget := caller.Target{Service: "caller"}
 
 	recv := func(what string, ch chan string) string {
@@ -113,6 +140,77 @@ func TestEndedTaskCancelsTheTasksItSent(t *testing.T) {
 			}
 		})
 	}
+
+	// The task ends while its send is on its way, after the helper made
+	// the task but before its answer, which names it, came back: the
+	// send still reads the answer, and the task is cancelled then.
+	t.Run("cancelled while sending", func(t *testing.T) {
+		held := &heldAnswer{arrived: make(chan struct{}), release: make(chan struct{})}
+		hold.Store(held)
+		_, task, err := m.owner.SendTool(ctx, nil, caller.SendInput{Target: callerTarget, Text: "stay"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := recv("the helper's task", helper.started); got != "stay" {
+			t.Fatalf("the helper got %q", got)
+		}
+		select {
+		case <-held.arrived:
+		case <-ctx.Done():
+			t.Fatal("the helper's answer never came")
+		}
+		if _, err := m.owner.Cancel(ctx, callerTarget, task.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		_, done, err := m.owner.GetTool(ctx, nil, caller.GetInput{TaskInput: caller.TaskInput{Target: callerTarget, TaskID: task.TaskID}, WaitSeconds: 10})
+		if err != nil || done.Terminal != "cancelled" {
+			t.Fatalf("the caller's task: %+v %v", done, err)
+		}
+		close(held.release)
+		if got := recv("the helper's task to be cancelled", helper.stopped); got != "stay" {
+			t.Fatalf("the helper stopped %q", got)
+		}
+	})
+}
+
+// heldAnswer holds back one answer to a task sent to an agent: arrived
+// closes once the agent has answered, and the answer goes on its way once
+// release closes.
+type heldAnswer struct{ arrived, release chan struct{} }
+
+// holdingFront serves target through a proxy that holds back the next
+// answer to a sent task (SendMessage) while hold has one to hold.
+func holdingFront(t *testing.T, target string, hold *atomic.Pointer[heldAnswer]) string {
+	t.Helper()
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: u.Scheme, Host: u.Host})
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if resp.Request.Header.Get("X-Test-Send") == "" {
+			return nil
+		}
+		if h := hold.Swap(nil); h != nil {
+			close(h.arrived)
+			<-h.release
+		}
+		return nil
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			if bytes.Contains(body, []byte(`"SendMessage"`)) || bytes.Contains(body, []byte(`"message/send"`)) {
+				r.Header.Set("X-Test-Send", "1")
+			}
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	front, _ := url.Parse(srv.URL)
+	front.User, front.Path = u.User, u.Path
+	return front.String()
 }
 
 // Once its task has ended, a task's record lets no send out, and hands a
@@ -132,7 +230,12 @@ func TestSentTasksAfterTheirTaskEnded(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cancelled []string
-	tasks, claim := s.end(func(claim string, t sentTask) { cancelled = append(cancelled, claim+" "+t.id) })
+	pending, settled := 0, 0
+	tasks, claim := s.end(func(claim string, t sentTask) { cancelled = append(cancelled, claim+" "+t.id) },
+		func(n int) { pending += n }, func() { settled++ })
+	if pending != 1 {
+		t.Errorf("end counted %d sends on their way, want 1", pending)
+	}
 	if len(tasks) != 1 || tasks[0].id != "early" || claim != "agentiscale-task/1/parent" {
 		t.Fatalf("end gave %+v as %q", tasks, claim)
 	}
@@ -143,7 +246,38 @@ func TestSentTasksAfterTheirTaskEnded(t *testing.T) {
 	if len(cancelled) != 1 || cancelled[0] != "agentiscale-task/1/parent late" {
 		t.Errorf("the send that came back late went to cancel as %q", cancelled)
 	}
-	if more, _ := s.end(func(string, sentTask) {}); more != nil {
+	if settled != 1 {
+		t.Errorf("%d sends came back as settled, want 1", settled)
+	}
+	if more, _ := s.end(func(string, sentTask) {}, func(int) {}, func() {}); more != nil {
 		t.Errorf("a second end gave %+v to cancel again", more)
+	}
+}
+
+// A node that stops waits (settle) for the sends that were on their way
+// when their task ended, since each may yet name a task to cancel.
+func TestSettleWaitsForSendsOnTheirWay(t *testing.T) {
+	t.Parallel()
+	n := &taskNetwork{grants: map[[32]byte]*networkGrant{}, byTask: map[a2a.TaskID]*networkGrant{}, sent: map[a2a.TaskID]*sentTasks{}}
+	_, drop, err := n.sentBy("parent").Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.forget("parent")
+	settled := make(chan struct{})
+	go func() {
+		n.settle(t.Context())
+		close(settled)
+	}()
+	select {
+	case <-settled:
+		t.Fatal("settle returned while a send was on its way")
+	case <-time.After(200 * time.Millisecond):
+	}
+	drop()
+	select {
+	case <-settled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("settle did not return once the send came back")
 	}
 }
