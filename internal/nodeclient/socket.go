@@ -18,7 +18,7 @@ const AgentSocketName = "agent.sock"
 // node serves its Agent Mesh API there, and the caller commands and MCP
 // server connect to it. agentiscaled chooses the name; the mesh library only
 // serves the path it is given.
-const MeshSocketName = "agentmesh.sock"
+const MeshSocketName = "mesh.sock"
 
 // ErrSocketDenied reports that this process may not connect to the node's
 // socket, typically because a client's sandbox blocks Unix sockets. Waiting
