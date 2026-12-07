@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +96,9 @@ type taskNetwork struct {
 
 	// calls are the tool calls being served, of every grant.
 	calls sync.WaitGroup
+	// cancelling are the cancels of tasks that ended tasks sent
+	// (cancelSent).
+	cancelling sync.WaitGroup
 	// admitted, if set, learns of each request ServeHTTP lets through to
 	// a grant; tests use it.
 	admitted func()
@@ -228,6 +233,13 @@ type sentTasks struct {
 	mu      sync.Mutex
 	tasks   map[sentTask]bool
 	sending int
+	// claim names the sender these tasks went out as (taskClaim): the
+	// agents they went to show them to it alone, so only it can cancel
+	// them.
+	claim string
+	// ended, once the task that sent these has ended, cancels a task whose
+	// send comes back after that; no new send is let out.
+	ended func(claim string, t sentTask)
 }
 
 // sentTask names a task by the agent it went to and the ID that agent gave
@@ -246,6 +258,9 @@ const maxSentTasks = 64
 func (s *sentTasks) Reserve() (sent func(id string, target caller.Target), drop func(), err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ended != nil {
+		return nil, nil, errors.New("refused: your task has ended")
+	}
 	if len(s.tasks)+s.sending >= maxSentTasks {
 		return nil, nil, fmt.Errorf("refused: your task may send at most %d tasks", maxSentTasks)
 	}
@@ -259,8 +274,36 @@ func (s *sentTasks) Reserve() (sent func(id string, target caller.Target), drop 
 			record()
 		})
 	}
-	return func(id string, target caller.Target) { end(func() { s.tasks[sentTask{target, id}] = true }) },
+	return func(id string, target caller.Target) {
+			end(func() {
+				t := sentTask{target, id}
+				s.tasks[t] = true
+				if s.ended != nil {
+					s.ended(s.claim, t)
+				}
+			})
+		},
 		func() { end(func() {}) }, nil
+}
+
+// named records the sender these tasks go out as.
+func (s *sentTasks) named(claim string) {
+	s.mu.Lock()
+	s.claim = claim
+	s.mu.Unlock()
+}
+
+// end marks the task that sent these as ended, and gives the tasks it sent
+// and the sender they went out as, to cancel. A task whose send comes back
+// later goes to cancel then.
+func (s *sentTasks) end(cancel func(claim string, t sentTask)) (tasks []sentTask, claim string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended != nil {
+		return nil, s.claim
+	}
+	s.ended = cancel
+	return slices.Collect(maps.Keys(s.tasks)), s.claim
 }
 
 // Check says whether the task is one these were sent as, to target.
@@ -353,6 +396,7 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, task a2
 	if err != nil {
 		return access, func() {}, err
 	}
+	n.sentBy(task).named(claim)
 	expires := time.Now().Add(ttl)
 	token, err := n.mint(ctx, claim, expires)
 	if err != nil {
@@ -408,12 +452,14 @@ func (n *taskNetwork) sentBy(task a2a.TaskID) *sentTasks {
 	return s
 }
 
-// forget drops the record of the tasks task has sent, once it has ended.
+// forget closes task's network once the task has ended, however it ended,
+// and cancels the tasks it sent (cancelSent).
 func (n *taskNetwork) forget(task a2a.TaskID) {
 	if n == nil {
 		return
 	}
 	n.mu.Lock()
+	sent := n.sent[task]
 	delete(n.sent, task)
 	g := n.byTask[task]
 	delete(n.byTask, task)
@@ -424,6 +470,92 @@ func (n *taskNetwork) forget(task a2a.TaskID) {
 	n.mu.Unlock()
 	if g != nil {
 		g.close()
+	}
+	if sent != nil {
+		n.cancelSent(sent)
+	}
+}
+
+// sentCancelTimeout bounds the cancel of the tasks an ended task sent.
+const sentCancelTimeout = 30 * time.Second
+
+// cancelSent cancels the tasks that an ended task sent, and each one whose
+// send comes back later. Nothing can follow, answer or take the result of
+// such a task now: only the task that sent it could, as its sender. So it
+// would keep its agent at work for no one, such as one sent with task send
+// -no-wait by a turn that was then cancelled. Each cancel goes to the agent
+// as that sender, the only one the agent lets cancel the task, with a token
+// the node mints for the cancels alone. A task that has already ended is
+// left as it is.
+func (n *taskNetwork) cancelSent(sent *sentTasks) {
+	cancel := func(claim string, tasks ...sentTask) {
+		n.cancelling.Go(func() { n.cancelTasks(claim, tasks) })
+	}
+	if tasks, claim := sent.end(func(claim string, t sentTask) { cancel(claim, t) }); len(tasks) > 0 {
+		cancel(claim, tasks...)
+	}
+}
+
+func (n *taskNetwork) cancelTasks(claim string, tasks []sentTask) {
+	if claim == "" {
+		// No turn of the task got a token, so it sent nothing.
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sentCancelTimeout)
+	defer cancel()
+	token, err := n.mint(ctx, claim, time.Now().Add(sentCancelTimeout))
+	if err != nil {
+		log.Printf("cancel the %d tasks that ended task %s sent: %v", len(tasks), claim, err)
+		return
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := n.revoke(ctx, token); err != nil {
+			// It expires with sentCancelTimeout.
+			log.Printf("revoke the token that cancelled the tasks %s sent: %v", claim, err)
+		}
+	}()
+	c := &caller.Client{
+		Mesh:    meshTokenClient(ctx, n.socket, token),
+		BaseURL: "http://agentiscaled",
+		Local:   meshTokenClient(ctx, n.agentSocket, token),
+	}
+	var wg sync.WaitGroup
+	for _, t := range tasks {
+		wg.Go(func() {
+			if err := cancelSentTask(ctx, c, t); err != nil {
+				log.Printf("cancel task %s that ended task %s sent to %s: %v", t.id, claim, t.target.Service, err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// cancelSentTask cancels t unless it has already ended.
+func cancelSentTask(ctx context.Context, c *caller.Client, t sentTask) error {
+	tasks, err := c.TaskClient(ctx, t.target)
+	if err != nil {
+		return err
+	}
+	_, err = tasks.CancelTask(ctx, &a2a.CancelTaskRequest{ID: a2a.TaskID(t.id)})
+	if errors.Is(err, a2a.ErrTaskNotCancelable) {
+		return nil
+	}
+	return err
+}
+
+// settle waits, until ctx ends, for the cancels of the tasks that ended
+// tasks sent. Call it once no task can end any more.
+func (n *taskNetwork) settle(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		n.cancelling.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 

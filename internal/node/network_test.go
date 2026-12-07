@@ -196,10 +196,18 @@ func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 // A hosted agent calls another agent with its task's sealed token, which
 // the node checks, and which nothing accepts once the task has ended. The
 // agent it calls works at the delegation bound, so without the network.
-func TestHostedAgentCallsAnotherAgent(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+// localMesh is a node joined to a stand-in mesh, hosting agents that reach
+// each other through its network API (taskNetwork), as on a real node.
+type localMesh struct {
+	pid, socket, agentSocket string
+	network                  *taskNetwork
+	// owner is the node owner's client.
+	owner *caller.Client
+}
+
+// newLocalMesh starts a node hosting runtimes until ctx ends.
+func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentName]runtime) *localMesh {
+	t.Helper()
 	dir := shortTempDir(t)
 	mesh := newStandInMesh(t, "fine")
 	routerAddr := standInRouter(t, mesh.key)
@@ -208,7 +216,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(func() { store.Close() })
 	id, _ := peer.Decode(pid)
 	token, err := meshnode.MintBootstrapBiscuitToken(mesh.key, id, api.RoleNode, time.Now().Add(time.Hour), []*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"*"}, AllowedTargets: []string{"*"}, AllowedPublish: []string{"*"}}}, nil)
 	if err != nil {
@@ -221,7 +229,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer node.Teardown()
+	t.Cleanup(func() { node.Teardown() })
 	if err := node.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -232,12 +240,14 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every call served has returned before the test ends.
-	defer network.wait()
-	helperRT := newFixture()
-	callerRT := &callingRuntime{helper: helperRT, tokens: make(chan string, 1)}
+	// Every call served, and every cancel of a sent task, has returned
+	// before the test ends.
+	t.Cleanup(func() {
+		network.wait()
+		network.cancelling.Wait()
+	})
 	targets := map[caller.AgentName]string{}
-	for name, rt := range map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT} {
+	for name, rt := range runtimes {
 		svc, err := newAgentService(t.TempDir(), rt, dir, name, string(name))
 		if err != nil {
 			t.Fatal(err)
@@ -254,12 +264,12 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sidecar.Shutdown(context.Background())
+	t.Cleanup(func() { sidecar.Shutdown(context.Background()) })
 	localAPI, err := serveLocalAgent(ctx, node, &meshnode.NodeConfigComplete{}, targets, dir, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer localAPI.Close()
+	t.Cleanup(func() { localAPI.Close() })
 	for !node.IsConnected() {
 		select {
 		case <-time.After(10 * time.Millisecond):
@@ -267,9 +277,21 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 			t.Fatal("router not admitted")
 		}
 	}
+	owner := &caller.Client{Mesh: nodeclient.SocketClient(socket), BaseURL: "http://agentiscaled", Local: nodeclient.SocketClient(agentSocket)}
+	return &localMesh{pid: pid, socket: socket, agentSocket: agentSocket, network: network, owner: owner}
+}
+
+func TestHostedAgentCallsAnotherAgent(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	helperRT := newFixture()
+	callerRT := &callingRuntime{helper: helperRT, tokens: make(chan string, 1)}
+	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT})
+	pid, socket, agentSocket, network := m.pid, m.socket, m.agentSocket, m.network
 
 	// The owner asks the caller, which asks the helper.
-	owner := &caller.Client{Mesh: nodeclient.SocketClient(socket), BaseURL: "http://agentiscaled", Local: nodeclient.SocketClient(agentSocket)}
+	owner := m.owner
 	_, sent, err := owner.SendTool(ctx, nil, caller.SendInput{Target: caller.Target{Service: "caller"}, Text: "x"})
 	if err != nil {
 		t.Fatal(err)
