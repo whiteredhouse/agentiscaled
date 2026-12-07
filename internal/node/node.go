@@ -579,13 +579,16 @@ func run(ctx context.Context, c config) error {
 			host.mu.RLock()
 			running := slices.Clone(host.running)
 			host.mu.RUnlock()
+			ctx, cancel := context.WithTimeout(context.Background(), agentsStopWait)
+			defer cancel()
 			for _, r := range running {
 				<-r.done
+				// A service is done before its last runs are: each
+				// ends its task, which cancels the tasks it sent.
+				waitGroup(ctx, &r.svc.runs)
 			}
 			// The tasks they ended may have sent tasks to other agents,
 			// which go on working for no one until cancelled.
-			ctx, cancel := context.WithTimeout(context.Background(), sentCancelTimeout)
-			defer cancel()
 			network.settle(ctx)
 		})
 		defer stopAgents()

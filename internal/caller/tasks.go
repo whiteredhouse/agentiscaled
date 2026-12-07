@@ -46,7 +46,11 @@ type Client struct {
 // An owner's client leaves Sent nil.
 type SentTasks interface {
 	Check(id string, target Target) error
-	Reserve() (record func(string, Target), release func(), err error)
+	// Reserve records a send to target before it goes out, under the
+	// message ID it must go out with. sent records the task its answer
+	// names; unsent drops a send that never went out. A send that went out
+	// but got no answer calls neither.
+	Reserve(target Target) (messageID string, sent func(taskID string), unsent func(), err error)
 }
 
 // mayUse refuses a hosted agent a task it did not send.
@@ -279,25 +283,32 @@ func (t *Client) Send(ctx context.Context, target Target, text, taskID string) (
 	if strings.TrimSpace(text) == "" {
 		return Task{}, errors.New("text is empty")
 	}
-	// A hosted agent's new task takes its place before it goes out.
-	sent, drop := func(string, Target) {}, func() {}
+	// A hosted agent's new task is recorded before it goes out, under the
+	// message ID it goes out with.
+	var messageID string
+	sent, unsent := func(string) {}, func() {}
 	if taskID != "" {
 		if err := t.mayUse(target, taskID); err != nil {
 			return Task{}, err
 		}
 	} else if t.Sent != nil {
 		var err error
-		if sent, drop, err = t.Sent.Reserve(); err != nil {
+		if messageID, sent, unsent, err = t.Sent.Reserve(target); err != nil {
 			return Task{}, err
 		}
 	}
-	defer drop()
 	c, err := t.TaskClient(ctx, target)
 	if err != nil {
+		unsent()
 		return Task{}, err
 	}
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(text))
+	if messageID != "" {
+		msg.ID = messageID
+	}
 	msg.TaskID = a2a.TaskID(taskID)
+	// From here the message may have reached the agent: without an answer
+	// the send stays recorded by its message ID alone.
 	res, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
 	if err != nil {
 		return Task{}, unreachable(target, err)
@@ -307,7 +318,7 @@ func (t *Client) Send(ctx context.Context, target Target, text, taskID string) (
 		return Task{}, fmt.Errorf("the agent answered with %T, not a task", res)
 	}
 	if taskID == "" {
-		sent(string(task.ID), target)
+		sent(string(task.ID))
 	}
 	return DescribeTask(task), nil
 }

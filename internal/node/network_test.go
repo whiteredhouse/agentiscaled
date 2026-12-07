@@ -205,8 +205,10 @@ type localMesh struct {
 	owner *caller.Client
 }
 
-// newLocalMesh starts a node hosting runtimes until ctx ends.
-func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentName]runtime) *localMesh {
+// newLocalMesh starts a node hosting runtimes until ctx ends. front, if
+// set, may put a server of its own in front of each agent: it takes the
+// agent's URL and gives the one the node is to use.
+func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentName]runtime, front func(caller.AgentName, string) string) *localMesh {
 	t.Helper()
 	dir := shortTempDir(t)
 	mesh := newStandInMesh(t, "fine")
@@ -256,6 +258,9 @@ func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentNa
 		if targets[name], _, err = serveAgent(ctx, svc, name.String()); err != nil {
 			t.Fatal(err)
 		}
+		if front != nil {
+			targets[name] = front(name, targets[name])
+		}
 		if err := node.RegisterService(ctx, &api.RegisterServiceRequest{Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_A2A, Name: name.String()}, Backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: targets[name]}}); err != nil {
 			t.Fatal(err)
 		}
@@ -287,7 +292,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	defer cancel()
 	helperRT := newFixture()
 	callerRT := &callingRuntime{helper: helperRT, tokens: make(chan string, 1)}
-	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT})
+	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT}, nil)
 	pid, socket, agentSocket, network := m.pid, m.socket, m.agentSocket, m.network
 
 	// The owner asks the caller, which asks the helper.
@@ -523,57 +528,70 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 }
 
 // No more tasks go out than the bound allows, however many sends run at
-// once, and a send that fails gives its place back.
+// once; a send that never went out gives its place back, and one that went
+// out without an answer keeps it.
 func TestSentTasksBound(t *testing.T) {
 	t.Parallel()
-	s := &sentTasks{tasks: map[sentTask]bool{}}
+	helper := caller.Target{Service: "helper"}
+	s := newSentTasks()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	reserved := 0
+	ids := map[string]bool{}
 	for i := range maxSentTasks + 10 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sent, _, err := s.Reserve()
+			id, sent, _, err := s.Reserve(helper)
 			if err != nil {
 				return
 			}
 			mu.Lock()
 			reserved++
+			ids[id] = true
 			mu.Unlock()
-			sent(fmt.Sprint(i), caller.Target{Service: "helper"})
+			sent(fmt.Sprint(i))
 		}()
 	}
 	wg.Wait()
-	if reserved != maxSentTasks || len(s.tasks) != maxSentTasks {
-		t.Fatalf("%d sends went out, %d recorded; the bound is %d", reserved, len(s.tasks), maxSentTasks)
+	if reserved != maxSentTasks || len(s.tasks) != maxSentTasks || len(ids) != maxSentTasks {
+		t.Fatalf("%d sends went out with %d message IDs, %d recorded; the bound is %d", reserved, len(ids), len(s.tasks), maxSentTasks)
 	}
-	if _, _, err := s.Reserve(); err == nil {
+	if _, _, _, err := s.Reserve(helper); err == nil {
 		t.Fatal("a send went out past the bound")
 	}
-	s = &sentTasks{tasks: map[sentTask]bool{}}
+	s = newSentTasks()
 	for range maxSentTasks {
-		_, drop, err := s.Reserve()
+		_, _, unsent, err := s.Reserve(helper)
 		if err != nil {
 			t.Fatal(err)
 		}
-		drop()
-		drop() // once only
+		unsent()
+		unsent() // once only
 	}
-	if _, _, err := s.Reserve(); err != nil || s.sending != 1 {
-		t.Fatalf("failed sends kept their places: %v, %d sending", err, s.sending)
+	if _, _, _, err := s.Reserve(helper); err != nil || len(s.sends) != 1 {
+		t.Fatalf("sends that never went out kept their places: %v, %d recorded", err, len(s.sends))
+	}
+	s = newSentTasks()
+	for range maxSentTasks {
+		if _, _, _, err := s.Reserve(helper); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err := s.Reserve(helper); err == nil {
+		t.Fatal("sends without answers gave their places back")
 	}
 
 	// Two agents may give their tasks the same ID: both stay the sender's,
 	// each with its own agent, and both count.
-	s = &sentTasks{tasks: map[sentTask]bool{}}
+	s = newSentTasks()
 	a, b := caller.Target{Service: "a"}, caller.Target{Service: "b", PeerID: testSender}
 	for _, target := range []caller.Target{a, b} {
-		sent, _, err := s.Reserve()
+		_, sent, _, err := s.Reserve(target)
 		if err != nil {
 			t.Fatal(err)
 		}
-		sent("1", target)
+		sent("1")
 	}
 	if s.Check("1", a) != nil || s.Check("1", b) != nil || len(s.tasks) != 2 {
 		t.Fatalf("tasks with one ID at two agents: %v", s.tasks)

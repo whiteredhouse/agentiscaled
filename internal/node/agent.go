@@ -71,6 +71,12 @@ const (
 	// latest step.
 	metaProgress    = "agentiscale.progress"
 	metaDuplicateOf = "agentiscale.duplicate_of"
+	// metaFence on a message asks which task an earlier message with its
+	// ID, from the same sender, made, and fences that ID if none: the
+	// answer is a refusal with metaDuplicateOf, or with metaFence when the
+	// earlier message never came, which is refused from then on
+	// (taskNetwork.cancelSent).
+	metaFence = "agentiscale.fence"
 )
 
 // runtime runs the tasks of a hosted agent with one agent CLI. The agent
@@ -332,6 +338,11 @@ type agentService struct {
 	// network to each turn of its tasks that may delegate.
 	name    caller.AgentName
 	network *taskNetwork
+
+	// runs are the turns admitted and not over yet, each until its task
+	// lets go of what it holds over its turns (endTask), if it ends: the
+	// node waits for them before it cancels what their tasks sent.
+	runs sync.WaitGroup
 
 	mu      sync.Mutex
 	current *agentRun
@@ -619,6 +630,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			prior = *waiting
 			depth = prior.depth
 		}
+		defer s.runs.Done()
 		defer s.finish(run)
 		// From here the task either asks the caller a question, and waits
 		// for the answer, or ends: on every other path, whatever it holds
@@ -1031,6 +1043,9 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		return nil, prior, "refused: only the task's sender can answer", nil
 	case from.depth > maxDelegationDepth:
 		return nil, prior, fmt.Sprintf("refused: delegation depth above %d", maxDelegationDepth), nil
+	case prior == nil && execCtx.Message.Metadata[metaFence] == true:
+		why, meta := s.fenceLocked(sender, execCtx)
+		return nil, prior, why, meta
 	case strings.TrimSpace(request) == "":
 		return nil, prior, "refused: the request has no text", nil
 	}
@@ -1053,8 +1068,25 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		s.removeWaitLocked(execCtx.TaskID)
 	}
 	// An answer continues a task that already executed its previous turn.
+	s.runs.Add(1)
 	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: time.Now()}
 	return s.current, prior, "", nil
+}
+
+// fenceLocked answers a fence (metaFence): it names the task an earlier
+// message with the fence's ID made, or records the ID as taken by the
+// fence, so that the earlier message, should it still come, is refused as
+// delivered.
+func (s *agentService) fenceLocked(sender string, execCtx *a2asrv.ExecutorContext) (string, map[string]any) {
+	id := execCtx.Message.ID
+	if first, ok := s.delivered.first(sender, id); ok {
+		return fmt.Sprintf("refused: message %s was already delivered as task %s", id, first), map[string]any{metaDuplicateOf: string(first)}
+	}
+	if err := s.delivered.record(sender, id, execCtx.TaskID); err != nil {
+		log.Printf("agent service: record a fence: %v", err)
+		return "refused: the node could not record the fence", nil
+	}
+	return fmt.Sprintf("refused: message %s never came, and will be refused if it does", id), map[string]any{metaFence: true}
 }
 
 // agentActivity is what an agent is doing now, as `agentiscaled agent
