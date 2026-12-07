@@ -321,9 +321,12 @@ func (s *slowStop) Run(ctx context.Context, _ string, _ taskRequest) (turnResult
 }
 
 // A run counts until its task has let go of its network (endTask), which
-// cancels what the task sent: a stopping node waits for it before it closes
-// the API those cancels go through.
-func TestRunsCountUntilTheirTasksEnd(t *testing.T) {
+// cancels what the task sent: a stopping node waits for it (settle) before
+// it closes the API those cancels go through. The count is the network's,
+// so it covers the runs of every agent served with it, also one that a
+// reload took away while its task was still ending, which the node no
+// longer lists as running; this agent is in no list either.
+func TestSettleWaitsForRunsUntilTheirTasksEnd(t *testing.T) {
 	t.Parallel()
 	h := newAgentHarness(t, testSender)
 	network, _ := fakeNodeNetworkServer(t)
@@ -344,10 +347,41 @@ func TestRunsCountUntilTheirTasksEnd(t *testing.T) {
 	go h.client.CancelTask(context.Background(), &a2a.CancelTaskRequest{ID: task.ID})
 	// The run is cancelled, and stops slowly.
 	<-rt.cancelled
-	h.svc.runs.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	network.settle(ctx)
 	network.mu.Lock()
 	defer network.mu.Unlock()
 	if network.byTask[task.ID] != nil {
 		t.Fatal("the run was over before its task let go of its network")
 	}
+}
+
+// A workCount, unlike a sync.WaitGroup, may count more while it is waited
+// for, as a task's cancels are queued while a stopping node waits.
+func TestWorkCountTakesMoreWhileWaited(t *testing.T) {
+	t.Parallel()
+	var c workCount
+	for range 200 {
+		c.add()
+		waited := make(chan struct{})
+		go func() {
+			c.wait(context.Background())
+			close(waited)
+		}()
+		c.add()
+		c.done()
+		select {
+		case <-waited:
+			t.Fatal("the wait ended while work was counted")
+		default:
+		}
+		c.done()
+		<-waited
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.add()
+	cancel()
+	c.wait(ctx)
+	c.done()
 }

@@ -583,12 +583,11 @@ func run(ctx context.Context, c config) error {
 			defer cancel()
 			for _, r := range running {
 				<-r.done
-				// A service is done before its last runs are: each
-				// ends its task, which cancels the tasks it sent.
-				waitGroup(ctx, &r.svc.runs)
 			}
-			// The tasks they ended may have sent tasks to other agents,
-			// which go on working for no one until cancelled.
+			// A service is done before its last turns are, as is one a
+			// reload took away: each turn ends its task, which cancels
+			// the tasks it sent to other agents, which would go on
+			// working for no one.
 			network.settle(ctx)
 		})
 		defer stopAgents()

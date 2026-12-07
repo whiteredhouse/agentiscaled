@@ -94,11 +94,15 @@ type taskNetwork struct {
 	discover func(context.Context) ([]*api.DiscoveredProvider, error)
 	node     *http.Client
 
+	// runs are the turns of the agents served with this network, from
+	// their admission until their task let go of what it holds over its
+	// turns (endTask), also those of an agent a reload took away.
+	runs workCount
 	// calls are the tool calls being served, of every grant.
-	calls sync.WaitGroup
+	calls workCount
 	// cancelling are the cancels of tasks that ended tasks sent
 	// (cancelSent).
-	cancelling sync.WaitGroup
+	cancelling workCount
 	// admitted, if set, learns of each request ServeHTTP lets through to
 	// a grant; tests use it.
 	admitted func()
@@ -584,8 +588,9 @@ func cancelSentTask(ctx context.Context, c *caller.Client, t sentTask) error {
 // messageID, sent before as the same sender: the agent names it
 // (metaDuplicateOf), or, if the message never reached it, says so and
 // refuses it from then on (metaFence), so that it never starts. It returns
-// "" for a message that made no task. An agent too old to know metaFence
-// refuses the request, which has no text, and starts nothing either.
+// "" for a message that made no task. An agent on a node too old to know
+// metaFence refuses the request, which has no text, and so cannot say: if
+// the message reached it, its task runs on until it ends.
 func fenceSend(ctx context.Context, tasks *a2aclient.Client, messageID string) (string, error) {
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(""))
 	msg.ID = messageID
@@ -600,32 +605,72 @@ func fenceSend(ctx context.Context, tasks *a2aclient.Client, messageID string) (
 	}
 	first, _ := task.Metadata[metaDuplicateOf].(string)
 	if first == "" && task.Metadata[metaFence] != true {
-		return "", fmt.Errorf("the agent did not say whether message %s reached it: %s", messageID, caller.DescribeTask(task).Message)
+		return "", fmt.Errorf("the agent did not say whether message %s reached it, as a node older than this one does, so a task it made of it runs on until it ends: %s", messageID, caller.DescribeTask(task).Message)
 	}
 	return first, nil
 }
 
-// settle waits, until ctx ends, for the tool calls still served and the
-// cancels of the tasks that ended tasks sent. Call it once no task can end
-// any more: a send that a tool call makes may yet queue a cancel.
+// settle waits, until ctx ends, for the turns still running, the tool calls
+// still served and the cancels of the tasks that ended tasks sent, in that
+// order: a turn's task queues cancels as it ends, and a send that a tool
+// call makes may queue one when its answer comes. Call it once no agent
+// takes a task any more.
 func (n *taskNetwork) settle(ctx context.Context) {
-	waitGroup(ctx, &n.calls)
-	waitGroup(ctx, &n.cancelling)
+	n.runs.wait(ctx)
+	n.calls.wait(ctx)
+	n.cancelling.wait(ctx)
 }
 
 // agentsStopWait bounds how long a stopping node waits for its agents'
 // tasks to end and for the cancels of the tasks they sent.
 const agentsStopWait = time.Minute
 
-// waitGroup waits for wg until ctx ends.
-func waitGroup(ctx context.Context, wg *sync.WaitGroup) {
-	done := make(chan struct{})
+// workCount counts work under way. Unlike a sync.WaitGroup, it may count
+// more while something waits for it.
+type workCount struct {
+	mu sync.Mutex
+	n  int
+	// idle is closed when n drops to 0.
+	idle chan struct{}
+}
+
+func (p *workCount) add() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n == 0 {
+		p.idle = make(chan struct{})
+	}
+	p.n++
+}
+
+func (p *workCount) done() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n--; p.n == 0 {
+		close(p.idle)
+	}
+}
+
+// Go runs f, counted until it returns.
+func (p *workCount) Go(f func()) {
+	p.add()
 	go func() {
-		wg.Wait()
-		close(done)
+		defer p.done()
+		f()
 	}()
+}
+
+// wait waits, until ctx ends, for the count to drop to 0.
+func (p *workCount) wait(ctx context.Context) {
+	p.mu.Lock()
+	if p.n == 0 {
+		p.mu.Unlock()
+		return
+	}
+	idle := p.idle
+	p.mu.Unlock()
 	select {
-	case <-done:
+	case <-idle:
 	case <-ctx.Done():
 	}
 }
@@ -672,8 +717,8 @@ func (n *taskNetwork) newGrant(agent caller.AgentName, sent *sentTasks) (*networ
 	// A call ends with its turn, also one waiting for a task to settle.
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			n.calls.Add(1)
-			defer n.calls.Done()
+			n.calls.add()
+			defer n.calls.done()
 			t := g.current()
 			// A request may take its time between its admission and
 			// here: a tool call runs only while the bearer that sent it
@@ -895,7 +940,17 @@ func (n *taskNetwork) reaches(req mcp.Request, g *networkGrant) bool {
 }
 
 // wait waits for the tool calls being served to return.
-func (n *taskNetwork) wait() { n.calls.Wait() }
+func (n *taskNetwork) wait() { n.calls.wait(context.Background()) }
+
+// holdRun counts an admitted turn of an agent served with n until the
+// returned func is called: settle waits for it. A nil n counts nothing.
+func (n *taskNetwork) holdRun() (release func()) {
+	if n == nil {
+		return func() {}
+	}
+	n.runs.add()
+	return sync.OnceFunc(n.runs.done)
+}
 
 // networkTicketPath is where the network bridge redeems its ticket, beside
 // the MCP endpoint.

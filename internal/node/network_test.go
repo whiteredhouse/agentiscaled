@@ -246,7 +246,7 @@ func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentNa
 	// before the test ends.
 	t.Cleanup(func() {
 		network.wait()
-		network.cancelling.Wait()
+		network.cancelling.wait(context.Background())
 	})
 	targets := map[caller.AgentName]string{}
 	for name, rt := range runtimes {
