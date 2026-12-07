@@ -71,9 +71,6 @@ func RunTaskCancel(ctx context.Context, args []string, out, errOut io.Writer) er
 		return nil
 	}
 
-	if err := nodestate.CheckHalt(o.dataDir); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, o.timeout)
 	defer cancel()
 	tasks, err := openNetwork(ctx, o.dataDir)

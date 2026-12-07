@@ -135,10 +135,6 @@ func RunTaskSend(ctx context.Context, args []string, stdin io.Reader, out, errOu
 	if o.timeout <= 0 {
 		return errors.New("-timeout must be positive")
 	}
-
-	if err := nodestate.CheckHalt(o.dataDir); err != nil {
-		return err
-	}
 	// -timeout counts from now, waiting for a node that is starting too.
 	deadline := time.Now().Add(o.timeout)
 	ctx, cancel := context.WithDeadline(ctx, deadline)

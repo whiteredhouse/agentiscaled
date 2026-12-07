@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // In a hosted agent's turn, the network and task commands call the turn's
@@ -22,7 +25,13 @@ func TestTaskCommandsInATurn(t *testing.T) {
 	t.Setenv(caller.NetworkURLEnv, access.URL)
 	t.Setenv(caller.NetworkTokenEnv, access.Token)
 	// No node here: a command that took the socket would fail to find it.
+	// The data directory's node has halted, which is no matter to a turn
+	// of another node's.
 	dataDir := t.TempDir()
+	halt, _ := json.Marshal(nodestate.Halt{Reason: "credential_refused", Message: "this node has halted"})
+	if err := os.WriteFile(filepath.Join(dataDir, nodestate.HaltFile), halt, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 
 	var out, errOut bytes.Buffer
@@ -47,6 +56,22 @@ func TestTaskCommandsInATurn(t *testing.T) {
 		t.Errorf("task send in a turn: %v (%s)", err, errOut.String())
 	}
 	checkNodeCalls(t, calls(), "turn-token")
+	ref := testSender + "/helper/no-such-task"
+	for name, run := range map[string]func() error{
+		"network agent card": func() error {
+			return caller.RunNetwork(ctx, []string{"agent", "card", "helper", "-data-dir", dataDir}, strings.NewReader(""), io.Discard, io.Discard)
+		},
+		"task wait": func() error {
+			return caller.RunTaskWait(ctx, []string{"-data-dir", dataDir, "-timeout", "5s", ref}, io.Discard, io.Discard)
+		},
+		"task cancel": func() error {
+			return caller.RunTaskCancel(ctx, []string{"-data-dir", dataDir, ref}, io.Discard, io.Discard)
+		},
+	} {
+		if err := run(); err != nil && strings.Contains(err.Error(), "halted") {
+			t.Errorf("%s in a turn read the data directory's halt: %v", name, err)
+		}
+	}
 
 	if err := caller.RunNetwork(ctx, []string{"tool", "find", "-data-dir", dataDir}, strings.NewReader(""), io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "not open to an agent's task") {
 		t.Errorf("network tool in a turn: %v", err)

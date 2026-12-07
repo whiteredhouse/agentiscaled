@@ -68,9 +68,6 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 			return err
 		}
 	}
-	if err := nodestate.CheckHalt(*dir); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	client, err := openNetwork(ctx, *dir)
