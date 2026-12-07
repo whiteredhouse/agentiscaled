@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 // A socket the process may not use sends the task and network commands to
@@ -22,7 +22,7 @@ func TestDeniedSocketFallbackIsForTheCommandsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	socket := filepath.Join(dir, meshnode.DefaultSocketName)
+	socket := filepath.Join(dir, nodeclient.MeshSocketName)
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
