@@ -12,7 +12,7 @@ import (
 func TestCallerDoesNotLinkTheMeshNode(t *testing.T) {
 	out, err := exec.Command("go", "list", "-deps", ".").Output()
 	if err != nil {
-		t.Skipf("go list: %v", err)
+		t.Fatalf("go list: %v", err)
 	}
 	for _, pkg := range strings.Fields(string(out)) {
 		if strings.HasPrefix(pkg, "github.com/google/agentmesh/") && pkg != "github.com/google/agentmesh/api" {
