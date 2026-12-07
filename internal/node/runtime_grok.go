@@ -186,10 +186,12 @@ func (r *grokRuntime) Describe(card *a2a.AgentCard) {
 //     other. The node picks its ID (-s) when the task starts, and the
 //     caller's answer to a question resumes it (-r).
 //   - The prompt asks for an answer that is only a JSON object in
-//     turnSchema (jsonTurnInstructions), which may come in a code block:
-//     grok's --json-schema replaces the event stream with one object at the
-//     end, and some sign-ins refuse it. An answer that is not in turnSchema
-//     is the result as it stands, as parseTurn has it.
+//     turnSchema (jsonTurnInstructions), which may come in a code block.
+//     grok's --json-schema isn't used: it makes one more model request after
+//     the answer, with a strict json_schema response_format, which not every
+//     provider or sign-in accepts, and the prompt must still say when to ask
+//     a question. An answer that is not in turnSchema is the result as it
+//     stands, as parseTurn has it.
 //   - Its events stream (--output-format streaming-json): each tool call
 //     goes to req.Progress as it starts, and the text after the last tool
 //     call is the answer.
