@@ -748,3 +748,65 @@ func TestGrantGivesTheEndpointWithoutAToken(t *testing.T) {
 		t.Errorf("the node got %q", calls())
 	}
 }
+
+// A turn's own bearer (turnBearer) reaches the task's grant only until it
+// is revoked at the turn's end: the next turn of the task opens the grant
+// to the task's bearer and its own, never to an earlier turn's.
+func TestTurnBearerEndsWithItsTurn(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	network, calls := fakeNodeNetworkServer(t)
+	g, err := network.grantFor("caller", "t-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := func(token string) error {
+		session, err := networkSession(ctx, &networkAccess{URL: network.url, Token: token})
+		if err != nil {
+			return err
+		}
+		defer session.Close()
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "list_agents"})
+		if err == nil && res.IsError {
+			err = errors.New(res.Content[0].(*mcp.TextContent).Text)
+		}
+		return err
+	}
+	end := g.begin(ctx, "turn-one-token", time.Now().Add(time.Minute))
+	first, revoke, err := network.access(g).turnBearer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == g.bearer {
+		t.Fatal("the turn's bearer is the task's")
+	}
+	if err := list(first); err != nil {
+		t.Fatalf("the turn's bearer in its turn: %v", err)
+	}
+	revoke()
+	end()
+	end = g.begin(ctx, "turn-two-token", time.Now().Add(time.Minute))
+	defer end()
+	if err := list(first); err == nil {
+		t.Error("an earlier turn's bearer reached the next turn")
+	}
+	second, revoke, err := network.access(g).turnBearer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revoke()
+	if second == first {
+		t.Fatal("two turns got one bearer")
+	}
+	if err := list(second); err != nil {
+		t.Fatalf("the next turn's own bearer: %v", err)
+	}
+	if got := calls(); strings.Count(got, "GET /info") != 2 {
+		t.Errorf("the node got %q", got)
+	}
+	network.forget("t-1")
+	if _, _, err := network.access(g).turnBearer(); err == nil {
+		t.Error("a bearer for a task that has ended")
+	}
+}

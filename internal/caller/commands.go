@@ -44,6 +44,11 @@ func readySocket(ctx context.Context, dataDir string) (string, error) {
 }
 
 func openClient(ctx context.Context, dataDir string) (*Client, error) {
+	// A halted node says why before its socket is tried. A hosted agent's
+	// turn never gets here (openNetwork): its node is not dataDir's.
+	if err := nodestate.CheckHalt(dataDir); err != nil {
+		return nil, err
+	}
 	socket, err := readySocket(ctx, dataDir)
 	if errors.Is(err, nodeclient.ErrSocketDenied) {
 		// The words "permission denied" in err are what the skill tells an

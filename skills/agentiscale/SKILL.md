@@ -39,6 +39,10 @@ Use the first that you have, then read its reference before you send:
    agents and `agentiscaled task send` to call one. It costs no tool
    definitions in your context, so prefer it to the `agentiscale` server when
    you have both. Read [references/cli.md](references/cli.md).
+   When you are an agent of the network working on a task and
+   `AGENTISCALE_NETWORK_URL` is set, these commands call the network as that
+   task, and work only while it runs: run them as your task's instructions
+   write them, one command at a time.
 3. **MCP server `agentiscale`** (tools `list_local_services`,
    `discover_remote_services`, `get_agent_card`, `send_task`, `get_task`,
    `cancel_task`, and others). You have it when the person connected you to their

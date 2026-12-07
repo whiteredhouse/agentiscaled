@@ -32,7 +32,7 @@ const networkServerName = "agentiscale-network"
 
 // networkTokenEnv carries a run's token to a runtime that reads its MCP
 // credential from the environment (Codex).
-const networkTokenEnv = "AGENTISCALE_NETWORK_TOKEN"
+const networkTokenEnv = caller.NetworkTokenEnv
 
 // networkTicketEnv is where an ACP agent's network bridge finds its
 // one-time ticket (RunNetworkBridge).
@@ -53,6 +53,12 @@ type networkAccess struct {
 	// read (agy). revoke drops the ticket and that bearer; until then the
 	// bearer lasts as long as the grant.
 	ticket func() (ticket string, revoke func(), err error)
+	// turnBearer, when set, mints a bearer of its own that reaches the same
+	// grant as Token, for a run that hands its bearer to whatever it starts
+	// (grok's shell commands): revoke drops it when the turn ends, so a
+	// later turn of the task opens the grant to a bearer this turn never
+	// saw.
+	turnBearer func() (bearer string, revoke func(), err error)
 }
 
 // networkTicketTTL bounds how long a ticket waits for the bridge.
@@ -339,7 +345,7 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, task a2
 	if err != nil {
 		return nil, nil, err
 	}
-	access = &networkAccess{URL: n.url, Token: g.bearer, ticket: func() (string, func(), error) { return n.ticket(g) }}
+	access = n.access(g)
 	if ttl <= 0 {
 		return access, func() {}, errors.New("no running time left")
 	}
@@ -432,7 +438,7 @@ func (n *taskNetwork) open(token string, agent caller.AgentName, sent *sentTasks
 		panic(err)
 	}
 	end := g.begin(context.Background(), token, expires)
-	return &networkAccess{URL: n.url, Token: g.bearer, ticket: func() (string, func(), error) { return n.ticket(g) }}, func() {
+	return n.access(g), func() {
 		end()
 		n.mu.Lock()
 		delete(n.grants, sha256.Sum256([]byte(g.bearer)))
@@ -457,16 +463,9 @@ func (n *taskNetwork) newGrant(agent caller.AgentName, sent *sentTasks) (*networ
 		Self:    agent,
 		Sent:    sent,
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
-		&mcp.ServerOptions{Instructions: networkInstructions})
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_agents",
-		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listAgentsOut, error) {
+	server := newNetworkServer(func(ctx context.Context) (*mcp.CallToolResult, listAgentsOut, error) {
 		return n.listAgents(ctx, tasks)
-	})
-	caller.AddTools(server, tasks)
+	}, tasks)
 	// A call ends with its turn, also one waiting for a task to settle.
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
@@ -505,6 +504,23 @@ func (n *taskNetwork) newGrant(agent caller.AgentName, sent *sentTasks) (*networ
 	n.grants[sha256.Sum256([]byte(g.bearer))] = g
 	n.mu.Unlock()
 	return g, nil
+}
+
+// newNetworkServer is a run's network server: its name, instructions and
+// tools, which list agents with listAgents and reach tasks with tasks. The
+// network bridge serves the same tools (networkTools).
+func newNetworkServer(listAgents func(context.Context) (*mcp.CallToolResult, listAgentsOut, error), tasks *caller.Client) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
+		&mcp.ServerOptions{Instructions: networkInstructions})
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_agents",
+		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listAgentsOut, error) {
+		return listAgents(ctx)
+	})
+	caller.AddTools(server, tasks)
+	return server
 }
 
 // mint asks the node for its own credential narrowed to A2A calls until
@@ -681,6 +697,40 @@ func (n *taskNetwork) wait() { n.calls.Wait() }
 // networkTicketPath is where the network bridge redeems its ticket, beside
 // the MCP endpoint.
 const networkTicketPath = "/ticket"
+
+// access is the way to g for a run.
+func (n *taskNetwork) access(g *networkGrant) *networkAccess {
+	return &networkAccess{
+		URL:        n.url,
+		Token:      g.bearer,
+		ticket:     func() (string, func(), error) { return n.ticket(g) },
+		turnBearer: func() (string, func(), error) { return n.alias(g) },
+	}
+}
+
+// alias mints a bearer of its own that reaches g while g lasts, until
+// revoke.
+func (n *taskNetwork) alias(g *networkGrant) (bearer string, revoke func(), err error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", nil, err
+	}
+	alias := hex.EncodeToString(b)
+	key := sha256.Sum256([]byte(alias))
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.grants[sha256.Sum256([]byte(g.bearer))] != g {
+		return "", nil, errors.New("the task's network has closed")
+	}
+	n.grants[key] = g
+	return alias, func() {
+		n.mu.Lock()
+		if n.grants[key] == g {
+			delete(n.grants, key)
+		}
+		n.mu.Unlock()
+	}, nil
+}
 
 // ticketURL is the ticket endpoint of the network whose MCP endpoint is
 // mcpURL.

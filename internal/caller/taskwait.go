@@ -123,18 +123,15 @@ func RunTaskWait(ctx context.Context, args []string, out, errOut io.Writer) erro
 	if o.timeout <= 0 {
 		return errors.New("-timeout must be positive")
 	}
-
-	if err := nodestate.CheckHalt(o.dataDir); err != nil {
-		return err
-	}
 	// -timeout counts from now, waiting for a node that is starting too.
 	deadline := time.Now().Add(o.timeout)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	tasks, err := openClient(ctx, o.dataDir)
+	tasks, err := openNetwork(ctx, o.dataDir)
 	if err != nil {
 		return timedOut(err, ctx, o.timeout)
 	}
+	defer tasks.Close()
 	if f, ok := out.(*os.File); ok {
 		o.terminal = cli.IsTerminal(f)
 	}
@@ -146,7 +143,7 @@ var lastReadTimeout = cancelTimeout
 
 // waitForTask follows task ref until it settles or the deadline, which ends
 // ctx, passes, and reports it.
-func waitForTask(ctx context.Context, deadline time.Time, tasks *Client, ref TaskRef, o taskSendOptions, out, errOut io.Writer) error {
+func waitForTask(ctx context.Context, deadline time.Time, tasks agentNetwork, ref TaskRef, o taskSendOptions, out, errOut io.Writer) error {
 	target, agent, id := ref.Target, ref.Service, ref.ID
 	o.ref = ref.String()
 	task, err := followTask(ctx, tasks, target, agent, Task{TaskID: id}, deadline, errOut)

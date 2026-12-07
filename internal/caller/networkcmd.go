@@ -1,6 +1,7 @@
 package caller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,15 +68,13 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 			return err
 		}
 	}
-	if err := nodestate.CheckHalt(*dir); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	client, err := openClient(ctx, *dir)
+	client, err := openNetwork(ctx, *dir)
 	if err != nil {
 		return err
 	}
+	defer client.Close()
 	if card {
 		target, _, err := findAgent(ctx, client, name, peer, 0, false)
 		if err != nil {
@@ -90,7 +90,7 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		}
 		return enc.Encode(json.RawMessage(data))
 	}
-	list, err := listNetworkAgents(ctx, client, *dir)
+	list, err := listNetworkAgents(ctx, client)
 	if err != nil {
 		return safeError(err)
 	}
@@ -133,15 +133,23 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 	return err
 }
 
-func listNetworkAgents(ctx context.Context, client *Client, dir string) (AgentList, error) {
-	info, err := client.LocalInfo(ctx)
+func listNetworkAgents(ctx context.Context, client agentNetwork) (AgentList, error) {
+	if turn, ok := client.(*turnNetwork); ok {
+		return turn.agents(ctx)
+	}
+	info, err := client.localAgents(ctx)
 	// A node hosting no agents has a mesh socket but no local agent socket.
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return AgentList{}, fmt.Errorf("list this node's agents: %w", err)
 	}
-	providers, err := readDiscovery(ctx, client.Mesh, client.BaseURL, "")
+	remote, err := client.remoteAgents(ctx, "", info.PeerID)
 	if err != nil {
 		return AgentList{}, fmt.Errorf("discover the network's agents: %w", err)
 	}
-	return ListedAgents(info, "", providers), nil
+	list := ListedAgents(info, "", nil)
+	list.Agents = append(list.Agents, remote...)
+	slices.SortFunc(list.Agents, func(a, b AgentRow) int {
+		return cmp.Or(cmp.Compare(a.Service, b.Service), cmp.Compare(a.PeerID, b.PeerID))
+	})
+	return list, nil
 }
