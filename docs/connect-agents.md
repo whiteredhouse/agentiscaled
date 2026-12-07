@@ -813,6 +813,14 @@ own credential. When the turn ends, the node revokes the token and the MCP serve
 runs no tool call until the task's next turn, if any, and refuses the bearer once
 the task ends.
 
+When the task ends, however it ends (done, failed, timed out or cancelled), the node
+cancels each task it sent that is still running, such as one sent with
+`task send -no-wait` or `send_task` and never waited for: only the task that sent it
+could follow it or take its result, so it would otherwise keep its agent busy for no
+one. The node sends each cancel as that task, with a token it mints for the cancels
+alone, and a send that comes back after the end is cancelled too. When the node
+stops, it waits up to 30 seconds for these cancels before it closes its API.
+
 With `-owner-config=false` this server is the run's only way into the network: the
 run has no MCP server of yours and cannot reach the node's socket or credential in
 the node's data directory, so it cannot use your network's MCP services or mint
