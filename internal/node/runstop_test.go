@@ -178,3 +178,35 @@ func TestACPRunStopsItsTools(t *testing.T) {
 	r.releaseAll()
 	expectGone(t, tool)
 }
+
+// What an ACP agent left running gets a whole grace period to stop once the
+// agent has exited, also when the agent took most of its own grace period
+// to exit after its stdin closed.
+func TestACPLeftoversGetTheirGrace(t *testing.T) {
+	t.Parallel()
+	dir := shortTempDir(t)
+	pidFile, stopped := filepath.Join(dir, "tool.pid"), filepath.Join(dir, "stopped")
+	// The agent exits 4 of its 5 seconds after its stdin closes; its tool
+	// takes a second and a half to stop on SIGTERM.
+	r := newFakeACP(t, ownerPolicy, "-status", "-tool", pidFile, "-tool-stops", stopped, "-exit-delay", (acpCancelGrace - time.Second).String())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := r.Run(ctx, t.TempDir(), taskRequest{Text: "SLOW"})
+		ended <- err
+	}()
+	tool := waitForPID(t, pidFile, ended)
+	t.Cleanup(func() { _ = syscall.Kill(tool, syscall.SIGKILL) })
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(acpCancelGrace + 10*time.Second):
+		t.Fatal("the cancelled turn did not end")
+	}
+	r.releaseAll()
+	expectGone(t, tool)
+	if b, err := os.ReadFile(stopped); err != nil || strings.TrimSpace(string(b)) != "stopped" {
+		t.Errorf("the tool was killed before it could stop: %q, %v", b, err)
+	}
+}
