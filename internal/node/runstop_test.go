@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -17,8 +18,12 @@ import (
 
 // runTestTool is a tool an agent started in a process group of its own, as
 // grok runs each command: a signal to the agent's group does not reach it.
-// It notes its PID in pidFile and runs until it is stopped.
+// It notes its PID in pidFile and runs until it is stopped, ignoring
+// SIGTERM when AGENTISCALED_TEST_TOOL_HANG is set.
 func runTestTool(pidFile string) {
+	if os.Getenv("AGENTISCALED_TEST_TOOL_HANG") != "" {
+		signal.Ignore(syscall.SIGTERM)
+	}
 	if err := syscall.Setpgid(0, 0); err != nil {
 		os.Exit(3)
 	}
@@ -34,8 +39,9 @@ func runTestTool(pidFile string) {
 }
 
 // agentWithTool writes an agent CLI that, for a turn, starts runTestTool and
-// works until it is stopped. It answers --version with version.
-func agentWithTool(t *testing.T, name, version string) (command, pidFile string) {
+// works until it is stopped; with hang, it and the tool ignore SIGTERM. It
+// answers --version with version.
+func agentWithTool(t *testing.T, name, version string, hang bool) (command, pidFile string) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -43,12 +49,17 @@ func agentWithTool(t *testing.T, name, version string) (command, pidFile string)
 	}
 	dir := shortTempDir(t)
 	command, pidFile = filepath.Join(dir, name), filepath.Join(dir, "tool.pid")
+	hangs := ""
+	if hang {
+		hangs = "AGENTISCALED_TEST_TOOL_HANG=1 "
+	}
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = --version ]; then echo %q; exit 0; fi
 cat > /dev/null
-AGENTISCALED_TEST_TOOL=%q GORACE=atexit_sleep_ms=0 %q &
+%sAGENTISCALED_TEST_TOOL=%q GORACE=atexit_sleep_ms=0 %q &
+if [ -n %q ]; then trap '' TERM; fi
 sleep 600
-`, version, pidFile, exe)
+`, version, hangs, pidFile, exe, hangs)
 	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -56,25 +67,31 @@ sleep 600
 }
 
 // A cancelled turn stops what its agent started, also in process groups of
-// its own, for each runtime.
+// its own, for each runtime; and kills them, with the agent, when they do
+// not stop when asked.
 func TestCancelledRunStopsItsTools(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, version string
+		hang          bool
 		runtime       func(command, dir string) runtime
 	}{
-		{"claude", "9.9.9 (Claude Code)", func(command, dir string) runtime {
+		{"claude", "9.9.9 (Claude Code)", false, func(command, dir string) runtime {
 			return &claudeRuntime{command: command, config: filepath.Join(dir, "config")}
 		}},
-		{"codex", "codex-cli 9.9.9", func(command, dir string) runtime {
+		{"codex", "codex-cli 9.9.9", false, func(command, dir string) runtime {
 			return &codexRuntime{command: command, home: filepath.Join(dir, "home")}
 		}},
-		{"agy", "9.9.9", func(command, dir string) runtime { return &agyRuntime{command: command} }},
-		{"opencode", "2.4.4", func(command, dir string) runtime { return &opencodeRuntime{command: command} }},
+		{"agy", "9.9.9", false, func(command, dir string) runtime { return &agyRuntime{command: command} }},
+		{"opencode", "2.4.4", false, func(command, dir string) runtime { return &opencodeRuntime{command: command} }},
+		{"grok", "grok 1.0.104 (c886b8920efa) [stable]", false, func(command, dir string) runtime { return &grokRuntime{command: command} }},
+		// grok asks its tools to stop; one that hangs past the grace
+		// period, with its tools, is killed with them.
+		{"grok-hangs", "grok 1.0.104 (c886b8920efa) [stable]", true, func(command, dir string) runtime { return &grokRuntime{command: command} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			command, pidFile := agentWithTool(t, tc.name, tc.version)
+			command, pidFile := agentWithTool(t, tc.name, tc.version, tc.hang)
 			dir := t.TempDir()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
