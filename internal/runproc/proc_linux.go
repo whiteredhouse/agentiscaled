@@ -54,8 +54,11 @@ func readStat(pid int) (proc, bool) {
 	return proc{pid: pid, ppid: ppid, sid: sid, start: start, zombie: f[0][0] == 'Z' || f[0][0] == 'X'}, true
 }
 
-// pidfdOpen is unix.PidfdOpen; tests take pidfds away.
-var pidfdOpen = unix.PidfdOpen
+// pidfdOpen and pidfdSendSignal are unix's; tests make them fail.
+var (
+	pidfdOpen       = unix.PidfdOpen
+	pidfdSendSignal = unix.PidfdSendSignal
+)
 
 // send sends sig to p if p is still the process that was listed: through
 // a pidfd, which names that process alone once its start time is checked,
@@ -79,8 +82,14 @@ func send(p proc, sig unix.Signal) {
 		return
 	}
 	defer unix.Close(fd)
-	if same(p) {
-		_ = unix.PidfdSendSignal(fd, sig, nil, 0)
+	if !same(p) {
+		return
+	}
+	err = pidfdSendSignal(fd, sig, nil, 0)
+	if err != nil && !errors.Is(err, unix.ESRCH) {
+		// Refused, such as by a filter that lets pidfds be opened but
+		// not signalled through: the ID was checked just now.
+		_ = unix.Kill(p.pid, sig)
 	}
 }
 

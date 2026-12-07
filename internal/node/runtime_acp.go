@@ -34,6 +34,9 @@ const (
 	// acpCancelGrace is how long a cancelled turn may take to end before
 	// the node stops the agent's processes.
 	acpCancelGrace = 5 * time.Second
+	// acpKillWait is how long the node waits for a killed agent to exit
+	// before it leaves the process to be reaped whenever it does.
+	acpKillWait = 2 * time.Second
 	// acpProbeTimeout bounds the initialize exchange of a probe.
 	acpProbeTimeout = 30 * time.Second
 	// acpMaxLine bounds one ACP message.
@@ -88,6 +91,9 @@ type acpRuntime struct {
 	// stderr, if set, takes what the agent wrote to stderr in each turn,
 	// once its run ends; tests use it.
 	stderr func(string)
+	// killRun, if set, kills a run in place of (*runproc.Run).Kill; tests
+	// use it to stand for a kill that does not reach the agent.
+	killRun func(*runproc.Run)
 	// bridge is the agentiscaled executable that serves an agent without
 	// HTTP MCP servers the network on stdio (networkBridgeCommand); empty
 	// when it cannot be found.
@@ -1289,6 +1295,10 @@ func (s *acpSession) exited() bool {
 func (s *acpSession) kill() {
 	s.killOnce.Do(func() {
 		close(s.dead)
+		if s.owner.killRun != nil {
+			s.owner.killRun(s.run)
+			return
+		}
 		s.run.Kill()
 	})
 }
@@ -1302,7 +1312,24 @@ func (s *acpSession) close() {
 		// Observe exit without reaping. Keeping the leader's PID reserved
 		// until we kill any remaining group members avoids signaling a
 		// new group that happens to reuse the same ID.
-		<-s.exitObserved
+		select {
+		case <-s.exitObserved:
+		case <-s.dead:
+			// Killed, it exits at once, unless the kill did not reach
+			// it: the node does not wait for it then.
+			select {
+			case <-s.exitObserved:
+			case <-time.After(acpKillWait):
+				log.Printf("acp agent %s: process %d did not exit when killed; it is reaped whenever it does", s.cmd.Path, s.cmd.Process.Pid)
+				timer.Stop()
+				go func() {
+					<-s.exitObserved
+					s.run.Reap()
+				}()
+				s.forget()
+				return
+			}
+		}
 		switch {
 		case !s.processExited:
 			<-s.dead
@@ -1314,11 +1341,16 @@ func (s *acpSession) close() {
 		// Else the timer has killed every process of the run.
 		s.kill()
 		s.run.Reap()
-		s.owner.sessionsMu.Lock()
-		delete(s.owner.sessions, s)
-		s.owner.sessionsMu.Unlock()
-		close(s.closed)
+		s.forget()
 	})
+}
+
+// forget drops the closed session from its runtime.
+func (s *acpSession) forget() {
+	s.owner.sessionsMu.Lock()
+	delete(s.owner.sessions, s)
+	s.owner.sessionsMu.Unlock()
+	close(s.closed)
 }
 
 // acpProgress is the progress line of one session/update, or "" for one

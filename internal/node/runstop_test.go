@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -208,5 +209,46 @@ func TestACPLeftoversGetTheirGrace(t *testing.T) {
 	expectGone(t, tool)
 	if b, err := os.ReadFile(stopped); err != nil || strings.TrimSpace(string(b)) != "stopped" {
 		t.Errorf("the tool was killed before it could stop: %q, %v", b, err)
+	}
+}
+
+// A turn of an ACP agent ends, its agent let go of, when a kill does not
+// reach the agent, such as when a filter refuses the signal: the node waits
+// for the agent's exit only a moment once it has killed it.
+func TestACPTeardownEndsWhenTheKillFails(t *testing.T) {
+	t.Parallel()
+	// The agent never exits on its own once its stdin closes.
+	r := newFakeACP(t, ownerPolicy, "-status", "-exit-delay", "1h")
+	var mu sync.Mutex
+	var unkilled []*runproc.Run
+	r.killRun = func(run *runproc.Run) {
+		mu.Lock()
+		defer mu.Unlock()
+		unkilled = append(unkilled, run)
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, run := range unkilled {
+			run.Kill()
+		}
+	})
+	ended := make(chan error, 1)
+	go func() {
+		_, err := r.Run(t.Context(), t.TempDir(), taskRequest{Text: "hello"})
+		ended <- err
+	}()
+	select {
+	case err := <-ended:
+		if err != nil {
+			t.Errorf("the turn: %v", err)
+		}
+	case <-time.After(acpCancelGrace + acpKillWait + 5*time.Second):
+		t.Fatal("the turn never ended: its teardown waits for an agent the kill did not reach")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(unkilled) != 1 {
+		t.Errorf("the agent was killed %d times, want once", len(unkilled))
 	}
 }
