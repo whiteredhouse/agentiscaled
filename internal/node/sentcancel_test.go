@@ -114,3 +114,36 @@ func TestEndedTaskCancelsTheTasksItSent(t *testing.T) {
 		})
 	}
 }
+
+// Once its task has ended, a task's record lets no send out, and hands a
+// send that comes back after the end to be cancelled.
+func TestSentTasksAfterTheirTaskEnded(t *testing.T) {
+	t.Parallel()
+	s := &sentTasks{tasks: map[sentTask]bool{}}
+	s.named("agentiscale-task/1/parent")
+	helper := caller.Target{Service: "helper"}
+	record, _, err := s.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	record("early", helper)
+	late, _, err := s.Reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cancelled []string
+	tasks, claim := s.end(func(claim string, t sentTask) { cancelled = append(cancelled, claim+" "+t.id) })
+	if len(tasks) != 1 || tasks[0].id != "early" || claim != "agentiscale-task/1/parent" {
+		t.Fatalf("end gave %+v as %q", tasks, claim)
+	}
+	if _, _, err := s.Reserve(); err == nil {
+		t.Error("a send was let out after its task ended")
+	}
+	late("late", helper)
+	if len(cancelled) != 1 || cancelled[0] != "agentiscale-task/1/parent late" {
+		t.Errorf("the send that came back late went to cancel as %q", cancelled)
+	}
+	if more, _ := s.end(func(string, sentTask) {}); more != nil {
+		t.Errorf("a second end gave %+v to cancel again", more)
+	}
+}
