@@ -18,7 +18,11 @@ runtime meets these rules on behalf of the agents that use it.
   is removed.
 - Each runtime also has a test that runs its real CLI (RT-TEST-2).
 - A pull request that adds or changes a runtime says which rules it touches,
-  and updates the status table at the end of this page.
+  and updates the status table at the end of this page. A test
+  (`internal/node/standard_test.go`) keeps the table whole: one row per rule,
+  one column per runtime, each value Yes, Partly, No, Not checked or Up to the
+  agent, and Yes for every runtime on the rules the suite checks. It also
+  fails when a test cites a rule this page doesn't define.
 - A rule a runtime cannot meet is written in its row of the status table, with
   the reason.
 
@@ -97,7 +101,7 @@ it.
 | RT-RUN-1 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-RUN-2 | Yes | Yes | Yes | Yes | Yes | Partly: sends `session/cancel` and closes the agent's stdin, then SIGKILLs what is left after the grace period, with no SIGTERM |
 | RT-RUN-3 | Yes | Yes | Yes | Yes | Yes | Yes |
-| RT-TURN-1 | From the first event | Yes | From the first event | From the first event | Yes | Yes |
+| RT-TURN-1 | Partly: from the first event | Yes | Partly: from the first event | Partly: from the first event | Yes | Yes |
 | RT-TURN-2 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-TURN-3 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-TURN-4 | Yes | Yes | Yes | Yes | Yes | Yes |
