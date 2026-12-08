@@ -57,10 +57,10 @@ func agentWithTool(t *testing.T, name, version string, hang bool) (command, pidF
 	script := fmt.Sprintf(`#!/bin/sh
 if [ "$1" = --version ]; then echo %q; exit 0; fi
 cat > /dev/null
-%sAGENTISCALED_TEST_TOOL=%q GORACE=atexit_sleep_ms=0 %q &
 if [ -n %q ]; then trap '' TERM; fi
+%sAGENTISCALED_TEST_TOOL=%q GORACE=atexit_sleep_ms=0 %q &
 sleep 600
-`, version, hangs, pidFile, exe, hangs)
+`, version, hangs, hangs, pidFile, exe)
 	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +103,7 @@ func TestCancelledRunStopsItsTools(t *testing.T) {
 			}()
 			tool := waitForPID(t, pidFile, ended)
 			t.Cleanup(func() { _ = syscall.Kill(tool, syscall.SIGKILL) })
+			cancelled := time.Now()
 			cancel()
 			select {
 			case err := <-ended:
@@ -111,6 +112,11 @@ func TestCancelledRunStopsItsTools(t *testing.T) {
 				}
 			case <-time.After(runStopGrace + 10*time.Second):
 				t.Fatal("the cancelled turn did not end")
+			}
+			// What does not stop when asked has the whole grace
+			// period before it is killed.
+			if took := time.Since(cancelled); tc.hang && took < runStopGrace {
+				t.Errorf("the hung run was killed after %s, before its grace period of %s", took, runStopGrace)
 			}
 			expectGone(t, tool)
 		})
