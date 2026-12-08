@@ -16,15 +16,17 @@ import (
 	"time"
 )
 
-// fakeOpencode writes an opencode script that records its arguments, its
-// environment, its stdin and the ticket file its configuration names next
-// to itself, and prints events, then stderr to stderr.
+// fakeOpencode writes an opencode script that counts its runs, records its
+// arguments, its environment, its stdin and the ticket file its
+// configuration names next to itself, and prints events, then stderr to
+// stderr. Unit tests and the conformance suite share it.
 func fakeOpencode(t *testing.T, dir, version, events, stderr string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
 	command = filepath.Join(dir, "opencode")
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then echo "` + version + `"; exit 0; fi
+echo run >> ` + record + `.runs
 printf '%s\0' "$@" > ` + record + `.args
 env > ` + record + `.env
 pwd > ` + record + `.pwd

@@ -15,9 +15,9 @@ import (
 
 // fakeGrok writes a grok script that records its arguments, its
 // environment, its working directory and the prompt file it is given, then
-// prints events,
-// and stderr to stderr. --version prints FAKE_GROK_VERSION and records its
-// environment. Each run adds a line to record.runs.
+// prints events, and stderr to stderr. --version prints FAKE_GROK_VERSION
+// and records its environment. Each run adds a line to record.runs. Unit
+// tests and the conformance suite share it.
 func fakeGrok(t *testing.T, dir, events, stderr string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")

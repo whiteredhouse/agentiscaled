@@ -12,7 +12,9 @@ import (
 
 // The conformance suite checks the rules of docs/runtime-standard.md that
 // every runtime must meet, the same way for each: one case per rule, run
-// against each runtime with a fake of its CLI. A runtime joins it with an
+// against each runtime with the same fake of its CLI that the runtime's
+// unit tests use, so there is one fake per runtime to keep true to the real
+// CLI. A runtime joins it with an
 // entry in conformanceRuntimes, which TestConformanceCoversEveryRuntime
 // requires. Each case names the rule it guards.
 
@@ -47,128 +49,75 @@ var conformanceRuntimes = []conformanceRuntime{
 	{"acp", fakeACPForConformance},
 }
 
-// conformanceCLI writes a fake CLI named name in a folder of its own, dir:
-// it answers --version with version; any other run appends a line to
-// dir/runs, records its arguments in dir/args and its stdin in dir/prompt,
-// runs extra(dir) and prints dir/out, which the caller writes.
-func conformanceCLI(t *testing.T, name, version string, extra func(dir string) string) (command, dir string) {
-	t.Helper()
-	dir = t.TempDir()
-	command = filepath.Join(dir, name)
-	var more string
-	if extra != nil {
-		more = extra(dir)
-	}
-	script := `#!/bin/sh
-if [ "$1" = --version ]; then echo '` + version + `'; exit 0; fi
-echo run >> '` + dir + `/runs'
-printf '%s\0' "$@" > '` + dir + `/args'
-cat > '` + dir + `/prompt'
-` + more + `
-cat '` + dir + `/out'
-`
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return command, dir
-}
-
-func writeConformanceFile(t *testing.T, path string, lines ...string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // jsonText is s as a JSON string.
 func jsonText(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
 
-// cliFake is the conformanceFake of a fake CLI in dir that names the
-// session it continues after resumeFlag.
-func cliFake(t *testing.T, rt runtime, dir, resumeFlag string) conformanceFake {
+// recordFake is the conformanceFake of a runtime whose CLI is one of the
+// runtime fakes the unit tests use: it counts runs in record.runs, keeps
+// the last prompt in record plus promptSuffix and the last arguments as
+// args reads them, and names the session it continues after resumeFlag.
+func recordFake(t *testing.T, rt runtime, record, promptSuffix, resumeFlag string, args func(t *testing.T, record string) []string) conformanceFake {
 	return conformanceFake{
 		rt: rt,
 		runs: func() int {
-			b, _ := os.ReadFile(filepath.Join(dir, "runs"))
+			b, _ := os.ReadFile(record + ".runs")
 			return strings.Count(string(b), "run\n")
 		},
 		continued: func(session string) bool {
-			got, ok := argAfter(conformanceArgs(t, dir), resumeFlag)
+			got, ok := argAfter(args(t, record), resumeFlag)
 			return ok && got == session
 		},
-		prompt: func() string { return readRecord(t, filepath.Join(dir, "prompt")) },
+		prompt: func() string { return readRecord(t, record+promptSuffix) },
 	}
 }
 
-func conformanceArgs(t *testing.T, dir string) []string {
-	return strings.Split(strings.TrimSuffix(readRecord(t, filepath.Join(dir, "args")), "\x00"), "\x00")
+// lineArgs reads the arguments a fake recorded one per line.
+func lineArgs(t *testing.T, record string) []string {
+	return strings.Split(strings.TrimSuffix(readRecord(t, record+".args"), "\n"), "\n")
 }
 
 func fakeCodexForConformance(t *testing.T, final string) conformanceFake {
-	// Codex writes its last message to the --output-last-message file.
-	command, dir := conformanceCLI(t, "codex", "codex-cli 1.0.0", func(dir string) string {
-		return `prev=
-for a in "$@"; do
-  if [ "$prev" = --output-last-message ]; then cp '` + filepath.Join(dir, "final") + `' "$a"; fi
-  prev=$a
-done`
-	})
-	if err := os.WriteFile(filepath.Join(dir, "final"), []byte(final), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	writeConformanceFile(t, filepath.Join(dir, "out"), `{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}`)
-	f := cliFake(t, &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: true}}, dir, "")
+	dir := t.TempDir()
+	command, record := fakeCodex(t, dir, codexThreadStarted, final, "", 0)
+	f := recordFake(t, &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: true}}, record, ".prompt", "", lineArgs)
 	// codex exec resume <session> -
 	f.continued = func(session string) bool {
-		args := conformanceArgs(t, dir)
+		args := lineArgs(t, record)
 		return len(args) > 3 && slices.Equal(args[:2], []string{"exec", "resume"}) && args[len(args)-2] == session
 	}
 	return f
 }
 
 func fakeClaudeForConformance(t *testing.T, final string) conformanceFake {
-	command, dir := conformanceCLI(t, "claude", "1.0.0 (Claude Code)", nil)
-	writeConformanceFile(t, filepath.Join(dir, "out"), `{"type":"result","is_error":false,"result":`+jsonText(final)+`}`)
-	return cliFake(t, &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}, dir, "--resume")
+	command, record := fakeClaude(t, t.TempDir(), `{"type":"result","is_error":false,"result":`+jsonText(final)+`}`, 0)
+	return recordFake(t, &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}, record, ".prompt", "--resume", lineArgs)
 }
 
 func fakeAgyForConformance(t *testing.T, final string) conformanceFake {
-	command, dir := conformanceCLI(t, "agy", "agy 1.0.0", nil)
-	writeConformanceFile(t, filepath.Join(dir, "out"),
-		`{"event":"init","conversation_id":"6f0b3a52-41a7-4c63-9a0e-3c1f5d2b7e11"}`,
-		`{"event":"result","result":{"status":"SUCCESS","response":`+jsonText(final)+`}}`)
-	return cliFake(t, &agyRuntime{command: command}, dir, "--conversation")
+	command, record := fakeAgy(t, t.TempDir(), `{"event":"result","result":{"status":"SUCCESS","response":`+jsonText(final)+`}}`)
+	return recordFake(t, &agyRuntime{command: command}, record, ".stdin", "--conversation", agyArgs)
 }
 
 func fakeOpencodeForConformance(t *testing.T, final string) conformanceFake {
-	command, dir := conformanceCLI(t, "opencode", "2.4.4", nil)
-	lines := []string{`{"type":"step_start","timestamp":1,"sessionID":"ses_conformance","part":{"id":"prt_1","messageID":"msg_1","type":"step-start"}}`}
+	events := `{"type":"step_start","timestamp":1,"sessionID":"ses_conformance","part":{"id":"prt_1","messageID":"msg_1","type":"step-start"}}`
 	if final != "" {
-		lines = append(lines, `{"type":"text","timestamp":2,"sessionID":"ses_conformance","part":{"id":"prt_2","messageID":"msg_1","type":"text","text":`+jsonText(final)+`}}`)
+		events += "\n" + `{"type":"text","timestamp":2,"sessionID":"ses_conformance","part":{"id":"prt_2","messageID":"msg_1","type":"text","text":` + jsonText(final) + `}}`
 	}
-	writeConformanceFile(t, filepath.Join(dir, "out"), lines...)
-	return cliFake(t, &opencodeRuntime{command: command}, dir, "-s")
+	command, record := fakeOpencode(t, t.TempDir(), "2.4.4", events, "")
+	return recordFake(t, &opencodeRuntime{command: command}, record, ".stdin", "-s", opencodeArgs)
 }
 
 func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
-	// grok reads its prompt from the --prompt-file file.
-	command, dir := conformanceCLI(t, "grok", "grok 1.0.104 (c886b8920efa) [stable]", func(dir string) string {
-		return `prev=
-for a in "$@"; do
-  if [ "$prev" = --prompt-file ]; then cp "$a" '` + filepath.Join(dir, "prompt") + `'; fi
-  prev=$a
-done`
-	})
-	var lines []string
+	var events string
 	if final != "" {
-		lines = append(lines, `{"type":"text","data":`+jsonText(final)+`}`)
+		events = `{"type":"text","data":` + jsonText(final) + `}` + "\n"
 	}
-	lines = append(lines, `{"type":"end","stopReason":"end_turn","sessionId":"x"}`)
-	writeConformanceFile(t, filepath.Join(dir, "out"), lines...)
-	return cliFake(t, &grokRuntime{command: command}, dir, "-r")
+	events += `{"type":"end","stopReason":"end_turn","sessionId":"x"}`
+	command, record := fakeGrok(t, t.TempDir(), events, "")
+	return recordFake(t, &grokRuntime{command: command}, record, ".prompt", "-r", grokArgs)
 }
 
 func fakeACPForConformance(t *testing.T, final string) conformanceFake {

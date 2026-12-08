@@ -18,15 +18,17 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// fakeAgy writes an agy script that records its arguments, its
-// environment, its stdin and the network folder's MCP configuration next to
-// itself, reports one step as it starts and ends, and prints result.
+// fakeAgy writes an agy script that counts its runs, records its
+// arguments, its environment, its stdin and the network folder's MCP
+// configuration next to itself, reports one step as it starts and ends, and
+// prints result. Unit tests and the conformance suite share it.
 func fakeAgy(t *testing.T, dir, result string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
 	command = filepath.Join(dir, "agy")
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then echo "agy 1.5.19"; exit 0; fi
+echo run >> ` + record + `.runs
 printf '%s\0' "$@" > ` + record + `.args
 env > ` + record + `.env
 pwd > ` + record + `.pwd
