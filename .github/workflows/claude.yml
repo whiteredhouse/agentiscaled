@@ -1,0 +1,55 @@
+name: Claude Code
+
+# Each night, latest runs the newest Claude Code release with the stand-in
+# model of TestClaudeCallsTheNetwork, so that a release that changes what
+# the node relies on fails a night's run before the pin
+# (.github/claude/pin.env) moves. Pull requests run the pinned Claude Code
+# in ci.yml. This job gets no secrets: its binary is checked only against
+# the checksum its own release lists, not a known hash.
+
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  latest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install the latest Claude Code
+        run: |
+          . .github/claude/pin.env
+          version=$(curl --fail --location --retry 3 --silent --show-error "$CLAUDE_DIST/latest")
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::$CLAUDE_DIST/latest answered '$version'"; exit 1 ;;
+          esac
+          if [ "$version" = "$CLAUDE_PINNED" ]; then
+            echo "::notice::The latest Claude Code is the pinned one, $version."
+          else
+            echo "::warning::The latest Claude Code is $version; the node's tests pin $CLAUDE_PINNED."
+          fi
+          sum=$(curl --fail --location --retry 3 --silent --show-error "$CLAUDE_DIST/$version/manifest.json" \
+            | jq -r '.platforms["linux-x64"].checksum')
+          install="$RUNNER_TEMP/claude-latest"
+          mkdir -p "$install"
+          curl --fail --location --retry 3 --silent --show-error \
+            "$CLAUDE_DIST/$version/linux-x64/claude" -o "$install/claude"
+          printf '%s  %s\n' "$sum" "$install/claude" | sha256sum -c -
+          chmod +x "$install/claude"
+          "$install/claude" --version
+          echo "AGENTISCALE_TEST_CLAUDE=$install/claude" >> "$GITHUB_ENV"
+      - name: Test
+        run: go test ./internal/node -run TestClaudeCallsTheNetwork -v -count=1
