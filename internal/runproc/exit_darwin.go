@@ -1,9 +1,10 @@
-package node
+package runproc
 
 import "golang.org/x/sys/unix"
 
-// waitACPExit observes the child's exit while keeping it waitable by cmd.Wait.
-func waitACPExit(pid int) bool {
+// WaitExit waits for the child pid to exit without reaping it, so that cmd.Wait
+// still can, and says whether it saw the exit.
+func WaitExit(pid int) bool {
 	queue, err := unix.Kqueue()
 	if err != nil {
 		return false

@@ -979,6 +979,8 @@ func runtimeTitle(rt string) string {
 		return "Antigravity"
 	case "opencode":
 		return "OpenCode"
+	case "grok":
+		return "Grok Build"
 	}
 	return rt
 }

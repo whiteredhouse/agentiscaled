@@ -37,7 +37,7 @@ import (
 // -agent-network (an agent given on the node's command line), whose
 // command calls the owner-config flag ownerConfigFlag.
 func networkFlagUsage(ownerConfigFlag string) string {
-	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy and opencode cannot"
+	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy, opencode and grok cannot"
 }
 
 // The bounds on hosted agents' tasks.
@@ -71,6 +71,12 @@ const (
 	// latest step.
 	metaProgress    = "agentiscale.progress"
 	metaDuplicateOf = "agentiscale.duplicate_of"
+	// metaFence on a message asks which task an earlier message with its
+	// ID, from the same sender, made, and fences that ID if none: the
+	// answer is a refusal with metaDuplicateOf, or with metaFence when the
+	// earlier message never came, which is refused from then on
+	// (taskNetwork.cancelSent).
+	metaFence = "agentiscale.fence"
 )
 
 // runtime runs the tasks of a hosted agent with one agent CLI. The agent
@@ -211,6 +217,10 @@ var runtimes = map[string]struct {
 	// opencode, like agy, runs only with the owner's configuration. It is
 	// checked in the agent's directory (agentConfig.newRuntime).
 	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
+	// grok, like opencode, runs only with the owner's configuration and is
+	// checked in the agent's directory, with the agent's own GROK_HOME. Its
+	// ACP agent runs on acp instead.
+	"grok": {defaultName: "grok", defaultCommand: "grok", ownerConfigDir: grokOwnerConfigDir, ownerEnv: grokOwnerEnv, ownerPolicyOnly: true},
 }
 
 // ownerSettings is an agent's own value of each variable that locates the
@@ -370,6 +380,8 @@ type agentRun struct {
 	cancel  context.CancelCauseFunc
 	begun   bool
 	started time.Time
+	// release ends the network's count of the turn (holdRun).
+	release func()
 }
 
 // waitingTask is a task that waits for the caller's answer to its agent's
@@ -615,6 +627,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			prior = *waiting
 			depth = prior.depth
 		}
+		defer run.release()
 		defer s.finish(run)
 		// From here the task either asks the caller a question, and waits
 		// for the answer, or ends: on every other path, whatever it holds
@@ -1027,6 +1040,9 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		return nil, prior, "refused: only the task's sender can answer", nil
 	case from.depth > maxDelegationDepth:
 		return nil, prior, fmt.Sprintf("refused: delegation depth above %d", maxDelegationDepth), nil
+	case prior == nil && execCtx.Message.Metadata[metaFence] == true:
+		why, meta := s.fenceLocked(sender, execCtx)
+		return nil, prior, why, meta
 	case strings.TrimSpace(request) == "":
 		return nil, prior, "refused: the request has no text", nil
 	}
@@ -1049,8 +1065,26 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		s.removeWaitLocked(execCtx.TaskID)
 	}
 	// An answer continues a task that already executed its previous turn.
-	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: time.Now()}
+	// The node waits for the turn until its task lets go of what it holds
+	// over its turns (endTask), which cancels what the task sent.
+	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: time.Now(), release: s.network.holdRun()}
 	return s.current, prior, "", nil
+}
+
+// fenceLocked answers a fence (metaFence): it names the task an earlier
+// message with the fence's ID made, or records the ID as taken by the
+// fence, so that the earlier message, should it still come, is refused as
+// delivered.
+func (s *agentService) fenceLocked(sender string, execCtx *a2asrv.ExecutorContext) (string, map[string]any) {
+	id := execCtx.Message.ID
+	if first, ok := s.delivered.first(sender, id); ok {
+		return fmt.Sprintf("refused: message %s was already delivered as task %s", id, first), map[string]any{metaDuplicateOf: string(first)}
+	}
+	if err := s.delivered.record(sender, id, execCtx.TaskID); err != nil {
+		log.Printf("agent service: record a fence: %v", err)
+		return "refused: the node could not record the fence", nil
+	}
+	return fmt.Sprintf("refused: message %s never came, and will be refused if it does", id), map[string]any{metaFence: true}
 }
 
 // agentActivity is what an agent is doing now, as `agentiscaled agent

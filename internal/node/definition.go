@@ -352,7 +352,7 @@ type modelRuntime interface {
 }
 
 // modelFlagUsage is -model's usage in agent add and agent set.
-const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an acp agent as its sessions' model option (session/set_config_option); agy cannot take one (default: the definition's, else the runtime's own)"
+const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an acp agent as its sessions' model option (session/set_config_option); agy and grok cannot take one, but grok-acp can (default: the definition's, else the runtime's own)"
 
 // acpPresets are runtimes that are the acp runtime with a known command
 // line: 'agent add grok-acp' is 'agent add acp -command "grok agent stdio"',
@@ -376,7 +376,9 @@ func runtimeChoices() []string {
 
 // takesModel reports whether an agent of runtime rt can run with a model
 // the owner chose (-model).
-func takesModel(rt string) bool { return rt != "agy" }
+// The headless grok runtime does not pass a model yet: an agent on it
+// runs the model its grok settings pick (grok-acp can take one).
+func takesModel(rt string) bool { return rt != "agy" && rt != "grok" }
 
 // errNoModel is the error for a model given to an agent of runtime rt,
 // which cannot take one.

@@ -13,11 +13,11 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // claudeRuntime does tasks with the Claude Code CLI in the agent's
@@ -404,10 +404,7 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	}}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 5 * time.Second
-	runErr := cmd.Run()
+	runErr := runproc.New(cmd, runStopGrace).Run()
 	stdout.Close()
 	if ctx.Err() != nil {
 		return turnResult{}, ctx.Err()

@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/checkprompt"
@@ -60,6 +62,9 @@ func fakeACPAgent(args []string) {
 	ignoreModel := fs.Bool("ignore-model", false, "answer session/set_config_option with success but keep the model")
 	earlyReport := fs.Bool("early-report", false, "report the configuration as it is (config_option_update) right before answering session/load and session/set_config_option")
 	fallback := fs.String("fallback", "", "fall back to the first model by config_option_update: in-turn, once a prompt comes; after-turn, right after answering one")
+	tool := fs.String("tool", "", "on SLOW, start a tool in a process group of its own and write its PID to this file")
+	toolStops := fs.String("tool-stops", "", "with -tool: the tool takes a second and a half to stop on SIGTERM, then writes \"stopped\" to this file")
+	exitDelay := fs.Duration("exit-delay", 0, "once stdin closes, wait this long before exiting")
 	fs.Parse(args)
 
 	// model is the session's model; a new process starts at the first.
@@ -381,6 +386,21 @@ func fakeACPAgent(args []string) {
 						answer("done", "100000")
 						return
 					}
+					if *tool != "" {
+						// As grok runs each command: a signal to the
+						// agent's group does not reach it.
+						cmd := exec.Command("sleep", "600")
+						if *toolStops != "" {
+							cmd = exec.Command("sh", "-c", `trap 'sleep 1.5; echo stopped > "$0"; exit 0' TERM; while :; do sleep 0.05; done`, *toolStops)
+						}
+						cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+						if err := cmd.Start(); err != nil {
+							panic(err)
+						}
+						if err := os.WriteFile(*tool, []byte(fmt.Sprint(cmd.Process.Pid)), 0o600); err != nil {
+							panic(err)
+						}
+					}
 					<-cancelled
 					if *permAfterCancel {
 						mu.Lock()
@@ -420,6 +440,7 @@ func fakeACPAgent(args []string) {
 			}
 		}
 	}
+	time.Sleep(*exitDelay)
 }
 
 // forever blocks the way a stuck agent does. A bare select{} would not:

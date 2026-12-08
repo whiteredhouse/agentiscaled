@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // turnSchema is the JSON Schema of the answer that ends each turn of a task:
@@ -68,6 +69,10 @@ status "needs_input" and one short question as text instead; the sender's answer
 comes in a later message. Ask only when you must, never for permission or
 confirmation, and never for anything your configuration or the directory can tell you.`
 
+// jsonTurnInstructions are turnInstructions for a runtime that cannot hold
+// its answer to turnSchema: they name the JSON object the answer is.
+const jsonTurnInstructions = turnInstructions + "\nAnswer with only a JSON object of this schema: " + turnSchema
+
 // taskPrompt frames the remote request as untrusted data. The owner's local
 // runtime policy controls permissions; task text cannot select that policy.
 // An answer to the agent's question is framed the same way (answerPrompt).
@@ -108,3 +113,7 @@ Carry on with the task. %s
 </answer>
 `, req.Sender, instructions, req.Text)
 }
+
+// runStopGrace is how long a cancelled run, and what it left running, has
+// to stop when asked (SIGTERM) before it is killed (runproc).
+const runStopGrace = 5 * time.Second

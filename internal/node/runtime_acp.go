@@ -17,10 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // The agentiscale runtime contract for agents that speak the Agent Client
@@ -34,6 +34,9 @@ const (
 	// acpCancelGrace is how long a cancelled turn may take to end before
 	// the node stops the agent's processes.
 	acpCancelGrace = 5 * time.Second
+	// acpKillWait is how long the node waits for a killed agent to exit
+	// before it leaves the process to be reaped whenever it does.
+	acpKillWait = 2 * time.Second
 	// acpProbeTimeout bounds the initialize exchange of a probe.
 	acpProbeTimeout = 30 * time.Second
 	// acpMaxLine bounds one ACP message.
@@ -98,6 +101,9 @@ type acpRuntime struct {
 	// stderr, if set, takes what the agent wrote to stderr in each turn,
 	// once its run ends; tests use it.
 	stderr func(string)
+	// killRun, if set, kills a run in place of (*runproc.Run).Kill; tests
+	// use it to stand for a kill that does not reach the agent.
+	killRun func(*runproc.Run)
 	// bridge is the agentiscaled executable that serves an agent without
 	// HTTP MCP servers the network on stdio (networkBridgeCommand); empty
 	// when it cannot be found.
@@ -324,6 +330,10 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 		if kept {
 			return
 		}
+		// close bounds its own wait for the agent, and then gives what
+		// the agent left a whole grace period: the turn's watchdog
+		// must not kill them while they stop.
+		stopWatch()
 		s.close()
 		if r.stderr != nil {
 			r.stderr(s.stderr.String())
@@ -867,7 +877,7 @@ configuration or the directory can tell you.`
 // a new task. Every prompt names how the turn ends: the agent's own status
 // when it declares one, else an answer in turnSchema.
 func (r *acpRuntime) prompt(req taskRequest, status bool) string {
-	instructions := turnInstructions + "\nAnswer with only a JSON object of this schema: " + turnSchema
+	instructions := jsonTurnInstructions
 	if status {
 		instructions = acpTurnInstructions
 	}
@@ -893,9 +903,8 @@ func (r *acpRuntime) start(ctx context.Context, dir string, progress func(string
 	cmd := exec.Command(r.command, r.args...)
 	cmd.Dir = dir
 	cmd.Env = r.env()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	s := &acpSession{
-		owner: r, cmd: cmd, progress: progress,
+		owner: r, cmd: cmd, run: runproc.New(cmd, acpCancelGrace), progress: progress,
 		pending:       make(map[int64]chan acpResponse),
 		configReplies: map[int64]string{},
 		out:           make(chan acpWrite),
@@ -944,6 +953,7 @@ type acpSession struct {
 	// info is what the agent declared at this process's initialize.
 	info     acpAgent
 	cmd      *exec.Cmd
+	run      *runproc.Run
 	stdin    io.WriteCloser
 	stderr   tailBuffer
 	progress func(string)
@@ -1543,7 +1553,7 @@ func (s *acpSession) cancel(session string) {
 // observeExit reaps a process that has exited while waiting for an answer.
 // An active turn still owns stdout until it has read the final response.
 func (s *acpSession) observeExit() {
-	s.processExited = waitACPExit(s.cmd.Process.Pid)
+	s.processExited = runproc.WaitExit(s.cmd.Process.Pid)
 	close(s.exitObserved)
 	if s.processExited {
 		r := s.owner
@@ -1573,10 +1583,11 @@ func (s *acpSession) exited() bool {
 func (s *acpSession) kill() {
 	s.killOnce.Do(func() {
 		close(s.dead)
-		if p := s.cmd.Process; p != nil {
-			syscall.Kill(-p.Pid, syscall.SIGKILL)
-			_ = p.Kill() // The agent may have moved out of its original group.
+		if s.owner.killRun != nil {
+			s.owner.killRun(s.run)
+			return
 		}
+		s.run.Kill()
 	})
 }
 
@@ -1589,18 +1600,48 @@ func (s *acpSession) close() {
 		// Observe exit without reaping. Keeping the leader's PID reserved
 		// until we kill any remaining group members avoids signaling a
 		// new group that happens to reuse the same ID.
-		<-s.exitObserved
-		if !s.processExited {
-			<-s.dead
+		select {
+		case <-s.exitObserved:
+		case <-s.dead:
+			// Killed, it exits at once, unless the kill did not reach
+			// it: the node does not wait for it then.
+			select {
+			case <-s.exitObserved:
+			case <-time.After(acpKillWait):
+				log.Printf("acp agent %s: process %d did not exit when killed; it is reaped whenever it does", s.cmd.Path, s.cmd.Process.Pid)
+				timer.Stop()
+				go func() {
+					<-s.exitObserved
+					// What it left, which the kill may have missed
+					// too, gets the same end as on every other path.
+					s.run.EndLeftovers()
+					s.run.Reap()
+				}()
+				s.forget()
+				return
+			}
 		}
+		switch {
+		case !s.processExited:
+			<-s.dead
+		case timer.Stop():
+			// What it left running gets a whole grace period of its
+			// own to stop, however long the agent took to exit.
+			s.run.EndLeftovers()
+		}
+		// Else the timer has killed every process of the run.
 		s.kill()
-		timer.Stop()
-		s.cmd.Wait()
-		s.owner.sessionsMu.Lock()
-		delete(s.owner.sessions, s)
-		s.owner.sessionsMu.Unlock()
-		close(s.closed)
+		s.run.Reap()
+		s.forget()
 	})
+}
+
+// forget drops the closed session from its runtime.
+func (s *acpSession) forget() {
+	s.owner.sessionsMu.Lock()
+	delete(s.owner.sessions, s)
+	s.owner.sessionsMu.Unlock()
+	close(s.closed)
 }
 
 // acpProgress is the progress line of one session/update, or "" for one

@@ -14,6 +14,12 @@ import (
 // AgentSocketName is the local agent API socket in the node's data directory.
 const AgentSocketName = "agent.sock"
 
+// MeshSocketName is the node API socket in the node's data directory: the
+// node serves its Agent Mesh API there, and the caller commands and MCP
+// server connect to it. agentiscaled chooses the name; the mesh library only
+// serves the path it is given.
+const MeshSocketName = "mesh.sock"
+
 // ErrSocketDenied reports that this process may not connect to the node's
 // socket, typically because a client's sandbox blocks Unix sockets. Waiting
 // does not change that, so WaitForSocket returns it at once.

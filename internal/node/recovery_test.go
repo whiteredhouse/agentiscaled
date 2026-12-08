@@ -40,6 +40,11 @@ func TestMain(m *testing.M) {
 	// and no agentiscale skill to install or update, whatever this
 	// machine's home has.
 	skillTargets = func() []skillTarget { return nil }
+	// A tool that an agent stub starts (TestCancelledRunStopsItsTools).
+	if pidFile := os.Getenv("AGENTISCALED_TEST_TOOL"); pidFile != "" {
+		runTestTool(pidFile)
+		return
+	}
 	if os.Getenv("AGENTISCALED_TEST_MCP") == "1" {
 		if err := caller.RunMCP(context.Background(), os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -296,6 +301,13 @@ type nodeProcess struct {
 
 func startNode(t *testing.T, dir string) *nodeProcess {
 	t.Helper()
+	return startNodeProgram(t, dir, os.Args[0], "AGENTISCALED_TEST_MAIN=1")
+}
+
+// startNodeProgram starts the node of dir as program run (the test binary,
+// or a built agentiscaled), with env added to the test's environment.
+func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodeProcess {
+	t.Helper()
 	logPath := filepath.Join(dir, logFile)
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -306,8 +318,8 @@ func startNode(t *testing.T, dir string) *nodeProcess {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "run", "-data-dir", dir)
-	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_MAIN=1")
+	cmd := exec.Command(program, "run", "-data-dir", dir)
+	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout, cmd.Stderr = f, f
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

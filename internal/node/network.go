@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/google/agentmesh/api"
+	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
@@ -32,7 +34,7 @@ const networkServerName = "agentiscale-network"
 
 // networkTokenEnv carries a run's token to a runtime that reads its MCP
 // credential from the environment (Codex).
-const networkTokenEnv = "AGENTISCALE_NETWORK_TOKEN"
+const networkTokenEnv = caller.NetworkTokenEnv
 
 // networkTicketEnv is where an ACP agent's network bridge finds its
 // one-time ticket (RunNetworkBridge).
@@ -53,6 +55,12 @@ type networkAccess struct {
 	// read (agy). revoke drops the ticket and that bearer; until then the
 	// bearer lasts as long as the grant.
 	ticket func() (ticket string, revoke func(), err error)
+	// turnBearer, when set, mints a bearer of its own that reaches the same
+	// grant as Token, for a run that hands its bearer to whatever it starts
+	// (grok's shell commands): revoke drops it when the turn ends, so a
+	// later turn of the task opens the grant to a bearer this turn never
+	// saw.
+	turnBearer func() (bearer string, revoke func(), err error)
 }
 
 // networkTicketTTL bounds how long a ticket waits for the bridge.
@@ -86,8 +94,15 @@ type taskNetwork struct {
 	discover func(context.Context) ([]*api.DiscoveredProvider, error)
 	node     *http.Client
 
+	// runs are the turns of the agents served with this network, from
+	// their admission until their task let go of what it holds over its
+	// turns (endTask), also those of an agent a reload took away.
+	runs workCount
 	// calls are the tool calls being served, of every grant.
-	calls sync.WaitGroup
+	calls workCount
+	// cancelling are the cancels of tasks that ended tasks sent
+	// (cancelSent).
+	cancelling workCount
 	// admitted, if set, learns of each request ServeHTTP lets through to
 	// a grant; tests use it.
 	admitted func()
@@ -216,52 +231,114 @@ func (g *networkGrant) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	g.handler.ServeHTTP(w, r)
 }
 
-// sentTasks are the tasks one task of a hosted agent has sent, and the sends
-// still on their way.
+// sentTasks are the tasks one task of a hosted agent has sent. Each send is
+// recorded, with the message ID the node gives it, before it goes out: the
+// agent it went to knows its task by that ID too (deliveries), so a send
+// whose answer never came back can still be found, and cancelled, when the
+// task that sent it ends (cancelSent).
 type sentTasks struct {
-	mu      sync.Mutex
-	tasks   map[sentTask]bool
-	sending int
+	mu sync.Mutex
+	// sends are the sends that went out or are on their way, by message
+	// ID, and tasks those whose answers named their tasks.
+	sends map[string]*sentTask
+	tasks map[sentTaskKey]bool
+	// claim names the sender these tasks went out as (taskClaim): the
+	// agents they went to show them to it alone, so only it can cancel
+	// them.
+	claim string
+	// ended, once the task that sent these has ended, cancels a task whose
+	// send's answer comes after that; no new send is let out.
+	ended func(claim string, t sentTask)
 }
 
-// sentTask names a task by the agent it went to and the ID that agent gave
-// it: each agent makes its own IDs, so two may give the same one.
+// sentTask is one send: the agent it went to, the message ID it went out
+// with and, once its answer came, the ID that agent gave its task.
 type sentTask struct {
+	target    caller.Target
+	messageID string
+	id        string
+}
+
+// sentTaskKey names a task by the agent it went to and the ID that agent
+// gave it: each agent makes its own IDs, so two may give the same one.
+type sentTaskKey struct {
 	target caller.Target
 	id     string
+}
+
+func newSentTasks() *sentTasks {
+	return &sentTasks{sends: map[string]*sentTask{}, tasks: map[sentTaskKey]bool{}}
 }
 
 // maxSentTasks bounds the tasks one task of a hosted agent may send.
 const maxSentTasks = 64
 
-// Reserve takes a place for one more task before it is sent, so that no
-// send goes out past the bound, however many run at once. sent records the
-// task the send created; a send that created none must call drop instead.
-func (s *sentTasks) Reserve() (sent func(id string, target caller.Target), drop func(), err error) {
+// Reserve records a send to target, under the message ID it gives the send
+// to go out with, before it goes out, so that no send goes out past the
+// bound, however many run at once, nor unrecorded. sent records the task
+// the send's answer names; unsent drops a send that never went out. A send
+// that went out but whose answer never came calls neither: it stays
+// recorded by its message ID alone.
+func (s *sentTasks) Reserve(target caller.Target) (messageID string, sent func(id string), unsent func(), err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.tasks)+s.sending >= maxSentTasks {
-		return nil, nil, fmt.Errorf("refused: your task may send at most %d tasks", maxSentTasks)
+	if s.ended != nil {
+		return "", nil, nil, errors.New("refused: your task has ended")
 	}
-	s.sending++
+	if len(s.sends) >= maxSentTasks {
+		return "", nil, nil, fmt.Errorf("refused: your task may send at most %d tasks", maxSentTasks)
+	}
+	messageID = uuid.NewString()
+	send := &sentTask{target: target, messageID: messageID}
+	s.sends[messageID] = send
 	var once sync.Once
-	end := func(record func()) {
-		once.Do(func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.sending--
-			record()
-		})
+	return messageID, func(id string) {
+			once.Do(func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				send.id = id
+				s.tasks[sentTaskKey{target, id}] = true
+				if s.ended != nil {
+					s.ended(s.claim, *send)
+				}
+			})
+		}, func() {
+			once.Do(func() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				delete(s.sends, messageID)
+			})
+		}, nil
+}
+
+// named records the sender these tasks go out as.
+func (s *sentTasks) named(claim string) {
+	s.mu.Lock()
+	s.claim = claim
+	s.mu.Unlock()
+}
+
+// end marks the task that sent these as ended, and gives its sends and the
+// sender they went out as, to cancel. A send whose answer comes later goes
+// to cancel then.
+func (s *sentTasks) end(cancel func(claim string, t sentTask)) (sends []sentTask, claim string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended != nil {
+		return nil, s.claim
 	}
-	return func(id string, target caller.Target) { end(func() { s.tasks[sentTask{target, id}] = true }) },
-		func() { end(func() {}) }, nil
+	s.ended = cancel
+	for _, send := range s.sends {
+		sends = append(sends, *send)
+	}
+	return sends, s.claim
 }
 
 // Check says whether the task is one these were sent as, to target.
 func (s *sentTasks) Check(id string, target caller.Target) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.tasks[sentTask{target, id}] {
+	if !s.tasks[sentTaskKey{target, id}] {
 		return fmt.Errorf("task %s is not one you sent to %s; use the task_id, service and peer_id of a task your send_task created", id, target.Service)
 	}
 	return nil
@@ -339,7 +416,7 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, task a2
 	if err != nil {
 		return nil, nil, err
 	}
-	access = &networkAccess{URL: n.url, Token: g.bearer, ticket: func() (string, func(), error) { return n.ticket(g) }}
+	access = n.access(g)
 	if ttl <= 0 {
 		return access, func() {}, errors.New("no running time left")
 	}
@@ -347,6 +424,7 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, task a2
 	if err != nil {
 		return access, func() {}, err
 	}
+	n.sentBy(task).named(claim)
 	expires := time.Now().Add(ttl)
 	token, err := n.mint(ctx, claim, expires)
 	if err != nil {
@@ -396,18 +474,20 @@ func (n *taskNetwork) sentBy(task a2a.TaskID) *sentTasks {
 	defer n.mu.Unlock()
 	s := n.sent[task]
 	if s == nil {
-		s = &sentTasks{tasks: map[sentTask]bool{}}
+		s = newSentTasks()
 		n.sent[task] = s
 	}
 	return s
 }
 
-// forget drops the record of the tasks task has sent, once it has ended.
+// forget closes task's network once the task has ended, however it ended,
+// and cancels the tasks it sent (cancelSent).
 func (n *taskNetwork) forget(task a2a.TaskID) {
 	if n == nil {
 		return
 	}
 	n.mu.Lock()
+	sent := n.sent[task]
 	delete(n.sent, task)
 	g := n.byTask[task]
 	delete(n.byTask, task)
@@ -418,6 +498,180 @@ func (n *taskNetwork) forget(task a2a.TaskID) {
 	n.mu.Unlock()
 	if g != nil {
 		g.close()
+	}
+	if sent != nil {
+		n.cancelSent(sent)
+	}
+}
+
+// sentCancelTimeout bounds the cancel of the tasks an ended task sent.
+const sentCancelTimeout = 30 * time.Second
+
+// cancelSent cancels the tasks that an ended task sent, and each one whose
+// send's answer comes later. Nothing can follow, answer or take the result
+// of such a task now: only the task that sent it could, as its sender. So
+// it would keep its agent at work for no one, such as one sent with task
+// send -no-wait by a turn that was then cancelled. Each cancel goes to the
+// agent as that sender, the only one the agent lets cancel the task, with a
+// token the node mints for the cancels alone. A task that has already
+// ended is left as it is.
+//
+// A send whose answer never came, such as one on its way when its turn
+// ended, is found by its message ID (fenceSend): the agent names the task
+// it made of it, or, if the message has not reached it, refuses it from
+// then on.
+func (n *taskNetwork) cancelSent(sent *sentTasks) {
+	cancel := func(claim string, sends ...sentTask) {
+		n.cancelling.Go(func() { n.cancelTasks(claim, sends) })
+	}
+	if sends, claim := sent.end(func(claim string, t sentTask) { cancel(claim, t) }); len(sends) > 0 {
+		cancel(claim, sends...)
+	}
+}
+
+func (n *taskNetwork) cancelTasks(claim string, sends []sentTask) {
+	if claim == "" {
+		// No turn of the task got a token, so it sent nothing.
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sentCancelTimeout)
+	defer cancel()
+	token, err := n.mint(ctx, claim, time.Now().Add(sentCancelTimeout))
+	if err != nil {
+		log.Printf("cancel the %d tasks that ended task %s sent: %v", len(sends), claim, err)
+		return
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := n.revoke(ctx, token); err != nil {
+			// It expires with sentCancelTimeout.
+			log.Printf("revoke the token that cancelled the tasks %s sent: %v", claim, err)
+		}
+	}()
+	c := &caller.Client{
+		Mesh:    meshTokenClient(ctx, n.socket, token),
+		BaseURL: "http://agentiscaled",
+		Local:   meshTokenClient(ctx, n.agentSocket, token),
+	}
+	var wg sync.WaitGroup
+	for _, t := range sends {
+		wg.Go(func() {
+			if err := cancelSentTask(ctx, c, t); err != nil {
+				log.Printf("cancel the task that ended task %s sent to %s as message %s: %v", claim, t.target.Service, t.messageID, err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// cancelSentTask cancels the task t made unless it has already ended,
+// finding it by its message ID if t's answer never came.
+func cancelSentTask(ctx context.Context, c *caller.Client, t sentTask) error {
+	tasks, err := c.TaskClient(ctx, t.target)
+	if err != nil {
+		return err
+	}
+	if t.id == "" {
+		if t.id, err = fenceSend(ctx, tasks, t.messageID); err != nil || t.id == "" {
+			return err
+		}
+	}
+	_, err = tasks.CancelTask(ctx, &a2a.CancelTaskRequest{ID: a2a.TaskID(t.id)})
+	if errors.Is(err, a2a.ErrTaskNotCancelable) {
+		return nil
+	}
+	return err
+}
+
+// fenceSend asks the agent which task it made of the message with
+// messageID, sent before as the same sender: the agent names it
+// (metaDuplicateOf), or, if the message never reached it, says so and
+// refuses it from then on (metaFence), so that it never starts. It returns
+// "" for a message that made no task. An agent on a node too old to know
+// metaFence refuses the request, which has no text, and so cannot say: if
+// the message reached it, its task runs on until it ends.
+func fenceSend(ctx context.Context, tasks *a2aclient.Client, messageID string) (string, error) {
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(""))
+	msg.ID = messageID
+	msg.Metadata = map[string]any{metaFence: true}
+	res, err := tasks.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg})
+	if err != nil {
+		return "", err
+	}
+	task, ok := res.(*a2a.Task)
+	if !ok {
+		return "", fmt.Errorf("the agent answered with %T, not a task", res)
+	}
+	first, _ := task.Metadata[metaDuplicateOf].(string)
+	if first == "" && task.Metadata[metaFence] != true {
+		return "", fmt.Errorf("the agent did not say whether message %s reached it, as a node older than this one does, so a task it made of it runs on until it ends: %s", messageID, caller.DescribeTask(task).Message)
+	}
+	return first, nil
+}
+
+// settle waits, until ctx ends, for the turns still running, the tool calls
+// still served and the cancels of the tasks that ended tasks sent, in that
+// order: a turn's task queues cancels as it ends, and a send that a tool
+// call makes may queue one when its answer comes. Call it once no agent
+// takes a task any more.
+func (n *taskNetwork) settle(ctx context.Context) {
+	n.runs.wait(ctx)
+	n.calls.wait(ctx)
+	n.cancelling.wait(ctx)
+}
+
+// agentsStopWait bounds how long a stopping node waits for its agents'
+// tasks to end and for the cancels of the tasks they sent.
+const agentsStopWait = time.Minute
+
+// workCount counts work under way. Unlike a sync.WaitGroup, it may count
+// more while something waits for it.
+type workCount struct {
+	mu sync.Mutex
+	n  int
+	// idle is closed when n drops to 0.
+	idle chan struct{}
+}
+
+func (p *workCount) add() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n == 0 {
+		p.idle = make(chan struct{})
+	}
+	p.n++
+}
+
+func (p *workCount) done() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.n--; p.n == 0 {
+		close(p.idle)
+	}
+}
+
+// Go runs f, counted until it returns.
+func (p *workCount) Go(f func()) {
+	p.add()
+	go func() {
+		defer p.done()
+		f()
+	}()
+}
+
+// wait waits, until ctx ends, for the count to drop to 0.
+func (p *workCount) wait(ctx context.Context) {
+	p.mu.Lock()
+	if p.n == 0 {
+		p.mu.Unlock()
+		return
+	}
+	idle := p.idle
+	p.mu.Unlock()
+	select {
+	case <-idle:
+	case <-ctx.Done():
 	}
 }
 
@@ -432,7 +686,7 @@ func (n *taskNetwork) open(token string, agent caller.AgentName, sent *sentTasks
 		panic(err)
 	}
 	end := g.begin(context.Background(), token, expires)
-	return &networkAccess{URL: n.url, Token: g.bearer, ticket: func() (string, func(), error) { return n.ticket(g) }}, func() {
+	return n.access(g), func() {
 		end()
 		n.mu.Lock()
 		delete(n.grants, sha256.Sum256([]byte(g.bearer)))
@@ -457,21 +711,14 @@ func (n *taskNetwork) newGrant(agent caller.AgentName, sent *sentTasks) (*networ
 		Self:    agent,
 		Sent:    sent,
 	}
-	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
-		&mcp.ServerOptions{Instructions: networkInstructions})
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_agents",
-		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listAgentsOut, error) {
+	server := newNetworkServer(func(ctx context.Context) (*mcp.CallToolResult, listAgentsOut, error) {
 		return n.listAgents(ctx, tasks)
-	})
-	caller.AddTools(server, tasks)
+	}, tasks)
 	// A call ends with its turn, also one waiting for a task to settle.
 	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			n.calls.Add(1)
-			defer n.calls.Done()
+			n.calls.add()
+			defer n.calls.done()
 			t := g.current()
 			// A request may take its time between its admission and
 			// here: a tool call runs only while the bearer that sent it
@@ -505,6 +752,23 @@ func (n *taskNetwork) newGrant(agent caller.AgentName, sent *sentTasks) (*networ
 	n.grants[sha256.Sum256([]byte(g.bearer))] = g
 	n.mu.Unlock()
 	return g, nil
+}
+
+// newNetworkServer is a run's network server: its name, instructions and
+// tools, which list agents with listAgents and reach tasks with tasks. The
+// network bridge serves the same tools (networkTools).
+func newNetworkServer(listAgents func(context.Context) (*mcp.CallToolResult, listAgentsOut, error), tasks *caller.Client) *mcp.Server {
+	server := mcp.NewServer(&mcp.Implementation{Name: networkServerName, Version: "0.1.0"},
+		&mcp.ServerOptions{Instructions: networkInstructions})
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_agents",
+		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listAgentsOut, error) {
+		return listAgents(ctx)
+	})
+	caller.AddTools(server, tasks)
+	return server
 }
 
 // mint asks the node for its own credential narrowed to A2A calls until
@@ -676,11 +940,55 @@ func (n *taskNetwork) reaches(req mcp.Request, g *networkGrant) bool {
 }
 
 // wait waits for the tool calls being served to return.
-func (n *taskNetwork) wait() { n.calls.Wait() }
+func (n *taskNetwork) wait() { n.calls.wait(context.Background()) }
+
+// holdRun counts an admitted turn of an agent served with n until the
+// returned func is called: settle waits for it. A nil n counts nothing.
+func (n *taskNetwork) holdRun() (release func()) {
+	if n == nil {
+		return func() {}
+	}
+	n.runs.add()
+	return sync.OnceFunc(n.runs.done)
+}
 
 // networkTicketPath is where the network bridge redeems its ticket, beside
 // the MCP endpoint.
 const networkTicketPath = "/ticket"
+
+// access is the way to g for a run.
+func (n *taskNetwork) access(g *networkGrant) *networkAccess {
+	return &networkAccess{
+		URL:        n.url,
+		Token:      g.bearer,
+		ticket:     func() (string, func(), error) { return n.ticket(g) },
+		turnBearer: func() (string, func(), error) { return n.alias(g) },
+	}
+}
+
+// alias mints a bearer of its own that reaches g while g lasts, until
+// revoke.
+func (n *taskNetwork) alias(g *networkGrant) (bearer string, revoke func(), err error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", nil, err
+	}
+	alias := hex.EncodeToString(b)
+	key := sha256.Sum256([]byte(alias))
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.grants[sha256.Sum256([]byte(g.bearer))] != g {
+		return "", nil, errors.New("the task's network has closed")
+	}
+	n.grants[key] = g
+	return alias, func() {
+		n.mu.Lock()
+		if n.grants[key] == g {
+			delete(n.grants, key)
+		}
+		n.mu.Unlock()
+	}, nil
+}
 
 // ticketURL is the ticket endpoint of the network whose MCP endpoint is
 // mcpURL.

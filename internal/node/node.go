@@ -25,6 +25,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
@@ -159,6 +160,9 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	}
 	if a.Runtime == "opencode" {
 		return newOpencodeRuntime(ctx, a.Command, a.Dir, a.policy())
+	}
+	if a.Runtime == "grok" {
+		return newGrokRuntime(ctx, a.Command, a.Dir, a.policy(), !a.NoNetwork, env)
 	}
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
@@ -559,10 +563,13 @@ func run(ctx context.Context, c config) error {
 		}
 	}
 	var host *agentHost
+	// stopAgents stops the hosted agents, and lets the tasks they sent be
+	// cancelled while the node can still reach them.
+	stopAgents := func() {}
 	if len(agents) > 0 {
 		// The agents' tasks reach the network's other agents through the
 		// node's API and the local agent API, both started below.
-		network, err := serveTaskNetwork(nodeCtx, filepath.Join(c.dataDir, meshnode.DefaultSocketName), filepath.Join(c.dataDir, localAgentSocketName),
+		network, err := serveTaskNetwork(nodeCtx, filepath.Join(c.dataDir, nodeclient.MeshSocketName), filepath.Join(c.dataDir, localAgentSocketName),
 			func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
 				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, "")
 			})
@@ -580,17 +587,25 @@ func run(ctx context.Context, c config) error {
 				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, a.Name)
 			})
 		}
-		defer func() {
+		stopAgents = sync.OnceFunc(func() {
 			// Cancel every service before joining any of them, including
 			// when startup fails after a service has begun accepting tasks.
 			stopNode()
 			host.mu.RLock()
 			running := slices.Clone(host.running)
 			host.mu.RUnlock()
+			ctx, cancel := context.WithTimeout(context.Background(), agentsStopWait)
+			defer cancel()
 			for _, r := range running {
 				<-r.done
 			}
-		}()
+			// A service is done before its last turns are, as is one a
+			// reload took away: each turn ends its task, which cancels
+			// the tasks it sent to other agents, which would go on
+			// working for no one.
+			network.settle(ctx)
+		})
+		defer stopAgents()
 		if err := host.start(agents, savedAgents); err != nil {
 			return err
 		}
@@ -632,6 +647,7 @@ func run(ctx context.Context, c config) error {
 		halted = &h
 	}
 	stopNode()
+	stopAgents()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -654,7 +670,7 @@ func run(ctx context.Context, c config) error {
 // it on the socket, and a node that exited instead would be restarted into
 // the same failure by its background service, again and again.
 func startNodeAPI(node *meshnode.AgentMeshNode, c config, token string) (*http.Server, error) {
-	socket := filepath.Join(c.dataDir, meshnode.DefaultSocketName)
+	socket := filepath.Join(c.dataDir, nodeclient.MeshSocketName)
 	server, err := meshnode.StartSidecarServer(node, c.bindAddr, socket, token, "", "", "")
 	var listenErr *net.OpError
 	var notServed string
