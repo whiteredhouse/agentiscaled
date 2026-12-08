@@ -1,0 +1,69 @@
+name: ACP agent
+
+# Each night, latest runs the newest release of Claude Code's ACP adapter,
+# with the newest releases of its dependencies, against the stand-in model
+# of TestACPRealAgent, so that a release that changes what the node relies
+# on fails a night's run before the pin (.github/acp/package-lock.json)
+# moves. Pull requests run the pinned adapter in ci.yml. This job gets no
+# secrets, no checkout token and no Actions cache: what it installs is
+# checked only against the integrity npm lists for it, not a known hash.
+
+on:
+  schedule:
+    - cron: '47 3 * * *'
+  workflow_dispatch:
+  # A change to this workflow runs it on its pull request.
+  pull_request:
+    paths:
+      - .github/workflows/acp.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  latest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # What it runs is not pinned, so the job keeps nothing it could tamper
+    # with for later runs: no Actions cache (a scheduled run on main writes
+    # the cache release jobs restore) and no checkout token.
+    cache-mode: none
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install the latest ACP adapter
+        run: |
+          package=@agentclientprotocol/claude-agent-acp
+          pinned=$(jq -r --arg p "$package" '.dependencies[$p]' .github/acp/package.json)
+          version=$(npm view "$package@latest" version)
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::npm named '$version' as the latest $package"; exit 1 ;;
+          esac
+          if [ "$version" = "$pinned" ]; then
+            echo "::notice::The latest $package is the pinned one, $version; its dependencies may still be newer."
+          else
+            echo "::warning::The latest $package is $version; the node's tests pin $pinned."
+          fi
+          install="$RUNNER_TEMP/acp-latest"
+          mkdir -p "$install"
+          npm install --prefix "$install" --ignore-scripts --no-audit --no-fund "$package@$version"
+          acp="$install/node_modules/.bin/claude-agent-acp"
+          test -x "$acp"
+          echo "AGENTISCALE_TEST_ACP=$acp" >> "$GITHUB_ENV"
+          echo "AGENTISCALE_TEST_ACP_STAND_IN=anthropic" >> "$GITHUB_ENV"
+      - name: Test
+        run: go test ./internal/node -run TestACPRealAgent -v -count=1
