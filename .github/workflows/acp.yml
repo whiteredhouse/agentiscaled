@@ -20,9 +20,12 @@ on:
 permissions:
   contents: read
 
+# A pull request's runs share a group of their own, and a new push cancels
+# the last one. Scheduled and manual runs each have theirs, so a pull
+# request never replaces a night's canary waiting in a group.
 concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: false
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   latest:
