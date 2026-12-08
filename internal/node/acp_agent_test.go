@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -18,12 +19,35 @@ import (
 // the answer, and one that is cancelled. The agent's model decides what it
 // answers, so point it at a model that does the tasks, or a stand-in.
 //
+// With AGENTISCALE_TEST_ACP_STAND_IN=anthropic, the agent runs against
+// anthropicStandIn instead, with no key, as CI runs claude-agent-acp.
+//
 //	AGENTISCALE_TEST_ACP="claude-agent-acp" go test ./internal/node -run TestACPRealAgent -v
 func TestACPRealAgent(t *testing.T) {
-	t.Parallel()
 	line := os.Getenv("AGENTISCALE_TEST_ACP")
 	if line == "" {
 		t.Skip("set AGENTISCALE_TEST_ACP to an ACP agent's command line to run")
+	}
+	switch standIn := os.Getenv("AGENTISCALE_TEST_ACP_STAND_IN"); standIn {
+	case "":
+		t.Parallel()
+	case "anthropic":
+		// The agent gets the node's environment (the owner's
+		// configuration), so the stand-in is set there, in a home of its
+		// own; the environment rules out running beside other tests.
+		ms := httptest.NewServer(anthropicStandIn{})
+		t.Cleanup(ms.Close)
+		home := t.TempDir()
+		for k, v := range map[string]string{"HOME": home, "CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"),
+			"ANTHROPIC_BASE_URL": ms.URL, "ANTHROPIC_API_KEY": "sk-ant-test", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"} {
+			t.Setenv(k, v)
+		}
+		for _, k := range []string{"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"} {
+			t.Setenv(k, "")
+			os.Unsetenv(k)
+		}
+	default:
+		t.Fatalf("AGENTISCALE_TEST_ACP_STAND_IN=%q: the only stand-in is anthropic", standIn)
 	}
 	data := t.TempDir()
 	a := agentConfig{Runtime: "acp", Command: line, Dir: t.TempDir()}
