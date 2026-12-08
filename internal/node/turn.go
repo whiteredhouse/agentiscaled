@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // turnSchema is the JSON Schema of the answer that ends each turn of a task:
@@ -112,3 +113,7 @@ Carry on with the task. %s
 </answer>
 `, req.Sender, instructions, req.Text)
 }
+
+// runStopGrace is how long a cancelled run, and what it left running, has
+// to stop when asked (SIGTERM) before it is killed (runproc).
+const runStopGrace = 5 * time.Second
