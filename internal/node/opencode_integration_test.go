@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,13 +27,17 @@ func TestOpencodeWithAStandInModel(t *testing.T) {
 	if command == "" {
 		t.Skip("set AGENTISCALE_TEST_OPENCODE to an OpenCode CLI to run")
 	}
-	model := httptest.NewServer(openAIStandIn{})
+	var requests atomic.Int64
+	model := httptest.NewServer(openAIStandIn{requests: &requests})
 	t.Cleanup(model.Close)
 	home := t.TempDir()
 	for k, v := range map[string]string{
 		"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "XDG_DATA_HOME": filepath.Join(home, ".local", "share"),
 		"XDG_CACHE_HOME": filepath.Join(home, ".cache"), "XDG_STATE_HOME": filepath.Join(home, ".local", "state"),
 		"OPENCODE_DISABLE_AUTOUPDATE": "1",
+		// The fixture, also by name, so that no inherited OPENCODE_CONFIG
+		// takes its place.
+		"OPENCODE_CONFIG": filepath.Join(home, ".config", "opencode", "opencode.json"),
 	} {
 		t.Setenv(k, v)
 	}
@@ -63,11 +68,17 @@ func TestOpencodeWithAStandInModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// turn runs one turn, which must reach the stand-in, not a model of
+	// some other configuration.
 	turn := func(t *testing.T, text, session string) turnResult {
 		t.Helper()
+		before := requests.Load()
 		out, err := rt.Run(ctx, work, taskRequest{Sender: testSender, Text: text, Task: "opencode-standin", Session: session})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if requests.Load() == before {
+			t.Fatalf("turn %+v did not reach the stand-in model", out)
 		}
 		return out
 	}
@@ -78,7 +89,7 @@ func TestOpencodeWithAStandInModel(t *testing.T) {
 		}
 	})
 	t.Run("RT-TURN-3/plain", func(t *testing.T) {
-		if out := turn(t, "Check main.go "+standInPlain, ""); out.Question || out.Text != "All good." {
+		if out := turn(t, "Check main.go "+standInPlain, ""); out.Question || out.Text != "Plain text." {
 			t.Fatalf("turn %+v", out)
 		}
 	})
@@ -101,15 +112,20 @@ const (
 )
 
 // openAIStandIn stands in for an OpenAI-compatible chat completions API.
-// It answers the last user message: an answer (<answer>) to its question
-// completes with "Checked main.go." when the question is in the
-// conversation, else with "Which question?"; a task with standInAsk
-// asks "Which file?"; one with standInPlain answers in plain text; any
+// It answers the last user message: the answer main.go (in an <answer>
+// block) to its question completes with "Checked main.go." when the
+// question is in the conversation; another answer, or one whose question
+// is lost, gets "Which question?"; a task with standInAsk asks "Which
+// file?"; one with standInPlain answers "Plain text." in plain text; any
 // other completes with "All good." in turnSchema. Requests that are not a
-// turn, such as a title, get the same rules and do no harm.
-type openAIStandIn struct{}
+// turn, such as a title, get the same rules and do no harm. It counts the
+// requests for a turn (whose last message holds a <request> or <answer>
+// block) in requests, when set.
+type openAIStandIn struct {
+	requests *atomic.Int64
+}
 
-func (openAIStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (m openAIStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost {
 		io.WriteString(w, `{"object":"list","data":[{"id":"m","object":"model"}]}`)
@@ -130,17 +146,21 @@ func (openAIStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			all += last
 		}
 	}
+	if m.requests != nil && (strings.Contains(last, "<request>") || strings.Contains(last, "<answer>")) {
+		m.requests.Add(1)
+	}
 	reply := `{"status":"done","text":"All good."}`
 	switch {
-	case strings.Contains(last, "<answer>") && strings.Contains(all, standInAsk):
+	case strings.Contains(last, "<answer>\nmain.go\n</answer>") && strings.Contains(all, standInAsk):
 		reply = `{"status":"done","text":"Checked main.go."}`
 	case strings.Contains(last, "<answer>"):
-		// The conversation the answer continues was lost.
+		// The answer was lost or changed, or so was the conversation it
+		// continues.
 		reply = `{"status":"done","text":"Which question?"}`
 	case strings.Contains(last, standInAsk):
 		reply = `{"status":"needs_input","text":"Which file?"}`
 	case strings.Contains(last, standInPlain):
-		reply = "All good."
+		reply = "Plain text."
 	}
 	if !req.Stream {
 		json.NewEncoder(w).Encode(map[string]any{"id": "chatcmpl-standin", "object": "chat.completion", "created": 1, "model": "m",
@@ -196,9 +216,10 @@ func TestOpenAIStandIn(t *testing.T) {
 	}{
 		{[]string{"Check main.go"}, `{\"status\":\"done\",\"text\":\"All good.\"}`},
 		{[]string{"Check " + standInAsk}, `needs_input`},
-		{[]string{"Check " + standInPlain}, `"All good."`},
+		{[]string{"Check " + standInPlain}, `"Plain text."`},
 		{[]string{"Check " + standInAsk, "Which file?", answer}, `Checked main.go.`},
 		{[]string{answer}, `Which question?`},
+		{[]string{"Check " + standInAsk, "Which file?", "<answer>\n\n</answer>"}, `Which question?`},
 	} {
 		var messages []any
 		for i, text := range tc.texts {
