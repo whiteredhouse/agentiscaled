@@ -62,6 +62,7 @@ func fakeACPAgent(args []string) {
 	exitDelay := fs.Duration("exit-delay", 0, "once stdin closes, wait this long before exiting")
 	finalFile := fs.String("final-file", "", "end every turn with this file's text as the agent's last message, as it stands")
 	record := fs.String("record", "", "append each prompt's process ID and session to this file")
+	lastPrompt := fs.String("last-prompt", "", "write each prompt's text to this file")
 	fs.Parse(args)
 
 	var mu sync.Mutex
@@ -200,6 +201,11 @@ func fakeACPAgent(args []string) {
 					}
 					fmt.Fprintf(f, "%d %s\n", os.Getpid(), p.SessionID)
 					f.Close()
+				}
+				if *lastPrompt != "" {
+					if err := os.WriteFile(*lastPrompt, []byte(prompt), 0o600); err != nil {
+						panic(err)
+					}
 				}
 				if *hang {
 					forever()

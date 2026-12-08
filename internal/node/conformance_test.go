@@ -26,6 +26,8 @@ type conformanceFake struct {
 	// continued is whether the last run continued session rather than
 	// starting one.
 	continued func(session string) bool
+	// prompt is the prompt of the last run.
+	prompt func() string
 }
 
 // conformanceRuntime makes a runtime of one kind with a fake CLI whose turns
@@ -47,8 +49,8 @@ var conformanceRuntimes = []conformanceRuntime{
 
 // conformanceCLI writes a fake CLI named name in a folder of its own, dir:
 // it answers --version with version; any other run appends a line to
-// dir/runs, records its arguments in dir/args, runs extra(dir) and prints
-// dir/out, which the caller writes.
+// dir/runs, records its arguments in dir/args and its stdin in dir/prompt,
+// runs extra(dir) and prints dir/out, which the caller writes.
 func conformanceCLI(t *testing.T, name, version string, extra func(dir string) string) (command, dir string) {
 	t.Helper()
 	dir = t.TempDir()
@@ -61,7 +63,7 @@ func conformanceCLI(t *testing.T, name, version string, extra func(dir string) s
 if [ "$1" = --version ]; then echo '` + version + `'; exit 0; fi
 echo run >> '` + dir + `/runs'
 printf '%s\0' "$@" > '` + dir + `/args'
-cat > /dev/null
+cat > '` + dir + `/prompt'
 ` + more + `
 cat '` + dir + `/out'
 `
@@ -97,6 +99,7 @@ func cliFake(t *testing.T, rt runtime, dir, resumeFlag string) conformanceFake {
 			got, ok := argAfter(conformanceArgs(t, dir), resumeFlag)
 			return ok && got == session
 		},
+		prompt: func() string { return readRecord(t, filepath.Join(dir, "prompt")) },
 	}
 }
 
@@ -151,7 +154,14 @@ func fakeOpencodeForConformance(t *testing.T, final string) conformanceFake {
 }
 
 func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
-	command, dir := conformanceCLI(t, "grok", "grok 1.0.104 (c886b8920efa) [stable]", nil)
+	// grok reads its prompt from the --prompt-file file.
+	command, dir := conformanceCLI(t, "grok", "grok 1.0.104 (c886b8920efa) [stable]", func(dir string) string {
+		return `prev=
+for a in "$@"; do
+  if [ "$prev" = --prompt-file ]; then cp "$a" '` + filepath.Join(dir, "prompt") + `'; fi
+  prev=$a
+done`
+	})
 	var lines []string
 	if final != "" {
 		lines = append(lines, `{"type":"text","data":`+jsonText(final)+`}`)
@@ -163,11 +173,11 @@ func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
 
 func fakeACPForConformance(t *testing.T, final string) conformanceFake {
 	dir := t.TempDir()
-	finalFile, record := filepath.Join(dir, "final"), filepath.Join(dir, "prompts")
+	finalFile, record, last := filepath.Join(dir, "final"), filepath.Join(dir, "prompts"), filepath.Join(dir, "prompt")
 	if err := os.WriteFile(finalFile, []byte(final), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rt := newFakeACP(t, ownerPolicy, "-final-file", finalFile, "-record", record)
+	rt := newFakeACP(t, ownerPolicy, "-final-file", finalFile, "-record", record, "-last-prompt", last)
 	t.Cleanup(rt.releaseAll)
 	prompts := func() []string {
 		b, _ := os.ReadFile(record)
@@ -182,6 +192,7 @@ func fakeACPForConformance(t *testing.T, final string) conformanceFake {
 			p := prompts()
 			return len(p) >= 2 && p[len(p)-1] == p[len(p)-2] && strings.HasSuffix(p[len(p)-1], " "+session)
 		},
+		prompt: func() string { return readRecord(t, last) },
 	}
 }
 
@@ -245,18 +256,25 @@ func TestRuntimeConformance(t *testing.T) {
 			}
 
 			// RT-TURN-2: a question names the turn's session, and the
-			// caller's answer continues it in the next turn.
+			// caller's answer continues it in the next turn, framed as
+			// untrusted like the task.
 			t.Run("RT-TURN-2", func(t *testing.T) {
 				f := c.fake(t, `{"status":"needs_input","text":"Which file?"}`)
 				first, err := conformanceTurn(t, f, "Check a file", "")
 				if err != nil || !first.Question || first.Text != "Which file?" || first.Session == "" {
 					t.Fatalf("first turn: %+v, %v; want the question with its session", first, err)
 				}
+				if p := f.prompt(); !strings.Contains(p, "<request>\nCheck a file\n</request>") {
+					t.Errorf("the first turn's prompt does not hold the task in its request block: %q", p)
+				}
 				if _, err := conformanceTurn(t, f, "main.go", first.Session); err != nil {
 					t.Fatalf("answer's turn: %v", err)
 				}
 				if !f.continued(first.Session) {
 					t.Errorf("the answer's turn did not continue session %q", first.Session)
+				}
+				if p := f.prompt(); !strings.Contains(p, "<answer>\nmain.go\n</answer>") || strings.Contains(p, "<request>") {
+					t.Errorf("the answer's turn's prompt does not hold the answer in its answer block: %q", p)
 				}
 				if n := f.runs(); n != 2 {
 					t.Errorf("RT-RUN-1: two turns ran the agent %d times", n)

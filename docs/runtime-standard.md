@@ -70,7 +70,7 @@ runtime meets these rules on behalf of the agents that use it.
 | ID | Rule |
 | --- | --- |
 | RT-CFG-1 | The variables that locate the owner's configuration of the CLI (such as `CODEX_HOME`) are saved at `agent add` and given to each run of that agent, never taken from the node's environment, which its agents share. |
-| RT-CFG-2 | The owner's policy flags (`-agent-dir-instructions`, `-agent-dir-skills`, `-agent-owner-config`) are enforced, or refused at `agent add`, never ignored. |
+| RT-CFG-2 | The owner's policy flags of `agent add` (`-dir-instructions`, `-dir-skills`, `-owner-config`) are enforced, or refused at `agent add`, never ignored. |
 | RT-CFG-3 | `agent add` checks that the CLI is signed in and prints the exact command that signs it in, instead of letting the first task fail. |
 
 ## Tests
@@ -95,7 +95,7 @@ it.
 | ID | codex | claude | agy | opencode | grok | acp |
 | --- | --- | --- | --- | --- | --- | --- |
 | RT-RUN-1 | Yes | Yes | Yes | Yes | Yes | Yes |
-| RT-RUN-2 | Yes | Yes | Yes | Yes | Yes | Yes |
+| RT-RUN-2 | Yes | Yes | Yes | Yes | Yes | Partly: sends `session/cancel` and closes the agent's stdin, then SIGKILLs what is left after the grace period, with no SIGTERM |
 | RT-RUN-3 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-TURN-1 | From the first event | Yes | From the first event | From the first event | Yes | Yes |
 | RT-TURN-2 | Yes | Yes | Yes | Yes | Yes | Yes |
