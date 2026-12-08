@@ -9,9 +9,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// procDir is where the process table is; tests stand in for it.
+var procDir = "/proc"
+
 // list reads the process table from /proc.
 func list() ([]proc, error) {
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(procDir)
 	if err != nil {
 		return nil, err
 	}
@@ -30,7 +33,7 @@ func list() ([]proc, error) {
 
 // readStat reads one process's /proc/<pid>/stat: proc(5).
 func readStat(pid int) (proc, bool) {
-	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	b, err := os.ReadFile(procDir + "/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
 		return proc{}, false
 	}
@@ -86,9 +89,10 @@ func send(p proc, sig unix.Signal) {
 		return
 	}
 	err = pidfdSendSignal(fd, sig, nil, 0)
-	if err != nil && !errors.Is(err, unix.ESRCH) {
+	if err != nil && !errors.Is(err, unix.ESRCH) && same(p) {
 		// Refused, such as by a filter that lets pidfds be opened but
-		// not signalled through: the ID was checked just now.
+		// not signalled through. The refusal may have taken its time,
+		// so the ID is checked again just before the signal.
 		_ = unix.Kill(p.pid, sig)
 	}
 }

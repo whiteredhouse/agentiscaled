@@ -252,3 +252,37 @@ func TestACPTeardownEndsWhenTheKillFails(t *testing.T) {
 		t.Errorf("the agent was killed %d times, want once", len(unkilled))
 	}
 }
+
+// When an ACP agent that a kill did not reach exits later, what it left,
+// which the kill missed too, is stopped before the agent is reaped.
+func TestACPLeftoversEndWhenAnUnkilledAgentExits(t *testing.T) {
+	t.Parallel()
+	pidFile := filepath.Join(shortTempDir(t), "tool.pid")
+	// The agent exits a while after the node has stopped waiting for it.
+	r := newFakeACP(t, ownerPolicy, "-status", "-tool", pidFile, "-exit-delay", (acpCancelGrace + acpKillWait + 2*time.Second).String())
+	r.killRun = func(*runproc.Run) {}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := r.Run(ctx, t.TempDir(), taskRequest{Text: "SLOW"})
+		ended <- err
+	}()
+	tool := waitForPID(t, pidFile, ended)
+	t.Cleanup(func() { _ = syscall.Kill(tool, syscall.SIGKILL) })
+	cancel()
+	select {
+	case <-ended:
+	case <-time.After(acpCancelGrace + acpKillWait + 5*time.Second):
+		t.Fatal("the turn never ended")
+	}
+	if !runproc.Running(tool) {
+		t.Fatal("the tool was stopped although the kill reached nothing")
+	}
+	for deadline := time.Now().Add(2*time.Second + runStopGrace + 5*time.Second); runproc.Running(tool) && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if runproc.Running(tool) {
+		t.Error("the tool still runs after its agent exited")
+	}
+}

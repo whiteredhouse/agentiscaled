@@ -1324,6 +1324,9 @@ func (s *acpSession) close() {
 				timer.Stop()
 				go func() {
 					<-s.exitObserved
+					// What it left, which the kill may have missed
+					// too, gets the same end as on every other path.
+					s.run.EndLeftovers()
 					s.run.Reap()
 				}()
 				s.forget()
