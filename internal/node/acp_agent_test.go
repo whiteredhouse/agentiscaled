@@ -28,14 +28,20 @@ func TestACPRealAgent(t *testing.T) {
 	if line == "" {
 		t.Skip("set AGENTISCALE_TEST_ACP to an ACP agent's command line to run")
 	}
-	switch standIn := os.Getenv("AGENTISCALE_TEST_ACP_STAND_IN"); standIn {
+	// With the stand-in, the test also checks what the agent did: the
+	// answer turn kept the conversation, and cancelling ended the agent's
+	// model request.
+	var longs chan context.Context
+	standIn := os.Getenv("AGENTISCALE_TEST_ACP_STAND_IN")
+	switch standIn {
 	case "":
 		t.Parallel()
 	case "anthropic":
+		longs = make(chan context.Context, 8)
 		// The agent gets the node's environment (the owner's
 		// configuration), so the stand-in is set there, in a home of its
 		// own; the environment rules out running beside other tests.
-		ms := httptest.NewServer(anthropicStandIn{})
+		ms := httptest.NewServer(anthropicStandIn{longs: longs})
 		t.Cleanup(ms.Close)
 		home := t.TempDir()
 		for k, v := range map[string]string{"HOME": home, "CLAUDE_CONFIG_DIR": filepath.Join(home, ".claude"),
@@ -84,22 +90,54 @@ func TestACPRealAgent(t *testing.T) {
 	}
 
 	done := wait(h.send(t, "", checkDoneTask, nil).ID, a2a.TaskStateCompleted)
-	t.Logf("result %q", caller.DescribeTask(done).Result)
+	result := caller.DescribeTask(done).Result
+	t.Logf("result %q", result)
+	if standIn != "" && !strings.Contains(strings.ToLower(result), "ready") {
+		t.Errorf("result %q, want the stand-in's ready", result)
+	}
 
 	asked := wait(h.send(t, "", checkQuestionTask, nil).ID, a2a.TaskStateInputRequired)
 	t.Logf("question %q", statusText(asked))
 	h.answer(t, asked.ID, "", checkAnswer)
 	answered := wait(asked.ID, a2a.TaskStateCompleted)
-	t.Logf("answer %q", caller.DescribeTask(answered).Result)
+	result = caller.DescribeTask(answered).Result
+	t.Logf("answer %q", result)
+	// The stand-in answers with both words only when the question is in
+	// the conversation the answer continues.
+	if lower := strings.ToLower(result); standIn != "" && (!strings.Contains(lower, "lantern") || !strings.Contains(lower, "blue")) {
+		t.Errorf("answer %q, want lantern and blue: the answer turn lost the conversation", result)
+	}
 
+	// Requests for the long task before it was sent, such as from the
+	// agent check, are not its.
+	for len(longs) > 0 {
+		<-longs
+	}
 	long := h.send(t, "", checkLongTask, nil)
 	wait(long.ID, a2a.TaskStateWorking)
-	time.Sleep(2 * time.Second)
+	var request context.Context
+	if longs != nil {
+		// Cancel once the agent's model request is under way.
+		select {
+		case request = <-longs:
+		case <-time.After(3 * time.Minute):
+			t.Fatal("the agent never asked the stand-in for the long task")
+		}
+	} else {
+		time.Sleep(2 * time.Second)
+	}
 	if _, err := h.client.CancelTask(context.Background(), &a2a.CancelTaskRequest{ID: long.ID}); err != nil {
 		t.Fatal(err)
 	}
 	cancelled := wait(long.ID, a2a.TaskStateCanceled)
 	if s := statusText(cancelled); strings.Contains(s, "stderr") {
 		t.Errorf("cancelled task's status shows the agent's stderr: %q", s)
+	}
+	if request != nil {
+		select {
+		case <-request.Done():
+		case <-time.After(30 * time.Second):
+			t.Error("the agent's model request went on after the task was cancelled")
+		}
 	}
 }

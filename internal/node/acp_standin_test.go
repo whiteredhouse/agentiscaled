@@ -21,10 +21,14 @@ import (
 // (checkprompt) as a model that follows them would: a word for Done, a
 // question for Question, both words once the answer comes, and a slow,
 // endless count for Long. Anything else, such as a title request, gets
-// "ok".
-type anthropicStandIn struct{}
+// "ok". Each request for Long sends its context to longs (when set) once
+// its count starts, so a test can see the agent's request end when the task
+// is cancelled.
+type anthropicStandIn struct {
+	longs chan context.Context
+}
 
-func (anthropicStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+func (m anthropicStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	switch {
 	case r.Method != http.MethodPost:
@@ -87,6 +91,12 @@ func (anthropicStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	event("message_start", map[string]any{"message": message})
 	event("content_block_start", map[string]any{"index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
 	if slow {
+		if m.longs != nil {
+			select {
+			case m.longs <- r.Context():
+			default:
+			}
+		}
 		// Count until the agent is cancelled and hangs up, or for long
 		// enough that a test fails if it is not.
 		for n := 1; n <= 3000; n++ {
@@ -129,7 +139,8 @@ func anthropicText(content json.RawMessage) string {
 // The stand-in answers each of runtime check's prompts as TestACPRealAgent
 // needs, streamed or not.
 func TestAnthropicStandIn(t *testing.T) {
-	ms := httptest.NewServer(anthropicStandIn{})
+	longs := make(chan context.Context, 1)
+	ms := httptest.NewServer(anthropicStandIn{longs: longs})
 	defer ms.Close()
 	ask := func(stream bool, texts ...string) string {
 		t.Helper()
@@ -178,5 +189,17 @@ func TestAnthropicStandIn(t *testing.T) {
 	b, _ := io.ReadAll(resp.Body)
 	if !strings.Contains(string(b), `"text":"1\n"`) || strings.Contains(string(b), "message_stop") {
 		t.Errorf("Long: %s", b)
+	}
+	// It said when the count started, and its request ended with the
+	// client's.
+	select {
+	case request := <-longs:
+		select {
+		case <-request.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("Long's request went on after the client hung up")
+		}
+	default:
+		t.Error("Long did not say its count started")
 	}
 }
