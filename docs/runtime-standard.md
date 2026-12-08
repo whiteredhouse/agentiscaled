@@ -12,9 +12,9 @@ runtime meets these rules on behalf of the agents that use it.
 
 - Each rule has an ID, such as RT-RUN-2. Reviews and pull requests cite the ID.
 - The conformance suite (`internal/node/conformance_test.go`) checks the rules
-  that can be checked the same way for every runtime, against a fake of each
-  runtime's CLI. Every runtime has an entry there, and a test fails if one is
-  missing. A case names the rule it guards and must fail when that behaviour
+  that can be checked the same way for every runtime, against the same fake
+  of each runtime's CLI that its unit tests use. Every runtime has an entry
+  there, and a test fails if one is missing. A case names the rule it guards and must fail when that behaviour
   is removed.
 - Each runtime also has a test that runs its real CLI (RT-TEST-2).
 - A pull request that adds or changes a runtime says which rules it touches,
@@ -81,7 +81,7 @@ runtime meets these rules on behalf of the agents that use it.
 
 | ID | Rule |
 | --- | --- |
-| RT-TEST-1 | Unit tests run a fake of the CLI, and the runtime has an entry in the conformance suite. Each test fails when the behaviour it guards is removed. |
+| RT-TEST-1 | Unit tests run one fake of the CLI, the same one the runtime's entry in the conformance suite runs. Each test fails when the behaviour it guards is removed. |
 | RT-TEST-2 | CI runs the real CLI, pinned by checksum in one pin file, with a scripted model on every pull request. A scheduled run uses a real model, and a canary runs the latest release. Jobs that run a CLI that isn't pinned get no secrets. A CLI that can't run in CI without a real account may use a test that the owner runs by hand before each change to that runtime, until the CLI accepts a custom model endpoint. |
 | RT-TEST-3 | A test with two nodes on a local mesh covers sending a task, reading the agent card, a question back, the answer, cancelling and a refused command. |
 
