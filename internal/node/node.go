@@ -548,6 +548,9 @@ func run(ctx context.Context, c config) error {
 		}
 	}
 	var host *agentHost
+	// stopAgents stops the hosted agents, and lets the tasks they sent be
+	// cancelled while the node can still reach them.
+	stopAgents := func() {}
 	if len(agents) > 0 {
 		// The agents' tasks reach the network's other agents through the
 		// node's API and the local agent API, both started below.
@@ -569,17 +572,25 @@ func run(ctx context.Context, c config) error {
 				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, a.Name)
 			})
 		}
-		defer func() {
+		stopAgents = sync.OnceFunc(func() {
 			// Cancel every service before joining any of them, including
 			// when startup fails after a service has begun accepting tasks.
 			stopNode()
 			host.mu.RLock()
 			running := slices.Clone(host.running)
 			host.mu.RUnlock()
+			ctx, cancel := context.WithTimeout(context.Background(), agentsStopWait)
+			defer cancel()
 			for _, r := range running {
 				<-r.done
 			}
-		}()
+			// A service is done before its last turns are, as is one a
+			// reload took away: each turn ends its task, which cancels
+			// the tasks it sent to other agents, which would go on
+			// working for no one.
+			network.settle(ctx)
+		})
+		defer stopAgents()
 		if err := host.start(agents, savedAgents); err != nil {
 			return err
 		}
@@ -621,6 +632,7 @@ func run(ctx context.Context, c config) error {
 		halted = &h
 	}
 	stopNode()
+	stopAgents()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {

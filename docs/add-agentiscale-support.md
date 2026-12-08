@@ -14,9 +14,9 @@ Once your agent supports agentiscale, its users can:
 - give it a subagent's role (`-definition`)
 
 agentiscaled keeps its own integrations for Codex, Claude Code, Antigravity
-(agy), OpenCode and Grok Build. Every other
-agent comes in through this contract, which you own and can fix on your own
-release schedule.
+(agy), OpenCode and Grok Build, which follow the [runtime standard](runtime-standard.md).
+Every other agent comes in through this contract, which you own and can fix on
+your own release schedule.
 
 ## How it works
 
@@ -213,8 +213,15 @@ turn's network access and cancels its in-flight network requests. It sends
 `stopReason` `cancelled`. A permission request that the node answers after the
 cancel gets the `cancelled` outcome. The agent has up to five seconds to end
 a cancelled prompt. At task or node shutdown, flush session data and exit when
-stdin closes. The node waits for active and waiting agents to exit and kills
-process groups that exceed the grace period.
+stdin closes, and stop the tools you started first. The node runs your agent in a
+session of its own (`setsid`). An agent that has not exited five seconds after
+stdin closed is killed (SIGKILL) with every process still in its session and every
+descendant it found, whatever process group or session they are in. Whatever your
+agent leaves running when it exits gets SIGTERM, and SIGKILL five seconds later. The
+node asks each process once, but a tool you asked to stop that is still running then is
+asked a second time, so wait for the tools you stop before you exit. A
+process that starts a session of its own and outlives its parent is out of the
+node's reach, so do not detach tools that way.
 
 ## Permissions
 

@@ -10,12 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // codexRuntime does tasks with the Codex CLI in the agent's directory, one
@@ -489,10 +488,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
 	// Codex starts helpers; end the whole process group with it.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = 5 * time.Second
-	runErr := cmd.Run()
+	runErr := runproc.New(cmd, runStopGrace).Run()
 	stdout.Close()
 	if runErr != nil {
 		if ctx.Err() != nil {
