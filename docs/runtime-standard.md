@@ -82,7 +82,7 @@ runtime meets these rules on behalf of the agents that use it.
 | ID | Rule |
 | --- | --- |
 | RT-TEST-1 | Unit tests run one fake of the CLI, the same one the runtime's entry in the conformance suite runs. Each test fails when the behaviour it guards is removed. |
-| RT-TEST-2 | CI runs the real CLI, pinned by checksum in one pin file, with a scripted model on every pull request. A scheduled run uses a real model, and a canary runs the latest release. Jobs that run a CLI that isn't pinned get no secrets. A CLI that can't run in CI without a real account may use a test that the owner runs by hand before each change to that runtime, until the CLI accepts a custom model endpoint. |
+| RT-TEST-2 | CI runs the real CLI, pinned by checksum in one pin file, with a scripted model on every pull request. A scheduled run uses a real model, and a canary runs the latest release. Jobs that run a CLI that isn't pinned get no secrets, no checkout token and no Actions cache. A CLI that can't run in CI without a real account may use a test that the owner runs by hand before each change to that runtime, until the CLI accepts a custom model endpoint. |
 | RT-TEST-3 | A test with two nodes on a local mesh covers sending a task, reading the agent card, a question back, the answer, cancelling and a refused command. |
 
 ## Docs
@@ -120,6 +120,6 @@ it.
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-CFG-3 | Yes | Yes | No | No | No | Up to the agent |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
-| RT-TEST-2 | Partly: pinned, no scheduled run or canary | No: by hand | No: by hand | Partly: pinned, with a stand-in model; no scheduled run or canary | Yes | Partly: Claude Code's ACP adapter, pinned, with a stand-in model; no scheduled run or canary |
+| RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | No: by hand | Partly: pinned, with a stand-in model; no scheduled run or canary | Yes | Partly: Claude Code's ACP adapter, pinned, with a stand-in model; no scheduled run or canary |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |
 | RT-DOC-1 | Partly | Partly | Partly | Partly | Partly | Partly |
