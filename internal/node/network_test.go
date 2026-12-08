@@ -196,10 +196,20 @@ func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 // A hosted agent calls another agent with its task's sealed token, which
 // the node checks, and which nothing accepts once the task has ended. The
 // agent it calls works at the delegation bound, so without the network.
-func TestHostedAgentCallsAnotherAgent(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+// localMesh is a node joined to a stand-in mesh, hosting agents that reach
+// each other through its network API (taskNetwork), as on a real node.
+type localMesh struct {
+	pid, socket, agentSocket string
+	network                  *taskNetwork
+	// owner is the node owner's client.
+	owner *caller.Client
+}
+
+// newLocalMesh starts a node hosting runtimes until ctx ends. front, if
+// set, may put a server of its own in front of each agent: it takes the
+// agent's URL and gives the one the node is to use.
+func newLocalMesh(t *testing.T, ctx context.Context, runtimes map[caller.AgentName]runtime, front func(caller.AgentName, string) string) *localMesh {
+	t.Helper()
 	dir := shortTempDir(t)
 	mesh := newStandInMesh(t, "fine")
 	routerAddr := standInRouter(t, mesh.key)
@@ -208,7 +218,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer store.Close()
+	t.Cleanup(func() { store.Close() })
 	id, _ := peer.Decode(pid)
 	token, err := meshnode.MintBootstrapBiscuitToken(mesh.key, id, api.RoleNode, time.Now().Add(time.Hour), []*api.PolicyRole{{Name: api.RoleNode, AllowedServices: []string{"*"}, AllowedTargets: []string{"*"}, AllowedPublish: []string{"*"}}}, nil)
 	if err != nil {
@@ -221,7 +231,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer node.Teardown()
+	t.Cleanup(func() { node.Teardown() })
 	if err := node.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -232,12 +242,14 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Every call served has returned before the test ends.
-	defer network.wait()
-	helperRT := newFixture()
-	callerRT := &callingRuntime{helper: helperRT, tokens: make(chan string, 1)}
+	// Every call served, and every cancel of a sent task, has returned
+	// before the test ends.
+	t.Cleanup(func() {
+		network.wait()
+		network.cancelling.wait(context.Background())
+	})
 	targets := map[caller.AgentName]string{}
-	for name, rt := range map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT} {
+	for name, rt := range runtimes {
 		svc, err := newAgentService(t.TempDir(), rt, dir, name, string(name))
 		if err != nil {
 			t.Fatal(err)
@@ -245,6 +257,9 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 		svc.network = network
 		if targets[name], _, err = serveAgent(ctx, svc, name.String()); err != nil {
 			t.Fatal(err)
+		}
+		if front != nil {
+			targets[name] = front(name, targets[name])
 		}
 		if err := node.RegisterService(ctx, &api.RegisterServiceRequest{Service: &api.ServiceInfo{Type: api.ServiceType_SERVICE_TYPE_A2A, Name: name.String()}, Backend: &api.RegisterServiceRequest_TargetUrl{TargetUrl: targets[name]}}); err != nil {
 			t.Fatal(err)
@@ -254,12 +269,12 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sidecar.Shutdown(context.Background())
+	t.Cleanup(func() { sidecar.Shutdown(context.Background()) })
 	localAPI, err := serveLocalAgent(ctx, node, &meshnode.NodeConfigComplete{}, targets, dir, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer localAPI.Close()
+	t.Cleanup(func() { localAPI.Close() })
 	for !node.IsConnected() {
 		select {
 		case <-time.After(10 * time.Millisecond):
@@ -267,9 +282,21 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 			t.Fatal("router not admitted")
 		}
 	}
+	owner := &caller.Client{Mesh: nodeclient.SocketClient(socket), BaseURL: "http://agentiscaled", Local: nodeclient.SocketClient(agentSocket)}
+	return &localMesh{pid: pid, socket: socket, agentSocket: agentSocket, network: network, owner: owner}
+}
+
+func TestHostedAgentCallsAnotherAgent(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	helperRT := newFixture()
+	callerRT := &callingRuntime{helper: helperRT, tokens: make(chan string, 1)}
+	m := newLocalMesh(t, ctx, map[caller.AgentName]runtime{"helper": helperRT, "caller": callerRT}, nil)
+	pid, socket, agentSocket, network := m.pid, m.socket, m.agentSocket, m.network
 
 	// The owner asks the caller, which asks the helper.
-	owner := &caller.Client{Mesh: nodeclient.SocketClient(socket), BaseURL: "http://agentiscaled", Local: nodeclient.SocketClient(agentSocket)}
+	owner := m.owner
 	_, sent, err := owner.SendTool(ctx, nil, caller.SendInput{Target: caller.Target{Service: "caller"}, Text: "x"})
 	if err != nil {
 		t.Fatal(err)
@@ -501,57 +528,70 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 }
 
 // No more tasks go out than the bound allows, however many sends run at
-// once, and a send that fails gives its place back.
+// once; a send that never went out gives its place back, and one that went
+// out without an answer keeps it.
 func TestSentTasksBound(t *testing.T) {
 	t.Parallel()
-	s := &sentTasks{tasks: map[sentTask]bool{}}
+	helper := caller.Target{Service: "helper"}
+	s := newSentTasks()
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	reserved := 0
+	ids := map[string]bool{}
 	for i := range maxSentTasks + 10 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sent, _, err := s.Reserve()
+			id, sent, _, err := s.Reserve(helper)
 			if err != nil {
 				return
 			}
 			mu.Lock()
 			reserved++
+			ids[id] = true
 			mu.Unlock()
-			sent(fmt.Sprint(i), caller.Target{Service: "helper"})
+			sent(fmt.Sprint(i))
 		}()
 	}
 	wg.Wait()
-	if reserved != maxSentTasks || len(s.tasks) != maxSentTasks {
-		t.Fatalf("%d sends went out, %d recorded; the bound is %d", reserved, len(s.tasks), maxSentTasks)
+	if reserved != maxSentTasks || len(s.tasks) != maxSentTasks || len(ids) != maxSentTasks {
+		t.Fatalf("%d sends went out with %d message IDs, %d recorded; the bound is %d", reserved, len(ids), len(s.tasks), maxSentTasks)
 	}
-	if _, _, err := s.Reserve(); err == nil {
+	if _, _, _, err := s.Reserve(helper); err == nil {
 		t.Fatal("a send went out past the bound")
 	}
-	s = &sentTasks{tasks: map[sentTask]bool{}}
+	s = newSentTasks()
 	for range maxSentTasks {
-		_, drop, err := s.Reserve()
+		_, _, unsent, err := s.Reserve(helper)
 		if err != nil {
 			t.Fatal(err)
 		}
-		drop()
-		drop() // once only
+		unsent()
+		unsent() // once only
 	}
-	if _, _, err := s.Reserve(); err != nil || s.sending != 1 {
-		t.Fatalf("failed sends kept their places: %v, %d sending", err, s.sending)
+	if _, _, _, err := s.Reserve(helper); err != nil || len(s.sends) != 1 {
+		t.Fatalf("sends that never went out kept their places: %v, %d recorded", err, len(s.sends))
+	}
+	s = newSentTasks()
+	for range maxSentTasks {
+		if _, _, _, err := s.Reserve(helper); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, _, err := s.Reserve(helper); err == nil {
+		t.Fatal("sends without answers gave their places back")
 	}
 
 	// Two agents may give their tasks the same ID: both stay the sender's,
 	// each with its own agent, and both count.
-	s = &sentTasks{tasks: map[sentTask]bool{}}
+	s = newSentTasks()
 	a, b := caller.Target{Service: "a"}, caller.Target{Service: "b", PeerID: testSender}
 	for _, target := range []caller.Target{a, b} {
-		sent, _, err := s.Reserve()
+		_, sent, _, err := s.Reserve(target)
 		if err != nil {
 			t.Fatal(err)
 		}
-		sent("1", target)
+		sent("1")
 	}
 	if s.Check("1", a) != nil || s.Check("1", b) != nil || len(s.tasks) != 2 {
 		t.Fatalf("tasks with one ID at two agents: %v", s.tasks)

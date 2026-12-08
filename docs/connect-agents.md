@@ -817,6 +817,21 @@ own credential. When the turn ends, the node revokes the token and the MCP serve
 runs no tool call until the task's next turn, if any, and refuses the bearer once
 the task ends.
 
+When the task ends, however it ends (done, failed, timed out or cancelled), the node
+cancels each task it sent that is still running, such as one sent with
+`task send -no-wait` or `send_task` and never waited for: only the task that sent it
+could follow it or take its result, so it would otherwise keep its agent busy for no
+one. The node sends each cancel as that task, with a token it mints for the cancels
+alone. The node gives each send its message ID and records it before the message
+goes out, so a send whose answer is lost or comes after the end is still found: the
+node asks the agent which task that message made and cancels it, and if the message
+never arrived, the agent refuses it from then on. Only an agent on a node of this
+version or later can answer: a task that an older node made of such a send runs
+until it ends, and the sending node logs it. A task may send at most 64 tasks.
+When the node stops, it waits up to a minute for running tasks to end, also those
+of an agent it has just removed or changed, and for these cancels before it closes
+its API.
+
 With `-owner-config=false` this server is the run's only way into the network: the
 run has no MCP server of yours and cannot reach the node's socket or credential in
 the node's data directory, so it cannot use your network's MCP services or mint
