@@ -71,7 +71,12 @@ jobs:
           npm ci --prefix .github/opencode --ignore-scripts --no-audit --no-fund
           opencode="$GITHUB_WORKSPACE/.github/opencode/node_modules/@opencode/cli-linux-x64/bin/opencode"
           chmod +x "$opencode"
-          test "$("$opencode" --version)" = 2.4.6
+          version=$("$opencode" --version)
+          echo "opencode --version: $version"
+          case "$version" in
+            *2.4.6*) ;;
+            *) echo "::error::opencode is not the pinned 2.4.6"; exit 1 ;;
+          esac
           echo "AGENTISCALE_TEST_OPENCODE=$opencode" >> "$GITHUB_ENV"
       - name: Test
         run: go test -race ./...
