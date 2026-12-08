@@ -23,19 +23,20 @@ import (
 func fakeOpencode(t *testing.T, dir, version, events, stderr string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
+	q := func(suffix string) string { return shellQuote(record + suffix) }
 	command = filepath.Join(dir, "opencode")
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then echo "` + version + `"; exit 0; fi
-echo run >> ` + record + `.runs
-printf '%s\0' "$@" > ` + record + `.args
-env > ` + record + `.env
-pwd > ` + record + `.pwd
-cat > ` + record + `.stdin
+echo run >> ` + q(".runs") + `
+printf '%s\0' "$@" > ` + q(".args") + `
+env > ` + q(".env") + `
+pwd > ` + q(".pwd") + `
+cat > ` + q(".stdin") + `
 if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then
-  printf '%s' "$OPENCODE_CONFIG_CONTENT" > ` + record + `.config
+  printf '%s' "$OPENCODE_CONFIG_CONTENT" > ` + q(".config") + `
   ticket=$(printf '%s' "$OPENCODE_CONFIG_CONTENT" | sed 's/.*"-ticket-file","\([^"]*\)".*/\1/')
-  cat "$ticket" > ` + record + `.ticket
-  printf '%s' "$ticket" > ` + record + `.ticketfile
+  cat "$ticket" > ` + q(".ticket") + `
+  printf '%s' "$ticket" > ` + q(".ticketfile") + `
 fi
 cat <<'EOF'
 ` + events + `

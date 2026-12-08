@@ -21,6 +21,7 @@ import (
 func fakeClaude(t *testing.T, dir, events string, exit int) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
+	q := func(suffix string) string { return shellQuote(record + suffix) }
 	command = filepath.Join(dir, "claude")
 	// The events are printed from a file, so they can hold any text.
 	if err := os.WriteFile(record+".out", []byte(events+"\n"), 0o600); err != nil {
@@ -29,19 +30,19 @@ func fakeClaude(t *testing.T, dir, events string, exit int) (command, record str
 	script := `#!/bin/sh
 case "$1" in
 --version) echo '9.9.9 (Claude Code)'; exit 0;;
---help) cat ` + record + `.help 2>/dev/null; exit 0;;
+--help) cat ` + q(".help") + ` 2>/dev/null; exit 0;;
 auth) echo '{"loggedIn":true}'; exit 0;;
 esac
-echo run >> ` + record + `.runs
-printf '%s\n' "$@" > ` + record + `.args
-env > ` + record + `.env
-pwd > ` + record + `.pwd
-cat > ` + record + `.prompt
+echo run >> ` + q(".runs") + `
+printf '%s\n' "$@" > ` + q(".args") + `
+env > ` + q(".env") + `
+pwd > ` + q(".pwd") + `
+cat > ` + q(".prompt") + `
 while [ $# -gt 0 ]; do
-  if [ "$1" = --mcp-config ]; then cat "$2" > ` + record + `.mcp; ls -l "$2" > ` + record + `.mode; echo "$2" > ` + record + `.path; fi
+  if [ "$1" = --mcp-config ]; then cat "$2" > ` + q(".mcp") + `; ls -l "$2" > ` + q(".mode") + `; echo "$2" > ` + q(".path") + `; fi
   shift
 done
-cat ` + record + `.out
+cat ` + q(".out") + `
 exit ` + strconv.Itoa(exit) + `
 `
 	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {

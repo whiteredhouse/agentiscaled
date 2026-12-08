@@ -55,6 +55,17 @@ func jsonText(s string) string {
 	return string(b)
 }
 
+// fakeDir is a new folder for a CLI fake whose path has a space, so the
+// suite catches a fake or runtime that splits paths at spaces.
+func fakeDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "fake dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // recordFake is the conformanceFake of a runtime whose CLI is one of the
 // runtime fakes the unit tests use: it counts runs in record.runs, keeps
 // the last prompt in record plus promptSuffix and the last arguments as
@@ -80,7 +91,7 @@ func lineArgs(t *testing.T, record string) []string {
 }
 
 func fakeCodexForConformance(t *testing.T, final string) conformanceFake {
-	dir := t.TempDir()
+	dir := fakeDir(t)
 	command, record := fakeCodex(t, dir, codexThreadStarted, final, "", 0)
 	f := recordFake(t, &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: true}}, record, ".prompt", "", lineArgs)
 	// codex exec resume <session> -
@@ -92,12 +103,12 @@ func fakeCodexForConformance(t *testing.T, final string) conformanceFake {
 }
 
 func fakeClaudeForConformance(t *testing.T, final string) conformanceFake {
-	command, record := fakeClaude(t, t.TempDir(), `{"type":"result","is_error":false,"result":`+jsonText(final)+`}`, 0)
+	command, record := fakeClaude(t, fakeDir(t), `{"type":"result","is_error":false,"result":`+jsonText(final)+`}`, 0)
 	return recordFake(t, &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}, record, ".prompt", "--resume", lineArgs)
 }
 
 func fakeAgyForConformance(t *testing.T, final string) conformanceFake {
-	command, record := fakeAgy(t, t.TempDir(), `{"event":"result","result":{"status":"SUCCESS","response":`+jsonText(final)+`}}`)
+	command, record := fakeAgy(t, fakeDir(t), `{"event":"result","result":{"status":"SUCCESS","response":`+jsonText(final)+`}}`)
 	return recordFake(t, &agyRuntime{command: command}, record, ".stdin", "--conversation", agyArgs)
 }
 
@@ -106,7 +117,7 @@ func fakeOpencodeForConformance(t *testing.T, final string) conformanceFake {
 	if final != "" {
 		events += "\n" + `{"type":"text","timestamp":2,"sessionID":"ses_conformance","part":{"id":"prt_2","messageID":"msg_1","type":"text","text":` + jsonText(final) + `}}`
 	}
-	command, record := fakeOpencode(t, t.TempDir(), "2.4.4", events, "")
+	command, record := fakeOpencode(t, fakeDir(t), "2.4.4", events, "")
 	return recordFake(t, &opencodeRuntime{command: command}, record, ".stdin", "-s", opencodeArgs)
 }
 
@@ -116,11 +127,12 @@ func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
 		events = `{"type":"text","data":` + jsonText(final) + `}` + "\n"
 	}
 	events += `{"type":"end","stopReason":"end_turn","sessionId":"x"}`
-	command, record := fakeGrok(t, t.TempDir(), events, "")
+	command, record := fakeGrok(t, fakeDir(t), events, "")
 	return recordFake(t, &grokRuntime{command: command}, record, ".prompt", "-r", grokArgs)
 }
 
 func fakeACPForConformance(t *testing.T, final string) conformanceFake {
+	// An ACP command line is split at spaces, so its paths can't have one.
 	dir := t.TempDir()
 	finalFile, record, last := filepath.Join(dir, "final"), filepath.Join(dir, "prompts"), filepath.Join(dir, "prompt")
 	if err := os.WriteFile(finalFile, []byte(final), 0o600); err != nil {

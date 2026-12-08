@@ -25,18 +25,19 @@ import (
 func fakeAgy(t *testing.T, dir, result string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
+	q := func(suffix string) string { return shellQuote(record + suffix) }
 	command = filepath.Join(dir, "agy")
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then echo "agy 1.5.19"; exit 0; fi
-echo run >> ` + record + `.runs
-printf '%s\0' "$@" > ` + record + `.args
-env > ` + record + `.env
-pwd > ` + record + `.pwd
-cat > ` + record + `.stdin
+echo run >> ` + q(".runs") + `
+printf '%s\0' "$@" > ` + q(".args") + `
+env > ` + q(".env") + `
+pwd > ` + q(".pwd") + `
+cat > ` + q(".stdin") + `
 prev=
 for a in "$@"; do
-  if [ "$prev" = --add-dir ]; then cat "$a/.agents/mcp_config.json" > ` + record + `.mcp; cat "$a/ticket" > ` + record + `.ticket; fi
-  if [ "$prev" = --settings ]; then cat "$a" > ` + record + `.settings; fi
+  if [ "$prev" = --add-dir ]; then cat "$a/.agents/mcp_config.json" > ` + q(".mcp") + `; cat "$a/ticket" > ` + q(".ticket") + `; fi
+  if [ "$prev" = --settings ]; then cat "$a" > ` + q(".settings") + `; fi
   prev=$a
 done
 echo '{"event":"init","conversation_id":"6f0b3a52-41a7-4c63-9a0e-3c1f5d2b7e11"}'

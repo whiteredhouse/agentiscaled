@@ -21,16 +21,17 @@ import (
 func fakeGrok(t *testing.T, dir, events, stderr string) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
+	q := func(suffix string) string { return shellQuote(record + suffix) }
 	command = filepath.Join(dir, "grok")
 	script := `#!/bin/sh
-if [ "$1" = --version ]; then env > ` + record + `.version.env; echo "${FAKE_GROK_VERSION:-grok 1.0.104 (c886b8920efa) [stable]}"; exit 0; fi
-echo run >> ` + record + `.runs
-printf '%s\0' "$@" > ` + record + `.args
-env > ` + record + `.env
-pwd > ` + record + `.pwd
+if [ "$1" = --version ]; then env > ` + q(".version") + `.env; echo "${FAKE_GROK_VERSION:-grok 1.0.104 (c886b8920efa) [stable]}"; exit 0; fi
+echo run >> ` + q(".runs") + `
+printf '%s\0' "$@" > ` + q(".args") + `
+env > ` + q(".env") + `
+pwd > ` + q(".pwd") + `
 while [ $# -gt 0 ]; do
   case "$1" in
-    --prompt-file) cat "$2" > ` + record + `.prompt; printf '%s' "$2" > ` + record + `.promptfile; shift ;;
+    --prompt-file) cat "$2" > ` + q(".prompt") + `; printf '%s' "$2" > ` + q(".promptfile") + `; shift ;;
   esac
   shift
 done

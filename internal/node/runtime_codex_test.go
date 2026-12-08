@@ -20,6 +20,7 @@ const codexThreadStarted = `{"type":"thread.started","thread_id":"0199a213-81c0-
 func fakeCodex(t *testing.T, dir, events, final, stderr string, exit int) (command, record string) {
 	t.Helper()
 	record = filepath.Join(dir, "rec")
+	q := func(suffix string) string { return shellQuote(record + suffix) }
 	command = filepath.Join(dir, "codex")
 	// The outputs are printed from files, so they can hold any text.
 	for suffix, content := range map[string]string{".final": final, ".out": events + "\n", ".stderr": stderr} {
@@ -29,18 +30,18 @@ func fakeCodex(t *testing.T, dir, events, final, stderr string, exit int) (comma
 	}
 	script := `#!/bin/sh
 if [ "$1" = --version ]; then echo 'codex-cli 0.0.0'; exit 0; fi
-echo run >> ` + record + `.runs
-printf '%s\n' "$@" > ` + record + `.args
-env > ` + record + `.env
-pwd > ` + record + `.pwd
-cat > ` + record + `.prompt
+echo run >> ` + q(".runs") + `
+printf '%s\n' "$@" > ` + q(".args") + `
+env > ` + q(".env") + `
+pwd > ` + q(".pwd") + `
+cat > ` + q(".prompt") + `
 prev=
 for a in "$@"; do
-  if [ "$prev" = --output-last-message ]; then cp ` + record + `.final "$a"; fi
+  if [ "$prev" = --output-last-message ]; then cp ` + q(".final") + ` "$a"; fi
   prev=$a
 done
-cat ` + record + `.out
-cat ` + record + `.stderr >&2
+cat ` + q(".out") + `
+cat ` + q(".stderr") + ` >&2
 exit ` + strconv.Itoa(exit) + `
 `
 	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
