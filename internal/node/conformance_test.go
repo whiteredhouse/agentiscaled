@@ -126,8 +126,7 @@ func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
 }
 
 func fakeACPForConformance(t *testing.T, final string) conformanceFake {
-	// An ACP command line is split at spaces, so its paths can't have one.
-	dir := t.TempDir()
+	dir := fakeDir(t)
 	finalFile, record, last := filepath.Join(dir, "final"), filepath.Join(dir, "prompts"), filepath.Join(dir, "prompt")
 	if err := os.WriteFile(finalFile, []byte(final), 0o600); err != nil {
 		t.Fatal(err)

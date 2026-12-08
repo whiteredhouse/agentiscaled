@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -63,4 +64,61 @@ func ShellQuote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// ShellSplit splits a command line into words as a POSIX shell would,
+// without expanding anything: words are separated by spaces, tabs and
+// newlines, single quotes keep everything up to the next single quote,
+// double quotes keep everything but \", \\, \$ and \` up to the next
+// double quote, and a backslash outside quotes keeps the next character.
+// So ShellSplit undoes ShellQuote.
+func ShellSplit(line string) ([]string, error) {
+	var words []string
+	var word strings.Builder
+	inWord := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == ' ' || c == '\t' || c == '\n':
+			if inWord {
+				words, inWord = append(words, word.String()), false
+				word.Reset()
+			}
+			continue
+		case c == '\\':
+			i++
+			if i == len(line) {
+				return nil, errors.New("the command line ends with a backslash")
+			}
+			if line[i] == '\n' {
+				continue // a line continuation
+			}
+			word.WriteByte(line[i])
+		case c == '\'':
+			end := strings.IndexByte(line[i+1:], '\'')
+			if end < 0 {
+				return nil, errors.New("the command line has a single quote that is never closed")
+			}
+			word.WriteString(line[i+1 : i+1+end])
+			i += 1 + end
+		case c == '"':
+			i++
+			for ; i < len(line) && line[i] != '"'; i++ {
+				if line[i] == '\\' && i+1 < len(line) && strings.IndexByte("\"\\$`", line[i+1]) >= 0 {
+					i++
+				}
+				word.WriteByte(line[i])
+			}
+			if i == len(line) {
+				return nil, errors.New("the command line has a double quote that is never closed")
+			}
+		default:
+			word.WriteByte(c)
+		}
+		inWord = true
+	}
+	if inWord {
+		words = append(words, word.String())
+	}
+	return words, nil
 }

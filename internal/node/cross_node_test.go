@@ -47,7 +47,7 @@ func TestTaskTokensAcrossNodes(t *testing.T) {
 	runs := t.TempDir()
 	helper := filepath.Join(t.TempDir(), "codex")
 	script := "#!/bin/sh\ncase \"$1\" in --version) echo 'codex-cli 0.169.0'; exit 0;; login) exit 0;; esac\n" +
-		"n=$(date +%s%N); printf '%s\\n' \"$@\" > " + runs + "/$n.args; cat > /dev/null\n" +
+		"n=$(date +%s%N); printf '%s\\n' \"$@\" > " + shellQuote(runs) + "/$n.args; cat > /dev/null\n" +
 		"while [ $# -gt 0 ]; do if [ \"$1\" = --output-last-message ]; then echo '{\"status\":\"done\",\"text\":\"helped\"}' > \"$2\"; fi; shift; done\n" +
 		"echo '{\"type\":\"thread.started\",\"thread_id\":\"0199a7e0-0000-7000-8000-000000000001\"}'\n"
 	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {

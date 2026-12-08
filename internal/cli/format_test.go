@@ -31,3 +31,34 @@ func TestParseInterleaved(t *testing.T) {
 		}
 	}
 }
+
+func TestShellSplit(t *testing.T) {
+	for _, tc := range []struct {
+		line  string
+		words []string
+	}{
+		{"", nil},
+		{"  my-agent   acp ", []string{"my-agent", "acp"}},
+		{"'/Users/me/Application Support/my agent' acp --x=1", []string{"/Users/me/Application Support/my agent", "acp", "--x=1"}},
+		{`"/opt/my agent" "a \"b\" \\ \$c \x"`, []string{"/opt/my agent", `a "b" \ $c \x`}},
+		{`/opt/my\ agent a\'b`, []string{"/opt/my agent", "a'b"}},
+		{`'' x""y`, []string{"", "xy"}},
+		{"a \\\nb", []string{"a", "b"}},
+		{"a\tb\nc", []string{"a", "b", "c"}},
+	} {
+		words, err := ShellSplit(tc.line)
+		if err != nil || !slices.Equal(words, tc.words) {
+			t.Errorf("ShellSplit(%q) = %q, %v; want %q", tc.line, words, err, tc.words)
+		}
+	}
+	for _, line := range []string{"'a", `"a`, `a\`, `"a\"`} {
+		if words, err := ShellSplit(line); err == nil {
+			t.Errorf("ShellSplit(%q) = %q, want an error", line, words)
+		}
+	}
+	for _, s := range []string{"plain", "with space", "it's", "", `a"b\c$d`, "tab\there"} {
+		if words, err := ShellSplit(ShellQuote(s) + " next"); err != nil || !slices.Equal(words, []string{s, "next"}) {
+			t.Errorf("ShellSplit(ShellQuote(%q)) = %q, %v", s, words, err)
+		}
+	}
+}
