@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The ACP agent the node's tests run: Claude Code's ACP adapter, pinned with its dependencies by package-lock.json. ci.yml installs it with npm ci; moving the pin is a change to these two files.",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.115.1"
+  }
+}

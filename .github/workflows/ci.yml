@@ -78,6 +78,19 @@ jobs:
             *) echo "::error::opencode is not the pinned 2.4.6"; exit 1 ;;
           esac
           echo "AGENTISCALE_TEST_OPENCODE=$opencode" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Prepare real ACP agent tests
+        run: |
+          # TestACPRealAgent runs Claude Code's ACP adapter, pinned with its
+          # dependencies by .github/acp/package-lock.json, against a
+          # stand-in model: no key.
+          npm ci --prefix .github/acp --ignore-scripts --no-audit --no-fund
+          acp="$GITHUB_WORKSPACE/.github/acp/node_modules/.bin/claude-agent-acp"
+          test -x "$acp"
+          echo "AGENTISCALE_TEST_ACP=$acp" >> "$GITHUB_ENV"
+          echo "AGENTISCALE_TEST_ACP_STAND_IN=anthropic" >> "$GITHUB_ENV"
       - name: Test
         run: go test -race ./...
 

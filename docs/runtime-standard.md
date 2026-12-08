@@ -120,6 +120,6 @@ it.
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-CFG-3 | Yes | Yes | No | No | No | Up to the agent |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
-| RT-TEST-2 | Partly: pinned, no scheduled run or canary | No: by hand | No: by hand | Partly: pinned, with a stand-in model; no scheduled run or canary | Yes | No: by hand |
+| RT-TEST-2 | Partly: pinned, no scheduled run or canary | No: by hand | No: by hand | Partly: pinned, with a stand-in model; no scheduled run or canary | Yes | Partly: Claude Code's ACP adapter, pinned, with a stand-in model; no scheduled run or canary |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |
 | RT-DOC-1 | Partly | Partly | Partly | Partly | Partly | Partly |
