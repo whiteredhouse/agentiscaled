@@ -4,8 +4,9 @@ name: Claude Code
 # model of TestClaudeCallsTheNetwork, so that a release that changes what
 # the node relies on fails a night's run before the pin
 # (.github/claude/pin.env) moves. Pull requests run the pinned Claude Code
-# in ci.yml. This job gets no secrets: its binary is checked only against
-# the checksum its own release lists, not a known hash.
+# in ci.yml. This job gets no secrets, no checkout token and no Actions
+# cache: its binary is checked only against the checksum its own release
+# lists, not a known hash.
 
 on:
   schedule:
@@ -23,11 +24,18 @@ jobs:
   latest:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Its Claude Code is not pinned, so the job keeps nothing it could
+    # tamper with for later runs: no Actions cache (a scheduled run on main
+    # writes the cache release jobs restore) and no checkout token.
+    cache-mode: none
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
       - name: Install the latest Claude Code
         run: |
           . .github/claude/pin.env
