@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,14 +65,28 @@ func TestOpencodeWithAStandInModel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	work := t.TempDir()
-	rt, err := newOpencodeRuntime(ctx, command, work, agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true})
+	// OpenCode runs through a wrapper that keeps what it prints in events,
+	// so a turn's session can be read from OpenCode's own events, not
+	// only from what the runtime reports.
+	events := filepath.Join(t.TempDir(), "events")
+	wrapper := filepath.Join(t.TempDir(), "opencode")
+	script := "#!/bin/sh\nout=$(" + shellQuote(command) + " \"$@\")\nstatus=$?\nprintf '%s\\n' \"$out\" >> " + shellQuote(events) +
+		"\nprintf '%s\\n' \"$out\"\nexit $status\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newOpencodeRuntime(ctx, wrapper, work, agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// turn runs one turn, which must reach the stand-in, not a model of
-	// some other configuration.
-	turn := func(t *testing.T, text, session string) turnResult {
+	// some other configuration, and in one session of OpenCode's, which it
+	// returns as OpenCode's events name it.
+	turn := func(t *testing.T, text, session string) (turnResult, string) {
 		t.Helper()
+		if err := os.Remove(events); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
 		before := requests.Load()
 		out, err := rt.Run(ctx, work, taskRequest{Sender: testSender, Text: text, Task: "opencode-standin", Session: session})
 		if err != nil {
@@ -80,29 +95,66 @@ func TestOpencodeWithAStandInModel(t *testing.T) {
 		if requests.Load() == before {
 			t.Fatalf("turn %+v did not reach the stand-in model", out)
 		}
-		return out
+		return out, eventSession(t, events)
 	}
 
 	t.Run("RT-TURN-3/json", func(t *testing.T) {
-		if out := turn(t, "Check main.go", ""); out.Question || out.Text != "All good." || out.Session == "" {
-			t.Fatalf("turn %+v", out)
+		out, session := turn(t, "Check main.go", "")
+		if out.Question || out.Text != "All good." || out.Session == "" || session != out.Session {
+			t.Fatalf("turn %+v in OpenCode's session %s", out, session)
 		}
 	})
 	t.Run("RT-TURN-3/plain", func(t *testing.T) {
-		if out := turn(t, "Check main.go "+standInPlain, ""); out.Question || out.Text != "Plain text." {
+		if out, _ := turn(t, "Check main.go "+standInPlain, ""); out.Question || out.Text != "Plain text." {
 			t.Fatalf("turn %+v", out)
 		}
 	})
 	t.Run("RT-TURN-2", func(t *testing.T) {
-		asked := turn(t, "Check a file "+standInAsk, "")
-		if !asked.Question || asked.Text != "Which file?" || asked.Session == "" {
-			t.Fatalf("first turn %+v", asked)
+		asked, first := turn(t, "Check a file "+standInAsk, "")
+		if !asked.Question || asked.Text != "Which file?" || asked.Session == "" || first != asked.Session {
+			t.Fatalf("first turn %+v in OpenCode's session %s", asked, first)
 		}
-		answered := turn(t, "main.go", asked.Session)
-		if answered.Question || answered.Text != "Checked main.go." || answered.Session != asked.Session {
-			t.Fatalf("answer %+v, want the result in session %s", answered, asked.Session)
+		// The runtime reports the session it was asked to continue, so
+		// only OpenCode's own events show that the answer ran there.
+		answered, second := turn(t, "main.go", asked.Session)
+		if answered.Question || answered.Text != "Checked main.go." || answered.Session != asked.Session || second != first {
+			t.Fatalf("answer %+v in OpenCode's session %s, want the result in session %s", answered, second, first)
 		}
 	})
+}
+
+// eventSession returns the one session that the OpenCode events in path
+// name, and fails the test if they name none or more than one.
+func eventSession(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		var ev struct {
+			SessionID string `json:"sessionID"`
+			Part      struct {
+				SessionID string `json:"sessionID"`
+			} `json:"part"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		for _, id := range []string{ev.SessionID, ev.Part.SessionID} {
+			if id != "" {
+				sessions[id] = true
+			}
+		}
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("OpenCode's events name sessions %v, want one:\n%s", sessions, data)
+	}
+	for id := range sessions {
+		return id
+	}
+	return ""
 }
 
 // Markers in a task that tell openAIStandIn how to answer.
