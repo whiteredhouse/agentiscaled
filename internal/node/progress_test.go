@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -139,15 +138,10 @@ func TestCodexProgress(t *testing.T) {
 func TestCodexRuntimeReportsSteps(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	codex := filepath.Join(dir, "codex")
-	script := "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output-last-message ] && out=$2; shift; done\ncat > /dev/null\n" +
-		"echo '{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a53\"}'\n" +
-		"echo '{\"type\":\"item.started\",\"item\":{\"id\":\"1\",\"type\":\"command_execution\",\"command\":\"go vet\"}}'\n" +
-		"echo '{\"type\":\"item.completed\",\"item\":{\"id\":\"2\",\"type\":\"file_change\",\"status\":\"completed\",\"changes\":[{\"path\":\"main.go\",\"kind\":\"update\"}]}}'\n" +
-		"printf '{\"status\":\"done\",\"text\":\"Fixed\"}' > \"$out\"\n"
-	if err := os.WriteFile(codex, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	codex, _ := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted + `
+{"type":"item.started","item":{"id":"1","type":"command_execution","command":"go vet"}}
+{"type":"item.completed","item":{"id":"2","type":"file_change","status":"completed","changes":[{"path":"main.go","kind":"update"}]}}`,
+		Final: `{"status":"done","text":"Fixed"}`})
 	var steps []string
 	out, err := (&codexRuntime{command: codex, home: filepath.Join(dir, "home")}).Run(context.Background(), dir,
 		taskRequest{Sender: testSender, Text: "fix", Progress: func(s string) { steps = append(steps, s) }})
@@ -285,13 +279,7 @@ func merge(a, b map[string]any) map[string]any {
 func TestCodexRuntimeFailureNamesTheTurnError(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	codex := filepath.Join(dir, "codex")
-	script := "#!/bin/sh\ncat > /dev/null\necho 'WARN model cache' >&2\n" +
-		"echo '{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a53\"}'\n" +
-		"echo '{\"type\":\"turn.failed\",\"error\":{\"message\":\"The model is not supported with this account.\"}}'\nexit 1\n"
-	if err := os.WriteFile(codex, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	codex, _ := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted + "\n" + `{"type":"turn.failed","error":{"message":"The model is not supported with this account."}}`, Stderr: "WARN model cache\n", Exit: 1})
 	_, err := (&codexRuntime{command: codex, home: filepath.Join(dir, "home")}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"})
 	if err == nil || !strings.Contains(err.Error(), "The model is not supported with this account.") || strings.Contains(err.Error(), "WARN") {
 		t.Fatalf("err = %v", err)

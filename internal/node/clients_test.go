@@ -249,7 +249,7 @@ func TestClaudeDesktopFirstConfig(t *testing.T) {
 
 // fakeCodex is a stand-in codex that answers `mcp list --json` from a file and
 // appends each `mcp add` to another.
-func fakeCodex(t *testing.T, list string) (*codexClient, string) {
+func fakeCodexClient(t *testing.T, list string) (*codexClient, string) {
 	dir := t.TempDir()
 	listFile, log := filepath.Join(dir, "list.json"), filepath.Join(dir, "added")
 	if err := os.WriteFile(listFile, []byte(list), 0o600); err != nil {
@@ -269,7 +269,7 @@ func fakeCodex(t *testing.T, list string) (*codexClient, string) {
 
 func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 	def := withDefaultDataDir(t)
-	c, log := fakeCodex(t, `[{"name":"other","transport":{"type":"stdio","command":"foo","args":[]}}]`)
+	c, log := fakeCodexClient(t, `[{"name":"other","transport":{"type":"stdio","command":"foo","args":[]}}]`)
 	if err := os.WriteFile(filepath.Join(c.home, "config.toml"), []byte("# mine\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 		`[{"name":"a","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"]}},{"name":"b","enabled":true,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"]}}]`: `already connected to this node as "b"`,
 		`not json`: "could not read its configuration",
 	} {
-		c, log := fakeCodex(t, list)
+		c, log := fakeCodexClient(t, list)
 		out := connect(t, c, def)
 		if _, err := os.Stat(log); err == nil {
 			t.Errorf("list %s: codex mcp add ran", list)

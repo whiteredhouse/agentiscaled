@@ -12,7 +12,9 @@ import (
 
 // The conformance suite checks the rules of docs/runtime-standard.md that
 // every runtime must meet, the same way for each: one case per rule, run
-// against each runtime with a fake of its CLI. A runtime joins it with an
+// against each runtime with the same fake of its CLI that the runtime's
+// unit tests use, so there is one fake per runtime to keep true to the real
+// CLI. A runtime joins it with an
 // entry in conformanceRuntimes, which TestConformanceCoversEveryRuntime
 // requires. Each case names the rule it guards.
 
@@ -47,131 +49,84 @@ var conformanceRuntimes = []conformanceRuntime{
 	{"acp", fakeACPForConformance},
 }
 
-// conformanceCLI writes a fake CLI named name in a folder of its own, dir:
-// it answers --version with version; any other run appends a line to
-// dir/runs, records its arguments in dir/args and its stdin in dir/prompt,
-// runs extra(dir) and prints dir/out, which the caller writes.
-func conformanceCLI(t *testing.T, name, version string, extra func(dir string) string) (command, dir string) {
-	t.Helper()
-	dir = t.TempDir()
-	command = filepath.Join(dir, name)
-	var more string
-	if extra != nil {
-		more = extra(dir)
-	}
-	script := `#!/bin/sh
-if [ "$1" = --version ]; then echo '` + version + `'; exit 0; fi
-echo run >> '` + dir + `/runs'
-printf '%s\0' "$@" > '` + dir + `/args'
-cat > '` + dir + `/prompt'
-` + more + `
-cat '` + dir + `/out'
-`
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return command, dir
-}
-
-func writeConformanceFile(t *testing.T, path string, lines ...string) {
-	t.Helper()
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // jsonText is s as a JSON string.
 func jsonText(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
 
-// cliFake is the conformanceFake of a fake CLI in dir that names the
-// session it continues after resumeFlag.
-func cliFake(t *testing.T, rt runtime, dir, resumeFlag string) conformanceFake {
+// fakeDir is a new folder for a CLI fake whose path has a space, so the
+// suite catches a fake or runtime that splits paths at spaces.
+func fakeDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "fake dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// recordFake is the conformanceFake of a runtime whose CLI is the fake that
+// writeFakeCLI wrote at record and that names the session it continues
+// after resumeFlag.
+func recordFake(t *testing.T, rt runtime, record, resumeFlag string) conformanceFake {
 	return conformanceFake{
 		rt: rt,
 		runs: func() int {
-			b, _ := os.ReadFile(filepath.Join(dir, "runs"))
+			b, _ := os.ReadFile(record + ".runs")
 			return strings.Count(string(b), "run\n")
 		},
 		continued: func(session string) bool {
-			got, ok := argAfter(conformanceArgs(t, dir), resumeFlag)
+			got, ok := argAfter(fakeArgs(t, record), resumeFlag)
 			return ok && got == session
 		},
-		prompt: func() string { return readRecord(t, filepath.Join(dir, "prompt")) },
+		prompt: func() string { return readRecord(t, record+".prompt") },
 	}
-}
-
-func conformanceArgs(t *testing.T, dir string) []string {
-	return strings.Split(strings.TrimSuffix(readRecord(t, filepath.Join(dir, "args")), "\x00"), "\x00")
 }
 
 func fakeCodexForConformance(t *testing.T, final string) conformanceFake {
-	// Codex writes its last message to the --output-last-message file.
-	command, dir := conformanceCLI(t, "codex", "codex-cli 1.0.0", func(dir string) string {
-		return `prev=
-for a in "$@"; do
-  if [ "$prev" = --output-last-message ]; then cp '` + filepath.Join(dir, "final") + `' "$a"; fi
-  prev=$a
-done`
-	})
-	if err := os.WriteFile(filepath.Join(dir, "final"), []byte(final), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	writeConformanceFile(t, filepath.Join(dir, "out"), `{"type":"thread.started","thread_id":"0199a213-81c0-7800-8aa1-bbab2a035a53"}`)
-	f := cliFake(t, &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: true}}, dir, "")
+	dir := fakeDir(t)
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: final})
+	f := recordFake(t, &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: true}}, record, "")
 	// codex exec resume <session> -
 	f.continued = func(session string) bool {
-		args := conformanceArgs(t, dir)
+		args := fakeArgs(t, record)
 		return len(args) > 3 && slices.Equal(args[:2], []string{"exec", "resume"}) && args[len(args)-2] == session
 	}
 	return f
 }
 
 func fakeClaudeForConformance(t *testing.T, final string) conformanceFake {
-	command, dir := conformanceCLI(t, "claude", "1.0.0 (Claude Code)", nil)
-	writeConformanceFile(t, filepath.Join(dir, "out"), `{"type":"result","is_error":false,"result":`+jsonText(final)+`}`)
-	return cliFake(t, &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}, dir, "--resume")
+	command, record := fakeClaude(t, fakeDir(t), fakeOutput{Out: `{"type":"result","is_error":false,"result":` + jsonText(final) + `}`})
+	return recordFake(t, &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}, record, "--resume")
 }
 
 func fakeAgyForConformance(t *testing.T, final string) conformanceFake {
-	command, dir := conformanceCLI(t, "agy", "agy 1.0.0", nil)
-	writeConformanceFile(t, filepath.Join(dir, "out"),
-		`{"event":"init","conversation_id":"6f0b3a52-41a7-4c63-9a0e-3c1f5d2b7e11"}`,
-		`{"event":"result","result":{"status":"SUCCESS","response":`+jsonText(final)+`}}`)
-	return cliFake(t, &agyRuntime{command: command}, dir, "--conversation")
+	command, record := fakeAgy(t, fakeDir(t), fakeOutput{Out: agyTurn(`{"event":"result","result":{"status":"SUCCESS","response":` + jsonText(final) + `}}`)})
+	return recordFake(t, &agyRuntime{command: command}, record, "--conversation")
 }
 
 func fakeOpencodeForConformance(t *testing.T, final string) conformanceFake {
-	command, dir := conformanceCLI(t, "opencode", "2.4.4", nil)
-	lines := []string{`{"type":"step_start","timestamp":1,"sessionID":"ses_conformance","part":{"id":"prt_1","messageID":"msg_1","type":"step-start"}}`}
+	events := `{"type":"step_start","timestamp":1,"sessionID":"ses_conformance","part":{"id":"prt_1","messageID":"msg_1","type":"step-start"}}`
 	if final != "" {
-		lines = append(lines, `{"type":"text","timestamp":2,"sessionID":"ses_conformance","part":{"id":"prt_2","messageID":"msg_1","type":"text","text":`+jsonText(final)+`}}`)
+		events += "\n" + `{"type":"text","timestamp":2,"sessionID":"ses_conformance","part":{"id":"prt_2","messageID":"msg_1","type":"text","text":` + jsonText(final) + `}}`
 	}
-	writeConformanceFile(t, filepath.Join(dir, "out"), lines...)
-	return cliFake(t, &opencodeRuntime{command: command}, dir, "-s")
+	command, record := fakeOpencode(t, fakeDir(t), fakeOutput{Out: events})
+	return recordFake(t, &opencodeRuntime{command: command}, record, "-s")
 }
 
 func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
-	// grok reads its prompt from the --prompt-file file.
-	command, dir := conformanceCLI(t, "grok", "grok 1.0.104 (c886b8920efa) [stable]", func(dir string) string {
-		return `prev=
-for a in "$@"; do
-  if [ "$prev" = --prompt-file ]; then cp "$a" '` + filepath.Join(dir, "prompt") + `'; fi
-  prev=$a
-done`
-	})
-	var lines []string
+	var events string
 	if final != "" {
-		lines = append(lines, `{"type":"text","data":`+jsonText(final)+`}`)
+		events = `{"type":"text","data":` + jsonText(final) + `}` + "\n"
 	}
-	lines = append(lines, `{"type":"end","stopReason":"end_turn","sessionId":"x"}`)
-	writeConformanceFile(t, filepath.Join(dir, "out"), lines...)
-	return cliFake(t, &grokRuntime{command: command}, dir, "-r")
+	events += `{"type":"end","stopReason":"end_turn","sessionId":"x"}`
+	command, record := fakeGrok(t, fakeDir(t), fakeOutput{Out: events})
+	return recordFake(t, &grokRuntime{command: command}, record, "-r")
 }
 
 func fakeACPForConformance(t *testing.T, final string) conformanceFake {
+	// An ACP command line is split at spaces, so its paths can't have one.
 	dir := t.TempDir()
 	finalFile, record, last := filepath.Join(dir, "final"), filepath.Join(dir, "prompts"), filepath.Join(dir, "prompt")
 	if err := os.WriteFile(finalFile, []byte(final), 0o600); err != nil {
