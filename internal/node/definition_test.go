@@ -154,7 +154,7 @@ func TestClaudeTools(t *testing.T) {
 func TestClaudeRuntimeDefinition(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, record := fakeClaude(t, dir, claudeTurn("ok", false), 0)
+	command, record := fakeClaude(t, dir, fakeOutput{Out: claudeTurn("ok", false)})
 	d, err := loadDefinition(writeDefinition(t, dir, "sec.md", claudeAgentFile))
 	if err != nil {
 		t.Fatal(err)
@@ -191,7 +191,7 @@ func TestClaudeRuntimeDefinition(t *testing.T) {
 func TestCodexRuntimeDefinition(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, record := fakeCodex(t, dir, codexThreadStarted, "done", "", 0)
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	d, err := loadDefinition(writeDefinition(t, dir, "docs.toml", codexAgentFile))
 	if err != nil {
 		t.Fatal(err)

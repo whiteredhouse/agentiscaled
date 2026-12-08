@@ -138,10 +138,10 @@ func TestCodexProgress(t *testing.T) {
 func TestCodexRuntimeReportsSteps(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	codex, _ := fakeCodex(t, dir, codexThreadStarted+`
+	codex, _ := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted + `
 {"type":"item.started","item":{"id":"1","type":"command_execution","command":"go vet"}}
 {"type":"item.completed","item":{"id":"2","type":"file_change","status":"completed","changes":[{"path":"main.go","kind":"update"}]}}`,
-		`{"status":"done","text":"Fixed"}`, "", 0)
+		Final: `{"status":"done","text":"Fixed"}`})
 	var steps []string
 	out, err := (&codexRuntime{command: codex, home: filepath.Join(dir, "home")}).Run(context.Background(), dir,
 		taskRequest{Sender: testSender, Text: "fix", Progress: func(s string) { steps = append(steps, s) }})
@@ -279,7 +279,7 @@ func merge(a, b map[string]any) map[string]any {
 func TestCodexRuntimeFailureNamesTheTurnError(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	codex, _ := fakeCodex(t, dir, codexThreadStarted+"\n"+`{"type":"turn.failed","error":{"message":"The model is not supported with this account."}}`, "", "WARN model cache\n", 1)
+	codex, _ := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted + "\n" + `{"type":"turn.failed","error":{"message":"The model is not supported with this account."}}`, Stderr: "WARN model cache\n", Exit: 1})
 	_, err := (&codexRuntime{command: codex, home: filepath.Join(dir, "home")}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"})
 	if err == nil || !strings.Contains(err.Error(), "The model is not supported with this account.") || strings.Contains(err.Error(), "WARN") {
 		t.Fatalf("err = %v", err)

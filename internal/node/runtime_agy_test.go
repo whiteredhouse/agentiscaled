@@ -18,44 +18,31 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// fakeAgy writes an agy script that counts its runs, records its
-// arguments, its environment, its stdin and the network folder's MCP
-// configuration next to itself, reports one step as it starts and ends, and
-// prints result. Unit tests and the conformance suite share it.
-func fakeAgy(t *testing.T, dir, result string) (command, record string) {
+// fakeAgy writes the fake of agy (see writeFakeCLI). A run also records the
+// network folder's MCP configuration and ticket (--add-dir) and the
+// --settings file.
+func fakeAgy(t *testing.T, dir string, out fakeOutput) (command, record string) {
 	t.Helper()
-	record = filepath.Join(dir, "rec")
-	q := func(suffix string) string { return shellQuote(record + suffix) }
-	command = filepath.Join(dir, "agy")
-	script := `#!/bin/sh
-if [ "$1" = --version ]; then echo "agy 1.5.19"; exit 0; fi
-echo run >> ` + q(".runs") + `
-printf '%s\0' "$@" > ` + q(".args") + `
-env > ` + q(".env") + `
-pwd > ` + q(".pwd") + `
-cat > ` + q(".stdin") + `
-prev=
+	return writeFakeCLI(t, dir, fakeCLI{
+		name:            "agy",
+		version:         "agy 1.5.19",
+		promptFromStdin: true,
+		capture: `prev=
 for a in "$@"; do
-  if [ "$prev" = --add-dir ]; then cat "$a/.agents/mcp_config.json" > ` + q(".mcp") + `; cat "$a/ticket" > ` + q(".ticket") + `; fi
-  if [ "$prev" = --settings ]; then cat "$a" > ` + q(".settings") + `; fi
+  if [ "$prev" = --add-dir ]; then cat "$a/.agents/mcp_config.json" > "$rec.mcp"; cat "$a/ticket" > "$rec.ticket"; fi
+  if [ "$prev" = --settings ]; then cat "$a" > "$rec.settings"; fi
   prev=$a
-done
-echo '{"event":"init","conversation_id":"6f0b3a52-41a7-4c63-9a0e-3c1f5d2b7e11"}'
-echo '{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/main.go"}}}}'
-echo '{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/main.go"},"output":"1 lines"}}}'
-cat <<'EOF'
-` + result + `
-EOF
-exit ${FAKE_AGY_EXIT:-0}
-`
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return command, record
+done`,
+	}, out)
 }
 
-func agyArgs(t *testing.T, record string) []string {
-	return strings.Split(strings.TrimSuffix(readRecord(t, record+".args"), "\x00"), "\x00")
+// agyTurn is the JSON of an agy turn: init, one step as it starts and
+// ends, and result, the result event.
+func agyTurn(result string) string {
+	return `{"event":"init","conversation_id":"6f0b3a52-41a7-4c63-9a0e-3c1f5d2b7e11"}
+{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/main.go"}}}}
+{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"/work/main.go"},"output":"1 lines"}}}
+` + result
 }
 
 // argAfter is the argument after flag in args, if any.
@@ -69,7 +56,7 @@ func argAfter(args []string, flag string) (string, bool) {
 
 func TestAgyRuntimeRunsATurn(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeAgy(t, dir, `{"event":"result","result":{"conversation_id":"6f0b3a52-41a7-4c63-9a0e-3c1f5d2b7e11","status":"SUCCESS","response":"","structured_output":{"status":"done","text":" No findings "}}}`)
+	command, record := fakeAgy(t, dir, fakeOutput{Out: agyTurn(`{"event":"result","result":{"conversation_id":"6f0b3a52-41a7-4c63-9a0e-3c1f5d2b7e11","status":"SUCCESS","response":"","structured_output":{"status":"done","text":" No findings "}}}`)})
 	var steps []string
 	out, err := (&agyRuntime{command: command, bridge: "/bin/agentiscaled"}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Review main.go",
 		Progress: func(step string) { steps = append(steps, step) }})
@@ -79,7 +66,7 @@ func TestAgyRuntimeRunsATurn(t *testing.T) {
 	if !slices.Equal(steps, []string{"Reading main.go"}) {
 		t.Errorf("steps: %q", steps)
 	}
-	args := agyArgs(t, record)
+	args := fakeArgs(t, record)
 	if p := readRecord(t, record+".stdin"); !strings.Contains(p, "Review main.go") || p != (&agyRuntime{}).prompt(taskRequest{Sender: testSender, Text: "Review main.go"}) {
 		t.Errorf("prompt on stdin %q", p)
 	}
@@ -106,13 +93,13 @@ func TestAgyRuntimeRunsATurn(t *testing.T) {
 // The caller's answer resumes the turn's conversation.
 func TestAgyRuntimeResumesTheConversation(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeAgy(t, dir, `{"event":"result","result":{"status":"SUCCESS","structured_output":{"status":"needs_input","text":"Which branch?"}}}`)
+	command, record := fakeAgy(t, dir, fakeOutput{Out: agyTurn(`{"event":"result","result":{"status":"SUCCESS","structured_output":{"status":"needs_input","text":"Which branch?"}}}`)})
 	session := "0c7e4f8a-3d2b-4f6e-9a1c-5b8d7e6f4a3b"
 	out, err := (&agyRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "main", Session: session})
 	if err != nil || !out.Question || out.Text != "Which branch?" || out.Session != session {
 		t.Fatalf("run: %+v, %v", out, err)
 	}
-	if got, _ := argAfter(agyArgs(t, record), "--conversation"); got != session {
+	if got, _ := argAfter(fakeArgs(t, record), "--conversation"); got != session {
 		t.Errorf("--conversation %q, want %q", got, session)
 	}
 	if _, err := (&agyRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Session: "--add-dir"}); err == nil {
@@ -123,22 +110,25 @@ func TestAgyRuntimeResumesTheConversation(t *testing.T) {
 // A turn that agy ended with no answer, because it denied a step nobody
 // could approve, fails; so does one that did not succeed.
 func TestAgyRuntimeFailures(t *testing.T) {
-	for name, tc := range map[string]struct{ result, want string }{
-		"denied":  {`{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"mcp","display_name":"McpTool"},{"action":"mcp"}]}}`, "approval nobody can give on this node (mcp)"},
-		"empty":   {`{"event":"result","result":{"status":"SUCCESS","response":"  "}}`, errNoAnswer.Error()},
-		"failed":  {`{"event":"result","result":{"status":"ERROR","response":"","error":"invalid model selection","finished_reason":"error"}}`, "agy ended with ERROR: invalid model selection"},
-		"timeout": {`{"event":"result","result":{"status":"ERROR","response":"","error":"print timeout after 1s with the turn still in progress","finished_reason":"print_timeout"}}`, "agy ended with ERROR (print_timeout): print timeout after 1s"},
-		"oddname": {`{"event":"result","result":{"status":"bad status!","response":""}}`, "agy ended with an error"},
-		"none":    {`{"event":"step_update"}`, "agy: no result"},
-		"exit 1":  {`{"event":"step_update"} exit1`, "agy: exit status 1"},
-		"exit 3":  {`{"event":"result","result":{"status":"ERROR","error":"print timeout","finished_reason":"print_timeout"}} exit3`, "agy ended with ERROR (print_timeout): print timeout"},
-		"late":    {`{"event":"result","result":{"status":"SUCCESS","structured_output":{"status":"done","text":"ok"}}} exit3`, "agy exited with exit status 3 after its result"},
+	for name, tc := range map[string]struct {
+		result string
+		exit   int
+		want   string
+	}{
+		"denied":  {`{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"mcp","display_name":"McpTool"},{"action":"mcp"}]}}`, 0, "approval nobody can give on this node (mcp)"},
+		"empty":   {`{"event":"result","result":{"status":"SUCCESS","response":"  "}}`, 0, errNoAnswer.Error()},
+		"failed":  {`{"event":"result","result":{"status":"ERROR","response":"","error":"invalid model selection","finished_reason":"error"}}`, 0, "agy ended with ERROR: invalid model selection"},
+		"timeout": {`{"event":"result","result":{"status":"ERROR","response":"","error":"print timeout after 1s with the turn still in progress","finished_reason":"print_timeout"}}`, 0, "agy ended with ERROR (print_timeout): print timeout after 1s"},
+		"oddname": {`{"event":"result","result":{"status":"bad status!","response":""}}`, 0, "agy ended with an error"},
+		"none":    {`{"event":"step_update"}`, 0, "agy: no result"},
+		"exit 1":  {`{"event":"step_update"}`, 1, "agy: exit status 1"},
+		"exit 3":  {`{"event":"result","result":{"status":"ERROR","error":"print timeout","finished_reason":"print_timeout"}}`, 3, "agy ended with ERROR (print_timeout): print timeout"},
+		"late":    {`{"event":"result","result":{"status":"SUCCESS","structured_output":{"status":"done","text":"ok"}}}`, 3, "agy exited with exit status 3 after its result"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
-			result, code, _ := strings.Cut(tc.result, " exit")
-			t.Setenv("FAKE_AGY_EXIT", code)
-			command, _ := fakeAgy(t, dir, result)
+			command, _ := fakeAgy(t, dir, fakeOutput{Out: agyTurn(tc.result), Exit: tc.exit})
 			_, err := (&agyRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("error %v, want %q", err, tc.want)
@@ -175,7 +165,7 @@ func TestAgyRuntimeDefinition(t *testing.T) {
 
 func TestNewAgyRuntimeRefusesWhatItCannotEnforce(t *testing.T) {
 	dir := t.TempDir()
-	command, _ := fakeAgy(t, dir, "")
+	command, _ := fakeAgy(t, dir, fakeOutput{Out: agyTurn("")})
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
 	if _, err := newAgyRuntime(command, "", all, nil); err != nil {
 		t.Fatalf("owner configuration: %v", err)
@@ -221,7 +211,7 @@ func TestAgyProgress(t *testing.T) {
 // network's tools without asking.
 func TestAgyRuntimeNetwork(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeAgy(t, dir, `{"event":"result","result":{"status":"SUCCESS","structured_output":{"status":"done","text":"ok"}}}`)
+	command, record := fakeAgy(t, dir, fakeOutput{Out: agyTurn(`{"event":"result","result":{"status":"SUCCESS","structured_output":{"status":"done","text":"ok"}}}`)})
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	settingsDir := filepath.Join(home, ".gemini", "antigravity-cli")
@@ -243,7 +233,7 @@ func TestAgyRuntimeNetwork(t *testing.T) {
 	if _, err := (&agyRuntime{command: command, bridge: "/opt/agentiscaled"}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
 	}
-	args := agyArgs(t, record)
+	args := fakeArgs(t, record)
 	added, ok := argAfter(args, "--add-dir")
 	if !ok || strings.HasPrefix(added, dir) {
 		t.Fatalf("--add-dir %q, want a folder outside the agent's directory", added)

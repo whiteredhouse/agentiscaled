@@ -16,40 +16,21 @@ import (
 	"time"
 )
 
-// fakeOpencode writes an opencode script that counts its runs, records its
-// arguments, its environment, its stdin and the ticket file its
-// configuration names next to itself, and prints events, then stderr to
-// stderr. Unit tests and the conformance suite share it.
-func fakeOpencode(t *testing.T, dir, version, events, stderr string) (command, record string) {
+// fakeOpencode writes the fake of opencode (see writeFakeCLI). A run also
+// records OPENCODE_CONFIG_CONTENT and the ticket file it names.
+func fakeOpencode(t *testing.T, dir string, out fakeOutput) (command, record string) {
 	t.Helper()
-	record = filepath.Join(dir, "rec")
-	q := func(suffix string) string { return shellQuote(record + suffix) }
-	command = filepath.Join(dir, "opencode")
-	script := `#!/bin/sh
-if [ "$1" = --version ]; then echo "` + version + `"; exit 0; fi
-echo run >> ` + q(".runs") + `
-printf '%s\0' "$@" > ` + q(".args") + `
-env > ` + q(".env") + `
-pwd > ` + q(".pwd") + `
-cat > ` + q(".stdin") + `
-if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then
-  printf '%s' "$OPENCODE_CONFIG_CONTENT" > ` + q(".config") + `
+	return writeFakeCLI(t, dir, fakeCLI{
+		name:            "opencode",
+		version:         "2.4.4",
+		promptFromStdin: true,
+		capture: `if [ -n "$OPENCODE_CONFIG_CONTENT" ]; then
+  printf '%s' "$OPENCODE_CONFIG_CONTENT" > "$rec.config"
   ticket=$(printf '%s' "$OPENCODE_CONFIG_CONTENT" | sed 's/.*"-ticket-file","\([^"]*\)".*/\1/')
-  cat "$ticket" > ` + q(".ticket") + `
-  printf '%s' "$ticket" > ` + q(".ticketfile") + `
-fi
-cat <<'EOF'
-` + events + `
-EOF
-cat >&2 <<'EOF'
-` + stderr + `
-EOF
-exit ${FAKE_OPENCODE_EXIT:-0}
-`
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return command, record
+  cat "$ticket" > "$rec.ticket"
+  printf '%s' "$ticket" > "$rec.ticketfile"
+fi`,
+	}, out)
 }
 
 // opencode 2's events: text parts as deltas, each line with the session.
@@ -61,13 +42,9 @@ const opencode2Events = `{"type":"step_start","timestamp":1,"sessionID":"ses_2a9
 {"type":"text","timestamp":6,"sessionID":"ses_2a9f","part":{"id":"prt_4","messageID":"msg_2","type":"text","text":"{\"status\":\"done\","}}
 {"type":"text","timestamp":7,"sessionID":"ses_2a9f","part":{"id":"prt_4","messageID":"msg_2","type":"text","text":"\"text\":\" No findings \"}"}}`
 
-func opencodeArgs(t *testing.T, record string) []string {
-	return strings.Split(strings.TrimSuffix(readRecord(t, record+".args"), "\x00"), "\x00")
-}
-
 func TestOpencodeRuntimeRunsATurn(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeOpencode(t, dir, "2.4.4", opencode2Events, "")
+	command, record := fakeOpencode(t, dir, fakeOutput{Out: opencode2Events})
 	var steps []string
 	r := &opencodeRuntime{command: command, bridge: "/bin/agentiscaled"}
 	out, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Review main.go",
@@ -78,7 +55,7 @@ func TestOpencodeRuntimeRunsATurn(t *testing.T) {
 	if !slices.Equal(steps, []string{"Reading main.go", "Running go"}) {
 		t.Errorf("steps: %q", steps)
 	}
-	args := opencodeArgs(t, record)
+	args := fakeArgs(t, record)
 	if !slices.Equal(args, []string{"run", "--format", "json", "--standalone"}) {
 		t.Errorf("args %q", args)
 	}
@@ -123,14 +100,14 @@ func TestOpencodeRuntimeReadsOpencode1(t *testing.T) {
 	events := `{"type":"text","timestamp":1,"sessionID":"ses_1b","part":{"id":"prt_1","messageID":"msg_1","type":"text","text":"{\"status\":\"needs_input\",\"text\":\"Which branch?\"}"}}
 {"type":"text","timestamp":2,"sessionID":"ses_1b","part":{"id":"prt_1","messageID":"msg_1","type":"text","text":"{\"status\":\"needs_input\",\"text\":\"Which branch?\"}"}}
 {"type":"tool_use","timestamp":3,"sessionID":"ses_1b","part":{"tool":"edit","state":{"status":"completed","input":{"filePath":"/w/notes.md"}}}}`
-	command, record := fakeOpencode(t, dir, "1.19.6", events, "")
+	command, record := fakeOpencode(t, dir, fakeOutput{Version: "1.19.6", Out: events})
 	var steps []string
 	out, err := (&opencodeRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x",
 		Progress: func(step string) { steps = append(steps, step) }})
 	if err != nil || !out.Question || out.Text != "Which branch?" || out.Session != "ses_1b" {
 		t.Fatalf("run: %+v, %v", out, err)
 	}
-	if slices.Contains(opencodeArgs(t, record), "--standalone") {
+	if slices.Contains(fakeArgs(t, record), "--standalone") {
 		t.Error("opencode 1 was given --standalone")
 	}
 	if !slices.Equal(steps, []string{"Editing notes.md"}) {
@@ -140,12 +117,12 @@ func TestOpencodeRuntimeReadsOpencode1(t *testing.T) {
 
 func TestOpencodeRuntimeContinuesTheSession(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeOpencode(t, dir, "2.4.4", opencode2Events, "")
+	command, record := fakeOpencode(t, dir, fakeOutput{Out: opencode2Events})
 	out, err := (&opencodeRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "main", Session: "ses_0c7e"})
 	if err != nil || out.Session != "ses_0c7e" {
 		t.Fatalf("run: %+v, %v", out, err)
 	}
-	if got, _ := argAfter(opencodeArgs(t, record), "-s"); got != "ses_0c7e" {
+	if got, _ := argAfter(fakeArgs(t, record), "-s"); got != "ses_0c7e" {
 		t.Errorf("-s %q, want ses_0c7e", got)
 	}
 	for _, s := range []string{"--model", "ses_a b", "ses_"} {
@@ -157,18 +134,20 @@ func TestOpencodeRuntimeContinuesTheSession(t *testing.T) {
 
 func TestOpencodeRuntimeFailures(t *testing.T) {
 	for name, tc := range map[string]struct {
-		events, stderr, exit, want string
+		events, stderr string
+		exit           int
+		want           string
 	}{
-		"error 2":  {`{"type":"error","sessionID":"ses_1","error":{"type":"unknown","message":"Model not found: x/y"}}`, "", "1", "opencode: Model not found: x/y"},
-		"error 1":  {`{"type":"error","sessionID":"ses_1","error":{"name":"ProviderAuthError","data":{"message":"no credentials"}}}`, "", "1", "opencode: no credentials"},
-		"exit":     {``, "\x1b[91m\x1b[1mError: \x1b[0mYou must provide a message", "1", "opencode run: exit status 1: Error: You must provide a message"},
-		"empty":    {`{"type":"step_start","sessionID":"ses_1","part":{}}`, "", "0", errNoAnswer.Error()},
-		"rejected": {`{"type":"step_start","sessionID":"ses_1","part":{}}`, "! permission requested: shell (rm -rf /secret); auto-rejecting\n! permission requested: shell (ls); auto-rejecting\n! permission requested: edit (/x); auto-rejecting", "0", "approval nobody can give on this node (shell, edit)"},
+		"error 2":  {`{"type":"error","sessionID":"ses_1","error":{"type":"unknown","message":"Model not found: x/y"}}`, "", 1, "opencode: Model not found: x/y"},
+		"error 1":  {`{"type":"error","sessionID":"ses_1","error":{"name":"ProviderAuthError","data":{"message":"no credentials"}}}`, "", 1, "opencode: no credentials"},
+		"exit":     {``, "\x1b[91m\x1b[1mError: \x1b[0mYou must provide a message", 1, "opencode run: exit status 1: Error: You must provide a message"},
+		"empty":    {`{"type":"step_start","sessionID":"ses_1","part":{}}`, "", 0, errNoAnswer.Error()},
+		"rejected": {`{"type":"step_start","sessionID":"ses_1","part":{}}`, "! permission requested: shell (rm -rf /secret); auto-rejecting\n! permission requested: shell (ls); auto-rejecting\n! permission requested: edit (/x); auto-rejecting", 0, "approval nobody can give on this node (shell, edit)"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
-			t.Setenv("FAKE_OPENCODE_EXIT", tc.exit)
-			command, _ := fakeOpencode(t, dir, "2.4.4", tc.events, tc.stderr)
+			command, _ := fakeOpencode(t, dir, fakeOutput{Out: tc.events, Stderr: tc.stderr, Exit: tc.exit})
 			_, err := (&opencodeRuntime{command: command}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %v, want %q", err, tc.want)
@@ -191,13 +170,13 @@ func TestOpencodeRuntimeDefinition(t *testing.T) {
 		t.Errorf("answer prompt %q has the role again", p)
 	}
 	dir := t.TempDir()
-	command, record := fakeOpencode(t, dir, "2.4.4", opencode2Events, "")
+	command, record := fakeOpencode(t, dir, fakeOutput{Out: opencode2Events})
 	for writtenFor, want := range map[string]string{"opencode": "anthropic/claude-sonnet-5-5", "claude": ""} {
 		r := &opencodeRuntime{command: command, def: &agentDefinition{WrittenFor: writtenFor, Model: "anthropic/claude-sonnet-5-5", Instructions: "x"}}
 		if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := argAfter(opencodeArgs(t, record), "-m"); got != want {
+		if got, _ := argAfter(fakeArgs(t, record), "-m"); got != want {
 			t.Errorf("%s definition: -m %q, want %q", writtenFor, got, want)
 		}
 	}
@@ -232,19 +211,19 @@ func TestNewOpencodeRuntime(t *testing.T) {
 	dir := t.TempDir()
 	all := agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}
 	for _, version := range []string{"2.4.4", "2.2.6", "1.19.6", "opencode v2.10.0-beta"} {
-		command, _ := fakeOpencode(t, t.TempDir(), version, "", "")
+		command, _ := fakeOpencode(t, t.TempDir(), fakeOutput{Version: version})
 		if _, err := newOpencodeRuntime(context.Background(), command, dir, all); err != nil {
 			t.Fatalf("%s: %v", version, err)
 		}
 	}
 	// opencode 2 before 2.2.6 may start a turn before its MCP servers.
 	for _, version := range []string{"2.2.5", "2.0.32"} {
-		command, _ := fakeOpencode(t, t.TempDir(), version, "", "")
+		command, _ := fakeOpencode(t, t.TempDir(), fakeOutput{Version: version})
 		if _, err := newOpencodeRuntime(context.Background(), command, dir, all); err == nil || !strings.Contains(err.Error(), "2.2.6 or later") {
 			t.Errorf("%s: %v", version, err)
 		}
 	}
-	command, _ := fakeOpencode(t, dir, "2.4.4", "", "")
+	command, _ := fakeOpencode(t, dir, fakeOutput{})
 	for name, p := range map[string]agentPolicy{
 		"own config":      {DirInstructions: true, DirSkills: true},
 		"no instructions": {DirSkills: true, OwnerConfig: true},
@@ -254,7 +233,7 @@ func TestNewOpencodeRuntime(t *testing.T) {
 			t.Errorf("%s: opencode accepted a policy it cannot enforce", name)
 		}
 	}
-	bad, _ := fakeOpencode(t, t.TempDir(), "dev", "", "")
+	bad, _ := fakeOpencode(t, t.TempDir(), fakeOutput{Version: "dev"})
 	if _, err := newOpencodeRuntime(context.Background(), bad, dir, all); err == nil {
 		t.Error("a version opencode does not say was accepted")
 	}
@@ -290,7 +269,7 @@ func TestOpencodeProgress(t *testing.T) {
 // bearer, and comes after the owner's and the directory's.
 func TestOpencodeRuntimeNetwork(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeOpencode(t, dir, "2.4.4", opencode2Events, "")
+	command, record := fakeOpencode(t, dir, fakeOutput{Out: opencode2Events})
 	network, _ := fakeNodeNetworkServer(t)
 	g, err := network.grantFor("caller", "t-opencode")
 	if err != nil {
@@ -335,7 +314,7 @@ func TestOpencodeRuntimeNetwork(t *testing.T) {
 		t.Errorf("the ticket's folder outlived the turn: %v", err)
 	}
 	ticket := readRecord(t, record+".ticket")
-	if len(ticket) != 64 || strings.Contains(raw, ticket) || slices.ContainsFunc(opencodeArgs(t, record), func(a string) bool { return strings.Contains(a, ticket) }) {
+	if len(ticket) != 64 || strings.Contains(raw, ticket) || slices.ContainsFunc(fakeArgs(t, record), func(a string) bool { return strings.Contains(a, ticket) }) {
 		t.Errorf("ticket %q: in a file of its own, not in the configuration or any argument", ticket)
 	}
 	env := readRecord(t, record+".env")
@@ -380,7 +359,7 @@ func TestOpencodeRuntimeFollowsAnUpgrade(t *testing.T) {
 	install := func(version string) (record string) {
 		t.Helper()
 		// A new file, as an installer writes, in the place of the old.
-		fake, record := fakeOpencode(t, t.TempDir(), version, opencode2Events, "")
+		fake, record := fakeOpencode(t, t.TempDir(), fakeOutput{Version: version, Out: opencode2Events})
 		b, err := os.ReadFile(fake)
 		if err != nil {
 			t.Fatal(err)
@@ -419,7 +398,7 @@ func TestOpencodeRuntimeFollowsAnUpgrade(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tc.version, err)
 		}
-		if got := slices.Contains(opencodeArgs(t, record), "--standalone"); got != tc.standalone {
+		if got := slices.Contains(fakeArgs(t, record), "--standalone"); got != tc.standalone {
 			t.Errorf("%s: --standalone %v, want %v", tc.version, got, tc.standalone)
 		}
 	}
@@ -431,8 +410,8 @@ func TestOpencodeRuntimeFollowsAnUpgrade(t *testing.T) {
 func TestOpencodeRuntimeFollowsALauncher(t *testing.T) {
 	v2 := t.TempDir()
 	v1 := t.TempDir()
-	cmd2, record2 := fakeOpencode(t, t.TempDir(), "2.2.6", opencode2Events, "")
-	cmd1, record1 := fakeOpencode(t, t.TempDir(), "1.19.6", opencode2Events, "")
+	cmd2, record2 := fakeOpencode(t, t.TempDir(), fakeOutput{Version: "2.2.6", Out: opencode2Events})
+	cmd1, record1 := fakeOpencode(t, t.TempDir(), fakeOutput{Version: "1.19.6", Out: opencode2Events})
 	if err := os.WriteFile(filepath.Join(v2, ".pick"), []byte(cmd2), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +425,7 @@ func TestOpencodeRuntimeFollowsALauncher(t *testing.T) {
 	// Registration checks the opencode that the agent's directory picks,
 	// whatever directory the node runs in.
 	old := t.TempDir()
-	cmdOld, _ := fakeOpencode(t, t.TempDir(), "2.0.32", opencode2Events, "")
+	cmdOld, _ := fakeOpencode(t, t.TempDir(), fakeOutput{Version: "2.0.32", Out: opencode2Events})
 	if err := os.WriteFile(filepath.Join(old, ".pick"), []byte(cmdOld), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +448,7 @@ func TestOpencodeRuntimeFollowsALauncher(t *testing.T) {
 		if _, err := r.Run(context.Background(), tc.dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
 			t.Fatal(err)
 		}
-		if got := slices.Contains(opencodeArgs(t, tc.record), "--standalone"); got != tc.standalone {
+		if got := slices.Contains(fakeArgs(t, tc.record), "--standalone"); got != tc.standalone {
 			t.Errorf("in %s: --standalone %v, want %v", tc.dir, got, tc.standalone)
 		}
 	}

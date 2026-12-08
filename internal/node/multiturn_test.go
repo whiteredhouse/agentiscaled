@@ -403,7 +403,7 @@ func TestParseTurn(t *testing.T) {
 func TestCodexRuntimeResumesTheSession(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, record := fakeCodex(t, dir, codexThreadStarted, "done", "", 0)
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	rt := &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), def: &agentDefinition{WrittenFor: "codex", ReadOnly: true, Instructions: "x"},
 		policy: agentPolicy{OwnerConfig: true}}
 	const session = "0199a213-81c0-7800-8aa1-bbab2a035a53"

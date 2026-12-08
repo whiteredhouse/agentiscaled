@@ -66,11 +66,10 @@ func fakeDir(t *testing.T) string {
 	return dir
 }
 
-// recordFake is the conformanceFake of a runtime whose CLI is one of the
-// runtime fakes the unit tests use: it counts runs in record.runs, keeps
-// the last prompt in record plus promptSuffix and the last arguments as
-// args reads them, and names the session it continues after resumeFlag.
-func recordFake(t *testing.T, rt runtime, record, promptSuffix, resumeFlag string, args func(t *testing.T, record string) []string) conformanceFake {
+// recordFake is the conformanceFake of a runtime whose CLI is the fake that
+// writeFakeCLI wrote at record and that names the session it continues
+// after resumeFlag.
+func recordFake(t *testing.T, rt runtime, record, resumeFlag string) conformanceFake {
 	return conformanceFake{
 		rt: rt,
 		runs: func() int {
@@ -78,38 +77,33 @@ func recordFake(t *testing.T, rt runtime, record, promptSuffix, resumeFlag strin
 			return strings.Count(string(b), "run\n")
 		},
 		continued: func(session string) bool {
-			got, ok := argAfter(args(t, record), resumeFlag)
+			got, ok := argAfter(fakeArgs(t, record), resumeFlag)
 			return ok && got == session
 		},
-		prompt: func() string { return readRecord(t, record+promptSuffix) },
+		prompt: func() string { return readRecord(t, record+".prompt") },
 	}
-}
-
-// lineArgs reads the arguments a fake recorded one per line.
-func lineArgs(t *testing.T, record string) []string {
-	return strings.Split(strings.TrimSuffix(readRecord(t, record+".args"), "\n"), "\n")
 }
 
 func fakeCodexForConformance(t *testing.T, final string) conformanceFake {
 	dir := fakeDir(t)
-	command, record := fakeCodex(t, dir, codexThreadStarted, final, "", 0)
-	f := recordFake(t, &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: true}}, record, ".prompt", "", lineArgs)
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: final})
+	f := recordFake(t, &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: true}}, record, "")
 	// codex exec resume <session> -
 	f.continued = func(session string) bool {
-		args := lineArgs(t, record)
+		args := fakeArgs(t, record)
 		return len(args) > 3 && slices.Equal(args[:2], []string{"exec", "resume"}) && args[len(args)-2] == session
 	}
 	return f
 }
 
 func fakeClaudeForConformance(t *testing.T, final string) conformanceFake {
-	command, record := fakeClaude(t, fakeDir(t), `{"type":"result","is_error":false,"result":`+jsonText(final)+`}`, 0)
-	return recordFake(t, &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}, record, ".prompt", "--resume", lineArgs)
+	command, record := fakeClaude(t, fakeDir(t), fakeOutput{Out: `{"type":"result","is_error":false,"result":` + jsonText(final) + `}`})
+	return recordFake(t, &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}, record, "--resume")
 }
 
 func fakeAgyForConformance(t *testing.T, final string) conformanceFake {
-	command, record := fakeAgy(t, fakeDir(t), `{"event":"result","result":{"status":"SUCCESS","response":`+jsonText(final)+`}}`)
-	return recordFake(t, &agyRuntime{command: command}, record, ".stdin", "--conversation", agyArgs)
+	command, record := fakeAgy(t, fakeDir(t), fakeOutput{Out: agyTurn(`{"event":"result","result":{"status":"SUCCESS","response":` + jsonText(final) + `}}`)})
+	return recordFake(t, &agyRuntime{command: command}, record, "--conversation")
 }
 
 func fakeOpencodeForConformance(t *testing.T, final string) conformanceFake {
@@ -117,8 +111,8 @@ func fakeOpencodeForConformance(t *testing.T, final string) conformanceFake {
 	if final != "" {
 		events += "\n" + `{"type":"text","timestamp":2,"sessionID":"ses_conformance","part":{"id":"prt_2","messageID":"msg_1","type":"text","text":` + jsonText(final) + `}}`
 	}
-	command, record := fakeOpencode(t, fakeDir(t), "2.4.4", events, "")
-	return recordFake(t, &opencodeRuntime{command: command}, record, ".stdin", "-s", opencodeArgs)
+	command, record := fakeOpencode(t, fakeDir(t), fakeOutput{Out: events})
+	return recordFake(t, &opencodeRuntime{command: command}, record, "-s")
 }
 
 func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
@@ -127,8 +121,8 @@ func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
 		events = `{"type":"text","data":` + jsonText(final) + `}` + "\n"
 	}
 	events += `{"type":"end","stopReason":"end_turn","sessionId":"x"}`
-	command, record := fakeGrok(t, fakeDir(t), events, "")
-	return recordFake(t, &grokRuntime{command: command}, record, ".prompt", "-r", grokArgs)
+	command, record := fakeGrok(t, fakeDir(t), fakeOutput{Out: events})
+	return recordFake(t, &grokRuntime{command: command}, record, "-r")
 }
 
 func fakeACPForConformance(t *testing.T, final string) conformanceFake {

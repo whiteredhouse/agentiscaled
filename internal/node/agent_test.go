@@ -492,7 +492,7 @@ func TestAgentNeedsTheNodeCredential(t *testing.T) {
 func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	codex, record := fakeCodex(t, dir, codexThreadStarted, "No findings", "", 0)
+	codex, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "No findings"})
 	skill := filepath.Join(dir, ".agents", "skills", "x", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(skill), 0o755); err != nil {
 		t.Fatal(err)
@@ -538,7 +538,7 @@ func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 func TestCodexRuntimePolicyLoadsTheCheckoutsGuidance(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	codex, record := fakeCodex(t, dir, codexThreadStarted, "No findings", "", 0)
+	codex, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "No findings"})
 	for _, tc := range []struct {
 		policy      agentPolicy
 		want, avoid []string

@@ -13,7 +13,7 @@ import (
 func TestCodexOwnerConfigurationKeepsPermissions(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, record := fakeCodex(t, dir, codexThreadStarted, "done", "", 0)
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	runtime := &codexRuntime{command: command, home: filepath.Join(dir, "home"), policy: agentPolicy{OwnerConfig: true}}
 	request := "Implement the change. --sandbox danger-full-access -C /other"
 	if _, err := runtime.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: request}); err != nil {
