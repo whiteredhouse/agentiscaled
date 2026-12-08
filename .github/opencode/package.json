@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The OpenCode CLI the node's tests run: its linux-x64 build, pinned by package-lock.json. ci.yml installs it with npm ci; moving the pin is a change to these two files.",
+  "dependencies": {
+    "@opencode/cli-linux-x64": "2.4.6"
+  }
+}

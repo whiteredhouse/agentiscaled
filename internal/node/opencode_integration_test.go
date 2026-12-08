@@ -1,0 +1,224 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestOpencodeWithAStandInModel runs the real OpenCode CLI, given by
+// AGENTISCALE_TEST_OPENCODE, in a home of its own whose configuration names
+// one provider: openAIStandIn, an OpenAI-compatible stand-in, so no key or
+// sign-in is needed. A turn answers in turnSchema; a plain answer is the
+// result; and a question resumes its session (-s) with the caller's answer.
+//
+//	AGENTISCALE_TEST_OPENCODE=$(command -v opencode) go test ./internal/node -run TestOpencodeWithAStandInModel -v
+func TestOpencodeWithAStandInModel(t *testing.T) {
+	command := os.Getenv("AGENTISCALE_TEST_OPENCODE")
+	if command == "" {
+		t.Skip("set AGENTISCALE_TEST_OPENCODE to an OpenCode CLI to run")
+	}
+	model := httptest.NewServer(openAIStandIn{})
+	t.Cleanup(model.Close)
+	home := t.TempDir()
+	for k, v := range map[string]string{
+		"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "XDG_DATA_HOME": filepath.Join(home, ".local", "share"),
+		"XDG_CACHE_HOME": filepath.Join(home, ".cache"), "XDG_STATE_HOME": filepath.Join(home, ".local", "state"),
+		"OPENCODE_DISABLE_AUTOUPDATE": "1",
+	} {
+		t.Setenv(k, v)
+	}
+	config, _ := json.Marshal(map[string]any{
+		"$schema": "https://opencode.ai/config.json",
+		"provider": map[string]any{"standin": map[string]any{
+			"npm":     "@ai-sdk/openai-compatible",
+			"name":    "Stand-in",
+			"options": map[string]any{"baseURL": model.URL + "/v1", "apiKey": "standin"},
+			"models":  map[string]any{"m": map[string]any{"name": "Stand-in"}},
+		}},
+		"model":       "standin/m",
+		"small_model": "standin/m",
+		"autoupdate":  false,
+		"share":       "disabled",
+	})
+	dir := filepath.Join(home, ".config", "opencode")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "opencode.json"), config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	work := t.TempDir()
+	rt, err := newOpencodeRuntime(ctx, command, work, agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := func(t *testing.T, text, session string) turnResult {
+		t.Helper()
+		out, err := rt.Run(ctx, work, taskRequest{Sender: testSender, Text: text, Task: "opencode-standin", Session: session})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	t.Run("RT-TURN-3/json", func(t *testing.T) {
+		if out := turn(t, "Check main.go", ""); out.Question || out.Text != "All good." || out.Session == "" {
+			t.Fatalf("turn %+v", out)
+		}
+	})
+	t.Run("RT-TURN-3/plain", func(t *testing.T) {
+		if out := turn(t, "Check main.go "+standInPlain, ""); out.Question || out.Text != "All good." {
+			t.Fatalf("turn %+v", out)
+		}
+	})
+	t.Run("RT-TURN-2", func(t *testing.T) {
+		asked := turn(t, "Check a file "+standInAsk, "")
+		if !asked.Question || asked.Text != "Which file?" || asked.Session == "" {
+			t.Fatalf("first turn %+v", asked)
+		}
+		answered := turn(t, "main.go", asked.Session)
+		if answered.Question || answered.Text != "Checked main.go." || answered.Session != asked.Session {
+			t.Fatalf("answer %+v, want the result in session %s", answered, asked.Session)
+		}
+	})
+}
+
+// Markers in a task that tell openAIStandIn how to answer.
+const (
+	standInAsk   = "STANDIN-ASK"
+	standInPlain = "STANDIN-PLAIN"
+)
+
+// openAIStandIn stands in for an OpenAI-compatible chat completions API.
+// It answers the last user message: an answer (<answer>) to its question
+// completes with "Checked main.go." when the question is in the
+// conversation, else with "Which question?"; a task with standInAsk
+// asks "Which file?"; one with standInPlain answers in plain text; any
+// other completes with "All good." in turnSchema. Requests that are not a
+// turn, such as a title, get the same rules and do no harm.
+type openAIStandIn struct{}
+
+func (openAIStandIn) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		io.WriteString(w, `{"object":"list","data":[{"id":"m","object":"model"}]}`)
+		return
+	}
+	var req struct {
+		Stream   bool `json:"stream"`
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	var all, last string
+	for _, m := range req.Messages {
+		if m.Role == "user" {
+			last = openAIText(m.Content)
+			all += last
+		}
+	}
+	reply := `{"status":"done","text":"All good."}`
+	switch {
+	case strings.Contains(last, "<answer>") && strings.Contains(all, standInAsk):
+		reply = `{"status":"done","text":"Checked main.go."}`
+	case strings.Contains(last, "<answer>"):
+		// The conversation the answer continues was lost.
+		reply = `{"status":"done","text":"Which question?"}`
+	case strings.Contains(last, standInAsk):
+		reply = `{"status":"needs_input","text":"Which file?"}`
+	case strings.Contains(last, standInPlain):
+		reply = "All good."
+	}
+	if !req.Stream {
+		json.NewEncoder(w).Encode(map[string]any{"id": "chatcmpl-standin", "object": "chat.completion", "created": 1, "model": "m",
+			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": reply}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	chunk := func(delta map[string]any, finish any, usage any) {
+		c := map[string]any{"id": "chatcmpl-standin", "object": "chat.completion.chunk", "created": 1, "model": "m",
+			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
+		if usage != nil {
+			c["usage"] = usage
+		}
+		b, _ := json.Marshal(c)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+	}
+	chunk(map[string]any{"role": "assistant", "content": ""}, nil, nil)
+	chunk(map[string]any{"content": reply}, nil, nil)
+	chunk(map[string]any{}, "stop", map[string]any{"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})
+	io.WriteString(w, "data: [DONE]\n\n")
+}
+
+// openAIText is the text of a chat message's content: a string, or the
+// text parts of a list.
+func openAIText(content json.RawMessage) string {
+	var s string
+	if json.Unmarshal(content, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Type, Text string
+	}
+	_ = json.Unmarshal(content, &parts)
+	var b strings.Builder
+	for _, p := range parts {
+		if p.Type == "text" {
+			b.WriteString(p.Text)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// The stand-in answers each kind of turn, streamed or not.
+func TestOpenAIStandIn(t *testing.T) {
+	ms := httptest.NewServer(openAIStandIn{})
+	defer ms.Close()
+	answer := "<answer>\nmain.go\n</answer>"
+	for _, tc := range []struct {
+		texts []string
+		want  string
+	}{
+		{[]string{"Check main.go"}, `{\"status\":\"done\",\"text\":\"All good.\"}`},
+		{[]string{"Check " + standInAsk}, `needs_input`},
+		{[]string{"Check " + standInPlain}, `"All good."`},
+		{[]string{"Check " + standInAsk, "Which file?", answer}, `Checked main.go.`},
+		{[]string{answer}, `Which question?`},
+	} {
+		var messages []any
+		for i, text := range tc.texts {
+			role := "user"
+			if i%2 == 1 {
+				role = "assistant"
+			}
+			messages = append(messages, map[string]any{"role": role, "content": []any{map[string]any{"type": "text", "text": text}}})
+		}
+		for _, stream := range []bool{false, true} {
+			body, _ := json.Marshal(map[string]any{"stream": stream, "messages": messages})
+			resp, err := http.Post(ms.URL+"/v1/chat/completions", "application/json", strings.NewReader(string(body)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if !strings.Contains(string(b), tc.want) || stream && !strings.HasSuffix(string(b), "data: [DONE]\n\n") {
+				t.Errorf("stream=%v %q: %s, want %q", stream, tc.texts, b, tc.want)
+			}
+		}
+	}
+}
