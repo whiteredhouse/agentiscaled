@@ -72,11 +72,10 @@ jobs:
           opencode="$GITHUB_WORKSPACE/.github/opencode/node_modules/@opencode/cli-linux-x64/bin/opencode"
           chmod +x "$opencode"
           version=$("$opencode" --version)
-          echo "opencode --version: $version"
-          case "$version" in
-            *2.4.6*) ;;
-            *) echo "::error::opencode is not the pinned 2.4.6"; exit 1 ;;
-          esac
+          if [ "$version" != 'opencode v2.4.6' ]; then
+            echo "::error::opencode --version printed '$version', not the pinned 'opencode v2.4.6'"
+            exit 1
+          fi
           echo "AGENTISCALE_TEST_OPENCODE=$opencode" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v6
         with:
