@@ -352,32 +352,12 @@ type modelRuntime interface {
 }
 
 // modelFlagUsage is -model's usage in agent add and agent set.
-const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an acp agent as its sessions' model option (session/set_config_option); agy and grok cannot take one, but grok-acp can (default: the definition's, else the runtime's own)"
-
-// acpPresets are runtimes that are the acp runtime with a known command
-// line: 'agent add grok-acp' is 'agent add acp -command "grok agent stdio"',
-// and -command, given, replaces the line. The agent is saved as acp.
-var acpPresets = map[string]string{
-	// Grok Build asks before a step its permission settings do not allow,
-	// which the node refuses: add --always-approve to the command line to
-	// have it approve every step itself.
-	"grok-acp": "grok agent stdio",
-}
-
-// runtimeChoices are the runtimes and presets an owner can name.
-func runtimeChoices() []string {
-	names := runtimeNames()
-	for name := range acpPresets {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
-}
+const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an acp agent as its sessions' model option (session/set_config_option); agy and grok cannot take one (default: the definition's, else the runtime's own)"
 
 // takesModel reports whether an agent of runtime rt can run with a model
 // the owner chose (-model).
 // The headless grok runtime does not pass a model yet: an agent on it
-// runs the model its grok settings pick (grok-acp can take one).
+// runs the model its grok settings pick.
 func takesModel(rt string) bool { return rt != "agy" && rt != "grok" }
 
 // errNoModel is the error for a model given to an agent of runtime rt,

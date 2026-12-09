@@ -345,7 +345,7 @@ func TestRunModel(t *testing.T) {
 	}
 }
 
-// The headless grok runtime takes no model yet; grok-acp does.
+// The headless grok runtime takes no model yet.
 func TestGrokTakesNoModel(t *testing.T) {
 	t.Parallel()
 	if err := checkModel("grok", "x"); err == nil {
