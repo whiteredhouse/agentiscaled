@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ParseInterleaved accepts flags before or after positionals and honors --.
@@ -67,59 +69,83 @@ func ShellQuote(s string) string {
 }
 
 // ShellSplit splits a command line into words as a POSIX shell would,
-// without expanding anything: words are separated by spaces, tabs and
-// newlines, single quotes keep everything up to the next single quote,
-// double quotes keep everything up to the next double quote but \", \\,
-// \$ and \`, which keep the second character, and a backslash before a
-// newline, which goes with it. Outside quotes a backslash keeps the next
-// character and goes itself, so a literal backslash is quoted: '\d+'.
-// So ShellSplit undoes ShellQuote.
+// without expanding anything. Outside quotes, words are separated by
+// white space, as strings.Fields has it (so a line without quotes or
+// backslashes splits as strings.Fields splits it, a trailing CR too).
+// Single quotes keep everything up to the next single quote. Double quotes
+// keep everything up to the next double quote but \", \\, \$ and \`,
+// which keep the second character, and a backslash before a line end,
+// which goes with it. Outside quotes a backslash keeps the next character
+// and goes itself, so a literal backslash is quoted: '\d+'. ShellSplit
+// undoes ShellQuote.
 func ShellSplit(line string) ([]string, error) {
 	var words []string
 	var word strings.Builder
 	inWord := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
+	// lineEnd is the length of the line end at line[i:], if one starts
+	// there.
+	lineEnd := func(i int) int {
 		switch {
-		case c == ' ' || c == '\t' || c == '\n':
+		case strings.HasPrefix(line[i:], "\n"):
+			return 1
+		case strings.HasPrefix(line[i:], "\r\n"):
+			return 2
+		}
+		return 0
+	}
+	// Bytes that aren't UTF-8 are kept as they are, as strings.Fields
+	// keeps them.
+	for i := 0; i < len(line); {
+		c, size := utf8.DecodeRuneInString(line[i:])
+		switch {
+		case unicode.IsSpace(c):
 			if inWord {
 				words, inWord = append(words, word.String()), false
 				word.Reset()
 			}
+			i += size
 			continue
 		case c == '\\':
 			i++
+			if n := lineEnd(i); n > 0 {
+				i += n
+				continue // a line continuation
+			}
 			if i == len(line) {
 				return nil, errors.New("the command line ends with a backslash")
 			}
-			if line[i] == '\n' {
-				continue // a line continuation
-			}
-			word.WriteByte(line[i])
+			_, size = utf8.DecodeRuneInString(line[i:])
+			word.WriteString(line[i : i+size])
+			i += size
 		case c == '\'':
 			end := strings.IndexByte(line[i+1:], '\'')
 			if end < 0 {
 				return nil, errors.New("the command line has a single quote that is never closed")
 			}
 			word.WriteString(line[i+1 : i+1+end])
-			i += 1 + end
+			i += end + 2
 		case c == '"':
 			i++
-			for ; i < len(line) && line[i] != '"'; i++ {
-				if line[i] == '\\' && i+1 < len(line) && line[i+1] == '\n' {
-					i++
-					continue // a line continuation
-				}
-				if line[i] == '\\' && i+1 < len(line) && strings.IndexByte("\"\\$`", line[i+1]) >= 0 {
-					i++
+			for i < len(line) && line[i] != '"' {
+				if line[i] == '\\' {
+					if n := lineEnd(i + 1); n > 0 {
+						i += 1 + n
+						continue // a line continuation
+					}
+					if i+1 < len(line) && strings.IndexByte("\"\\$`", line[i+1]) >= 0 {
+						i++
+					}
 				}
 				word.WriteByte(line[i])
+				i++
 			}
 			if i == len(line) {
 				return nil, errors.New("the command line has a double quote that is never closed")
 			}
+			i++
 		default:
-			word.WriteByte(c)
+			word.WriteString(line[i : i+size])
+			i += size
 		}
 		inWord = true
 	}

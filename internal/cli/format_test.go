@@ -3,6 +3,7 @@ package cli
 import (
 	"flag"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -47,6 +48,10 @@ func TestShellSplit(t *testing.T) {
 		{"\"a\\\nb\" c", []string{"ab", "c"}},
 		{`--match \d+ '\d+' "\d+"`, []string{"--match", "d+", `\d+`, `\d+`}},
 		{"a\tb\nc", []string{"a", "b", "c"}},
+		{"/opt/agent acp\r\n", []string{"/opt/agent", "acp"}},
+		{"a\v\fb\u0085c\u00a0d", []string{"a", "b", "c", "d"}},
+		{"a \\\r\nb \"c\\\r\nd\"", []string{"a", "b", "cd"}},
+		{"'é ü' 日本", []string{"é ü", "日本"}},
 	} {
 		words, err := ShellSplit(tc.line)
 		if err != nil || !slices.Equal(words, tc.words) {
@@ -63,4 +68,32 @@ func TestShellSplit(t *testing.T) {
 			t.Errorf("ShellSplit(ShellQuote(%q)) = %q, %v", s, words, err)
 		}
 	}
+}
+
+// Without quotes or backslashes, ShellSplit splits as strings.Fields does,
+// which split ACP command lines before it.
+func FuzzShellSplitMatchesFields(f *testing.F) {
+	for _, seed := range []string{"", "my-agent acp", " a\tb\r\n", "a\v\fb", "a\u0085b\u00a0c\u2003d\u3000", "\x00 \xff\xfe", "日本 語"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, line string) {
+		if strings.ContainsAny(line, `'"\`) {
+			return
+		}
+		words, err := ShellSplit(line)
+		if want := strings.Fields(line); err != nil || !slices.Equal(words, want) && len(words)+len(want) > 0 {
+			t.Errorf("ShellSplit(%q) = %q, %v; strings.Fields gives %q", line, words, err, want)
+		}
+	})
+}
+
+func FuzzShellSplitUndoesShellQuote(f *testing.F) {
+	for _, seed := range []string{"", "plain", "with space", "it's", `a"b\c$d`, "line\r\n", "\xff'\\"} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		if words, err := ShellSplit(ShellQuote(s) + " next"); err != nil || !slices.Equal(words, []string{s, "next"}) {
+			t.Errorf("ShellSplit(ShellQuote(%q)) = %q, %v", s, words, err)
+		}
+	})
 }
