@@ -411,7 +411,7 @@ func TestNodeStopsWhenItsNetworkNoLongerAdmitsIt(t *testing.T) {
 
 			node := startNode(t, dir)
 			line := node.waitLog(t, "This node stopped", 30*time.Second)
-			if !strings.Contains(line, tc.want) || !strings.Contains(line, network) || !strings.Contains(line, "agentiscaled reset -data-dir "+dir) || !strings.Contains(line, "then 'agentiscaled up -data-dir "+dir+"'") {
+			if !strings.Contains(line, tc.want) || !strings.Contains(line, network) || !strings.Contains(line, "Run "+quoteCommand(resetCommand(dir))) || !strings.Contains(line, "then "+quoteCommand(upCommand(dir))) {
 				t.Fatalf("stop line %q, want it to say %q about network %s and name reset, then up", line, tc.want, network)
 			}
 			status := statusOf(t, dir)
@@ -602,7 +602,7 @@ func TestResetKeepsEverythingButTheIdentity(t *testing.T) {
 	if err := RunReset(context.Background(), []string{"-data-dir", dir}, &out); err != nil {
 		t.Fatalf("reset: %v\n%s", err, out.String())
 	}
-	if !strings.Contains(out.String(), "agentiscaled up -data-dir "+dir) || !strings.Contains(out.String(), "-join-code-path") {
+	if !strings.Contains(out.String(), upCommand(dir)) || !strings.Contains(out.String(), "-join-code-path") {
 		t.Errorf("reset does not say how to join again:\n%s", out.String())
 	}
 
@@ -630,7 +630,7 @@ func TestResetKeepsEverythingButTheIdentity(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, meshnode.StoreFile)); !os.IsNotExist(err) {
 		t.Fatalf("reset left a store: %v", err)
 	}
-	if status := statusOf(t, dir); strings.Contains(status, "stopped") || strings.Contains(status, oldPeer) || !strings.Contains(status, "not joined") || !strings.Contains(status, "agentiscaled up -data-dir "+dir+"\n") {
+	if status := statusOf(t, dir); strings.Contains(status, "stopped") || strings.Contains(status, oldPeer) || !strings.Contains(status, "not joined") || !strings.Contains(status, upCommand(dir)+"\n") {
 		t.Errorf("status after reset:\n%s", status)
 	}
 

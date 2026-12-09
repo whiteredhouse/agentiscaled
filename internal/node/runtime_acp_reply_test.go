@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -82,7 +81,7 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","upda
 echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","_meta":{"agentiscale":{"status":"done","text":"explicit"}}}}'
 `, negotiated)
 			program := filepath.Join(t.TempDir(), "agent")
-			if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+			if err := writeExecutable(program, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir()}

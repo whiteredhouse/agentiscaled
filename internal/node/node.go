@@ -78,7 +78,9 @@ func RunForeground(ctx context.Context) error {
 	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
 	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
 	flag.Parse()
-	if a := agent(); a != nil {
+	if a, err := agent(); err != nil {
+		return err
+	} else if a != nil {
 		c.agents = []agentConfig{*a}
 	}
 	// A join code is redeemed at a control service, the hosted one unless
@@ -240,8 +242,9 @@ func (a *agentConfig) setPolicy(p agentPolicy) {
 
 // agentFlags are the flags of the one agent a node run in the foreground
 // without `up` may offer. The returned function gives that agent after the
-// flags are parsed, or nil without -agent.
-func agentFlags(fs *flag.FlagSet) func() *agentConfig {
+// flags are parsed, or nil without -agent, or the error of an ACP command
+// line it can't split.
+func agentFlags(fs *flag.FlagSet) func() (*agentConfig, error) {
 	var a agentConfig
 	var policy agentPolicy
 	fs.StringVar(&a.Runtime, "agent", "", "Serve an A2A agent to the network, run by this runtime ("+strings.Join(runtimeNames(), ", ")+"); empty serves none")
@@ -253,9 +256,9 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 	fs.BoolVar(&policy.DirSkills, "agent-dir-skills", true, "Let the agent load the skills of -agent-dir; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "agent-owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in -data-dir")
 	network := fs.Bool("agent-network", true, networkFlagUsage("-agent-owner-config"))
-	return func() *agentConfig {
+	return func() (*agentConfig, error) {
 		if a.Runtime == "" {
-			return nil
+			return nil, nil
 		}
 		a.setPolicy(policy)
 		a.NoNetwork = !*network
@@ -266,10 +269,12 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 		}
 		if a.Runtime == "acp" {
 			// An empty command fails when the agent is checked.
-			a.splitCommand()
+			if err := a.splitCommand(); err != nil {
+				return nil, fmt.Errorf("-agent-command: %w", err)
+			}
 		}
 		a.Name = a.effectiveName()
-		return &a
+		return &a, nil
 	}
 }
 

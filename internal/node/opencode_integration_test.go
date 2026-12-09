@@ -72,7 +72,7 @@ func TestOpencodeWithAStandInModel(t *testing.T) {
 	wrapper := filepath.Join(t.TempDir(), "opencode")
 	script := "#!/bin/sh\nout=$(" + shellQuote(command) + " \"$@\")\nstatus=$?\nprintf '%s\\n' \"$out\" >> " + shellQuote(events) +
 		"\nprintf '%s\\n' \"$out\"\nexit $status\n"
-	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(wrapper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rt, err := newOpencodeRuntime(ctx, wrapper, work, agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true})

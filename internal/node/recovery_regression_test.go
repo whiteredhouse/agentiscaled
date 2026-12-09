@@ -261,7 +261,7 @@ func TestRejoinSteps(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", shortTempDir(t))
 	dir := filepath.Join(shortTempDir(t), "node")
 	saved := rejoinSteps(dir, true)
-	for _, w := range []string{"  agentiscaled up -data-dir " + dir + "\n", "agentiscaled up -data-dir " + dir + " -join-code-path <file>"} {
+	for _, w := range []string{"  " + upCommand(dir) + "\n", upCommand(dir) + " -join-code-path <file>"} {
 		if !strings.Contains(saved, w) {
 			t.Errorf("missing %q in:\n%s", w, saved)
 		}

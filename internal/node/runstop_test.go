@@ -61,7 +61,7 @@ if [ -n %q ]; then trap '' TERM; fi
 %sAGENTISCALED_TEST_TOOL=%q GORACE=atexit_sleep_ms=0 %q &
 sleep 600
 `, version, hangs, hangs, pidFile, exe)
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(command, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return command, pidFile

@@ -98,11 +98,15 @@ func fakeACPCommand(t *testing.T, flags ...string) string {
 	}
 	bin := t.TempDir()
 	script := filepath.Join(bin, "fake-acp")
-	body := fmt.Sprintf("#!/bin/sh\nexec '%s' \"$@\"\n", agent)
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+	body := "#!/bin/sh\nexec " + shellQuote(agent) + " \"$@\"\n"
+	if err := writeExecutable(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	return strings.Join(append([]string{script}, flags...), " ")
+	words := []string{shellQuote(script)}
+	for _, f := range flags {
+		words = append(words, shellQuote(f))
+	}
+	return strings.Join(words, " ")
 }
 
 // newACPFromLine makes the acp runtime from a -command line.
@@ -475,7 +479,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 		t.Run(entry, func(t *testing.T) {
 			program := filepath.Join(t.TempDir(), "agent")
 			script := "#!/bin/sh\nread -r request\nprintf '%s' \"$request\" > \"$0.started\"\ncat >/dev/null\n: > \"$0.closed\"\n"
-			if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+			if err := writeExecutable(program, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir(), OwnConfig: true}
@@ -491,7 +495,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 				case "agent add":
 					done <- addAgent(ctx, &c, a, false, false, agentNew)
 				case "runtime check":
-					done <- runRuntimeCheck(ctx, []string{"-command", program, "-dir", a.Dir, "-data-dir", c.dataDir}, io.Discard)
+					done <- runRuntimeCheck(ctx, []string{"-command", shellQuote(program), "-dir", a.Dir, "-data-dir", c.dataDir}, io.Discard)
 				}
 			}()
 			waitFor(t, func() bool {
