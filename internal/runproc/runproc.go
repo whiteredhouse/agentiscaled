@@ -43,6 +43,7 @@
 package runproc
 
 import (
+	"fmt"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -103,7 +104,10 @@ func (r *Run) Run() error {
 // Start starts the command, in a cgroup of its own where Contain found
 // where to make one.
 func (r *Run) Start() error {
-	cg := newRunCgroup()
+	cg, err := newRunCgroup()
+	if err != nil {
+		return fmt.Errorf("give the run a cgroup of its own: %w", err)
+	}
 	if cg == nil {
 		return r.cmd.Start()
 	}
@@ -113,7 +117,7 @@ func (r *Run) Start() error {
 	r.mu.Lock()
 	r.cg = cg
 	r.mu.Unlock()
-	err := r.cmd.Start()
+	err = r.cmd.Start()
 	cg.started()
 	if err != nil {
 		r.mu.Lock()

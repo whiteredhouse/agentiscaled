@@ -28,15 +28,22 @@ var cgroupFS = "/sys/fs/cgroup"
 // processes to be gone once killed.
 const cgroupGone = 2 * time.Second
 
-// tree is where runs get their cgroups: runs/ in the cgroup delegated to
-// this process, beside node/, the leaf this process moved into.
+// instancePrefix names the cgroup each node process makes for itself in the
+// delegated one, which other processes, such as another node started in
+// the same scope, may share.
+const instancePrefix = "agentiscaled-"
+
+// tree is where runs get their cgroups: in the cgroup delegated to this
+// process, a cgroup of this process's own (self), which holds node/, the
+// leaf this process moved into, and runs/, the runs' cgroups.
 type tree struct {
-	runs string
+	base, self, runs string
 }
 
 // contain finds the cgroup delegated to this process, moves the process
-// into a leaf of it, ends what earlier runs left, and checks that a process
-// can start straight into a cgroup there.
+// into a leaf of a cgroup of its own there, ends what node processes that
+// have exited left, and checks that a process can start straight into a
+// cgroup there.
 func contain() (*tree, error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(cgroupFS, &st); err != nil || st.Type != unix.CGROUP2_SUPER_MAGIC {
@@ -57,17 +64,22 @@ func contain() (*tree, error) {
 		return nil, errors.New("the kernel has no cgroup.kill (Linux 5.14 or later has it)")
 	}
 	// A cgroup with children holds no processes once a controller is
-	// enabled below it, so the node keeps to a leaf of its own.
-	leaf := filepath.Join(dir, "node")
-	if err := os.Mkdir(leaf, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("create cgroup %s: %w", leaf, err)
+	// enabled below it, so the node keeps to a leaf. The leaf is in a
+	// cgroup of this process's own, so that another node in the same
+	// delegated cgroup keeps its runs apart, and can tell, by this leaf
+	// being populated, that this process still runs.
+	t := &tree{base: dir, self: filepath.Join(dir, instancePrefix+randomID())}
+	t.runs = filepath.Join(t.self, "runs")
+	leaf := filepath.Join(t.self, "node")
+	for _, d := range []string{t.self, leaf, t.runs} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			removeCgroup(t.self)
+			return nil, fmt.Errorf("create cgroup %s: %w", d, err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(leaf, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
+		removeCgroup(t.self)
 		return nil, fmt.Errorf("move the node into cgroup %s: %w", leaf, err)
-	}
-	t := &tree{runs: filepath.Join(dir, "runs")}
-	if err := os.Mkdir(t.runs, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("create cgroup %s: %w", t.runs, err)
 	}
 	t.sweep()
 	if err := t.probe(); err != nil {
@@ -115,17 +127,24 @@ func delegated(dir, path string) bool {
 	return err == nil && strings.TrimSpace(string(out)) == "yes"
 }
 
-// sweep ends the runs an earlier node process left, such as one that
-// crashed, and removes their cgroups.
+// sweep ends the runs that node processes which have exited, such as one
+// that crashed, left in the delegated cgroup, and removes their cgroups. A
+// node process's cgroup whose node/ leaf still holds a process belongs to
+// a node that runs: it is left alone.
 func (t *tree) sweep() {
-	entries, err := os.ReadDir(t.runs)
+	entries, err := os.ReadDir(t.base)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if e.IsDir() {
-			(&runCgroup{dir: filepath.Join(t.runs, e.Name())}).remove()
+		dir := filepath.Join(t.base, e.Name())
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), instancePrefix) || dir == t.self {
+			continue
 		}
+		if populated(filepath.Join(dir, "node")) {
+			continue
+		}
+		removeCgroup(dir)
 	}
 }
 
@@ -162,10 +181,15 @@ type runCgroup struct {
 	fd *os.File
 }
 
-func (t *tree) newRun() (*runCgroup, error) {
+// randomID names a cgroup apart from its siblings.
+func randomID() string {
 	var id [8]byte
 	_, _ = rand.Read(id[:])
-	dir := filepath.Join(t.runs, "run-"+hex.EncodeToString(id[:]))
+	return hex.EncodeToString(id[:])
+}
+
+func (t *tree) newRun() (*runCgroup, error) {
+	dir := filepath.Join(t.runs, "run-"+randomID())
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create cgroup %s: %w", dir, err)
 	}
@@ -178,17 +202,16 @@ func (t *tree) newRun() (*runCgroup, error) {
 }
 
 // newRunCgroup is a cgroup for a run about to start, or nil where runs get
-// none: Contain has not found a tree, or the cgroup could not be made.
-func newRunCgroup() *runCgroup {
+// none, since Contain has not found a tree. Once it has, a run that cannot
+// have a cgroup, such as one past the delegated cgroup's
+// cgroup.max.descendants, does not start: started without one, what it
+// left could outlive it.
+func newRunCgroup() (*runCgroup, error) {
 	t := contained.Load()
 	if t == nil {
-		return nil
+		return nil, nil
 	}
-	cg, err := t.newRun()
-	if err != nil {
-		return nil
-	}
-	return cg
+	return t.newRun()
 }
 
 // attach makes the process attr starts begin in the cgroup.
@@ -206,29 +229,45 @@ func (c *runCgroup) started() {
 	}
 }
 
-// members are the live processes in the cgroup. Each read of the
-// process's start time comes after the cgroup listed it, so a process that
-// took the ID of one that left since is not in the cgroup and is not
-// signalled: send checks the start time again.
+// members are the live processes in the cgroup and in the cgroups below
+// it, which a process of the run may make: cgroup.procs lists only a
+// cgroup's own. Each read of a process's start time comes after a cgroup
+// listed it, so a process that took the ID of one that left since is not
+// in the cgroup and is not signalled: send checks the start time again.
 func (c *runCgroup) members() []proc {
-	b, err := os.ReadFile(filepath.Join(c.dir, "cgroup.procs"))
-	if err != nil {
-		return nil
-	}
 	var live []proc
-	for _, f := range bytes.Fields(b) {
-		pid, err := strconv.Atoi(string(f))
+	for _, dir := range subtree(c.dir) {
+		b, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
 		if err != nil {
 			continue
 		}
-		if p, ok := readStat(pid); ok && !p.zombie && inCgroup(pid, c.dir) {
-			live = append(live, p)
+		for _, f := range bytes.Fields(b) {
+			pid, err := strconv.Atoi(string(f))
+			if err != nil {
+				continue
+			}
+			if p, ok := readStat(pid); ok && !p.zombie && inCgroup(pid, c.dir) {
+				live = append(live, p)
+			}
 		}
 	}
 	return live
 }
 
-// inCgroup says whether process pid is in cgroup dir now.
+// subtree is cgroup dir and the cgroups below it, each before those below
+// it.
+func subtree(dir string) []string {
+	var dirs []string
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	})
+	return dirs
+}
+
+// inCgroup says whether process pid is in cgroup dir, or one below it, now.
 func inCgroup(pid int, dir string) bool {
 	b, err := os.ReadFile(procDir + "/" + strconv.Itoa(pid) + "/cgroup")
 	if err != nil {
@@ -236,21 +275,24 @@ func inCgroup(pid int, dir string) bool {
 	}
 	want := "0::" + strings.TrimPrefix(dir, cgroupFS)
 	for _, line := range strings.Split(string(b), "\n") {
-		if line == want {
+		if line == want || strings.HasPrefix(line, want+"/") {
 			return true
 		}
 	}
 	return false
 }
 
-// kill kills every process in the cgroup, also those forking as it does.
-func (c *runCgroup) kill() {
-	_ = os.WriteFile(filepath.Join(c.dir, "cgroup.kill"), []byte("1"), 0)
+// kill kills every process in the cgroup and those below it, also those
+// forking as it does.
+func (c *runCgroup) kill() { killCgroup(c.dir) }
+
+func killCgroup(dir string) {
+	_ = os.WriteFile(filepath.Join(dir, "cgroup.kill"), []byte("1"), 0)
 }
 
-// populated says whether any process is left in the cgroup.
-func (c *runCgroup) populated() bool {
-	b, err := os.ReadFile(filepath.Join(c.dir, "cgroup.events"))
+// populated says whether any process is left in cgroup dir or below it.
+func populated(dir string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, "cgroup.events"))
 	if err != nil {
 		return false
 	}
@@ -260,17 +302,26 @@ func (c *runCgroup) populated() bool {
 // remove kills what is left in the cgroup and removes it.
 func (c *runCgroup) remove() {
 	c.started()
+	removeCgroup(c.dir)
+}
+
+// removeCgroup kills what is left in cgroup dir and below it, and removes
+// them, those below first.
+func removeCgroup(dir string) {
 	deadline := time.Now().Add(cgroupGone)
 	for {
-		if c.populated() {
-			c.kill()
+		if populated(dir) {
+			killCgroup(dir)
 		}
-		err := os.Remove(c.dir)
-		if err == nil || errors.Is(err, fs.ErrNotExist) || time.Now().After(deadline) {
+		dirs := subtree(dir)
+		for i := len(dirs) - 1; i >= 0; i-- {
+			_ = os.Remove(dirs[i])
+		}
+		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) || time.Now().After(deadline) {
 			return
 		}
 		time.Sleep(pollEvery)
 	}
 }
 
-func (t *tree) dir() string { return t.runs }
+func (t *tree) dir() string { return t.self }

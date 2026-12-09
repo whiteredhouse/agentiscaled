@@ -29,6 +29,8 @@ import (
 //	group        start a tool in a process group of its own, as grok does
 //	session      start a tool in a session of its own, as a detached
 //	             Node.js child is
+//	subtree      move into a cgroup made below its own (Linux, in a run's
+//	             cgroup only)
 //	orphan       start a tool in a session of its own through a process
 //	             that exits once the tool is ready, so that the tool is
 //	             neither in the run's session nor the agent's descendant
@@ -66,6 +68,11 @@ func helper(words []string) {
 	var tool []string
 	if i := slices.Index(words, "tool:"); i >= 0 {
 		words, tool = words[:i], words[i+1:]
+	}
+	if slices.Contains(words, "subtree") {
+		if err := moveIntoSubcgroup(); err != nil {
+			os.Exit(5)
+		}
 	}
 	exe, _ := os.Executable()
 	if slices.Contains(words, "launch") {
