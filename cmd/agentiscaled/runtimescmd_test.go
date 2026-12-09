@@ -36,7 +36,7 @@ func TestRuntimesList(t *testing.T) {
 				t.Fatalf("runtime list: %v\n%s", err, out)
 			}
 			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if len(lines) != 7 || strings.Join(strings.Fields(lines[0]), " ") != "RUNTIME COMMAND EXECUTABLE CONFIG DIR" {
+			if len(lines) != 8 || strings.Join(strings.Fields(lines[0]), " ") != "RUNTIME COMMAND EXECUTABLE CONFIG DIR" {
 				t.Fatalf("unexpected table:\n%s", out)
 			}
 			if got := strings.Join(strings.Fields(lines[1]), " "); got != "acp - set with -command -" {
@@ -56,6 +56,9 @@ func TestRuntimesList(t *testing.T) {
 			}
 			if got := strings.Join(strings.Fields(lines[6]), " "); got != "opencode opencode not found on PATH ~/.config/opencode" {
 				t.Errorf("OpenCode row: %s", lines[6])
+			}
+			if got := strings.Join(strings.Fields(lines[7]), " "); got != "grok-acp grok agent stdio not found on PATH -" {
+				t.Errorf("grok-acp row: %s", lines[7])
 			}
 		})
 	}

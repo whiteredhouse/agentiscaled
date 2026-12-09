@@ -343,6 +343,26 @@ func applyDefinition(rt runtime, path string) (*agentDefinition, error) {
 	return d, nil
 }
 
+// acpPresets are runtimes that are the acp runtime with a known command
+// line: 'agent add grok-acp' is 'agent add acp -command "grok agent stdio"',
+// and -command, given, replaces the line. The agent is saved as acp.
+var acpPresets = map[string]string{
+	// Grok Build asks before a step its permission settings do not allow,
+	// which the node refuses: add --always-approve to the command line to
+	// have it approve every step itself.
+	"grok-acp": "grok agent stdio",
+}
+
+// runtimeChoices are the runtimes and presets an owner can name.
+func runtimeChoices() []string {
+	names := runtimeNames()
+	for name := range acpPresets {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
+}
+
 // modelOn is the model an agent of runtime rt with definition d asks its
 // runtime for: the model d sets when rt is the runtime d was written for,
 // else "" (the runtime's default, which agentiscaled does not know: the

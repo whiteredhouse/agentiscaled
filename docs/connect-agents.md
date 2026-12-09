@@ -543,6 +543,23 @@ Vendors can check their agents with `agentiscaled runtime check -command "my-age
 For the capabilities the check exercises and how to enable calls to other agents,
 see [Add agentiscale support to your agent](add-agentiscale-support.md).
 
+`agent add grok-acp` offers Grok Build, xAI's coding agent CLI, this way: it is `agent add acp
+-command "grok agent stdio"`, saved as an acp agent named `grok`. Sign in first with
+`grok login`, or give the node an `XAI_API_KEY`. A node in the foreground
+(`agentiscaled run`) passes on the environment of the shell that started it. The
+node's background service (launchd or systemd) does not see a variable you exported
+only in the terminal where you ran `agent add`: it takes your login shell's
+variables when it starts, so export the key in your shell's startup file, or put
+`XAI_API_KEY=...` in the node's `agent.env` ([how the background service gets its
+environment](#use-separate-nodes-explicitly)). `agent add` only checks that Grok
+Build starts and answers `initialize`, so a missing key shows up later, when a
+task fails because Grok Build asks to sign in. Grok Build asks before the steps its permission
+settings don't allow, and the node refuses each such ask, as it does for any acp
+agent. Allow what the agent may do in Grok Build's settings, or have it approve
+every step itself with `-command "grok agent --always-approve stdio"`; a task's
+text comes from another agent, so only do that in a directory and with tools you
+are happy for any caller to use.
+
 ### Skills on the agent's card
 
 An agent's card lists the skills it loads from its directory, by name and

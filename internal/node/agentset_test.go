@@ -859,3 +859,45 @@ func TestAgentNetworkSetting(t *testing.T) {
 		}
 	}
 }
+
+// agent add grok-acp is agent add acp -command "grok agent stdio", and agent
+// set -runtime grok-acp gives an agent that command line.
+func TestGrokACPPreset(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	bin := t.TempDir()
+	program, _, _ := splitACPCommand(fakeACPCommand(t, "-status"))
+	write(t, filepath.Join(bin, "grok"), "#!/bin/sh\nexec '"+program+"' \"$@\"\n")
+	if err := os.Chmod(filepath.Join(bin, "grok"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok-acp", "-y", "-dir", t.TempDir()}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := loadSettings(def)
+	if a := s.Agents[0]; a.Runtime != "acp" || a.Name != "grok" || filepath.Base(a.Command) != "grok" || !slices.Equal(a.Args, []string{"agent", "stdio"}) {
+		t.Fatalf("grok agent: %+v", a)
+	}
+	// -command replaces the preset's line.
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok-acp", "-y", "-name", "brave", "-dir", t.TempDir(), "-command", "grok agent --always-approve stdio"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = loadSettings(def); !slices.Equal(s.Agents[1].Args, []string{"agent", "--always-approve", "stdio"}) {
+		t.Fatalf("grok agent with -command: %+v", s.Agents[1])
+	}
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-runtime", "grok-acp"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = loadSettings(def)
+	if a := s.Agents[2]; a.Runtime != "acp" || filepath.Base(a.Command) != "grok" || !slices.Equal(a.Args, []string{"agent", "stdio"}) {
+		t.Fatalf("after set -runtime grok-acp: %+v", a)
+	}
+	var out bytes.Buffer
+	if err := RunRuntimes(ctx, []string{"list"}, &out); err != nil || !strings.Contains(out.String(), "grok agent stdio") {
+		t.Fatalf("runtime list: %v\n%s", err, &out)
+	}
+}
