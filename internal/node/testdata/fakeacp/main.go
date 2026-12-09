@@ -59,6 +59,9 @@ func fakeACPAgent(args []string) {
 	permAfterCancel := fs.Bool("perm-after-cancel", false, "on cancel, ask for a permission and log its outcome to stderr")
 	models := fs.String("models", "", "list a select option of these values (comma-separated, + for a space, the first current) in session/new and session/load")
 	modelOption := fs.String("model-option", "model", "the id of that option, which is of category model only when it is model")
+	modelCategory := fs.String("model-category", "", "the category of that option (default: model for the id model, else thought_level)")
+	loadReport := fs.Bool("load-report", false, "report the configuration by config_option_update in session/load, and answer it with an empty result")
+	emptyOptions := fs.Bool("empty-options", false, "answer session/new and session/load with an empty configOptions list")
 	blindModel := fs.Bool("blind-model", false, "list no configuration options, but take any model by session/set_config_option of model")
 	ignoreModel := fs.Bool("ignore-model", false, "answer session/set_config_option with success but keep the model")
 	earlyReport := fs.Bool("early-report", false, "report the configuration as it is (config_option_update) right before answering session/load and session/set_config_option")
@@ -98,6 +101,9 @@ func fakeACPAgent(args []string) {
 		if *modelOption == "model" {
 			category = "model"
 		}
+		if *modelCategory != "" {
+			category = *modelCategory
+		}
 		var options []map[string]string
 		for _, v := range values {
 			options = append(options, map[string]string{"value": v, "name": strings.ToUpper(v)})
@@ -116,6 +122,9 @@ func fakeACPAgent(args []string) {
 		}
 		if *models != "" {
 			res["configOptions"] = configOptions()
+		}
+		if *emptyOptions {
+			res["configOptions"] = []any{}
 		}
 		return res
 	}
@@ -239,12 +248,16 @@ func fakeACPAgent(args []string) {
 			// session/load replays the session's history first.
 			chunk(p.SessionID, "OLD QUESTION")
 			update(p.SessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "old", "title": "old", "kind": "read", "locations": []map[string]string{{"path": "/old/replayed.go"}}})
-			if *models != "" {
+			switch {
+			case *models != "" && *loadReport:
+				update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
+				reply(map[string]any{})
+			case *models != "" || *emptyOptions:
 				if *earlyReport {
 					update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
 				}
 				reply(setup(""))
-			} else {
+			default:
 				reply(nil)
 			}
 		case "session/set_config_option":

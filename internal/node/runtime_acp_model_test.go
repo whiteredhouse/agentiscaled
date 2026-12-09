@@ -95,6 +95,38 @@ func TestACPRuntimeModelWithoutOptions(t *testing.T) {
 	}
 }
 
+// An agent that answers session/new with an empty list of options, as
+// one that omits it, is asked for the option model.
+func TestACPRuntimeModelWithEmptyOptions(t *testing.T) {
+	t.Parallel()
+	r := newFakeACP(t, ownerPolicy, "-status", "-blind-model", "-empty-options")
+	r.setModel("grok-code")
+	res, err := r.Run(context.Background(), t.TempDir(), taskRequest{Text: "do it"})
+	if err != nil || !strings.Contains(res.Text, "model=grok-code ") {
+		t.Fatalf("%q, %v", res.Text, err)
+	}
+}
+
+// An agent that reports its options in a config_option_update during
+// session/load and answers it with an empty result has its model set by
+// the option it reported, whatever its ID, in the process that loads the
+// session for the answer.
+func TestACPRuntimeModelReportedDuringLoad(t *testing.T) {
+	t.Parallel()
+	r := newFakeACP(t, ownerPolicy, "-load", "-status", "-models", "fast,smart", "-model-option", "provider_model", "-model-category", "model", "-load-report")
+	r.setModel("smart")
+	dir := t.TempDir()
+	q, err := r.Run(context.Background(), dir, taskRequest{Text: "ASK-ME", Task: "task-1"})
+	if err != nil || !q.Question {
+		t.Fatalf("question: %+v, %v", q, err)
+	}
+	r.release("task-1")
+	a, err := r.Run(context.Background(), dir, taskRequest{Text: "blue", Task: "task-1", Session: q.Session})
+	if err != nil || !strings.Contains(a.Text, "model=smart ") {
+		t.Fatalf("answer in a new process: %q, %v", a.Text, err)
+	}
+}
+
 // A turn fails, before its prompt, rather than run with another model
 // than the owner chose. The caller learns no more than that; the node's
 // log says why.
@@ -285,7 +317,8 @@ func TestCheckModelOption(t *testing.T) {
 		{options, "huge", refused, "FAIL", "cannot run with huge: it does not offer the model huge"},
 		{nil, "", nil, "INFO", "session/new lists no configuration options; -model would"},
 		{nil, "x", errors.New("session/set_config_option: agent error -32602: invalid params"), "FAIL", "cannot run with x: session/set_config_option: agent error -32602"},
-		{[]acpConfigOption{}, "", nil, "INFO", "no model option: the agent cannot run with -model"},
+		{[]acpConfigOption{}, "", nil, "INFO", "session/new lists no configuration options; -model would"},
+		{[]acpConfigOption{{ID: "mode"}}, "", nil, "INFO", "no model option: the agent cannot run with -model"},
 	} {
 		result, detail := checkModelOption(tc.options, tc.model, tc.chosen)
 		if result != tc.want || !strings.HasPrefix(detail, tc.detail) {

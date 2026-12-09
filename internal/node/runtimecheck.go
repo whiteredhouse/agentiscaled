@@ -269,7 +269,7 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 func checkModelOption(options []acpConfigOption, model string, chosen error) (result, detail string) {
 	o := acpModelOption(options)
 	switch {
-	case options == nil:
+	case len(options) == 0:
 		detail = "session/new lists no configuration options"
 	case o == nil:
 		detail = "no model option"
@@ -284,7 +284,7 @@ func checkModelOption(options []acpConfigOption, model string, chosen error) (re
 		detail = fmt.Sprintf("option %s starts at %s, %s", o.ID, o.current(), offered)
 	}
 	switch {
-	case model == "" && options == nil:
+	case model == "" && len(options) == 0:
 		return "INFO", detail + "; -model would ask for the option model anyway"
 	case model == "" && o == nil:
 		return "INFO", detail + ": the agent cannot run with -model"

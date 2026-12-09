@@ -386,23 +386,25 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 			return turnResult{}, errors.New("the agent's session/new has no sessionId")
 		}
 		session = created.SessionID
+		// The agent may report its options in a notification instead of
+		// the reply (configOf).
+		options := s.configOf(session)
 		if r.configured != nil {
-			r.configured(created.ConfigOptions)
+			r.configured(options)
 		}
-		if err := r.chooseModel(ctx, s, session, created.ConfigOptions); err != nil {
+		if err := r.chooseModel(ctx, s, session, options); err != nil {
 			return turnResult{}, err
 		}
 	case !info.AgentCapabilities.LoadSession:
 		return turnResult{}, errors.New("the agent's process that asked the question has ended, and the agent cannot load a session to take the answer")
 	default:
-		var loaded struct {
-			ConfigOptions []acpConfigOption `json:"configOptions"`
-		}
-		if err := s.call(ctx, "session/load", map[string]any{"sessionId": session, "cwd": dir, "mcpServers": servers}, &loaded); err != nil {
+		if err := s.call(ctx, "session/load", map[string]any{"sessionId": session, "cwd": dir, "mcpServers": servers}, nil); err != nil {
 			return turnResult{}, r.failure(ctx, s, err)
 		}
-		// A new process may not restore the session's model.
-		if err := r.chooseModel(ctx, s, session, loaded.ConfigOptions); err != nil {
+		// A new process may not restore the session's model. Its options
+		// are the latest it reported for the session: in the reply, or in
+		// a config_option_update before it when the reply lists none.
+		if err := r.chooseModel(ctx, s, session, s.configOf(session)); err != nil {
 			return turnResult{}, err
 		}
 	}
@@ -609,9 +611,9 @@ type acpModelRefused struct{ reason string }
 func (e *acpModelRefused) Error() string { return e.reason }
 
 // chooseModel sets session's model to the agent's (model) by its model
-// option, which options, from the session's setup, names. An agent that
-// listed no options is asked for the option model, which opencode and
-// Grok Build name so. The turn fails rather than run with another model:
+// option, which options, the latest the agent reported for the session
+// (configOf), names. An agent that listed no options, or an empty list, is
+// asked for the option model, which opencode and Grok Build name so. The turn fails rather than run with another model:
 // the agent's answer to session/set_config_option, which lists every
 // option and its value, must show the model current.
 func (r *acpRuntime) chooseModel(ctx context.Context, s *acpSession, session string, options []acpConfigOption) error {
@@ -685,7 +687,7 @@ func (r *acpRuntime) holdModel(ctx context.Context, s *acpSession, session strin
 // and another error when its answer to session/set_config_option is one.
 func (r *acpRuntime) setSessionModel(ctx context.Context, s *acpSession, session string, options []acpConfigOption) error {
 	id := "model"
-	if options != nil {
+	if len(options) > 0 {
 		o := acpModelOption(options)
 		if o == nil {
 			return &acpModelRefused{fmt.Sprintf("its session lists no model option, so it cannot run with the model %s", r.model)}
@@ -1480,19 +1482,31 @@ func (s *acpSession) update(params json.RawMessage) {
 
 // recordReply takes the configuration a reply to session/new,
 // session/load or session/set_config_option lists for session (session/new's
-// own when session is ""). A reply that lists none leaves it as it was.
+// own when session is ""). A reply that lists none, or an empty list,
+// leaves it as it was.
 func (s *acpSession) recordReply(session string, result json.RawMessage) {
 	var r struct {
 		SessionID     string            `json:"sessionId"`
 		ConfigOptions []acpConfigOption `json:"configOptions"`
 	}
-	if json.Unmarshal(result, &r) != nil || r.ConfigOptions == nil {
+	if json.Unmarshal(result, &r) != nil || len(r.ConfigOptions) == 0 {
 		return
 	}
 	if session == "" {
 		session = r.SessionID
 	}
 	s.recordConfig(session, r.ConfigOptions, false)
+}
+
+// configOf is the configuration the agent last reported for session, in a
+// reply or a notification (recordConfig); nil when it reported none.
+func (s *acpSession) configOf(session string) []acpConfigOption {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.configSession != session {
+		return nil
+	}
+	return s.config
 }
 
 // recordConfig takes the agent's report of session's configuration, which
