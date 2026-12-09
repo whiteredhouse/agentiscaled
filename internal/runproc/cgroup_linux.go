@@ -36,14 +36,18 @@ const instancePrefix = "agentiscaled-"
 // tree is where runs get their cgroups: in the cgroup delegated to this
 // process, a cgroup of this process's own (self), which holds node/, the
 // leaf this process moved into, and runs/, the runs' cgroups.
+//
+// A node touches no cgroup but its own. What a node process that exited
+// left is its service manager's to end: systemd kills and removes a unit's
+// whole cgroup, delegated subtree and all, when the unit stops, which it
+// does when its main process exits, before a restart.
 type tree struct {
 	base, self, runs string
 }
 
 // contain finds the cgroup delegated to this process, moves the process
-// into a leaf of a cgroup of its own there, ends what node processes that
-// have exited left, and checks that a process can start straight into a
-// cgroup there.
+// into a leaf of a cgroup of its own there, and checks that a process can
+// start straight into a cgroup there.
 func contain() (*tree, error) {
 	var st unix.Statfs_t
 	if err := unix.Statfs(cgroupFS, &st); err != nil || st.Type != unix.CGROUP2_SUPER_MAGIC {
@@ -66,8 +70,7 @@ func contain() (*tree, error) {
 	// A cgroup with children holds no processes once a controller is
 	// enabled below it, so the node keeps to a leaf. The leaf is in a
 	// cgroup of this process's own, so that another node in the same
-	// delegated cgroup keeps its runs apart, and can tell, by this leaf
-	// being populated, that this process still runs.
+	// delegated cgroup keeps its runs apart.
 	t := &tree{base: dir, self: filepath.Join(dir, instancePrefix+randomID())}
 	t.runs = filepath.Join(t.self, "runs")
 	leaf := filepath.Join(t.self, "node")
@@ -81,7 +84,6 @@ func contain() (*tree, error) {
 		removeCgroup(t.self)
 		return nil, fmt.Errorf("move the node into cgroup %s: %w", leaf, err)
 	}
-	t.sweep()
 	if err := t.probe(); err != nil {
 		return nil, err
 	}
@@ -125,27 +127,6 @@ func delegated(dir, path string) bool {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "systemctl", args...).Output()
 	return err == nil && strings.TrimSpace(string(out)) == "yes"
-}
-
-// sweep ends the runs that node processes which have exited, such as one
-// that crashed, left in the delegated cgroup, and removes their cgroups. A
-// node process's cgroup whose node/ leaf still holds a process belongs to
-// a node that runs: it is left alone.
-func (t *tree) sweep() {
-	entries, err := os.ReadDir(t.base)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		dir := filepath.Join(t.base, e.Name())
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), instancePrefix) || dir == t.self {
-			continue
-		}
-		if populated(filepath.Join(dir, "node")) {
-			continue
-		}
-		removeCgroup(dir)
-	}
 }
 
 // probe starts a process into a run's cgroup, as each run is started: a
@@ -289,6 +270,10 @@ func (c *runCgroup) kill() { killCgroup(c.dir) }
 func killCgroup(dir string) {
 	_ = os.WriteFile(filepath.Join(dir, "cgroup.kill"), []byte("1"), 0)
 }
+
+// populated says whether any process is left in the cgroup or below it,
+// as the kernel counts them.
+func (c *runCgroup) populated() bool { return populated(c.dir) }
 
 // populated says whether any process is left in cgroup dir or below it.
 func populated(dir string) bool {

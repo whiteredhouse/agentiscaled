@@ -237,9 +237,17 @@ func (r *Run) end() {
 // before its grace period is over.
 func (r *Run) signalLocked(sig syscall.Signal) int {
 	members := r.membersLocked()
+	left := len(members)
+	if r.cg != nil && left == 0 && r.cg.populated() {
+		// A process the scan missed, such as one that moved into a
+		// cgroup below the run's as the scan read them, is still there:
+		// it counts, so that a stop looks again until its grace period
+		// is over.
+		left = 1
+	}
 	if sig == syscall.SIGKILL && r.cg != nil {
 		r.cg.kill()
-		return len(members)
+		return left
 	}
 	for _, p := range members {
 		if sig == syscall.SIGTERM {
@@ -251,7 +259,7 @@ func (r *Run) signalLocked(sig syscall.Signal) int {
 		}
 		send(p, sig)
 	}
-	return len(members)
+	return left
 }
 
 // membersLocked finds the run's live processes: those in its cgroup, if it

@@ -135,58 +135,6 @@ func ownCgroupOf(pid int) string {
 	return ""
 }
 
-// startIn starts a process that waits, and moves it into cgroup dir.
-func startIn(t *testing.T, dir string) *exec.Cmd {
-	t.Helper()
-	cmd := exec.Command("sleep", "60")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	})
-	if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(strconv.Itoa(cmd.Process.Pid)), 0); err != nil {
-		t.Fatal(err)
-	}
-	return cmd
-}
-
-// A node that starts leaves the runs of another node in the same delegated
-// cgroup alone, and ends those of a node that has exited.
-func TestCgroupSweepKeepsAnotherNodesRuns(t *testing.T) {
-	needCgroup(t)
-	tr := contained.Load()
-	other := filepath.Join(tr.base, instancePrefix+"other-"+randomID())
-	gone := filepath.Join(tr.base, instancePrefix+"gone-"+randomID())
-	for _, d := range []string{other, other + "/node", other + "/runs", other + "/runs/run-1", gone, gone + "/node", gone + "/runs", gone + "/runs/run-1"} {
-		if err := os.Mkdir(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Cleanup(func() {
-		removeCgroup(other)
-		removeCgroup(gone)
-	})
-	// The other node runs, with a run; the gone one left a run behind.
-	startIn(t, other+"/node")
-	otherRun := startIn(t, other+"/runs/run-1")
-	goneRun := startIn(t, gone+"/runs/run-1")
-	tr.sweep()
-	if !Running(otherRun.Process.Pid) {
-		t.Error("the sweep ended a run of a node that still runs")
-	}
-	if _, err := os.Stat(other + "/runs/run-1"); err != nil {
-		t.Errorf("the sweep removed a run's cgroup of a node that still runs: %v", err)
-	}
-	if err := goneRun.Wait(); err == nil {
-		t.Error("the run that an exited node left was not killed")
-	}
-	if _, err := os.Stat(gone); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the exited node's cgroup is still there (%v)", err)
-	}
-}
-
 // Once runs get cgroups, a run whose cgroup cannot be made does not start.
 func TestCgroupRunWithoutOneDoesNotStart(t *testing.T) {
 	needCgroup(t)
@@ -200,4 +148,27 @@ func TestCgroupRunWithoutOneDoesNotStart(t *testing.T) {
 		_ = r.Wait()
 		t.Fatal("the run started without a cgroup of its own")
 	}
+}
+
+// A stop goes on, and kills at the end of its grace period, while the
+// kernel counts a process in the run's cgroup that no scan of it lists,
+// such as one that moved into a cgroup below the run's as the scan read
+// them.
+func TestCgroupStopWaitsForWhatTheScanMissed(t *testing.T) {
+	needCgroup(t)
+	h := startHelper(t, t.Context(), "ignore-term")
+	// Not parallel: with no process table to read, every scan lists no
+	// process, while the agent, ignoring SIGTERM, stays in the cgroup.
+	saved := procDir
+	procDir = t.TempDir()
+	t.Cleanup(func() { procDir = saved })
+	started := time.Now()
+	// Stopped directly, not by a cancel, which os/exec backs up with a
+	// kill of its own.
+	h.run.Stop()
+	h.wait(testGrace + 5*time.Second)
+	if took := time.Since(started); took < testGrace {
+		t.Errorf("the stop ended after %s, before its grace period of %s", took, testGrace)
+	}
+	h.expectCgroupRemoved()
 }

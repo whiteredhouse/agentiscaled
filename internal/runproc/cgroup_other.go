@@ -19,6 +19,7 @@ func newRunCgroup() (*runCgroup, error)        { return nil, nil }
 func (*runCgroup) attach(*syscall.SysProcAttr) {}
 func (*runCgroup) started()                    {}
 func (*runCgroup) members() []proc             { return nil }
+func (*runCgroup) populated() bool             { return false }
 func (*runCgroup) kill()                       {}
 func (*runCgroup) remove()                     {}
 
