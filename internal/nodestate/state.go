@@ -10,6 +10,9 @@ import (
 	"time"
 )
 
+// ClientDataDirEnv selects the running node for a client command.
+const ClientDataDirEnv = "AGENTISCALE_DATA_DIR"
+
 // DefaultDataDir locates this user's node data.
 func DefaultDataDir() string {
 	dir, err := os.UserConfigDir()

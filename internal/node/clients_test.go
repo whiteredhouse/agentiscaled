@@ -59,6 +59,11 @@ func TestServesNode(t *testing.T) {
 		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Env: map[string]string{"XDG_CONFIG_HOME": "/b"}}, def, false},
 		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp", "-data-dir", other}, Env: map[string]string{"HOME": "/Users/b"}}, other, true},
 		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Env: map[string]string{"LOG": "1"}}, def, true},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Env: map[string]string{"AGENTISCALE_DATA_DIR": other, "HOME": "/Users/b"}}, other, true},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Env: map[string]string{"AGENTISCALE_DATA_DIR": other}}, def, false},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp", "-data-dir", def}, Env: map[string]string{"AGENTISCALE_DATA_DIR": other}}, def, true},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp", "--data-dir="}, Env: map[string]string{"AGENTISCALE_DATA_DIR": other}}, other, false},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Env: map[string]string{"AGENTISCALE_DATA_DIR": ""}}, def, true},
 	} {
 		if got := servesNode(tc.e, tc.dir); got != tc.want {
 			t.Errorf("servesNode(%v, %q) = %v, want %v", tc.e, tc.dir, got, tc.want)

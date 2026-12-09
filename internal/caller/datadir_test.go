@@ -86,15 +86,46 @@ func TestClientDataDirPrecedence(t *testing.T) {
 	}
 }
 
-func TestTaskFollowUpKeepsExplicitPlatformDataDir(t *testing.T) {
-	t.Setenv("AGENTISCALE_DATA_DIR", filepath.Join(t.TempDir(), "another node"))
-	dir := nodestate.DefaultDataDir()
-	o := taskSendOptions{dataDir: dir}
+func TestTaskFollowUpKeepsSelectedDataDir(t *testing.T) {
+	t.Setenv(NetworkURLEnv, "")
+	t.Setenv(NetworkTokenEnv, "")
+	platformDir := nodestate.DefaultDataDir()
+	envDir := filepath.Join(t.TempDir(), "another node")
 	ref := TaskRef{Target{PeerID: testPeer, Service: "helper"}, "a-1"}
-	want := "-data-dir " + cli.ShellQuote(dir)
-	for _, command := range []string{answerCommand(o, ref), waitCommand(o, ref)} {
-		if !strings.Contains(command, want) {
-			t.Errorf("%q does not keep the selected directory %q", command, dir)
-		}
+	for _, tc := range []struct {
+		name string
+		env  string
+		dir  string
+	}{
+		{"platform default", "", platformDir},
+		{"directory from the environment", envDir, envDir},
+		{"flag overrides the environment", envDir, platformDir},
+		{"relative directory", "", "relative node"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENTISCALE_DATA_DIR", tc.env)
+			o := taskSendOptions{dataDir: tc.dir}
+			dir, err := filepath.Abs(tc.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "-data-dir " + cli.ShellQuote(dir)
+			for _, command := range []string{answerCommand(o, ref), waitCommand(o, ref), taskCommand("cancel", o, ref)} {
+				if !strings.Contains(command, want) {
+					t.Errorf("%q does not keep the selected directory %q", command, dir)
+				}
+			}
+		})
+	}
+}
+
+func TestHostedTaskFollowUpUsesTurnNetwork(t *testing.T) {
+	t.Setenv(NetworkURLEnv, "http://127.0.0.1:12345")
+	t.Setenv(NetworkTokenEnv, "turn-token")
+	dir := t.TempDir()
+	t.Setenv("AGENTISCALE_DATA_DIR", dir)
+	ref := TaskRef{Target{PeerID: testPeer, Service: "helper"}, "a-1"}
+	if got, want := waitCommand(taskSendOptions{dataDir: dir}, ref), "agentiscaled task wait "+ref.String(); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }

@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
-	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 const taskWaitUsage = `usage: agentiscaled task wait [flags] TASK
@@ -187,11 +187,14 @@ func taskCommand(cmd string, o taskSendOptions, ref TaskRef) string {
 	return strings.Join(append(taskCommandArgs(cmd, o.dataDir), ref.String()), " ")
 }
 
-// Keep the selected node when a follow-up runs in a different shell.
+// Pin the local node so the follow-up can run in a different shell.
 func taskCommandArgs(cmd, dataDir string) []string {
 	args := []string{"agentiscaled task " + cmd}
-	if dataDir != nodestate.DefaultDataDir() || os.Getenv(clientDataDirEnv) != "" {
-		args = append(args, "-data-dir", cli.ShellQuote(dataDir))
+	if inTurn() {
+		return args
 	}
-	return args
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dataDir = abs
+	}
+	return append(args, "-data-dir", cli.ShellQuote(dataDir))
 }

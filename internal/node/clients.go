@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // mcpEntry is a client's MCP server entry that starts `agentiscaled mcp`.
@@ -144,28 +146,28 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	if !strings.HasPrefix(filepath.Base(e.Command), "agentiscaled") || len(e.Args) == 0 || e.Args[0] != "mcp" {
 		return false
 	}
-	dir := ""
-	for i := 1; i < len(e.Args); i++ {
-		a := strings.TrimPrefix(strings.TrimPrefix(e.Args[i], "-"), "-")
-		if a == "data-dir" && i+1 < len(e.Args) {
-			i++
-			dir = e.Args[i]
-		} else if v, ok := strings.CutPrefix(a, "data-dir="); ok {
-			dir = v
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dir := fs.String("data-dir", e.Env[nodestate.ClientDataDirEnv], "")
+	if err := fs.Parse(e.Args[1:]); err != nil {
+		return false
+	}
+	if *dir != "" {
+		return realAbs(*dir) == realAbs(dataDir)
+	}
+	if fs.NFlag() != 0 {
+		// An explicit empty directory leaves socket lookup relative to the
+		// client's working directory, which we cannot determine here.
+		return false
+	}
+
+	// An entry that sets its own home may have a different default.
+	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		if _, ok := e.Env[k]; ok {
+			return false
 		}
 	}
-	if dir == "" {
-		// The default data directory comes from the environment, and an entry
-		// that sets its own may mean another node, so only a default that
-		// this process would see counts.
-		for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
-			if _, ok := e.Env[k]; ok {
-				return false
-			}
-		}
-		dir = defaultDataDir()
-	}
-	return realAbs(dir) == realAbs(dataDir)
+	return realAbs(defaultDataDir()) == realAbs(dataDir)
 }
 
 // connectClients adds this node to each client's MCP configuration. It never

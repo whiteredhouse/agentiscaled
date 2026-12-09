@@ -18,10 +18,8 @@ import (
 
 const DefaultTaskDeadline = 15 * time.Minute
 
-const clientDataDirEnv = "AGENTISCALE_DATA_DIR"
-
 func defaultClientDataDir() string {
-	if dir := os.Getenv(clientDataDirEnv); dir != "" {
+	if dir := os.Getenv(nodestate.ClientDataDirEnv); dir != "" {
 		return dir
 	}
 	return nodestate.DefaultDataDir()
