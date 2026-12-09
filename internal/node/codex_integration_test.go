@@ -332,7 +332,8 @@ func write(t *testing.T, path, content string) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+	// Some tests run what they write here once they make it executable.
+	if err := writeExecutable(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

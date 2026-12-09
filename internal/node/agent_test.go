@@ -636,7 +636,7 @@ func TestCodexInstallDirStaysNarrow(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p, nil, 0o755); err != nil {
+		if err := writeExecutable(p, nil, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		return p
@@ -742,7 +742,7 @@ func TestCodexAPIKeyWithTheOwnersConfig(t *testing.T) {
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("CODEX_API_KEY", "owner-key")
 	codex := filepath.Join(home, "codex")
-	if err := os.WriteFile(codex, []byte("#!/bin/sh\necho codex-cli 0.0.0\n"), 0o755); err != nil {
+	if err := writeExecutable(codex, []byte("#!/bin/sh\necho codex-cli 0.0.0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	owner := agentPolicy{OwnerConfig: true}

@@ -32,7 +32,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	runtimeFlag := fs.String("runtime", "", "Runtime that runs the agent's tasks ("+strings.Join(runtimeChoices(), ", ")+"); a new runtime takes its own default command unless -command is given, and grok-acp is acp with \"grok agent stdio\"")
 	dir := fs.String("dir", "", "Directory the agent works in")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card; -description= takes the runtime's")
-	command := fs.String("command", "", "Command of the agent CLI; for acp, the command line that starts the agent on stdio, split at spaces; -command= takes the runtime's")
+	command := fs.String("command", "", "Command of the agent CLI; for acp, the command line that starts the agent on stdio, split into words as in a shell, so a part with a space or a backslash is quoted; -command= takes the runtime's")
 	definition := fs.String("definition", "", "Subagent definition that gives the agent its role (.claude/agents/NAME.md or .codex/agents/NAME.toml), copied as 'agent add' copies it, also to take a changed file; -definition= takes the role away")
 	var policy agentPolicy
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")

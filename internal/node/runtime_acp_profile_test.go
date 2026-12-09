@@ -84,7 +84,7 @@ func TestACPCheckPrivateProfileIdentity(t *testing.T) {
 	if err := os.WriteFile(script, []byte("printf '%s' \"$AGENTISCALE_CONFIG_DIR\" > \"$1\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	baseCommand := "sh " + script + " " + record
+	baseCommand := "sh " + shellQuote(script) + " " + shellQuote(record)
 	check := func(command string, extra ...string) string {
 		t.Helper()
 		args := append([]string{"-data-dir", data, "-owner-config=false", "-command", command}, extra...)

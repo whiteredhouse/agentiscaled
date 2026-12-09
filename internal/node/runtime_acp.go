@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
@@ -154,11 +155,16 @@ func (a acpAgent) name(command string) string {
 }
 
 // splitACPCommand splits the command line an owner gives for an ACP agent
-// into its program and arguments, at spaces: neither can hold one. The node
-// keeps them apart from then on, so that the program's resolved path may.
+// into its program and arguments, as a shell would but without expanding
+// anything: a program or an argument that holds a space is quoted, such as
+// '/Applications/My Agent/bin/agent' acp. The node keeps them apart from
+// then on.
 func splitACPCommand(line string) (string, []string, error) {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
+	fields, err := cli.ShellSplit(line)
+	if err != nil {
+		return "", nil, fmt.Errorf("the agent's command %q: %w", line, err)
+	}
+	if len(fields) == 0 || fields[0] == "" {
 		return "", nil, errors.New("the acp runtime needs the agent's command: -command \"my-agent acp\"")
 	}
 	return fields[0], fields[1:], nil

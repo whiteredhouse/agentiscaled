@@ -61,7 +61,7 @@ func TestAgentConfigRules(t *testing.T) {
 				if err := fs.Parse([]string{"-agent", "codex", "-agent-name", "helper", "-agent-dir", a.Dir, "-agent-command", command}); err != nil {
 					t.Fatal(err)
 				}
-				a = *agent()
+				a = *parsedAgent(t, agent)
 			}
 			if tc.saved {
 				a.Env = []string{"CODEX_HOME=" + homes["saved"]}
