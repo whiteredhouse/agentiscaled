@@ -99,7 +99,7 @@ func fakeACPCommand(t *testing.T, flags ...string) string {
 	bin := t.TempDir()
 	script := filepath.Join(bin, "fake-acp")
 	body := "#!/bin/sh\nexec " + shellQuote(agent) + " \"$@\"\n"
-	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+	if err := writeExecutable(script, []byte(body), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	words := []string{shellQuote(script)}
@@ -479,7 +479,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 		t.Run(entry, func(t *testing.T) {
 			program := filepath.Join(t.TempDir(), "agent")
 			script := "#!/bin/sh\nread -r request\nprintf '%s' \"$request\" > \"$0.started\"\ncat >/dev/null\n: > \"$0.closed\"\n"
-			if err := os.WriteFile(program, []byte(script), 0o700); err != nil {
+			if err := writeExecutable(program, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir(), OwnConfig: true}

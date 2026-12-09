@@ -69,8 +69,10 @@ func ShellQuote(s string) string {
 // ShellSplit splits a command line into words as a POSIX shell would,
 // without expanding anything: words are separated by spaces, tabs and
 // newlines, single quotes keep everything up to the next single quote,
-// double quotes keep everything but \", \\, \$ and \` up to the next
-// double quote, and a backslash outside quotes keeps the next character.
+// double quotes keep everything up to the next double quote but \", \\,
+// \$ and \`, which keep the second character, and a backslash before a
+// newline, which goes with it. Outside quotes a backslash keeps the next
+// character and goes itself, so a literal backslash is quoted: '\d+'.
 // So ShellSplit undoes ShellQuote.
 func ShellSplit(line string) ([]string, error) {
 	var words []string
@@ -104,6 +106,10 @@ func ShellSplit(line string) ([]string, error) {
 		case c == '"':
 			i++
 			for ; i < len(line) && line[i] != '"'; i++ {
+				if line[i] == '\\' && i+1 < len(line) && line[i+1] == '\n' {
+					i++
+					continue // a line continuation
+				}
 				if line[i] == '\\' && i+1 < len(line) && strings.IndexByte("\"\\$`", line[i+1]) >= 0 {
 					i++
 				}

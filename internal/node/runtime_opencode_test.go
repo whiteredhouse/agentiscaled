@@ -365,7 +365,7 @@ func TestOpencodeRuntimeFollowsAnUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 		tmp := command + ".new"
-		if err := os.WriteFile(tmp, b, 0o755); err != nil {
+		if err := writeExecutable(tmp, b, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(tmp, command); err != nil {
@@ -419,7 +419,7 @@ func TestOpencodeRuntimeFollowsALauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	launcher := filepath.Join(t.TempDir(), "opencode")
-	if err := os.WriteFile(launcher, []byte("#!/bin/sh\nexec \"$(cat .pick)\" \"$@\"\n"), 0o755); err != nil {
+	if err := writeExecutable(launcher, []byte("#!/bin/sh\nexec \"$(cat .pick)\" \"$@\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	// Registration checks the opencode that the agent's directory picks,
@@ -457,7 +457,7 @@ func TestOpencodeRuntimeFollowsALauncher(t *testing.T) {
 // A version check that hangs ends with the turn.
 func TestOpencodeVersionEndsWithTheTurn(t *testing.T) {
 	command := filepath.Join(t.TempDir(), "opencode")
-	if err := os.WriteFile(command, []byte("#!/bin/sh\nsleep 60\n"), 0o755); err != nil {
+	if err := writeExecutable(command, []byte("#!/bin/sh\nsleep 60\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	r := &opencodeRuntime{command: command}

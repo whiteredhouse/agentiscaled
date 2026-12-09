@@ -50,7 +50,7 @@ func TestTaskTokensAcrossNodes(t *testing.T) {
 		"n=$(date +%s%N); printf '%s\\n' \"$@\" > " + shellQuote(runs) + "/$n.args; cat > /dev/null\n" +
 		"while [ $# -gt 0 ]; do if [ \"$1\" = --output-last-message ]; then echo '{\"status\":\"done\",\"text\":\"helped\"}' > \"$2\"; fi; shift; done\n" +
 		"echo '{\"type\":\"thread.started\",\"thread_id\":\"0199a7e0-0000-7000-8000-000000000001\"}'\n"
-	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(helper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	codexHome := t.TempDir()

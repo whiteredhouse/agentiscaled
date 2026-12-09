@@ -86,6 +86,7 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 	}{
 		{[]string{"set", "-data-dir", def, "helper", "-runtime", "nope"}, "unknown"},
 		{[]string{"set", "-data-dir", def, "helper", "-runtime", "acp"}, "needs the agent's command"},
+		{[]string{"set", "-data-dir", def, "helper", "-runtime", "acp", "-command", `"my-agent acp`}, "never closed"},
 		{[]string{"set", "-data-dir", def, "helper", "-name", "Bad.Name"}, "lowercase"},
 		{[]string{"set", "-data-dir", def, "helper", "-dir", filepath.Join(other, "missing")}, "not a directory"},
 	} {

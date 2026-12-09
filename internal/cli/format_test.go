@@ -44,6 +44,8 @@ func TestShellSplit(t *testing.T) {
 		{`/opt/my\ agent a\'b`, []string{"/opt/my agent", "a'b"}},
 		{`'' x""y`, []string{"", "xy"}},
 		{"a \\\nb", []string{"a", "b"}},
+		{"\"a\\\nb\" c", []string{"ab", "c"}},
+		{`--match \d+ '\d+' "\d+"`, []string{"--match", "d+", `\d+`, `\d+`}},
 		{"a\tb\nc", []string{"a", "b", "c"}},
 	} {
 		words, err := ShellSplit(tc.line)

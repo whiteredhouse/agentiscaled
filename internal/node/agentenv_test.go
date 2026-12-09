@@ -16,7 +16,7 @@ func TestLoginShellEnv(t *testing.T) {
 	// Stands in for a shell whose startup files export a token and print a
 	// banner, then runs the command it is given.
 	script := "#!/bin/sh\necho 'Welcome back'\nexport GITHUB_TOKEN=from-shell\nshift 3\nexec /bin/sh -c \"$1\"\n"
-	if err := os.WriteFile(shell, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(shell, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SHELL", shell)
@@ -34,7 +34,7 @@ func TestLoginShellEnv(t *testing.T) {
 	}
 
 	// A shell that hangs is given up on.
-	if err := os.WriteFile(shell, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+	if err := writeExecutable(shell, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	old := loginShellTimeout
@@ -52,7 +52,7 @@ func TestOwnerEnv(t *testing.T) {
 	dir := t.TempDir()
 	shell := filepath.Join(dir, "sh")
 	script := "#!/bin/sh\nexport GITHUB_TOKEN=from-shell AGENTISCALE_TEST_KEEP=from-shell AGENTISCALE_TEST_FILE=from-shell\nshift 3\nexec /bin/sh -c \"$1\"\n"
-	if err := os.WriteFile(shell, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(shell, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SHELL", shell)

@@ -22,7 +22,7 @@ func wrapACP(t *testing.T, r *acpRuntime, script string) {
 	program := r.command
 	r.command = filepath.Join(t.TempDir(), "wrapped-acp")
 	r.args = append([]string{program}, r.args...)
-	if err := os.WriteFile(r.command, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
+	if err := writeExecutable(r.command, []byte("#!/bin/sh\n"+script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }

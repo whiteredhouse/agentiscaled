@@ -524,7 +524,7 @@ approval, which the node refuses unless you run it with `--always-approve`.
 
 `agent add acp` offers any agent that speaks the
 [Agent Client Protocol](https://agentclientprotocol.com) on stdio. Give its command
-line, quoting a part that holds a space as you would in a shell:
+line, quoting a part that holds a space or a backslash as you would in a shell:
 
 ```sh
 agentiscaled agent add acp -command "my-agent acp" -dir ~/work/my-project
