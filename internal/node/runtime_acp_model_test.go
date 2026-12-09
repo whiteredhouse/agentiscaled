@@ -127,6 +127,31 @@ func TestACPRuntimeModelReportedDuringLoad(t *testing.T) {
 	}
 }
 
+// A config_option_update during session/load that shows the owner's model
+// current does not count once the reply lists an explicit empty list: the
+// reply is the latest state, so the node asks for the option model rather
+// than trust the older report.
+func TestACPRuntimeModelEmptyReplyAfterLoadReport(t *testing.T) {
+	t.Parallel()
+	r := newFakeACP(t, ownerPolicy, "-load", "-status", "-models", "smart,fast", "-load-report", "-empty-options")
+	r.setModel("smart")
+	dir := t.TempDir()
+	q, err := r.Run(context.Background(), dir, taskRequest{Text: "ASK-ME", Task: "task-1"})
+	if err != nil || !q.Question {
+		t.Fatalf("question: %+v, %v", q, err)
+	}
+	r.release("task-1")
+	var stderr strings.Builder
+	r.stderr = func(s string) { stderr.WriteString(s) }
+	a, err := r.Run(context.Background(), dir, taskRequest{Text: "blue", Task: "task-1", Session: q.Session})
+	if err != nil || !strings.Contains(a.Text, "model=smart ") {
+		t.Fatalf("answer in a new process: %q, %v", a.Text, err)
+	}
+	if !strings.Contains(stderr.String(), "set model=smart") {
+		t.Errorf("the loading process was not asked for the model: the node trusted the report before the empty reply\n%s", stderr.String())
+	}
+}
+
 // A turn fails, before its prompt, rather than run with another model
 // than the owner chose. The caller learns no more than that; the node's
 // log says why.

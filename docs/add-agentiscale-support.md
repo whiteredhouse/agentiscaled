@@ -262,7 +262,8 @@ then sets it in each session, after `session/new` and after `session/load`, with
 option](https://agentclientprotocol.com/protocol/session-config-options) of
 category `model` (or with the id `model`) in your answer to both, or in a
 `config_option_update` for the session before that answer, with the models you
-offer as its values. The node uses the latest list you gave for the session. A value can be any ID you take, and the node sends it as
+offer as its values. The node uses the latest list you gave for the session: an
+answer without `configOptions` keeps an earlier report, and an empty list replaces it. A value can be any ID you take, and the node sends it as
 you list it, such as `review[effort=fast]`, `_review` or `review model`. The node skips the call when the option's current value
 is already that model, and fails the task, before its prompt, when you list no such
 option or don't offer the model. Answer `session/set_config_option` with all your

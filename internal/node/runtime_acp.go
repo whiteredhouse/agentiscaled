@@ -1482,20 +1482,27 @@ func (s *acpSession) update(params json.RawMessage) {
 
 // recordReply takes the configuration a reply to session/new,
 // session/load or session/set_config_option lists for session (session/new's
-// own when session is ""). A reply that lists none, or an empty list,
-// leaves it as it was.
+// own when session is ""). A reply that omits configOptions leaves it as
+// it was, an earlier config_option_update's say; an explicit empty list is
+// the latest state, so that the node asks for the option model
+// (setSessionModel) rather than trust an older report's current model.
 func (s *acpSession) recordReply(session string, result json.RawMessage) {
 	var r struct {
-		SessionID     string            `json:"sessionId"`
-		ConfigOptions []acpConfigOption `json:"configOptions"`
+		SessionID     string             `json:"sessionId"`
+		ConfigOptions *[]acpConfigOption `json:"configOptions"`
 	}
-	if json.Unmarshal(result, &r) != nil || len(r.ConfigOptions) == 0 {
+	if json.Unmarshal(result, &r) != nil || r.ConfigOptions == nil {
+		return
+	}
+	options := *r.ConfigOptions
+	if options == nil {
+		// configOptions: null reads as no list at all.
 		return
 	}
 	if session == "" {
 		session = r.SessionID
 	}
-	s.recordConfig(session, r.ConfigOptions, false)
+	s.recordConfig(session, options, false)
 }
 
 // configOf is the configuration the agent last reported for session, in a

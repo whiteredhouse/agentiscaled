@@ -60,7 +60,7 @@ func fakeACPAgent(args []string) {
 	models := fs.String("models", "", "list a select option of these values (comma-separated, + for a space, the first current) in session/new and session/load")
 	modelOption := fs.String("model-option", "model", "the id of that option, which is of category model only when it is model")
 	modelCategory := fs.String("model-category", "", "the category of that option (default: model for the id model, else thought_level)")
-	loadReport := fs.Bool("load-report", false, "report the configuration by config_option_update in session/load, and answer it with an empty result")
+	loadReport := fs.Bool("load-report", false, "report the configuration by config_option_update in session/load, and answer it with no configOptions (with -empty-options, an empty list)")
 	emptyOptions := fs.Bool("empty-options", false, "answer session/new and session/load with an empty configOptions list")
 	blindModel := fs.Bool("blind-model", false, "list no configuration options, but take any model by session/set_config_option of model")
 	ignoreModel := fs.Bool("ignore-model", false, "answer session/set_config_option with success but keep the model")
@@ -251,7 +251,11 @@ func fakeACPAgent(args []string) {
 			switch {
 			case *models != "" && *loadReport:
 				update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
-				reply(map[string]any{})
+				if *emptyOptions {
+					reply(map[string]any{"configOptions": []any{}})
+				} else {
+					reply(map[string]any{})
+				}
 			case *models != "" || *emptyOptions:
 				if *earlyReport {
 					update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
@@ -275,7 +279,7 @@ func fakeACPAgent(args []string) {
 					setModel(p.Value)
 					fmt.Fprintf(os.Stderr, "set model=%s\n", p.Value)
 				}
-				reply(setup(""))
+				reply(map[string]any{"configOptions": configOptions()})
 				continue
 			}
 			if *blindModel && p.ConfigID == "model" {
