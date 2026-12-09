@@ -735,7 +735,11 @@ node runs each agent in a session of its own, so this reaches tools in process
 groups of their own too. On Linux, when the node runs as the service that
 `agentiscaled up` installs, each run also has a cgroup of its own, which holds every
 process the run started, also one that detached into a session of its own and lost
-its parent; the node's log says at start whether runs get one, and if not, why. The node sends each process SIGTERM at most once, but an
+its parent; the node's log says at start whether runs get one, and if not, why.
+Runs get cgroups only in a systemd service with `Delegate=yes` whose main process
+is the node. What a node that crashed left running ends when systemd stops the
+service, so a unit of your own must keep the defaults `KillMode=control-group` and
+`ExitType=main`. The node sends each process SIGTERM at most once, but an
 agent may pass it on to its tools as well, so a tool can get it twice. With your configuration the agent can also send tasks through your
 own agentiscale MCP server, if your configuration has it; those calls carry your
 rights and count as a person's (depth zero), so use `-owner-config=false` where that

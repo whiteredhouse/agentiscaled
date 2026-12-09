@@ -63,7 +63,12 @@ func contain() (*tree, error) {
 	// Only a service's cgroup lives as long as the node: systemd stops a
 	// service, and so ends what its runs left, when its main process
 	// exits. A scope lives on while any process in it does, so what a
-	// node that exited left there would outlive it.
+	// node that exited left there would outlive it. This relies on the
+	// node being the service's main process, and on the service's stop
+	// killing its whole cgroup, as the unit that 'agentiscaled up' writes
+	// does (KillMode=control-group, ExitType=main, the defaults). A unit of
+	// one's own with ExitType=cgroup, or KillMode=process or none, keeps
+	// what a node that crashed left running.
 	if !strings.HasSuffix(filepath.Base(own), ".service") {
 		return nil, fmt.Errorf("the node does not run as a service (its cgroup is %s)", own)
 	}
