@@ -73,11 +73,18 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Nor does it keep anything it could tamper with for later runs: no
+    # Actions cache (a scheduled run on main writes the cache release jobs
+    # restore) and no checkout token.
+    cache-mode: none
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
+          cache: false
       - name: Install the latest stable Grok Build
         run: |
           . .github/grok/pin.env

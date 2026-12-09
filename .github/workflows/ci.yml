@@ -62,6 +62,40 @@ jobs:
           # scripted model: no key.
           grok=$(.github/grok/install.sh "$RUNNER_TEMP/grok-test")
           echo "AGENTISCALE_TEST_GROK=$grok" >> "$GITHUB_ENV"
+      - name: Prepare real OpenCode tests
+        run: |
+          # TestOpencodeWithAStandInModel runs the OpenCode CLI, pinned by
+          # .github/opencode/package-lock.json, against a stand-in model:
+          # no key. OpenCode fetches its OpenAI-compatible provider package
+          # from npm when it starts.
+          npm ci --prefix .github/opencode --ignore-scripts --no-audit --no-fund
+          opencode="$GITHUB_WORKSPACE/.github/opencode/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          chmod +x "$opencode"
+          version=$("$opencode" --version)
+          if [ "$version" != 'opencode v2.4.6' ]; then
+            echo "::error::opencode --version printed '$version', not the pinned 'opencode v2.4.6'"
+            exit 1
+          fi
+          echo "AGENTISCALE_TEST_OPENCODE=$opencode" >> "$GITHUB_ENV"
+      - name: Prepare real Claude Code tests
+        run: |
+          # TestClaudeCallsTheNetwork runs it against a stand-in model: no
+          # key.
+          claude=$(.github/claude/install.sh "$RUNNER_TEMP/claude-test")
+          echo "AGENTISCALE_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - name: Prepare real ACP agent tests
+        run: |
+          # TestACPRealAgent runs Claude Code's ACP adapter, pinned with its
+          # dependencies by .github/acp/package-lock.json, against a
+          # stand-in model: no key.
+          npm ci --prefix .github/acp --ignore-scripts --no-audit --no-fund
+          acp="$GITHUB_WORKSPACE/.github/acp/node_modules/.bin/claude-agent-acp"
+          test -x "$acp"
+          echo "AGENTISCALE_TEST_ACP=$acp" >> "$GITHUB_ENV"
+          echo "AGENTISCALE_TEST_ACP_STAND_IN=anthropic" >> "$GITHUB_ENV"
       - name: Test
         run: go test -race ./...
 
