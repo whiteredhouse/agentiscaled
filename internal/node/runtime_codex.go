@@ -36,6 +36,9 @@ type codexRuntime struct {
 	policy agentPolicy
 	// def, when set, is the agent's definition (-definition).
 	def *agentDefinition
+	// model, when set, is the model the owner chose (-model), which wins
+	// over the definition's.
+	model string
 	// extra goes before the prompt argument; tests point Codex at a fake
 	// model with it.
 	extra []string
@@ -82,6 +85,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 }
 
 func (r *codexRuntime) setDefinition(d *agentDefinition) { r.def = d }
+func (r *codexRuntime) setModel(m string)                { r.model = m }
 
 // codexHome is the run's CODEX_HOME: with policy.OwnerConfig the owner's,
 // as Codex finds it with the agent's configuration (env's CODEX_HOME, else
@@ -421,9 +425,6 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	if d := r.def; d != nil {
 		args = append(args, "-c", "developer_instructions="+tomlString(d.Instructions))
 		if d.WrittenFor == "codex" {
-			if d.Model != "" {
-				args = append(args, "-m", d.Model)
-			}
 			if d.ReasoningEffort != "" {
 				args = append(args, "-c", "model_reasoning_effort="+tomlString(d.ReasoningEffort))
 			}
@@ -434,6 +435,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 				args = append(args, "-c", `sandbox_mode="read-only"`)
 			}
 		}
+	}
+	if model := runModel(r.model, r.def, "codex"); model != "" {
+		args = append(args, "-m", model)
 	}
 	if req.Session == "" {
 		args = append(args, "-C", dir)

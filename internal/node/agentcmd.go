@@ -71,6 +71,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	name := fs.String("name", "", "Name of the agent in your network (default: the runtime's)")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card (default: the runtime's)")
 	command := fs.String("command", "", "Command of the agent CLI (default: the runtime's, e.g. codex); for acp, the command line that starts the agent on stdio, split into words as in a shell, so a part with a space or a backslash is quoted (required)")
+	model := fs.String("model", "", modelFlagUsage)
 	definition := fs.String("definition", "", "Subagent definition to give the agent its role: a Claude Code agent file (.claude/agents/NAME.md) or a Codex agent file (.codex/agents/NAME.toml). Either runtime runs either format: its instructions join the system prompt of each task. It also sets the default name, description and directory (the project it is in)")
 	var policy agentPolicy
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
@@ -134,6 +135,9 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 		if _, ok := runtimes[rt]; !ok {
 			return fmt.Errorf("unknown runtime %q (have %s)", rt, strings.Join(runtimeNames(), ", "))
 		}
+		if err := checkModel(rt, *model); err != nil {
+			return err
+		}
 		offer = &agentOffer{runtime: rt, name: *name, description: *description, agentDir: *dir, policy: policy}
 		if def != nil {
 			warnIgnoredDefinition(out, def, defPath, rt)
@@ -168,7 +172,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}
 	case ask != nil:
-		for _, f := range []string{"dir", "name", "description", "command", "definition"} {
+		for _, f := range []string{"dir", "name", "description", "command", "definition", "model"} {
 			if set[f] {
 				return fmt.Errorf("-%s needs a runtime: agentiscaled agent add %s -%s …", f, strings.Join(runtimeNames(), "|"), f)
 			}
@@ -195,6 +199,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	}
 
 	offer.noNetwork = !*network
+	offer.model = *model
 	if offer.runtime == "acp" && offer.command == "" {
 		if offer.command, offer.args, err = splitACPCommand(*command); err != nil {
 			return err
@@ -413,11 +418,19 @@ func shortPath(path string) string {
 }
 
 // savedAgentModel is the model a saved agent asks its runtime for, as agent
-// list shows it: the one its definition's copy sets (agentDefinition.modelOn),
-// "(default)" when it sets none, and "-" when the copy cannot be read or its
-// model is not one callers would see.
+// list shows it: its own (-model), else the one its definition's copy sets
+// (agentDefinition.modelOn), "(default)" when neither does, and "-" when the
+// copy cannot be read or the model is not one callers would see. The
+// owner's own choice shows whenever the agent can take it (checkModel),
+// even when callers would not see it.
 func savedAgentModel(dataDir string, a agentConfig) string {
 	var def *agentDefinition
+	if a.Model != "" {
+		if checkModel(a.Runtime, a.Model) != nil {
+			return "-"
+		}
+		return a.Model
+	}
 	if a.Definition != "" {
 		d, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition))
 		if err != nil {

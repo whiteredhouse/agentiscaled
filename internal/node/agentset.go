@@ -19,7 +19,7 @@ import (
 
 // agentSetFlags are the flags of `agent set` that change a setting, as
 // opposed to those that say how (-data-dir, -force, -y).
-var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "dir-instructions", "dir-skills", "owner-config", "network"}
+var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network"}
 
 // runAgentSet is `agent set`: it changes the settings of an agent this
 // machine offers that it is given, and keeps the rest, the agent's state
@@ -33,6 +33,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	dir := fs.String("dir", "", "Directory the agent works in")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card; -description= takes the runtime's")
 	command := fs.String("command", "", "Command of the agent CLI; for acp, the command line that starts the agent on stdio, split into words as in a shell, so a part with a space or a backslash is quoted; -command= takes the runtime's")
+	model := fs.String("model", "", modelFlagUsage+"; -model= takes the default")
 	definition := fs.String("definition", "", "Subagent definition that gives the agent its role (.claude/agents/NAME.md or .codex/agents/NAME.toml), copied as 'agent add' copies it, also to take a changed file; -definition= takes the role away")
 	var policy agentPolicy
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
@@ -91,15 +92,28 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 
 	runtimeChanged := false
 	if set["runtime"] {
-		if _, ok := runtimes[*runtimeFlag]; !ok {
+		rt := *runtimeFlag
+		if _, ok := runtimes[rt]; !ok {
 			return fmt.Errorf("-runtime %q: unknown (have %s)", *runtimeFlag, strings.Join(runtimeNames(), ", "))
 		}
-		runtimeChanged = *runtimeFlag != old.Runtime
-		a.Runtime = *runtimeFlag
+		runtimeChanged = rt != old.Runtime
+		a.Runtime = rt
 	}
 	// Another runtime's command is not this one's.
 	if runtimeChanged && !set["command"] {
 		a.Command, a.Args = "", nil
+	}
+	if set["model"] {
+		a.Model = *model
+	}
+	if err := checkModel(a.Runtime, a.Model); err != nil {
+		if !set["model"] {
+			return fmt.Errorf("%w, or take the agent's model away with -model=", err)
+		}
+		return err
+	}
+	if runtimeChanged && a.Model != "" && !set["model"] {
+		fmt.Fprintf(out, "The agent keeps its model %s on %s; -model sets another, -model= takes it away.\n", a.Model, a.Runtime)
 	}
 	if set["command"] {
 		a.Command, a.Args = *command, nil

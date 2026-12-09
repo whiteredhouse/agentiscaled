@@ -189,7 +189,8 @@ type agentOffer struct {
 	definition  string   // absolute path, empty for none
 	dataDir     string
 	policy      agentPolicy
-	noNetwork   bool // agentConfig.NoNetwork
+	noNetwork   bool   // agentConfig.NoNetwork
+	model       string // agentConfig.Model
 	// id keys the agent's state (agentConfig.ID), picked before anything
 	// is saved there, such as its sign-in.
 	id string
@@ -197,7 +198,7 @@ type agentOffer struct {
 
 // config is the offered agent as the node keeps it.
 func (o *agentOffer) config() agentConfig {
-	a := agentConfig{Runtime: o.runtime, Name: o.name, ID: o.id, Dir: o.agentDir, Command: o.command, Args: o.args, Description: o.description, Definition: o.definition, NoNetwork: o.noNetwork}
+	a := agentConfig{Runtime: o.runtime, Name: o.name, ID: o.id, Dir: o.agentDir, Command: o.command, Args: o.args, Description: o.description, Definition: o.definition, NoNetwork: o.noNetwork, Model: o.model}
 	a.setPolicy(o.policy)
 	return a
 }
