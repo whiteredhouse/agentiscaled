@@ -86,6 +86,7 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 	}{
 		{[]string{"set", "-data-dir", def, "helper", "-runtime", "nope"}, "unknown"},
 		{[]string{"set", "-data-dir", def, "helper", "-runtime", "acp"}, "needs the agent's command"},
+		{[]string{"set", "-data-dir", def, "helper", "-runtime", "acp", "-command", `"my-agent acp`}, "never closed"},
 		{[]string{"set", "-data-dir", def, "helper", "-name", "Bad.Name"}, "lowercase"},
 		{[]string{"set", "-data-dir", def, "helper", "-dir", filepath.Join(other, "missing")}, "not a directory"},
 	} {
@@ -558,7 +559,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 	if err := fs.Parse([]string{"-agent", "codex", "-agent-dir", t.TempDir(), "-agent-command", command}); err != nil {
 		t.Fatal(err)
 	}
-	c.agents = []agentConfig{*agent()}
+	c.agents = []agentConfig{*parsedAgent(t, agent)}
 	if agents, err = newAgents(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
@@ -854,8 +855,31 @@ func TestAgentNetworkSetting(t *testing.T) {
 		if err := fs.Parse(append([]string{"-agent", "codex", "-agent-dir", t.TempDir(), "-agent-command", command}, tc.args...)); err != nil {
 			t.Fatal(err)
 		}
-		if a := agent(); a.NoNetwork != tc.want {
+		if a := parsedAgent(t, agent); a.NoNetwork != tc.want {
 			t.Errorf("run %v: NoNetwork %v, want %v", tc.args, a.NoNetwork, tc.want)
 		}
+	}
+}
+
+// parsedAgent is the agent of agentFlags once its flags are parsed.
+func parsedAgent(t *testing.T, agent func() (*agentConfig, error)) *agentConfig {
+	t.Helper()
+	a, err := agent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// A node run in the foreground reports an ACP command line it can't split,
+// rather than looking for a program named by the whole line.
+func TestRunAgentReportsAMalformedACPCommand(t *testing.T) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	agent := agentFlags(fs)
+	if err := fs.Parse([]string{"-agent", "acp", "-agent-dir", t.TempDir(), "-agent-command", "'my-agent acp"}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := agent(); err == nil || !strings.Contains(err.Error(), "-agent-command") || !strings.Contains(err.Error(), "never closed") {
+		t.Fatalf("agent %+v, %v; want the unclosed quote reported", a, err)
 	}
 }

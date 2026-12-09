@@ -350,7 +350,7 @@ func TestStablePathFollowsHomebrewLinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		exe := filepath.Join(dir, "agentiscaled")
-		if err := os.WriteFile(exe, nil, 0o755); err != nil {
+		if err := writeExecutable(exe, nil, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.MkdirAll(filepath.Join(prefix, "bin"), 0o755); err != nil {
@@ -369,7 +369,7 @@ func TestStablePathFollowsHomebrewLinks(t *testing.T) {
 		}
 	}
 	other := filepath.Join(t.TempDir(), "agentiscaled")
-	if err := os.WriteFile(other, nil, 0o755); err != nil {
+	if err := writeExecutable(other, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if got := stablePath(other); !strings.HasSuffix(got, "agentiscaled") || strings.Contains(got, "Cellar") {

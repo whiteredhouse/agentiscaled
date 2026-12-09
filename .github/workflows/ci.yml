@@ -117,6 +117,22 @@ jobs:
           go build ./...
           go test -race ./internal/controlplane ./internal/router ./internal/identity ./internal/node
 
+  test-spaced-tmpdir:
+    # The suite again with a temporary folder whose path has a space, like
+    # macOS's Application Support: a fake, a test or a runtime that splits
+    # a path at spaces fails here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: |
+          export TMPDIR="$RUNNER_TEMP/temp dir"
+          mkdir -p "$TMPDIR"
+          go test ./...
+
   test-macos:
     # The Codex tests again on macOS, where Codex runs under Seatbelt
     # instead of bubblewrap.

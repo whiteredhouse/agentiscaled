@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -79,7 +80,7 @@ cat "$rec.out"
 cat "$rec.stderr" >&2
 exit "$(cat "$rec.exit")"
 `
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(command, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return command, record
@@ -113,4 +114,15 @@ func setFakeVersion(t *testing.T, record, version string) {
 // fakeArgs are the arguments of the fake's last run.
 func fakeArgs(t *testing.T, record string) []string {
 	return strings.Split(strings.TrimSuffix(readRecord(t, record+".argv"), "\x00"), "\x00")
+}
+
+// writeExecutable writes a file that a test runs, as os.WriteFile does,
+// while no goroutine can start a process. A process started while the
+// file is open for writing holds that descriptor until it execs, and
+// running the file in the meantime fails with "text file busy" (Go issue
+// 22315), which parallel tests hit now and then.
+func writeExecutable(path string, data []byte, perm os.FileMode) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	return os.WriteFile(path, data, perm)
 }

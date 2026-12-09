@@ -26,9 +26,13 @@ environment. If your agent already speaks ACP for an editor, most of the work is
 done.
 
 The owner gives the node your agent's command line, such as `my-agent acp`. The
-node splits it at spaces, so neither the program's name nor an argument can hold
-one, finds the program on `PATH`, and from then on keeps its path and the arguments
-apart. For each task, the node:
+node splits it into words as a shell would, without expanding anything, so a
+program or an argument that holds a space is quoted, such as
+`'/opt/My Agent/bin/my-agent' acp`. As in a shell, a backslash outside quotes
+escapes the next character and goes itself, so an argument with a literal
+backslash is quoted too: `my-agent acp --match '\d+'`. The node finds the program
+on `PATH` and from then on keeps its path and the arguments apart. For each task,
+the node:
 
 1. starts the command in the agent's directory, with stdin and stdout as the ACP
    connection and the environment below

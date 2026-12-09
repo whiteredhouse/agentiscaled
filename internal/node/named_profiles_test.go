@@ -50,12 +50,12 @@ esac
 		if provider.command != "" {
 			// Make accidentally using the default CLI fail even on hosts
 			// where it is installed and signed in.
-			if err := os.WriteFile(command, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+			if err := writeExecutable(command, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			command = provider.command
 		}
-		if err := os.WriteFile(command, []byte(cli), 0o700); err != nil {
+		if err := writeExecutable(command, []byte(cli), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		t.Run(provider.name, func(t *testing.T) {

@@ -122,6 +122,14 @@ func TestAgentAddListRemove(t *testing.T) {
 	if err := RunAgent(ctx, []string{"add", "codex", "-y", "-name", "helper", "-dir", work, "-command", command}, &out); err != nil {
 		t.Fatalf("add: %v\n%s", err, &out)
 	}
+	// A malformed ACP command line is reported as such, before it names
+	// the agent or makes its workspace.
+	if err := RunAgent(ctx, []string{"add", "acp", "-y", "-command", "'my-agent acp"}, io.Discard); err == nil || !strings.Contains(err.Error(), "never closed") {
+		t.Errorf("add acp with an unclosed quote: %v", err)
+	}
+	if _, err := os.Stat(defaultAgentDir("my-agent")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("add acp with an unclosed quote made a workspace: %v", err)
+	}
 	s, _ := loadSettings(def)
 	if len(s.Agents) != 1 || s.Agents[0].Runtime != "codex" || s.Agents[0].Name != "helper" || s.Agents[0].Dir != work || !s.Foreground || s.Clients != "none" || s.PeerID != pid {
 		t.Fatalf("first agent: %+v", s)
@@ -197,7 +205,7 @@ case "$1" in
   *) exit 1 ;;
 esac
 `
-	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(cli), 0o700); err != nil {
+	if err := writeExecutable(filepath.Join(bin, "codex"), []byte(cli), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
