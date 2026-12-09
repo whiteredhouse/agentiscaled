@@ -448,19 +448,19 @@ func TestOwnModelWinsOverTheDefinitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command, record := fakeClaude(t, dir, "ok", false)
+	command, record := fakeClaude(t, dir, fakeOutput{Out: claudeTurn("ok", false)})
 	for _, def := range []*agentDefinition{d, nil} {
 		rt := &claudeRuntime{command: command, config: filepath.Join(dir, "cfg"), def: def}
 		rt.setModel("opus")
 		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
 			t.Fatal(err)
 		}
-		if args := readRecord(t, record+".args"); !strings.Contains(args, "--model\nopus\n") || strings.Count(args, "--model") != 1 {
+		if args := fakeArgs(t, record); argCount(args, "--model") != 1 || !strings.Contains(strings.Join(args, " "), "--model opus ") {
 			t.Errorf("claude arguments %q", args)
 		}
 	}
 
-	codex, codexRecord := fakeCodexRecorder(t, dir)
+	codex, codexRecord := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	cd, err := loadDefinition(writeDefinition(t, dir, "docs.toml", codexAgentFile))
 	if err != nil {
 		t.Fatal(err)
@@ -471,18 +471,18 @@ func TestOwnModelWinsOverTheDefinitions(t *testing.T) {
 		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
 			t.Fatal(err)
 		}
-		if args := strings.Split(readRecord(t, codexRecord), "\n"); argCount(args, "-m") != 1 || !strings.Contains(strings.Join(args, " "), "-m gpt-5 ") {
+		if args := fakeArgs(t, codexRecord); argCount(args, "-m") != 1 || !strings.Contains(strings.Join(args, " "), "-m gpt-5 ") {
 			t.Errorf("codex arguments %q", args)
 		}
 	}
 
-	opencode, opencodeRecord := fakeOpencode(t, dir, "2.4.4", opencode2Events, "")
+	opencode, opencodeRecord := fakeOpencode(t, dir, fakeOutput{Out: opencode2Events})
 	r := &opencodeRuntime{command: opencode, def: &agentDefinition{WrittenFor: "opencode", Model: "anthropic/claude-sonnet-5-5", Instructions: "x"}}
 	r.setModel("xai/grok-4")
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := argAfter(opencodeArgs(t, opencodeRecord), "-m"); got != "xai/grok-4" {
+	if got, _ := argAfter(fakeArgs(t, opencodeRecord), "-m"); got != "xai/grok-4" {
 		t.Errorf("opencode -m %q", got)
 	}
 }
