@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/whiteredhouse/agentiscaled/internal/checkprompt"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // The prompts of runtime check's turns.
@@ -34,7 +35,7 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	command := fs.String("command", "", "Command line of the agent, which speaks ACP on stdio (required)")
 	name := fs.String("name", "", "Select the named agent's private configuration when checking with -owner-config=false and its -data-dir")
 	dir := fs.String("dir", "", "Directory the agent works in (default: a new empty one)")
-	dataDir := fs.String("data-dir", "", "Directory for the agent's own configuration with -owner-config=false (default: a new empty one)")
+	dataDir := fs.String("data-dir", "", "Directory for the agent's own configuration with -owner-config=false (default: with -name, $AGENTISCALE_DATA_DIR if set; otherwise a new empty one)")
 	var policy agentPolicy
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "=false checks the agent with the directory's instruction files turned off")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "=false checks the agent with the directory's skills turned off")
@@ -61,6 +62,16 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		}
 		*p = d
 		return nil
+	}
+	// With -name, the directory is a node's, which AGENTISCALE_DATA_DIR
+	// selects as it does for every other command. An unnamed check keeps a
+	// new empty one, so an exported variable never puts check profiles in a
+	// node's directory.
+	// Only an omitted flag: an explicit -data-dir= still asks for a new one.
+	dataDirSet := false
+	fs.Visit(func(f *flag.Flag) { dataDirSet = dataDirSet || f.Name == "data-dir" })
+	if !dataDirSet && *name != "" && !policy.OwnerConfig {
+		*dataDir = os.Getenv(nodestate.DataDirEnv)
 	}
 	// Only an explicit directory contributes to an unnamed check's profile.
 	checkDir := *dir
@@ -99,6 +110,13 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		checkDir = *dir // absolute now
 	}
 	a := agentConfig{Name: *name, Command: program, Args: programArgs, Dir: *dir, Model: *model}
+	// Only a private check opens a profile; one with the owner's
+	// configuration needs no settings.
+	if *name != "" && !policy.OwnerConfig {
+		if a.ID, err = checkProfileID(*dataDir, *name); err != nil {
+			return err
+		}
+	}
 	a.setPolicy(policy)
 	rt, err := newACPRuntime(ctx, a, *dataDir, checkDir)
 	if err != nil {
@@ -305,4 +323,27 @@ func checkHasWords(text string, want ...string) bool {
 		}
 	}
 	return true
+}
+
+// checkProfileID is the state key of the agent a check names, by the node's
+// saved settings in dataDir: a renamed agent keeps the key of its first
+// name, so the name alone can lead to another agent's private profile. A
+// name no saved agent has is its own key, as agent add would make it,
+// unless another agent's profile is kept under it.
+func checkProfileID(dataDir, name string) (string, error) {
+	s, err := loadSettings(dataDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("load settings: %w", err)
+	}
+	for _, a := range s.Agents {
+		if a.effectiveName() == name {
+			return a.stateKey(), nil
+		}
+	}
+	for _, a := range s.Agents {
+		if a.stateKey() == name {
+			return "", fmt.Errorf("no agent is named %q in %s, and the private profile kept under that name is %q's; check that agent by its name", name, dataDir, a.effectiveName())
+		}
+	}
+	return name, nil
 }

@@ -99,7 +99,7 @@ func nodeFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.joinCodePath, "join-code-path", "", "File holding a join code from your network; used only when the node has no identity yet")
 	fs.StringVar(&c.oidcTokenPath, "oidc-token-path", "", "File holding an OIDC token whose audience is the control service URL followed by /networks/ and the --network ID, from a GitHub Actions workflow or AWS IAM role your network trusts; used only when the node has no identity yet")
 	fs.StringVar(&c.networkID, "network", "", "ID of the network to join: the one an --oidc-token-path token is for, or, when you sign in, one of your networks other than your first")
-	fs.StringVar(&c.dataDir, "data-dir", defaultDataDir(), "Directory for the node's key, identity and socket")
+	fs.StringVar(&c.dataDir, "data-dir", flagDataDir(), "Directory for the node's key, identity and socket")
 	fs.StringVar(&c.configFile, "config", "", "Optional agentmesh-node.yaml (static services, labels)")
 	fs.StringVar(&c.bindAddr, "bind-addr", "", "Local TCP address, such as "+legacyBindAddr+", on which the node also serves its API and MCP over Streamable HTTP (default: only its Unix socket)")
 	fs.StringVar(&c.apiTokenPath, "api-token-path", "", "File holding the bearer token for the TCP node API (default <data-dir>/api-token, generated if missing)")
@@ -466,8 +466,17 @@ func runtimeNames() []string {
 	return names
 }
 
+// defaultDataDir is the default node's data directory. A node elsewhere has
+// its own service and client entry, and its printed commands pass
+// -data-dir.
 func defaultDataDir() string {
 	return nodestate.DefaultDataDir()
+}
+
+// flagDataDir is the default of a command's -data-dir, which
+// AGENTISCALE_DATA_DIR can set.
+func flagDataDir() string {
+	return nodestate.SelectedDataDir()
 }
 
 func run(ctx context.Context, c config) error {

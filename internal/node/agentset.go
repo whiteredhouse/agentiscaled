@@ -27,7 +27,7 @@ var agentSetFlags = []string{"name", "runtime", "dir", "description", "command",
 // only adds, so that a mistyped name never changes another agent.
 func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent set", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node that offers the agent")
 	name := fs.String("name", "", "New name of the agent in your network; callers that use the old name must use this one")
 	runtimeFlag := fs.String("runtime", "", "Runtime that runs the agent's tasks ("+strings.Join(runtimeNames(), ", ")+"); a new runtime takes its own default command unless -command is given")
 	dir := fs.String("dir", "", "Directory the agent works in")
@@ -306,7 +306,7 @@ func busyAgentsError(ctx context.Context, dataDir string, nodeRuns bool, only ..
 // runAgentRename is `agent rename OLD NEW`, which is `agent set OLD -name NEW`.
 func runAgentRename(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent rename", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node that offers the agent")
 	force := fs.Bool("force", false, "Rename the agent even while it has a task running or waiting for an answer, which the change cancels")
 	fs.Usage = func() {
 		fmt.Fprint(fs.Output(), "usage: agentiscaled agent rename OLD NEW\n\nGives an agent this machine offers a new name in your network, as 'agentiscaled agent set OLD -name NEW' does.\nIt keeps its state; whatever calls it by its old name needs the new one.\n\n")

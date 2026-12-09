@@ -75,7 +75,8 @@ func TestCommandsReportAHaltedNode(t *testing.T) {
 			return RunTaskSend(ctx, []string{"-data-dir", dir, "-timeout", "5s", "helper", "hi"}, strings.NewReader(""), io.Discard, io.Discard)
 		},
 	} {
-		if err := run(); err == nil || err.Error() != "this node has halted" {
+		// The line is worded for the node's directory as it is read.
+		if err := run(); err == nil || err.Error() != nodestate.HaltMessage("credential_refused", "", dir) {
 			t.Errorf("%s on a halted node: %v", name, err)
 		}
 	}

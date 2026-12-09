@@ -316,7 +316,9 @@ fails with the reason and the check stops there, since every turn would fail the
 same way. Use `-owner-config=false`, `-dir-instructions=false`
 or `-dir-skills=false` to exercise a particular policy. To check a configured
 service's private sign-in, pass its `-name` and node `-data-dir` together with
-`-owner-config=false`. An unnamed private check uses a separate profile.
+`-owner-config=false`; with `-name`, `AGENTISCALE_DATA_DIR` stands in for
+`-data-dir`. An unnamed private check uses a separate profile, in a new empty
+directory unless you pass `-data-dir`.
 
 Then offer your agent on a test node and send it a task:
 

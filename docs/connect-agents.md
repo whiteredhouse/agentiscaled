@@ -13,9 +13,36 @@ directory. Only your user account can open that socket, so the client's
 configuration holds no token.
 
 Use the absolute path of your `agentiscaled` binary in the examples below. If
-you run the node with `-data-dir`, pass the same `-data-dir` to
-`agentiscaled mcp` and give the server its own name, such as
-`agentiscale-agent`, as `up` does.
+you run the node with `-data-dir`, use the same directory when you configure
+`agentiscaled mcp`. Give the server its own name, such as `agentiscale-agent`,
+as `up` does.
+
+An integration that launches the CLI can set `AGENTISCALE_DATA_DIR` in the
+child process's environment. Set it to the absolute path of the running node's
+data directory. Every command that takes `-data-dir`, such as `network`, `task`,
+`mcp`, `agent` and `up`, uses the first configured directory in this list.
+`runtime check` uses the variable only with `-name`, when the directory is a
+node's; an unnamed check still starts from a new empty directory.
+
+1. The subcommand's `-data-dir` flag.
+2. A nonempty `AGENTISCALE_DATA_DIR`.
+3. The per-user default.
+
+This command sets the variable for a single discovery call.
+
+```sh
+AGENTISCALE_DATA_DIR="/path/to/node data" /absolute/path/to/agentiscaled network agent list
+```
+
+If the launcher clears the environment, pass `-data-dir` immediately after
+the full subcommand. The command still needs permission to open the node's
+Unix socket.
+
+`client connect`, `client list` and `client disconnect` know which node an
+entry serves from its `-data-dir`, or from an `AGENTISCALE_DATA_DIR` the entry
+sets in its `env`. An entry without `-data-dir` that forwards the variable from
+the client's own environment, such as Codex's `env_vars = ["AGENTISCALE_DATA_DIR"]`,
+may serve any node, so these commands count it as no node's and never remove it.
 
 ## Claude Desktop (macOS)
 

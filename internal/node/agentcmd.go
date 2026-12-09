@@ -66,7 +66,7 @@ func RunAgent(ctx context.Context, args []string, out io.Writer) error {
 
 func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent add", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node that offers the agent")
 	dir := fs.String("dir", "", "Directory the agent works in (default: a new workspace of its own)")
 	name := fs.String("name", "", "Name of the agent in your network (default: the runtime's)")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card (default: the runtime's)")
@@ -281,12 +281,12 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 
 // notJoinedError is what `agent add` says on a node that has not joined.
 func notJoinedError(dataDir string) error {
-	return fmt.Errorf("this machine has not joined your network: run '%s' first; it can offer the agent too", upCommand(dataDir))
+	return fmt.Errorf("this machine has not joined your network: run %s first; it can offer the agent too", quoteCommand(upCommand(dataDir)))
 }
 
 func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent remove", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node that offers the agent")
 	force := fs.Bool("force", false, "Remove the agent even while it has a task running or waiting for an answer, which the removal cancels; and when the node must restart, which stops every agent, restart it even while one has")
 	rest, err := parseInterleaved(fs, args)
 	if err != nil {
@@ -333,7 +333,7 @@ func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 
 func runAgentList(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent list", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	wide := fs.Bool("wide", false, "Show directories and definition paths whole; by default a long one keeps its last directories")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -587,7 +587,7 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 		verb = "drain"
 	}
 	fs := flag.NewFlagSet("agent "+verb, flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node that offers the agent")
 	var reason *string
 	var wait *bool
 	var timeout *time.Duration

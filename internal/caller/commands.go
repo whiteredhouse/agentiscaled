@@ -65,7 +65,7 @@ func openClient(ctx context.Context, dataDir string) (*Client, error) {
 // RunMCP serves the owner's MCP bridge on standard input and output.
 func RunMCP(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	dir := fs.String("data-dir", nodestate.DefaultDataDir(), "Data directory of the running agentiscaled")
+	dir := fs.String("data-dir", nodestate.SelectedDataDir(), "Data directory of the running agentiscaled")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

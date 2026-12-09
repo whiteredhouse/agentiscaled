@@ -172,13 +172,13 @@ func networkFromMeshURL(meshURL string) string {
 // node in the foreground with the settings `up` saved.
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	s, err := loadSettings(*dataDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("no settings in %s: run 'agentiscaled up' first", *dataDir)
+		return fmt.Errorf("no settings in %s: run %s first", *dataDir, quoteCommand(upCommand(*dataDir)))
 	} else if err != nil {
 		return err
 	}
@@ -298,7 +298,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		// way, so `up` turns it off unless asked for it again.
 		if saved.BindAddr == legacyBindAddr && !saved.BindAddrChosen && !set["bind-addr"] {
 			c.bindAddr = ""
-			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run '%s -bind-addr %s'.\n", legacyBindAddr, upCommand(c.dataDir), legacyBindAddr)
+			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run %s.\n", legacyBindAddr, quoteCommand(upCommand(c.dataDir)+" -bind-addr "+legacyBindAddr))
 		}
 	}
 	// A second node on the machine must not take the first one's ports, so
@@ -714,7 +714,7 @@ func ensureJoined(ctx context.Context, c *config, auth authConfig, out io.Writer
 			network = s.NetworkID
 		}
 		if c.networkID != "" && network != "" && c.networkID != network {
-			return joinedNode{}, fmt.Errorf("this node is in network %s; to move it to network %s, run 'agentiscaled reset', then 'agentiscaled up -network %s'", network, c.networkID, c.networkID)
+			return joinedNode{}, fmt.Errorf("this node is in network %s; to move it to network %s, run %s, then %s", network, c.networkID, quoteCommand(resetCommand(c.dataDir)), quoteCommand(upCommand(c.dataDir)+" -network "+c.networkID))
 		}
 		fmt.Fprintln(out, "This node has already joined; keeping its identity.")
 		return joinedNode{peerID: pid.String(), networkID: network, meshURL: meshURL}, nil
@@ -795,7 +795,7 @@ var (
 // and `up` starts it again without signing in.
 func RunDown(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -810,14 +810,14 @@ func RunDown(args []string, out io.Writer) error {
 	if err := svc.remove(); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; 'agentiscaled up' starts it again.\n", svc.name())
+	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", svc.name(), quoteCommand(upCommand(dir)))
 	return nil
 }
 
 // RunStatus is `agentiscaled status`.
 func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -838,7 +838,7 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	// run, a socket) but no saved settings. With neither there is no node here.
 	if !saved && h == nil && !exists(filepath.Join(dir, meshnode.StoreFile)) &&
 		!exists(filepath.Join(dir, nodeclient.MeshSocketName)) {
-		fmt.Fprintf(out, "No node set up in %s. Run 'agentiscaled up'.\n", dir)
+		fmt.Fprintf(out, "No node set up in %s. Run %s.\n", dir, quoteCommand(upCommand(dir)))
 		return nil
 	}
 	fmt.Fprintf(out, "Data:     %s\n", dir)

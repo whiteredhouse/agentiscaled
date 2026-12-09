@@ -43,7 +43,7 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		}
 		fs.PrintDefaults()
 	}
-	dir := fs.String("data-dir", nodestate.DefaultDataDir(), "Data directory of the running node")
+	dir := fs.String("data-dir", nodestate.SelectedDataDir(), "Data directory of the running node")
 	var peer string
 	var asJSON bool
 	if card {

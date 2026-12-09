@@ -65,7 +65,7 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) (live bool, er
 		case err == nil && answer.Revision != agentsRevision(e.agents):
 			// A node that took the change (reloadPath) knows every
 			// setting of it, so this one saved something else.
-			return false, fmt.Errorf("the running node applied the change, but not as it was sent: see 'agentiscaled agent list', and restart the node with '%s'", upCommand(e.dataDir))
+			return false, fmt.Errorf("the running node applied the change, but not as it was sent: see 'agentiscaled agent list', and restart the node with %s", quoteCommand(upCommand(e.dataDir)))
 		case err == nil:
 			fmt.Fprintln(out, "The running node applied the change without a restart; its other agents kept their tasks.")
 			return true, nil
@@ -73,7 +73,7 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) (live bool, er
 		case errors.As(err, &rerr) && rerr.Kind == reloadUnknown:
 			return false, fmt.Errorf("the running node's answer was lost (%v), so the change may or may not be applied; the node's settings say which, as 'agentiscaled agent list' shows", err)
 		case errors.As(err, &rerr) && rerr.Kind == reloadPartial:
-			return false, fmt.Errorf("the running node could not apply the change, nor take it all back: %w\nIts settings are as they were; '%s' restarts it with them", err, upCommand(e.dataDir))
+			return false, fmt.Errorf("the running node could not apply the change, nor take it all back: %w\nIts settings are as they were; %s restarts it with them", err, quoteCommand(upCommand(e.dataDir)))
 		default:
 			// Refused: the node serves what it served, and its settings
 			// and the agents' state are as they were.
