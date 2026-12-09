@@ -29,13 +29,26 @@ import (
 //	group        start a tool in a process group of its own, as grok does
 //	session      start a tool in a session of its own, as a detached
 //	             Node.js child is
+//	orphan       start a tool in a session of its own through a process
+//	             that exits once the tool is ready, so that the tool is
+//	             neither in the run's session nor the agent's descendant
 //	exit         exit once the tools have started, else wait
 //
 // A tool takes the words after "tool:", and notes its PID in RUNPROC_NOTES.
+//
+// With AGENTISCALE_TEST_CGROUP set, every run gets a cgroup of its own
+// (Contain), and the tests fail where it cannot: the test binary must run
+// in a delegated cgroup, as CI runs it.
 func TestMain(m *testing.M) {
 	if words := os.Getenv("RUNPROC_HELPER"); words != "" {
 		helper(strings.Split(words, ","))
 		return
+	}
+	if os.Getenv("AGENTISCALE_TEST_CGROUP") != "" {
+		if err := Contain(); err != nil {
+			fmt.Fprintln(os.Stderr, "AGENTISCALE_TEST_CGROUP is set, but runs get no cgroup:", err)
+			os.Exit(1)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -53,6 +66,22 @@ func helper(words []string) {
 	var tool []string
 	if i := slices.Index(words, "tool:"); i >= 0 {
 		words, tool = words[:i], words[i+1:]
+	}
+	exe, _ := os.Executable()
+	if slices.Contains(words, "launch") {
+		cmd := exec.Command(exe)
+		cmd.Env = append(os.Environ(), "RUNPROC_HELPER=tool,"+strings.Join(tool, ","))
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			os.Exit(4)
+		}
+		note(fmt.Sprintf("tool %d", cmd.Process.Pid))
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if b, _ := os.ReadFile(notes); strings.Contains(string(b), fmt.Sprintf("ready %d\n", cmd.Process.Pid)) {
+				break
+			}
+		}
+		os.Exit(0)
 	}
 	if slices.Contains(words, "ignore-term") {
 		signal.Ignore(syscall.SIGTERM)
@@ -99,6 +128,13 @@ func helper(words []string) {
 	for _, w := range words {
 		var attr *syscall.SysProcAttr
 		switch w {
+		case "orphan":
+			cmd := exec.Command(exe)
+			cmd.Env = append(os.Environ(), "RUNPROC_HELPER=launch,tool:,"+strings.Join(tool, ","))
+			if err := cmd.Run(); err != nil {
+				os.Exit(4)
+			}
+			continue
 		case "group":
 			attr = &syscall.SysProcAttr{Setpgid: true}
 		case "session":
@@ -106,7 +142,6 @@ func helper(words []string) {
 		default:
 			continue
 		}
-		exe, _ := os.Executable()
 		cmd := exec.Command(exe)
 		cmd.Env = append(os.Environ(), "RUNPROC_HELPER=tool,"+strings.Join(tool, ","))
 		cmd.SysProcAttr = attr
@@ -158,7 +193,7 @@ func startHelper(t *testing.T, ctx context.Context, words string) *helperRun {
 		t.Fatal(err)
 	}
 	go func() { h.done <- h.run.Wait() }()
-	want := strings.Count(words, "group") + strings.Count(words, "session")
+	want := strings.Count(words, "group") + strings.Count(words, "session") + strings.Count(words, "orphan")
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		// The agent and each tool note when they are ready, their

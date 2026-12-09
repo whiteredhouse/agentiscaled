@@ -31,7 +31,7 @@ runtime meets these rules on behalf of the agents that use it.
 | ID | Rule |
 | --- | --- |
 | RT-RUN-1 | One run of the agent per turn. Nothing adds a second model run to a turn, such as a classifier or a retry, without a check with the real CLI that the extra run can't run tools or use up the task's deadline. |
-| RT-RUN-2 | Stopping a turn stops every process it started, including tools the CLI put in process groups of their own: each gets SIGTERM, then SIGKILL after a grace period. |
+| RT-RUN-2 | Stopping a turn stops every process it started, including tools the CLI put in process groups of their own: each gets SIGTERM, then SIGKILL after a grace period. On Linux with a cgroup delegated to the node, each run has a cgroup of its own, and the kill is of the whole cgroup. |
 | RT-RUN-3 | When a task ends or is cancelled, the tasks it sent to other agents are cancelled too. |
 
 ## Turns

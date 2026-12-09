@@ -333,6 +333,8 @@ Wants=network-online.target
 ExecStart=` + systemdQuote(spec.exe) + ` run -data-dir ` + systemdQuote(spec.dataDir) + `
 ` + env + `Restart=always
 RestartSec=5
+# The node gives each agent run a cgroup of its own below the unit's.
+Delegate=yes
 
 [Install]
 WantedBy=default.target
