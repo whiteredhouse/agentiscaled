@@ -57,6 +57,15 @@ func fakeACPAgent(args []string) {
 	badStop := fs.Bool("bad-stop", false, "end turns with a token-shaped stop reason")
 	checkMode := fs.String("check-mode", "", "behavior to exercise during runtime check")
 	permAfterCancel := fs.Bool("perm-after-cancel", false, "on cancel, ask for a permission and log its outcome to stderr")
+	models := fs.String("models", "", "list a select option of these values (comma-separated, + for a space, the first current) in session/new and session/load")
+	modelOption := fs.String("model-option", "model", "the id of that option, which is of category model only when it is model")
+	modelCategory := fs.String("model-category", "", "the category of that option (default: model for the id model, else thought_level)")
+	loadReport := fs.Bool("load-report", false, "report the configuration by config_option_update in session/load, and answer it with no configOptions (with -empty-options, an empty list)")
+	emptyOptions := fs.Bool("empty-options", false, "answer session/new and session/load with an empty configOptions list")
+	blindModel := fs.Bool("blind-model", false, "list no configuration options, but take any model by session/set_config_option of model")
+	ignoreModel := fs.Bool("ignore-model", false, "answer session/set_config_option with success but keep the model")
+	earlyReport := fs.Bool("early-report", false, "report the configuration as it is (config_option_update) right before answering session/load and session/set_config_option")
+	fallback := fs.String("fallback", "", "fall back to the first model by config_option_update: in-turn, once a prompt comes; after-turn, right after answering one")
 	tool := fs.String("tool", "", "on SLOW, start a tool in a process group of its own and write its PID to this file")
 	toolStops := fs.String("tool-stops", "", "with -tool: the tool takes a second and a half to stop on SIGTERM, then writes \"stopped\" to this file")
 	exitDelay := fs.Duration("exit-delay", 0, "once stdin closes, wait this long before exiting")
@@ -64,6 +73,61 @@ func fakeACPAgent(args []string) {
 	record := fs.String("record", "", "append each prompt's process ID and session to this file")
 	lastPrompt := fs.String("last-prompt", "", "write each prompt's text to this file")
 	fs.Parse(args)
+
+	// model is the session's model; a new process starts at the first.
+	var values []string
+	if *models != "" {
+		// A + stands for a space, which the node's command line splits at.
+		values = strings.Split(strings.ReplaceAll(*models, "+", " "), ",")
+	}
+	model := ""
+	if len(values) > 0 {
+		model = values[0]
+	}
+	// modelMu guards model, which a turn's goroutine changes on fallback.
+	var modelMu sync.Mutex
+	getModel := func() string {
+		modelMu.Lock()
+		defer modelMu.Unlock()
+		return model
+	}
+	setModel := func(m string) {
+		modelMu.Lock()
+		model = m
+		modelMu.Unlock()
+	}
+	configOptions := func() []any {
+		category := "thought_level"
+		if *modelOption == "model" {
+			category = "model"
+		}
+		if *modelCategory != "" {
+			category = *modelCategory
+		}
+		var options []map[string]string
+		for _, v := range values {
+			options = append(options, map[string]string{"value": v, "name": strings.ToUpper(v)})
+		}
+		// The values come in a group, which the node must look into.
+		return []any{
+			map[string]any{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "code", "options": []map[string]string{{"value": "code", "name": "Code"}}},
+			map[string]any{"id": *modelOption, "name": "Model", "category": category, "type": "select", "currentValue": getModel(),
+				"options": []any{map[string]any{"group": "all", "name": "All", "options": options}}},
+		}
+	}
+	setup := func(sessionID string) map[string]any {
+		res := map[string]any{}
+		if sessionID != "" {
+			res["sessionId"] = sessionID
+		}
+		if *models != "" {
+			res["configOptions"] = configOptions()
+		}
+		if *emptyOptions {
+			res["configOptions"] = []any{}
+		}
+		return res
+	}
 
 	var mu sync.Mutex
 	out := json.NewEncoder(os.Stdout)
@@ -77,6 +141,13 @@ func fakeACPAgent(args []string) {
 	}
 	chunk := func(session, text string) {
 		update(session, map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": text}})
+	}
+	// fallBack switches to the first model, as an agent does on rate
+	// limits, and reports it with every option.
+	fallBack := func(session string) {
+		setModel(values[0])
+		fmt.Fprintf(os.Stderr, "fell back to model=%s\n", values[0])
+		update(session, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
 	}
 	var servers []string
 	responses := map[int]chan json.RawMessage{}
@@ -164,7 +235,7 @@ func fakeACPAgent(args []string) {
 				servers = append(servers, s.Name+"@"+s.URL+"@"+auth)
 			}
 			if msg.Method == "session/new" {
-				reply(map[string]string{"sessionId": "sess-1"})
+				reply(setup("sess-1"))
 				if *stopReading {
 					forever()
 				}
@@ -177,7 +248,49 @@ func fakeACPAgent(args []string) {
 			// session/load replays the session's history first.
 			chunk(p.SessionID, "OLD QUESTION")
 			update(p.SessionID, map[string]any{"sessionUpdate": "tool_call", "toolCallId": "old", "title": "old", "kind": "read", "locations": []map[string]string{{"path": "/old/replayed.go"}}})
-			reply(nil)
+			switch {
+			case *models != "" && *loadReport:
+				update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
+				if *emptyOptions {
+					reply(map[string]any{"configOptions": []any{}})
+				} else {
+					reply(map[string]any{})
+				}
+			case *models != "" || *emptyOptions:
+				if *earlyReport {
+					update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
+				}
+				reply(setup(""))
+			default:
+				reply(nil)
+			}
+		case "session/set_config_option":
+			var p struct {
+				SessionID string `json:"sessionId"`
+				ConfigID  string `json:"configId"`
+				Value     string `json:"value"`
+			}
+			json.Unmarshal(msg.Params, &p)
+			if *models != "" && p.ConfigID == *modelOption && slices.Contains(values, p.Value) {
+				if *earlyReport {
+					update(p.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": configOptions()})
+				}
+				if !*ignoreModel {
+					setModel(p.Value)
+					fmt.Fprintf(os.Stderr, "set model=%s\n", p.Value)
+				}
+				reply(map[string]any{"configOptions": configOptions()})
+				continue
+			}
+			if *blindModel && p.ConfigID == "model" {
+				// The answer lists every option, the model too.
+				setModel(p.Value)
+				fmt.Fprintf(os.Stderr, "set model=%s\n", p.Value)
+				reply(map[string]any{"configOptions": []any{map[string]any{"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": p.Value,
+					"options": []map[string]string{{"value": p.Value, "name": p.Value}}}}})
+				continue
+			}
+			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32602, "message": "invalid params"}})
 		case "session/cancel":
 			select {
 			case cancelled <- struct{}{}:
@@ -192,6 +305,10 @@ func fakeACPAgent(args []string) {
 			id := msg.ID
 			prompts++
 			promptsSoFar := prompts
+			if *fallback == "in-turn" && getModel() != values[0] {
+				fallBack(p.SessionID)
+			}
+			modelNow := getModel()
 			go func() {
 				prompt := p.Prompt[0].Text
 				if *record != "" {
@@ -227,6 +344,9 @@ func fakeACPAgent(args []string) {
 						res["_meta"] = map[string]any{"agentiscale": map[string]string{"status": st}}
 					}
 					send(map[string]any{"jsonrpc": "2.0", "id": id, "result": res})
+					if *fallback == "after-turn" && getModel() != values[0] {
+						fallBack(p.SessionID)
+					}
 				}
 				answer := func(st, text string) {
 					if *status {
@@ -352,7 +472,7 @@ func fakeACPAgent(args []string) {
 						}
 					}
 					slices.Sort(env)
-					answer("done", fmt.Sprintf("prompts=%d env=%s mcp=%s perm=%s:%s json=%v role=%v answer=%v", promptsSoFar,
+					answer("done", fmt.Sprintf("prompts=%d model=%s env=%s mcp=%s perm=%s:%s json=%v role=%v answer=%v", promptsSoFar, modelNow,
 						strings.Join(env, ","), strings.Join(servers, ","), outcome.Outcome.Outcome, outcome.Outcome.OptionID,
 						strings.Contains(prompt, `"needs_input"`), strings.Contains(prompt, "<role>"), strings.Contains(prompt, "<answer>")))
 				}
