@@ -36,6 +36,12 @@ If the launcher clears the environment, pass `-data-dir` immediately after
 the full subcommand. The command still needs permission to open the node's
 Unix socket.
 
+`client connect`, `client list` and `client disconnect` know which node an
+entry serves from its `-data-dir`, or from an `AGENTISCALE_DATA_DIR` the entry
+sets in its `env`. An entry without `-data-dir` that forwards the variable from
+the client's own environment, such as Codex's `env_vars = ["AGENTISCALE_DATA_DIR"]`,
+may serve any node, so these commands count it as no node's and never remove it.
+
 ## Claude Desktop (macOS)
 
 `agentiscaled up` and `agentiscaled client connect claude-desktop` add the

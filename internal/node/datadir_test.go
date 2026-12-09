@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -72,5 +73,86 @@ func TestDataDirFromEnvironmentIsNotDefault(t *testing.T) {
 	}
 	if got := clientEntryName(envDir); got == "agentiscale" {
 		t.Errorf("clientEntryName(%q) is the default node's", envDir)
+	}
+}
+
+// The printed fix names the halted node's directory even for the default
+// node: in a shell whose AGENTISCALE_DATA_DIR selects a second node, a
+// bare 'agentiscaled reset' would clear the second node's enrollment.
+func TestRecoveryCommandsNameTheDefaultNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, filepath.Join(t.TempDir(), "second node"))
+	if err := os.MkdirAll(def, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := newHalt(haltRemoved, "net-1", def)
+	for _, want := range []string{resetCommand(def), upCommand(def), "reset -data-dir " + shellQuote(def), "up -data-dir " + shellQuote(def)} {
+		if !strings.Contains(h.Message, want) {
+			t.Errorf("halt line %q lacks %q", h.Message, want)
+		}
+	}
+	if strings.Contains(h.Message, "'agentiscaled reset'") || strings.Contains(h.Message, "'agentiscaled up'") {
+		t.Errorf("halt line has a bare command: %q", h.Message)
+	}
+
+	// A halt an older version saved, with bare commands, is worded again
+	// when the node reads it, so the clients that show it read the fix too.
+	old := h
+	old.Message = "This node stopped: it was removed from network net-1. Run 'agentiscaled reset', then 'agentiscaled up', to join again as a new node."
+	if err := saveHalt(def, old); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadHalt(def)
+	if err != nil || got == nil || got.Message != h.Message || !got.At.Equal(old.At) {
+		t.Fatalf("loadHalt = %+v, %v; want message %q", got, err, h.Message)
+	}
+	if err := nodestate.CheckHalt(def); err == nil || err.Error() != h.Message {
+		t.Errorf("CheckHalt after loadHalt = %v, want %q", err, h.Message)
+	}
+}
+
+// Codex can forward variables from its own environment (env_vars), whose
+// values the node cannot see: an entry forwarding AGENTISCALE_DATA_DIR
+// without -data-dir may serve any node, so disconnecting the default node
+// leaves it alone.
+func TestCodexForwardedDataDirIsNotTheDefaultNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	dir := t.TempDir()
+	listFile, log := filepath.Join(dir, "list.json"), filepath.Join(dir, "calls")
+	list := `[` +
+		`{"name":"second","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":["AGENTISCALE_DATA_DIR"]}},` +
+		`{"name":"third","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":[{"name":"AGENTISCALE_DATA_DIR","source":"local"}]}},` +
+		`{"name":"home","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":["HOME"]}},` +
+		`{"name":"pinned","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp","-data-dir",` + strconv.Quote(def) + `],"env_vars":["AGENTISCALE_DATA_DIR"]}}` +
+		`]`
+	if err := os.WriteFile(listFile, []byte(list), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\n*) shift; echo \"$*\" >> " + shellQuote(log) + ";;\nesac\n"
+	cmd := filepath.Join(dir, "codex")
+	if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(dir, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := &codexClient{command: cmd, home: home}
+
+	have, err := c.entries(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"second": false, "third": false, "home": false, "pinned": true} {
+		if got := servesNode(have[name], def); got != want {
+			t.Errorf("servesNode(%s %+v, default) = %v, want %v", name, have[name], got, want)
+		}
+	}
+
+	var out bytes.Buffer
+	disconnectClients(context.Background(), &out, []agentClient{c}, def)
+	b, _ := os.ReadFile(log)
+	if calls := strings.TrimSpace(string(b)); calls != "remove pinned" {
+		t.Errorf("codex calls %q, want only the pinned entry removed\n%s", calls, &out)
 	}
 }

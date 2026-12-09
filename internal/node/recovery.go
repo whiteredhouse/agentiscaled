@@ -43,8 +43,20 @@ const (
 	haltSigningKeyRejected = "signing_key_rejected"
 )
 
+// loadHalt reads the node's halt. A halt saved by an older version names
+// its fix in words of then, such as a bare 'agentiscaled reset', so its
+// line is written again as newHalt words it now, for the clients that read
+// the file too.
 func loadHalt(dataDir string) (*nodeHalt, error) {
-	return nodestate.LoadHalt(dataDir)
+	h, err := nodestate.LoadHalt(dataDir)
+	if err != nil || h == nil {
+		return h, err
+	}
+	if msg := newHalt(h.Reason, h.Network, dataDir).Message; msg != "" && msg != h.Message {
+		h.Message = msg
+		_ = saveHalt(dataDir, *h) // best effort: the line shown here is right either way
+	}
+	return h, nil
 }
 
 func saveHalt(dataDir string, h nodeHalt) error {
@@ -76,17 +88,14 @@ func newHalt(reason, network, dataDir string) nodeHalt {
 	return nodeHalt{Reason: reason, Network: network, Message: msg, At: time.Now().UTC()}
 }
 
+// upCommand and resetCommand name the node's directory even for the
+// default node: they are saved in its halt and may run in a shell whose
+// AGENTISCALE_DATA_DIR selects another node, which a bare reset would clear.
 func upCommand(dataDir string) string {
-	if dataDir == defaultDataDir() {
-		return "agentiscaled up"
-	}
 	return "agentiscaled up -data-dir " + shellQuote(dataDir)
 }
 
 func resetCommand(dataDir string) string {
-	if dataDir == defaultDataDir() {
-		return "agentiscaled reset"
-	}
 	return "agentiscaled reset -data-dir " + shellQuote(dataDir)
 }
 

@@ -64,6 +64,11 @@ func TestServesNode(t *testing.T) {
 		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp", "-data-dir", def}, Env: map[string]string{"AGENTISCALE_DATA_DIR": other}}, def, true},
 		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp", "--data-dir="}, Env: map[string]string{"AGENTISCALE_DATA_DIR": other}}, other, false},
 		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Env: map[string]string{"AGENTISCALE_DATA_DIR": ""}}, def, true},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Forwarded: []string{"AGENTISCALE_DATA_DIR"}}, def, false},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Forwarded: []string{"AGENTISCALE_DATA_DIR"}, Env: map[string]string{"AGENTISCALE_DATA_DIR": other}}, other, false},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp", "-data-dir", other}, Forwarded: []string{"AGENTISCALE_DATA_DIR"}}, other, true},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Forwarded: []string{"HOME"}}, def, false},
+		{mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}, Forwarded: []string{"PATH"}}, def, true},
 	} {
 		if got := servesNode(tc.e, tc.dir); got != tc.want {
 			t.Errorf("servesNode(%v, %q) = %v, want %v", tc.e, tc.dir, got, tc.want)

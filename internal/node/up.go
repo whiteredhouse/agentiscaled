@@ -178,7 +178,7 @@ func RunSaved(ctx context.Context, args []string) error {
 	}
 	s, err := loadSettings(*dataDir)
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("no settings in %s: run 'agentiscaled up' first", *dataDir)
+		return fmt.Errorf("no settings in %s: run '%s' first", *dataDir, upCommand(*dataDir))
 	} else if err != nil {
 		return err
 	}
@@ -714,7 +714,7 @@ func ensureJoined(ctx context.Context, c *config, auth authConfig, out io.Writer
 			network = s.NetworkID
 		}
 		if c.networkID != "" && network != "" && c.networkID != network {
-			return joinedNode{}, fmt.Errorf("this node is in network %s; to move it to network %s, run 'agentiscaled reset', then 'agentiscaled up -network %s'", network, c.networkID, c.networkID)
+			return joinedNode{}, fmt.Errorf("this node is in network %s; to move it to network %s, run '%s', then '%s -network %s'", network, c.networkID, resetCommand(c.dataDir), upCommand(c.dataDir), c.networkID)
 		}
 		fmt.Fprintln(out, "This node has already joined; keeping its identity.")
 		return joinedNode{peerID: pid.String(), networkID: network, meshURL: meshURL}, nil
@@ -810,7 +810,7 @@ func RunDown(args []string, out io.Writer) error {
 	if err := svc.remove(); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; 'agentiscaled up' starts it again.\n", svc.name())
+	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; '%s' starts it again.\n", svc.name(), upCommand(dir))
 	return nil
 }
 
@@ -838,7 +838,7 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	// run, a socket) but no saved settings. With neither there is no node here.
 	if !saved && h == nil && !exists(filepath.Join(dir, meshnode.StoreFile)) &&
 		!exists(filepath.Join(dir, nodeclient.MeshSocketName)) {
-		fmt.Fprintf(out, "No node set up in %s. Run 'agentiscaled up'.\n", dir)
+		fmt.Fprintf(out, "No node set up in %s. Run '%s'.\n", dir, upCommand(dir))
 		return nil
 	}
 	fmt.Fprintf(out, "Data:     %s\n", dir)

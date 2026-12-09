@@ -63,7 +63,7 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 	}
 	s, err := loadSettings(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("no node set up in %s; run 'agentiscaled up' first", dir)
+		return fmt.Errorf("no node set up in %s; run '%s' first", dir, upCommand(dir))
 	} else if err != nil {
 		return err
 	}
