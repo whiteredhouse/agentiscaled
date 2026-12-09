@@ -33,14 +33,7 @@ import (
 func TestClaudeRuntimeNetwork(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	record := filepath.Join(dir, "rec")
-	command := filepath.Join(dir, "claude")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + ".args\n" +
-		"while [ $# -gt 0 ]; do\n  if [ \"$1\" = --mcp-config ]; then cat \"$2\" > " + record + ".mcp; ls -l \"$2\" > " + record + ".mode; echo \"$2\" > " + record + ".path; fi\n  shift\ndone\n" +
-		"cat > /dev/null\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"done\"}\\n'\n"
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	command, record := fakeClaude(t, dir, fakeOutput{Out: claudeTurn("done", false)})
 	access := &networkAccess{URL: "http://127.0.0.1:1234/mcp", Token: "task-token"}
 	for _, policy := range []agentPolicy{{}, {OwnerConfig: true}} {
 		rt := &claudeRuntime{command: command, config: filepath.Join(dir, "cfg"), policy: policy}
@@ -88,13 +81,7 @@ func TestClaudeRuntimeNetwork(t *testing.T) {
 // Codex's environment, never on its command line.
 func TestCodexRuntimeNetwork(t *testing.T) {
 	dir := t.TempDir()
-	record := filepath.Join(dir, "rec")
-	command := filepath.Join(dir, "codex")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + ".args\nenv > " + record + ".env\n" +
-		"while [ $# -gt 0 ]; do\n  if [ \"$1\" = --output-last-message ]; then echo done > \"$2\"; fi\n  shift\ndone\ncat > /dev/null\n"
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	t.Setenv(networkTokenEnv, "previous-task-token-7e1c")
 	access := &networkAccess{URL: "http://127.0.0.1:1234/mcp", Token: "task-token"}
 	for _, policy := range []agentPolicy{{}, {OwnerConfig: true}} {

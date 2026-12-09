@@ -154,7 +154,7 @@ func TestClaudeTools(t *testing.T) {
 func TestClaudeRuntimeDefinition(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, record := fakeClaude(t, dir, "ok", false)
+	command, record := fakeClaude(t, dir, fakeOutput{Out: claudeTurn("ok", false)})
 	d, err := loadDefinition(writeDefinition(t, dir, "sec.md", claudeAgentFile))
 	if err != nil {
 		t.Fatal(err)
@@ -188,23 +188,10 @@ func TestClaudeRuntimeDefinition(t *testing.T) {
 	}
 }
 
-// fakeCodexRecorder writes a codex script that records its arguments and answers
-// in the --output-last-message file.
-func fakeCodexRecorder(t *testing.T, dir string) (command, record string) {
-	t.Helper()
-	record = filepath.Join(dir, "codex-args")
-	command = filepath.Join(dir, "codex")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + "\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --output-last-message ]; then echo done > \"$2\"; fi\n  shift\ndone\ncat > /dev/null\n"
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return command, record
-}
-
 func TestCodexRuntimeDefinition(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, record := fakeCodexRecorder(t, dir)
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	d, err := loadDefinition(writeDefinition(t, dir, "docs.toml", codexAgentFile))
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +200,7 @@ func TestCodexRuntimeDefinition(t *testing.T) {
 	if out, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil || out.Text != "done" {
 		t.Fatalf("run: %q, %v", out.Text, err)
 	}
-	args := strings.Split(readRecord(t, record), "\n")
+	args := strings.Split(readRecord(t, record+".args"), "\n")
 	var instructions string
 	for i, a := range args {
 		if a == "-c" && i+1 < len(args) && strings.HasPrefix(args[i+1], "developer_instructions=") {
@@ -242,7 +229,7 @@ func TestCodexRuntimeDefinition(t *testing.T) {
 	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	joined = strings.ReplaceAll(readRecord(t, record), "\n", " ")
+	joined = strings.ReplaceAll(readRecord(t, record+".args"), "\n", " ")
 	if !strings.Contains(joined, "developer_instructions=") || strings.Contains(joined, "-m sonnet") || strings.Contains(joined, "-s read-only") {
 		t.Errorf("codex arguments with a Claude Code definition: %q", joined)
 	}

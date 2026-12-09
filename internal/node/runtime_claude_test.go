@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,28 +10,31 @@ import (
 	"testing"
 )
 
-// fakeClaude writes a claude script that records its arguments, environment
-// and prompt next to itself, reports one step, and prints result as its
-// result event.
-func fakeClaude(t *testing.T, dir, result string, isError bool) (command, record string) {
+// fakeClaude writes the fake of Claude Code (see writeFakeCLI). --help
+// prints record.help when a test writes one, and auth reports a sign-in. A
+// run also records the --mcp-config file: content, mode and path.
+func fakeClaude(t *testing.T, dir string, out fakeOutput) (command, record string) {
 	t.Helper()
-	record = filepath.Join(dir, "rec")
-	command = filepath.Join(dir, "claude")
-	errFlag := "false"
-	if isError {
-		errFlag = "true"
-	}
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + ".args\nenv > " + record + ".env\npwd > " + record + ".pwd\ncat > " + record + ".prompt\n" +
-		"echo '{\"type\":\"system\",\"subtype\":\"init\"}'\n" +
-		"echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"main.go\"}}]}}'\n" +
-		"printf '{\"type\":\"result\",\"is_error\":" + errFlag + ",\"result\":\"%s\"}\\n' '" + result + "'\n"
-	if isError {
-		script += "exit 1\n"
-	}
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return command, record
+	return writeFakeCLI(t, dir, fakeCLI{
+		name:    "claude",
+		version: "9.9.9 (Claude Code)",
+		commands: `--help) cat "$rec.help" 2>/dev/null; exit 0;;
+auth) echo '{"loggedIn":true}'; exit 0;;`,
+		promptFromStdin: true,
+		capture: `while [ $# -gt 0 ]; do
+  if [ "$1" = --mcp-config ]; then cat "$2" > "$rec.mcp"; ls -l "$2" > "$rec.mode"; echo "$2" > "$rec.path"; fi
+  shift
+done`,
+	}, out)
+}
+
+// claudeTurn is the stream-json of a Claude Code turn: init, one tool call,
+// and a result event with result.
+func claudeTurn(result string, isError bool) string {
+	event, _ := json.Marshal(map[string]any{"type": "result", "is_error": isError, "result": result})
+	return `{"type":"system","subtype":"init"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"main.go"}}]}}
+` + string(event)
 }
 
 func readRecord(t *testing.T, path string) string {
@@ -44,7 +48,7 @@ func readRecord(t *testing.T, path string) string {
 
 func TestClaudeRuntimeIsolatedIsRestrictedReadOnly(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeClaude(t, dir, "No findings", false)
+	command, record := fakeClaude(t, dir, fakeOutput{Out: claudeTurn("No findings", false)})
 	t.Setenv("ANTHROPIC_API_KEY", "owner-key")
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "owner-token")
 	config := filepath.Join(dir, "agent-claude")
@@ -92,7 +96,7 @@ func TestClaudeRuntimeIsolatedIsRestrictedReadOnly(t *testing.T) {
 // their environment, and the directory's guidance loads by default.
 func TestClaudeRuntimeOwnerConfig(t *testing.T) {
 	dir := t.TempDir()
-	command, record := fakeClaude(t, dir, "done", false)
+	command, record := fakeClaude(t, dir, fakeOutput{Out: claudeTurn("done", false)})
 	t.Setenv("ANTHROPIC_API_KEY", "owner-key")
 	rt := &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}}
 	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err != nil {
@@ -116,23 +120,19 @@ func TestClaudeRuntimeOwnerConfig(t *testing.T) {
 func TestClaudeRuntimeFailure(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, _ := fakeClaude(t, dir, "something broke", true)
+	command, _ := fakeClaude(t, dir, fakeOutput{Out: claudeTurn("something broke", true), Exit: 1})
 	_, err := (&claudeRuntime{command: command, config: filepath.Join(dir, "c")}).Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"})
 	if err == nil || !strings.Contains(err.Error(), "something broke") {
 		t.Fatalf("err = %v, want the result's failure", err)
 	}
 }
 
-// fakeClaudeCLI writes a claude that signs in, prints help, and records the
-// arguments of a run.
+// fakeClaudeCLI is fakeClaude in a folder of its own, with help as the
+// text of --help.
 func fakeClaudeCLI(t *testing.T, help string) (command, record string) {
 	t.Helper()
-	dir := t.TempDir()
-	record = filepath.Join(dir, "args")
-	command = filepath.Join(dir, "claude")
-	script := "#!/bin/sh\ncase \"$1\" in\n--version) echo '9.9.9 (Claude Code)';;\n--help) printf '%s\\n' '" + help + "';;\n" +
-		"auth) echo '{\"loggedIn\":true}';;\n*) printf '%s\\n' \"$@\" > " + record + "; cat > /dev/null; echo '{\"type\":\"result\",\"result\":\"ok\",\"is_error\":false}';;\nesac\n"
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+	command, record = fakeClaude(t, t.TempDir(), fakeOutput{Out: claudeTurn("ok", false)})
+	if err := os.WriteFile(record+".help", []byte(help+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return command, record
@@ -151,7 +151,7 @@ func TestClaudeRuntimeOlderCLI(t *testing.T) {
 	if _, err := rt.Run(context.Background(), t.TempDir(), taskRequest{Sender: testSender, Text: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	if args := readRecord(t, record); strings.Contains(args, "--permission-prompts") || !strings.Contains(args, "-p\n") {
+	if args := readRecord(t, record+".args"); strings.Contains(args, "--permission-prompts") || !strings.Contains(args, "-p\n") {
 		t.Errorf("arguments for a CLI without --permission-prompts: %q", args)
 	}
 
@@ -162,7 +162,7 @@ func TestClaudeRuntimeOlderCLI(t *testing.T) {
 	if _, err := rt.Run(context.Background(), t.TempDir(), taskRequest{Sender: testSender, Text: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	if args := readRecord(t, record); !strings.Contains(args, "--permission-prompts\nnone\n") {
+	if args := readRecord(t, record+".args"); !strings.Contains(args, "--permission-prompts\nnone\n") {
 		t.Errorf("arguments for a current CLI: %q", args)
 	}
 
@@ -176,13 +176,7 @@ func TestClaudeRuntimeOlderCLI(t *testing.T) {
 func TestClaudeRuntimeAsksAndResumes(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	record := filepath.Join(dir, "rec")
-	command := filepath.Join(dir, "claude")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + ".args\ncat > " + record + ".prompt\n" +
-		"echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"\",\"structured_output\":{\"status\":\"needs_input\",\"text\":\"Which file?\"}}'\n"
-	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	command, record := fakeClaude(t, dir, fakeOutput{Out: `{"type":"result","is_error":false,"result":"","structured_output":{"status":"needs_input","text":"Which file?"}}`})
 	rt := &claudeRuntime{command: command, policy: agentPolicy{OwnerConfig: true}}
 	first, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Review a file"})
 	if err != nil || !first.Question || first.Text != "Which file?" {

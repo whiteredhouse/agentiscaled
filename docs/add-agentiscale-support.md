@@ -14,9 +14,9 @@ Once your agent supports agentiscale, its users can:
 - give it a subagent's role (`-definition`)
 
 agentiscaled keeps its own integrations for Codex, Claude Code, Antigravity
-(agy), OpenCode and Grok Build. Every other
-agent comes in through this contract, which you own and can fix on your own
-release schedule.
+(agy), OpenCode and Grok Build, which follow the [runtime standard](runtime-standard.md).
+Every other agent comes in through this contract, which you own and can fix on
+your own release schedule.
 
 ## How it works
 
@@ -219,7 +219,9 @@ stdin closes, and stop the tools you started first. The node runs your agent in 
 session of its own (`setsid`). An agent that has not exited five seconds after
 stdin closed is killed (SIGKILL) with every process still in its session and every
 descendant it found, whatever process group or session they are in. Whatever your
-agent leaves running when it exits gets SIGTERM, and SIGKILL five seconds later. A
+agent leaves running when it exits gets SIGTERM, and SIGKILL five seconds later. The
+node asks each process once, but a tool you asked to stop that is still running then is
+asked a second time, so wait for the tools you stop before you exit. A
 process that starts a session of its own and outlives its parent is out of the
 node's reach, so do not detach tools that way.
 

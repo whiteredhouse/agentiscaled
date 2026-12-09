@@ -32,6 +32,7 @@ func main() { fakeACPAgent(os.Args[1:]) }
 // fakeACPAgent is an agent that speaks ACP on stdio, for the tests of the
 // acp runtime. Its flags say what it declares; each prompt asks for a
 // permission, reports a step and a plan, and then:
+//   - with -final-file, ends the turn with that file's text
 //   - with ASK-ME or runtime check's question task in it, asks a question
 //   - with SLOW or runtime check's long task in it, waits for session/cancel
 //   - else answers with what it saw: its environment, MCP servers, the
@@ -65,6 +66,9 @@ func fakeACPAgent(args []string) {
 	tool := fs.String("tool", "", "on SLOW, start a tool in a process group of its own and write its PID to this file")
 	toolStops := fs.String("tool-stops", "", "with -tool: the tool takes a second and a half to stop on SIGTERM, then writes \"stopped\" to this file")
 	exitDelay := fs.Duration("exit-delay", 0, "once stdin closes, wait this long before exiting")
+	finalFile := fs.String("final-file", "", "end every turn with this file's text as the agent's last message, as it stands")
+	record := fs.String("record", "", "append each prompt's process ID and session to this file")
+	lastPrompt := fs.String("last-prompt", "", "write each prompt's text to this file")
 	fs.Parse(args)
 
 	// model is the session's model; a new process starts at the first.
@@ -290,6 +294,19 @@ func fakeACPAgent(args []string) {
 			modelNow := getModel()
 			go func() {
 				prompt := p.Prompt[0].Text
+				if *record != "" {
+					f, err := os.OpenFile(*record, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+					if err != nil {
+						panic(err)
+					}
+					fmt.Fprintf(f, "%d %s\n", os.Getpid(), p.SessionID)
+					f.Close()
+				}
+				if *lastPrompt != "" {
+					if err := os.WriteFile(*lastPrompt, []byte(prompt), 0o600); err != nil {
+						panic(err)
+					}
+				}
 				if *hang {
 					forever()
 				}
@@ -352,6 +369,15 @@ func fakeACPAgent(args []string) {
 					chunk(p.SessionID, strings.Repeat("b", 700<<10))
 				}
 				switch {
+				case *finalFile != "":
+					b, err := os.ReadFile(*finalFile)
+					if err != nil {
+						panic(err)
+					}
+					if len(b) > 0 {
+						chunk(p.SessionID, string(b))
+					}
+					end("end_turn", "")
 				case strings.Contains(prompt, "BLANK"):
 					// Only whitespace, and no status: no answer.
 					chunk(p.SessionID, "  \n")

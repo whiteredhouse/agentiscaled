@@ -403,14 +403,14 @@ func TestParseTurn(t *testing.T) {
 func TestCodexRuntimeResumesTheSession(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	command, record := fakeCodexRecorder(t, dir)
+	command, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	rt := &codexRuntime{command: command, home: filepath.Join(dir, "agent-codex"), def: &agentDefinition{WrittenFor: "codex", ReadOnly: true, Instructions: "x"},
 		policy: agentPolicy{OwnerConfig: true}}
 	const session = "0199a213-81c0-7800-8aa1-bbab2a035a53"
 	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "main.go", Session: session}); err != nil {
 		t.Fatal(err)
 	}
-	args := strings.Split(strings.TrimSpace(readRecord(t, record)), "\n")
+	args := strings.Split(strings.TrimSpace(readRecord(t, record+".args")), "\n")
 	if !slices.Equal(args[:2], []string{"exec", "resume"}) || !slices.Equal(args[len(args)-2:], []string{session, "-"}) {
 		t.Fatalf("resume arguments: %q", args)
 	}

@@ -492,13 +492,7 @@ func TestAgentNeedsTheNodeCredential(t *testing.T) {
 func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "args")
-	codex := filepath.Join(dir, "codex")
-	// Records its arguments and prompt, and answers through -o.
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\necho \"$CODEX_HOME $HOME\" > " + argsFile + ".env\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output-last-message ] && out=$2; shift; done\ncat > " + argsFile + ".prompt\necho 'No findings' > \"$out\"\n"
-	if err := os.WriteFile(codex, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	codex, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "No findings"})
 	skill := filepath.Join(dir, ".agents", "skills", "x", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(skill), 0o755); err != nil {
 		t.Fatal(err)
@@ -510,7 +504,7 @@ func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 	if err != nil || out.Text != "No findings" {
 		t.Fatalf("run: %q, %v", out.Text, err)
 	}
-	b, _ := os.ReadFile(argsFile)
+	b, _ := os.ReadFile(record + ".args")
 	args := " " + strings.ReplaceAll(string(b), "\n", " ")
 	for _, want := range []string{" exec ", " --ignore-user-config ", " --skip-git-repo-check ", ` approval_policy="never" `,
 		// No AGENTS.md from the checkout, none of the owner's variables in
@@ -525,14 +519,15 @@ func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 		}
 	}
 	// The run has the agent's own CODEX_HOME and HOME, not the owner's.
-	if env, _ := os.ReadFile(argsFile + ".env"); string(env) != filepath.Join(dir, "agent-codex")+" "+filepath.Join(dir, "agent-codex", "home")+"\n" {
+	env := "\n" + readRecord(t, record+".env")
+	if !strings.Contains(env, "\nCODEX_HOME="+filepath.Join(dir, "agent-codex")+"\n") || !strings.Contains(env, "\nHOME="+filepath.Join(dir, "agent-codex", "home")+"\n") {
 		t.Errorf("CODEX_HOME and HOME: %q", env)
 	}
 	// The request reaches Codex on stdin, framed as untrusted data with its
 	// authenticated sender.
-	p, _ := os.ReadFile(argsFile + ".prompt")
+	p := readRecord(t, record+".prompt")
 	for _, want := range []string{"permissions and approval rules", "Make changes only when", "from node " + testSender, "<request>\nReview main.go\n</request>"} {
-		if !strings.Contains(string(p), want) {
+		if !strings.Contains(p, want) {
 			t.Errorf("prompt on stdin %q lacks %q", p, want)
 		}
 	}
@@ -543,12 +538,7 @@ func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 func TestCodexRuntimePolicyLoadsTheCheckoutsGuidance(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	argsFile := filepath.Join(dir, "args")
-	codex := filepath.Join(dir, "codex")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\nwhile [ $# -gt 0 ]; do [ \"$1\" = --output-last-message ] && out=$2; shift; done\necho 'No findings' > \"$out\"\n"
-	if err := os.WriteFile(codex, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	codex, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "No findings"})
 	for _, tc := range []struct {
 		policy      agentPolicy
 		want, avoid []string
@@ -561,7 +551,7 @@ func TestCodexRuntimePolicyLoadsTheCheckoutsGuidance(t *testing.T) {
 		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Review"}); err != nil {
 			t.Fatal(err)
 		}
-		b, _ := os.ReadFile(argsFile)
+		b, _ := os.ReadFile(record + ".args")
 		args := " " + strings.ReplaceAll(string(b), "\n", " ")
 		for _, want := range append(tc.want, " --ignore-user-config ", ` shell_environment_policy.inherit="core" `, ` default_permissions="agentiscale-read-only" `) {
 			if !strings.Contains(args, want) {

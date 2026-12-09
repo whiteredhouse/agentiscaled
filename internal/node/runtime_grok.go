@@ -20,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // grokRuntime does tasks with xAI's Grok Build CLI (grok) in the agent's
@@ -113,10 +114,6 @@ type grokVersion struct {
 // grokVersionLine reads the version from the first line of grok --version,
 // such as "grok 1.0.104 (c886b8920efa) [stable]".
 var grokVersionLine = regexp.MustCompile(`^grok ((\d+)\.\d+\.\d+)`)
-
-// grokStopGrace is how long a cancelled grok run has to stop its tool
-// commands and itself before its process group is killed.
-const grokStopGrace = 5 * time.Second
 
 // grokBackgroundService is the first major version of Grok Build that runs
 // a headless turn through Grok's background service (its unified build).
@@ -301,27 +298,11 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 	}}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
-	// grok starts MCP servers and tool processes. It runs each tool command
-	// in a process group of its own, which a signal to grok's group does not
-	// reach, and stops them itself when it is asked to stop (SIGTERM). So a
-	// cancelled run is asked first, and its group killed after
-	// grokStopGrace: whatever grok left running in it then, and grok if it
-	// has not stopped.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var kill *time.Timer
-	cmd.Cancel = func() error {
-		group := -cmd.Process.Pid
-		kill = time.AfterFunc(grokStopGrace, func() { _ = syscall.Kill(group, syscall.SIGKILL) })
-		return syscall.Kill(group, syscall.SIGTERM)
-	}
-	cmd.WaitDelay = 2 * grokStopGrace
-	runErr := cmd.Run()
-	if kill != nil {
-		// The group may outlive grok: kill what is left of it now, not
-		// later, when its ID may belong to another.
-		kill.Stop()
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	// grok runs each tool command in a process group of its own, and stops
+	// them itself when it is asked to stop (SIGTERM). runproc asks grok and
+	// its tools first, and kills whatever is left after runStopGrace, its
+	// tools also when grok itself hangs.
+	runErr := runproc.New(cmd, runStopGrace).Run()
 	stdout.Close()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
