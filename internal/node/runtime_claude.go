@@ -477,15 +477,25 @@ func withoutEnv(environ, names []string) []string {
 // claudeNetworkConfig writes the MCP configuration that gives a run the
 // network (--mcp-config), readable only by the owner and outside the agent's
 // directory, so that the token is neither on the command line nor in the
-// files the agent works on. cleanup removes it.
+// files the agent works on. The token is the run's own (runBearer).
+// cleanup removes the file and revokes the token, so a later turn of the
+// task does not take it.
 func claudeNetworkConfig(n *networkAccess) (path string, cleanup func(), err error) {
-	dir, err := os.MkdirTemp("", "agentiscale-claude-")
+	bearer, revoke, err := n.runBearer()
 	if err != nil {
 		return "", nil, err
 	}
-	cleanup = func() { os.RemoveAll(dir) }
+	dir, err := os.MkdirTemp("", "agentiscale-claude-")
+	if err != nil {
+		revoke()
+		return "", nil, err
+	}
+	cleanup = func() {
+		os.RemoveAll(dir)
+		revoke()
+	}
 	config, err := json.Marshal(map[string]any{"mcpServers": map[string]any{networkServerName: map[string]any{
-		"type": "http", "url": n.URL, "headers": map[string]string{"Authorization": "Bearer " + n.Token},
+		"type": "http", "url": n.URL, "headers": map[string]string{"Authorization": "Bearer " + bearer},
 	}}})
 	if err == nil {
 		path = filepath.Join(dir, "mcp.json")
