@@ -211,4 +211,28 @@ func TestRuntimeCheckDataDirFromEnvironment(t *testing.T) {
 	if got, want := check("-name", "reviewer", "-data-dir", other), filepath.Join(other, "agents", "reviewer", "profile"); got != want {
 		t.Errorf("-data-dir check profile %q, want %q", got, want)
 	}
+	// An explicit empty -data-dir still asks for a new directory.
+	if got := check("-name", "reviewer", "-data-dir="); strings.HasPrefix(got, data+string(filepath.Separator)) {
+		t.Errorf("-data-dir= check used the variable's node: %q", got)
+	}
+
+	// A renamed agent keeps the key of its first name, which another agent
+	// can then take as its name: the check finds each by the settings.
+	writeSettings(t, data, settings{Agents: []agentConfig{
+		{Runtime: "acp", Name: "code-reviewer", ID: "reviewer", Command: "sh", Dir: fixtures},
+		{Runtime: "acp", Name: "reviewer", ID: "reviewer-2", Command: "sh", Dir: fixtures},
+	}})
+	if got, want := check("-name", "reviewer"), filepath.Join(data, "agents", "reviewer-2", "profile"); got != want {
+		t.Errorf("reused name's profile %q, want %q", got, want)
+	}
+	if got, want := check("-name", "code-reviewer"), filepath.Join(data, "agents", "reviewer", "profile"); got != want {
+		t.Errorf("renamed agent's profile %q, want %q", got, want)
+	}
+	writeSettings(t, data, settings{Agents: []agentConfig{
+		{Runtime: "acp", Name: "code-reviewer", ID: "reviewer", Command: "sh", Dir: fixtures},
+	}})
+	err := runRuntimeCheck(t.Context(), []string{"-owner-config=false", "-command", command, "-name", "reviewer"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), `"code-reviewer"`) {
+		t.Errorf("a name that is another agent's key: %v", err)
+	}
 }

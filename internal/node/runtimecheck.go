@@ -67,7 +67,10 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	// selects as it does for every other command. An unnamed check keeps a
 	// new empty one, so an exported variable never puts check profiles in a
 	// node's directory.
-	if *dataDir == "" && *name != "" {
+	// Only an omitted flag: an explicit -data-dir= still asks for a new one.
+	dataDirSet := false
+	fs.Visit(func(f *flag.Flag) { dataDirSet = dataDirSet || f.Name == "data-dir" })
+	if !dataDirSet && *name != "" {
 		*dataDir = os.Getenv(nodestate.DataDirEnv)
 	}
 	// Only an explicit directory contributes to an unnamed check's profile.
@@ -107,6 +110,11 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		checkDir = *dir // absolute now
 	}
 	a := agentConfig{Name: *name, Command: program, Args: programArgs, Dir: *dir, Model: *model}
+	if *name != "" {
+		if a.ID, err = checkProfileID(*dataDir, *name); err != nil {
+			return err
+		}
+	}
 	a.setPolicy(policy)
 	rt, err := newACPRuntime(ctx, a, *dataDir, checkDir)
 	if err != nil {
@@ -313,4 +321,27 @@ func checkHasWords(text string, want ...string) bool {
 		}
 	}
 	return true
+}
+
+// checkProfileID is the state key of the agent a check names, by the node's
+// saved settings in dataDir: a renamed agent keeps the key of its first
+// name, so the name alone can lead to another agent's private profile. A
+// name no saved agent has is its own key, as agent add would make it,
+// unless another agent's profile is kept under it.
+func checkProfileID(dataDir, name string) (string, error) {
+	s, err := loadSettings(dataDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("load settings: %w", err)
+	}
+	for _, a := range s.Agents {
+		if a.effectiveName() == name {
+			return a.stateKey(), nil
+		}
+	}
+	for _, a := range s.Agents {
+		if a.stateKey() == name {
+			return "", fmt.Errorf("no agent is named %q in %s, and the private profile kept under that name is %q's; check that agent by its name", name, dataDir, a.effectiveName())
+		}
+	}
+	return name, nil
 }
