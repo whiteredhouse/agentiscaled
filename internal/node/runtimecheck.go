@@ -70,7 +70,7 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	// Only an omitted flag: an explicit -data-dir= still asks for a new one.
 	dataDirSet := false
 	fs.Visit(func(f *flag.Flag) { dataDirSet = dataDirSet || f.Name == "data-dir" })
-	if !dataDirSet && *name != "" {
+	if !dataDirSet && *name != "" && !policy.OwnerConfig {
 		*dataDir = os.Getenv(nodestate.DataDirEnv)
 	}
 	// Only an explicit directory contributes to an unnamed check's profile.
@@ -110,7 +110,9 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		checkDir = *dir // absolute now
 	}
 	a := agentConfig{Name: *name, Command: program, Args: programArgs, Dir: *dir, Model: *model}
-	if *name != "" {
+	// Only a private check opens a profile; one with the owner's
+	// configuration needs no settings.
+	if *name != "" && !policy.OwnerConfig {
 		if a.ID, err = checkProfileID(*dataDir, *name); err != nil {
 			return err
 		}

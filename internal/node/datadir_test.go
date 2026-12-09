@@ -235,4 +235,22 @@ func TestRuntimeCheckDataDirFromEnvironment(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), `"code-reviewer"`) {
 		t.Errorf("a name that is another agent's key: %v", err)
 	}
+
+	// A check with the owner's configuration opens no profile, so neither
+	// that name nor settings that don't parse stop it before launch.
+	ownerCheck := func() {
+		t.Helper()
+		os.Remove(record)
+		if err := runRuntimeCheck(t.Context(), []string{"-command", command, "-name", "reviewer", "-data-dir", data}, io.Discard); err == nil || strings.Contains(err.Error(), "code-reviewer") || strings.Contains(err.Error(), "load settings") {
+			t.Errorf("owner-config check stopped on the node's settings: %v", err)
+		}
+		if _, err := os.Stat(record); err != nil {
+			t.Errorf("owner-config check never launched the agent: %v", err)
+		}
+	}
+	ownerCheck()
+	if err := os.WriteFile(filepath.Join(data, settingsFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownerCheck()
 }
