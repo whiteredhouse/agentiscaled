@@ -440,7 +440,7 @@ func TestAgentModelComesFromItsDefinition(t *testing.T) {
 }
 
 // An agent's own model (-model) wins over its definition's, on every
-// runtime that takes a model, with or without a definition.
+// runtime that takes a model, with or without a definition (RT-CFG-4).
 func TestOwnModelWinsOverTheDefinitions(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

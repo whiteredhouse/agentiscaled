@@ -13,7 +13,7 @@ import (
 
 // An acp agent's model is set in every session it runs a task in: a new
 // one, and one a new process loads for an answer, which may not restore
-// it; the process that asked keeps it.
+// it; the process that asked keeps it (RT-CFG-4).
 func TestACPRuntimeModel(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

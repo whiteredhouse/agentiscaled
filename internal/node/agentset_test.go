@@ -861,7 +861,8 @@ func TestAgentNetworkSetting(t *testing.T) {
 }
 
 // -model is saved with the agent, which agent list shows, and agent set
-// changes or clears it; a runtime that cannot take one refuses it.
+// changes or clears it; a runtime that cannot take one refuses it
+// (RT-CFG-4).
 func TestAgentModelSetting(t *testing.T) {
 	def, command := agentSetNode(t)
 	ctx := context.Background()
