@@ -16,7 +16,6 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
-	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 const taskSendUsage = `usage: agentiscaled task send [flags] AGENT [MESSAGE]
@@ -81,7 +80,7 @@ func RunTaskSend(ctx context.Context, args []string, stdin io.Reader, out, errOu
 		fmt.Fprint(errOut, taskSendUsage)
 		fs.PrintDefaults()
 	}
-	fs.StringVar(&o.dataDir, "data-dir", nodestate.DefaultDataDir(), "Data directory of the running node that sends the task")
+	fs.StringVar(&o.dataDir, "data-dir", defaultClientDataDir(), "Data directory of the running node that sends the task")
 	fs.StringVar(&o.peer, "peer", "", "Peer ID of the node that offers AGENT, when several do")
 	fs.StringVar(&o.taskID, "task", "", "Reference (PEER/AGENT/TASK-ID) of a task waiting for your answer (input required): MESSAGE answers its question")
 	fs.DurationVar(&o.timeout, "timeout", DefaultTaskDeadline, "Give up and cancel the task after this long")
@@ -292,10 +291,7 @@ var taskID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 // ID is a plain taskID; -- keeps an answer that starts with a dash an
 // answer.
 func answerCommand(o taskSendOptions, ref TaskRef) string {
-	answer := []string{"agentiscaled task send"}
-	if o.dataDir != nodestate.DefaultDataDir() {
-		answer = append(answer, "-data-dir", cli.ShellQuote(o.dataDir))
-	}
+	answer := taskCommandArgs("send", o.dataDir)
 	return strings.Join(append(answer, "-task", ref.String(), "--", `"<your answer>"`), " ")
 }
 

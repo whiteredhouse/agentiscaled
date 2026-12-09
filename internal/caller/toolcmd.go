@@ -82,7 +82,7 @@ func RunTool(ctx context.Context, args []string, stdin io.Reader, out, errOut io
 		fmt.Fprint(errOut, map[string]string{"find": toolFindUsage, "describe": toolDescribeUsage, "call": toolCallUsage}[cmd])
 		fs.PrintDefaults()
 	}
-	dir := fs.String("data-dir", nodestate.DefaultDataDir(), "Data directory of the running node")
+	dir := fs.String("data-dir", defaultClientDataDir(), "Data directory of the running node")
 	asJSON := fs.Bool("json", false, "Print JSON")
 	timeout := 30 * time.Second
 	var peer, service, labels string

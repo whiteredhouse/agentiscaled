@@ -105,7 +105,7 @@ func RunTaskWait(ctx context.Context, args []string, out, errOut io.Writer) erro
 		fmt.Fprint(errOut, taskWaitUsage)
 		fs.PrintDefaults()
 	}
-	fs.StringVar(&o.dataDir, "data-dir", nodestate.DefaultDataDir(), "Data directory of the running node that sent the task")
+	fs.StringVar(&o.dataDir, "data-dir", defaultClientDataDir(), "Data directory of the running node that sent the task")
 	fs.DurationVar(&o.timeout, "timeout", DefaultTaskDeadline, "Stop waiting after this long; the task goes on")
 	fs.BoolVar(&o.json, "json", false, "Print the task's reference, ID, state and result as JSON instead of the answer alone")
 	pos, err := cli.ParseInterleaved(fs, args)
@@ -184,9 +184,14 @@ func waitCommand(o taskSendOptions, ref TaskRef) string {
 // taskCommand is the task subcommand cmd (wait or cancel) for task ref,
 // whose ID is a plain taskID.
 func taskCommand(cmd string, o taskSendOptions, ref TaskRef) string {
-	wait := []string{"agentiscaled task " + cmd}
-	if o.dataDir != nodestate.DefaultDataDir() {
-		wait = append(wait, "-data-dir", cli.ShellQuote(o.dataDir))
+	return strings.Join(append(taskCommandArgs(cmd, o.dataDir), ref.String()), " ")
+}
+
+// Keep the selected node when a follow-up runs in a different shell.
+func taskCommandArgs(cmd, dataDir string) []string {
+	args := []string{"agentiscaled task " + cmd}
+	if dataDir != nodestate.DefaultDataDir() || os.Getenv(clientDataDirEnv) != "" {
+		args = append(args, "-data-dir", cli.ShellQuote(dataDir))
 	}
-	return strings.Join(append(wait, ref.String()), " ")
+	return args
 }

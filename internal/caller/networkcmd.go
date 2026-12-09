@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
-	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 const networkUsage = "usage: agentiscaled network agent list [flags]\n       agentiscaled network agent card [flags] AGENT\n" + toolUsageLines
@@ -43,7 +42,7 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		}
 		fs.PrintDefaults()
 	}
-	dir := fs.String("data-dir", nodestate.DefaultDataDir(), "Data directory of the running node")
+	dir := fs.String("data-dir", defaultClientDataDir(), "Data directory of the running node")
 	var peer string
 	var asJSON bool
 	if card {

@@ -13,9 +13,28 @@ directory. Only your user account can open that socket, so the client's
 configuration holds no token.
 
 Use the absolute path of your `agentiscaled` binary in the examples below. If
-you run the node with `-data-dir`, pass the same `-data-dir` to
-`agentiscaled mcp` and give the server its own name, such as
-`agentiscale-agent`, as `up` does.
+you run the node with `-data-dir`, use the same directory when you configure
+`agentiscaled mcp`. Give the server its own name, such as `agentiscale-agent`,
+as `up` does.
+
+An integration that launches the CLI can set `AGENTISCALE_DATA_DIR` in the
+child process's environment. Set it to the absolute path of the running node's
+data directory. The `network`, `task` and `mcp` commands use the first
+configured directory in this list.
+
+1. The subcommand's `-data-dir` flag.
+2. A nonempty `AGENTISCALE_DATA_DIR`.
+3. The per-user default.
+
+This command sets the variable for a single discovery call.
+
+```sh
+AGENTISCALE_DATA_DIR="/path/to/node data" /absolute/path/to/agentiscaled network agent list
+```
+
+If the launcher clears the environment, pass `-data-dir` immediately after
+the full subcommand. The command still needs permission to open the node's
+Unix socket.
 
 ## Claude Desktop (macOS)
 

@@ -32,6 +32,7 @@ func TestTerminalSafe(t *testing.T) {
 const testPeer = "12D3KooWJZwrF8GWoShiLjjAbSN1oRJMTBS8rbELAk2GuU5XcJ6F"
 
 func TestAnswerCommand(t *testing.T) {
+	t.Setenv("AGENTISCALE_DATA_DIR", "")
 	o := taskSendOptions{dataDir: nodestate.DefaultDataDir()}
 	ref := TaskRef{Target{PeerID: testPeer, Service: "helper"}, "a-1"}
 	if got, want := answerCommand(o, ref), `agentiscaled task send -task `+testPeer+`/helper/a-1 -- "<your answer>"`; got != want {
