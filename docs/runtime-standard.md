@@ -6,7 +6,8 @@ runtime must meet. Read it before you add a runtime or change one.
 
 If you build an agent of your own, you don't need this page: follow
 [Add agentiscale support to your agent](add-agentiscale-support.md). The `acp`
-runtime meets these rules on behalf of the agents that use it.
+runtime meets these rules on behalf of the agents that use it, grok run
+with `-acp` included.
 
 ## How the rules are used
 
@@ -31,7 +32,7 @@ runtime meets these rules on behalf of the agents that use it.
 | ID | Rule |
 | --- | --- |
 | RT-RUN-1 | One run of the agent per turn. Nothing adds a second model run to a turn, such as a classifier or a retry, without a check with the real CLI that the extra run can't run tools or use up the task's deadline. |
-| RT-RUN-2 | Stopping a turn stops every process it started, including tools the CLI put in process groups of their own: each gets SIGTERM, then SIGKILL after a grace period. |
+| RT-RUN-2 | Stopping a turn stops every process it started, including tools the CLI put in process groups of their own: each gets SIGTERM, then SIGKILL after a grace period. On Linux with a cgroup delegated to the node, each run has a cgroup of its own, and the kill is of the whole cgroup. |
 | RT-RUN-3 | When a task ends or is cancelled, the tasks it sent to other agents are cancelled too. |
 
 ## Turns
@@ -120,7 +121,7 @@ it.
 | RT-CFG-1 | Yes | Yes | Not checked | Not checked | Yes | Up to the agent |
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-CFG-3 | Yes | Yes | No | No | No | Up to the agent |
-| RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused, a headless run passes no model yet | Yes |
+| RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused in headless runs; with -acp, as acp | Yes |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
 | RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | No: by hand | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |

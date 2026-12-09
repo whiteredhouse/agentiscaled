@@ -27,6 +27,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 type config struct {
@@ -98,7 +99,7 @@ func nodeFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.joinCodePath, "join-code-path", "", "File holding a join code from your network; used only when the node has no identity yet")
 	fs.StringVar(&c.oidcTokenPath, "oidc-token-path", "", "File holding an OIDC token whose audience is the control service URL followed by /networks/ and the --network ID, from a GitHub Actions workflow or AWS IAM role your network trusts; used only when the node has no identity yet")
 	fs.StringVar(&c.networkID, "network", "", "ID of the network to join: the one an --oidc-token-path token is for, or, when you sign in, one of your networks other than your first")
-	fs.StringVar(&c.dataDir, "data-dir", defaultDataDir(), "Directory for the node's key, identity and socket")
+	fs.StringVar(&c.dataDir, "data-dir", flagDataDir(), "Directory for the node's key, identity and socket")
 	fs.StringVar(&c.configFile, "config", "", "Optional agentmesh-node.yaml (static services, labels)")
 	fs.StringVar(&c.bindAddr, "bind-addr", "", "Local TCP address, such as "+legacyBindAddr+", on which the node also serves its API and MCP over Streamable HTTP (default: only its Unix socket)")
 	fs.StringVar(&c.apiTokenPath, "api-token-path", "", "File holding the bearer token for the TCP node API (default <data-dir>/api-token, generated if missing)")
@@ -140,6 +141,11 @@ type agentConfig struct {
 	// runtime's default. An acp agent chooses it in each session by its
 	// model configuration option (acpRuntime.chooseModel).
 	Model string `json:"model,omitempty"`
+	// ACP runs the runtime's CLI as its own ACP agent (-acp), such as
+	// grok's `grok agent stdio`, on the acp runtime: Command and Args are
+	// that command line, and the agent keeps its runtime's name and
+	// configuration of the owner (ownerVars), such as GROK_HOME.
+	ACP bool `json:"acp,omitempty"`
 	// What the agent may not take from Dir or the owner; it takes all when
 	// these are unset (agentPolicy).
 	IgnoreDirInstructions bool `json:"ignore_dir_instructions,omitempty"`
@@ -157,8 +163,8 @@ type agentConfig struct {
 // newRuntime makes the agent's runtime, which checks that it can run, with
 // the agent's own configuration of it (env, agentConfig.ownerVars).
 func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSettings) (runtime, error) {
-	if a.Runtime == "acp" {
-		return newACPRuntime(ctx, a, dataDir, "")
+	if a.runsACP() {
+		return newACPRuntime(ctx, a, dataDir, "", env)
 	}
 	if a.Runtime == "opencode" {
 		return newOpencodeRuntime(ctx, a.Command, a.Dir, a.policy())
@@ -169,10 +175,55 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
 
-// splitCommand splits an acp agent's -command line into Command and Args;
-// other runtimes take Command as it is.
+// runsACP reports whether the agent runs on the acp runtime: an acp agent,
+// or one of another runtime run as its CLI's ACP agent (ACP).
+func (a agentConfig) runsACP() bool { return a.Runtime == "acp" || a.ACP }
+
+// acpFlagUsage is -acp's usage in agent add and agent set.
+const acpFlagUsage = "Run the runtime's CLI as its own ACP agent, on the acp runtime, instead of its headless runs: grok runs \"grok agent stdio\", which can take -model (-command replaces that line)"
+
+// runtimeACPCommand is the command line that runs runtime rt's CLI as its
+// ACP agent (-acp), or the error for a runtime whose CLI has none.
+func runtimeACPCommand(rt string) (string, error) {
+	if line := runtimes[rt].acpCommand; line != "" {
+		return line, nil
+	}
+	if rt == "acp" {
+		return "", errors.New("-acp: an acp agent runs on ACP already")
+	}
+	var have []string
+	for _, name := range runtimeNames() {
+		if runtimes[name].acpCommand != "" {
+			have = append(have, name)
+		}
+	}
+	return "", fmt.Errorf("-acp: %s has no ACP agent of its own (only %s has); run another ACP agent on acp: agentiscaled agent add acp -command \"my-agent acp\"", rt, strings.Join(have, ", "))
+}
+
+// shownRuntime is the agent's runtime as agent list shows it: an agent run
+// as its CLI's ACP agent says so, such as "grok (acp)".
+func (a agentConfig) shownRuntime() string {
+	if a.ACP && a.Runtime != "acp" {
+		return a.Runtime + " (acp)"
+	}
+	return a.Runtime
+}
+
+// modelRuntimeOf is the runtime whose rules a model the owner gives an
+// agent of runtime rt follows (checkModel): acp's for one run as its CLI's
+// ACP agent (acp), else rt's.
+func modelRuntimeOf(rt string, acp bool) string {
+	if acp {
+		return "acp"
+	}
+	return rt
+}
+
+// splitCommand splits the -command line of an agent that runs on the acp
+// runtime (runsACP) into Command and Args; other agents take Command as it
+// is.
 func (a *agentConfig) splitCommand() error {
-	if a.Runtime != "acp" || len(a.Args) > 0 {
+	if !a.runsACP() || len(a.Args) > 0 {
 		return nil
 	}
 	program, args, err := splitACPCommand(a.Command)
@@ -465,8 +516,17 @@ func runtimeNames() []string {
 	return names
 }
 
+// defaultDataDir is the default node's data directory. A node elsewhere has
+// its own service and client entry, and its printed commands pass
+// -data-dir.
 func defaultDataDir() string {
 	return nodestate.DefaultDataDir()
+}
+
+// flagDataDir is the default of a command's -data-dir, which
+// AGENTISCALE_DATA_DIR can set.
+func flagDataDir() string {
+	return nodestate.SelectedDataDir()
 }
 
 func run(ctx context.Context, c config) error {
@@ -479,6 +539,11 @@ func run(ctx context.Context, c config) error {
 		return err
 	} else if h != nil {
 		return waitHalted(ctx, *h)
+	}
+	if err := runproc.Contain(); err != nil {
+		log.Printf("agent runs: no cgroup of their own (%v); a stop finds their processes by session instead", err)
+	} else {
+		log.Printf("agent runs: each in a cgroup of its own under %s", runproc.CgroupDir())
 	}
 	store, err := meshnode.NewStore(c.dataDir)
 	if err != nil {

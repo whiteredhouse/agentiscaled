@@ -227,7 +227,10 @@ agent leaves running when it exits gets SIGTERM, and SIGKILL five seconds later.
 node asks each process once, but a tool you asked to stop that is still running then is
 asked a second time, so wait for the tools you stop before you exit. A
 process that starts a session of its own and outlives its parent is out of the
-node's reach, so do not detach tools that way.
+node's reach, so do not detach tools that way. On Linux, when the node runs as the
+service that `agentiscaled up` installs, each run also has a cgroup of its own: the
+node then finds every process your agent started there, detached or not, and kills
+what is left with the cgroup.
 
 ## Permissions
 
@@ -313,7 +316,9 @@ fails with the reason and the check stops there, since every turn would fail the
 same way. Use `-owner-config=false`, `-dir-instructions=false`
 or `-dir-skills=false` to exercise a particular policy. To check a configured
 service's private sign-in, pass its `-name` and node `-data-dir` together with
-`-owner-config=false`. An unnamed private check uses a separate profile.
+`-owner-config=false`; with `-name`, `AGENTISCALE_DATA_DIR` stands in for
+`-data-dir`. An unnamed private check uses a separate profile, in a new empty
+directory unless you pass `-data-dir`.
 
 Then offer your agent on a test node and send it a task:
 

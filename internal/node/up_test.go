@@ -310,7 +310,7 @@ func TestSystemdService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`ExecStart="/usr/bin/agentiscaled" run -data-dir "/srv/node b"`, "Restart=always", "WantedBy=default.target", `Environment="PATH=/usr/bin"`} {
+	for _, want := range []string{`ExecStart="/usr/bin/agentiscaled" run -data-dir "/srv/node b"`, "Restart=always", "Delegate=yes", "WantedBy=default.target", `Environment="PATH=/usr/bin"`} {
 		if !strings.Contains(string(unit), want) {
 			t.Errorf("unit lacks %q:\n%s", want, unit)
 		}

@@ -32,9 +32,11 @@ func TestTerminalSafe(t *testing.T) {
 const testPeer = "12D3KooWJZwrF8GWoShiLjjAbSN1oRJMTBS8rbELAk2GuU5XcJ6F"
 
 func TestAnswerCommand(t *testing.T) {
+	t.Setenv(NetworkURLEnv, "")
+	t.Setenv(NetworkTokenEnv, "")
 	o := taskSendOptions{dataDir: nodestate.DefaultDataDir()}
 	ref := TaskRef{Target{PeerID: testPeer, Service: "helper"}, "a-1"}
-	if got, want := answerCommand(o, ref), `agentiscaled task send -task `+testPeer+`/helper/a-1 -- "<your answer>"`; got != want {
+	if got, want := answerCommand(o, ref), `agentiscaled task send -data-dir `+cli.ShellQuote(o.dataDir)+` -task `+testPeer+`/helper/a-1 -- "<your answer>"`; got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 	o.dataDir = "/tmp/my node"

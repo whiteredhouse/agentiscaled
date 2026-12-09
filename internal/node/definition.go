@@ -345,26 +345,6 @@ func applyDefinition(rt runtime, path string) (*agentDefinition, error) {
 	return d, nil
 }
 
-// acpPresets are runtimes that are the acp runtime with a known command
-// line: 'agent add grok-acp' is 'agent add acp -command "grok agent stdio"',
-// and -command, given, replaces the line. The agent is saved as acp.
-var acpPresets = map[string]string{
-	// Grok Build asks before a step its permission settings do not allow,
-	// which the node refuses: add --always-approve to the command line to
-	// have it approve every step itself.
-	"grok-acp": "grok agent stdio",
-}
-
-// runtimeChoices are the runtimes and presets an owner can name.
-func runtimeChoices() []string {
-	names := runtimeNames()
-	for name := range acpPresets {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
-}
-
 // modelRuntime is a runtime that can run its tasks with a model the owner
 // chose for the agent (agentConfig.Model).
 type modelRuntime interface {
@@ -372,17 +352,20 @@ type modelRuntime interface {
 }
 
 // modelFlagUsage is -model's usage in agent add and agent set.
-const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an acp agent as its sessions' model option (session/set_config_option); agy and grok cannot take one, but grok-acp can (default: the definition's, else the runtime's own)"
+const modelFlagUsage = "Model the agent runs with, which wins over its definition's: claude takes it as --model, codex and opencode as -m, and an agent on ACP (acp, or grok -acp) as its sessions' model option (session/set_config_option); agy and headless grok cannot take one (default: the definition's, else the runtime's own)"
 
 // takesModel reports whether an agent of runtime rt can run with a model
 // the owner chose (-model).
 // The headless grok runtime does not pass a model yet: an agent on it
-// runs the model its grok settings pick (grok-acp can take one).
+// runs the model its grok settings pick.
 func takesModel(rt string) bool { return rt != "agy" && rt != "grok" }
 
 // errNoModel is the error for a model given to an agent of runtime rt,
 // which cannot take one.
 func errNoModel(rt string) error {
+	if runtimes[rt].acpCommand != "" {
+		return fmt.Errorf("the %s runtime cannot take a model (-model) in headless runs: choose it in %s's own settings, or run %s as its ACP agent (-acp), which takes one", rt, rt, rt)
+	}
 	return fmt.Errorf("the %s runtime cannot take a model (-model): choose it in %s's own settings", rt, rt)
 }
 

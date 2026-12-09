@@ -37,12 +37,14 @@ const haltFile = nodestate.HaltFile
 
 // Reasons a node halts.
 const (
-	haltNetworkGone        = "network_gone"
-	haltRemoved            = "removed"
-	haltCredentialRefused  = "credential_refused"
-	haltSigningKeyRejected = "signing_key_rejected"
+	haltNetworkGone        = nodestate.HaltNetworkGone
+	haltRemoved            = nodestate.HaltRemoved
+	haltCredentialRefused  = nodestate.HaltCredentialRefused
+	haltSigningKeyRejected = nodestate.HaltSigningKeyRejected
 )
 
+// loadHalt reads the node's halt, its line worded for dataDir
+// (nodestate.LoadHalt). It never writes.
 func loadHalt(dataDir string) (*nodeHalt, error) {
 	return nodestate.LoadHalt(dataDir)
 }
@@ -57,47 +59,14 @@ func saveHalt(dataDir string, h nodeHalt) error {
 
 // newHalt is a halt with its one line, which names the fix.
 func newHalt(reason, network, dataDir string) nodeHalt {
-	fix := fmt.Sprintf("Run %s, then %s,", quoteCommand(resetCommand(dataDir)), quoteCommand(upCommand(dataDir)))
-	name := "network " + network
-	if network == "" {
-		name = "its network"
-	}
-	var msg string
-	switch reason {
-	case haltNetworkGone:
-		msg = fmt.Sprintf("This node stopped: %s no longer exists. %s to join your current network.", name, fix)
-	case haltRemoved:
-		msg = fmt.Sprintf("This node stopped: it was removed from %s. %s to join again as a new node.", name, fix)
-	case haltCredentialRefused:
-		msg = fmt.Sprintf("This node stopped: %s no longer accepts its credential. %s to join again.", name, fix)
-	case haltSigningKeyRejected:
-		msg = fmt.Sprintf("This node stopped: %s is signed with a key this node no longer trusts. %s to join again.", name, fix)
-	}
-	return nodeHalt{Reason: reason, Network: network, Message: msg, At: time.Now().UTC()}
+	return nodeHalt{Reason: reason, Network: network, Message: nodestate.HaltMessage(reason, network, dataDir), At: time.Now().UTC()}
 }
 
-// quoteCommand sets a command apart in a sentence: in single quotes, or in
-// double quotes when it quotes a path itself.
-func quoteCommand(command string) string {
-	if strings.Contains(command, "'") {
-		return `"` + command + `"`
-	}
-	return "'" + command + "'"
-}
+func quoteCommand(command string) string { return nodestate.QuoteCommand(command) }
 
-func upCommand(dataDir string) string {
-	if dataDir == defaultDataDir() {
-		return "agentiscaled up"
-	}
-	return "agentiscaled up -data-dir " + shellQuote(dataDir)
-}
+func upCommand(dataDir string) string { return nodestate.UpCommand(dataDir) }
 
-func resetCommand(dataDir string) string {
-	if dataDir == defaultDataDir() {
-		return "agentiscaled reset"
-	}
-	return "agentiscaled reset -data-dir " + shellQuote(dataDir)
-}
+func resetCommand(dataDir string) string { return nodestate.ResetCommand(dataDir) }
 
 // meshAnswer is what a failed pull from the network's mesh says about the
 // node's standing in it.

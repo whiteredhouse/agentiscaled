@@ -26,9 +26,9 @@ import (
 // grokRuntime does tasks with xAI's Grok Build CLI (grok) in the agent's
 // directory, one headless run (grok --prompt-file) per turn, with the
 // owner's own grok configuration and sign-in. It runs the unmodified grok
-// binary; the node never reads or stores its sign-in. An owner who wants
-// grok's own ACP agent runs it on the acp runtime instead
-// (-command "grok agent stdio").
+// binary; the node never reads or stores its sign-in. An agent run as
+// grok's own ACP agent (-acp, agentConfig.ACP) runs on the acp runtime
+// instead, with the command line "grok agent stdio".
 type grokRuntime struct {
 	command string
 	// cli is this agentiscaled's executable, whose network and task
@@ -130,7 +130,7 @@ func (v grokVersion) networkError() error {
 	if v.major < grokBackgroundService {
 		return nil
 	}
-	return fmt.Errorf("grok %s runs headless turns through Grok's background service, which may not pass a turn's network to the commands it runs: switch grok to its Grok Build 1 line (grok update --channel legacy-stable), run it as grok-acp, or keep this agent off the network (-network=false)", v.number)
+	return fmt.Errorf("grok %s runs headless turns through Grok's background service, which may not pass a turn's network to the commands it runs: switch grok to its Grok Build 1 line (grok update --channel legacy-stable), run it as its ACP agent (-acp), or keep this agent off the network (-network=false)", v.number)
 }
 
 // version reads `grok --version`, run in dir with a run's environment:

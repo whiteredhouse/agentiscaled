@@ -43,7 +43,7 @@ func RunTaskCancel(ctx context.Context, args []string, out, errOut io.Writer) er
 		fmt.Fprint(errOut, taskCancelUsage)
 		fs.PrintDefaults()
 	}
-	fs.StringVar(&o.dataDir, "data-dir", nodestate.DefaultDataDir(), "Data directory of the running node that sent the tasks")
+	fs.StringVar(&o.dataDir, "data-dir", nodestate.SelectedDataDir(), "Data directory of the running node that sent the tasks")
 	fs.DurationVar(&o.timeout, "timeout", cancelWait, "Give up after this long")
 	fs.BoolVar(&o.json, "json", false, "Print each task's reference, ID, state and result as a JSON array")
 	pos, err := cli.ParseInterleaved(fs, args)

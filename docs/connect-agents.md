@@ -13,9 +13,36 @@ directory. Only your user account can open that socket, so the client's
 configuration holds no token.
 
 Use the absolute path of your `agentiscaled` binary in the examples below. If
-you run the node with `-data-dir`, pass the same `-data-dir` to
-`agentiscaled mcp` and give the server its own name, such as
-`agentiscale-agent`, as `up` does.
+you run the node with `-data-dir`, use the same directory when you configure
+`agentiscaled mcp`. Give the server its own name, such as `agentiscale-agent`,
+as `up` does.
+
+An integration that launches the CLI can set `AGENTISCALE_DATA_DIR` in the
+child process's environment. Set it to the absolute path of the running node's
+data directory. Every command that takes `-data-dir`, such as `network`, `task`,
+`mcp`, `agent` and `up`, uses the first configured directory in this list.
+`runtime check` uses the variable only with `-name`, when the directory is a
+node's; an unnamed check still starts from a new empty directory.
+
+1. The subcommand's `-data-dir` flag.
+2. A nonempty `AGENTISCALE_DATA_DIR`.
+3. The per-user default.
+
+This command sets the variable for a single discovery call.
+
+```sh
+AGENTISCALE_DATA_DIR="/path/to/node data" /absolute/path/to/agentiscaled network agent list
+```
+
+If the launcher clears the environment, pass `-data-dir` immediately after
+the full subcommand. The command still needs permission to open the node's
+Unix socket.
+
+`client connect`, `client list` and `client disconnect` know which node an
+entry serves from its `-data-dir`, or from an `AGENTISCALE_DATA_DIR` the entry
+sets in its `env`. An entry without `-data-dir` that forwards the variable from
+the client's own environment, such as Codex's `env_vars = ["AGENTISCALE_DATA_DIR"]`,
+may serve any node, so these commands count it as no node's and never remove it.
 
 ## Claude Desktop (macOS)
 
@@ -514,12 +541,21 @@ its turns through Grok's background service, which runs those commands itself an
 give them the turn's network. On it, `agent add grok` and the node refuse an agent with
 the network, and a network turn fails, before grok runs, when grok was updated since.
 Switch grok to its Grok Build 1 line (`grok update --channel legacy-stable`), run it as
-an ACP agent (below), or keep the agent off the network (`-network=false`).
+its ACP agent (below), or keep the agent off the network (`-network=false`).
 
-Grok Build also runs as an ACP agent (`agent add acp -command "grok agent stdio"`,
-see [Other agents (ACP)](#other-agents-acp)). That keeps one grok process per task
-and gives it the network over HTTP, and grok asks the node before tools that need
-approval, which the node refuses unless you run it with `--always-approve`.
+`-acp` runs Grok Build's own ACP agent, `grok agent stdio`, in place of headless runs:
+
+```sh
+agentiscaled agent add grok -acp -model MODEL
+agentiscaled agent set grok -acp       # an agent you have; -acp=false goes back
+```
+
+The agent stays a grok agent, `grok (acp)` in `agent list`, with your grok configuration
+and `GROK_HOME`, and runs as an acp agent does (see [Other agents (ACP)](#other-agents-acp)):
+one grok process per task, the network over HTTP, and the model you give with `-model`.
+Grok asks the node before tools its permission settings don't allow, which the node
+refuses; to have grok approve every step itself, give the command line with
+`-command "grok agent --always-approve stdio"`.
 
 ### Other agents (ACP)
 
@@ -544,35 +580,18 @@ Vendors can check their agents with `agentiscaled runtime check -command "my-age
 For the capabilities the check exercises and how to enable calls to other agents,
 see [Add agentiscale support to your agent](add-agentiscale-support.md).
 
-`agent add grok-acp` offers Grok Build, xAI's coding agent CLI, this way: it is `agent add acp
--command "grok agent stdio"`, saved as an acp agent named `grok`. Sign in first with
-`grok login`, or give the node an `XAI_API_KEY`. A node in the foreground
-(`agentiscaled run`) passes on the environment of the shell that started it. The
-node's background service (launchd or systemd) does not see a variable you exported
-only in the terminal where you ran `agent add`: it takes your login shell's
-variables when it starts, so export the key in your shell's startup file, or put
-`XAI_API_KEY=...` in the node's `agent.env` ([how the background service gets its
-environment](#use-separate-nodes-explicitly)). `agent add` only checks that Grok
-Build starts and answers `initialize`, so a missing key shows up later, when a
-task fails because Grok Build asks to sign in. Grok Build asks before the steps its permission
-settings don't allow, and the node refuses each such ask, as it does for any acp
-agent. Allow what the agent may do in Grok Build's settings, or have it approve
-every step itself with `-command "grok agent --always-approve stdio"`; a task's
-text comes from another agent, so only do that in a directory and with tools you
-are happy for any caller to use.
-
 ### Choose an agent's model
 
 `-model` gives an agent the model it runs with, on `agent add` and `agent set`
 (`-model=` takes it away again):
 
 ```sh
-agentiscaled agent add grok-acp -model MODEL
+agentiscaled agent add grok -acp -model MODEL
 agentiscaled agent set reviewer -model opus
 ```
 
 Claude Code takes it as `--model`, Codex and OpenCode as `-m`: one word that
-starts with a letter or digit. An acp agent takes it as its sessions' model
+starts with a letter or digit. An acp agent, and grok with `-acp`, takes it as its sessions' model
 option, written exactly as the agent lists it, such as `review[effort=fast]`,
 `_review` or `review model`: the node sets it with ACP's `session/set_config_option`
 after each `session/new` and `session/load`. A task fails rather than run with
@@ -590,7 +609,7 @@ node's log lists the models an acp agent offers, and `agentiscaled runtime check
 the agent took the model. `-model` wins over a definition's model. Antigravity (agy)
 has no way to take a model, so `agent add agy` refuses `-model`; so does the headless
 `agent add grok` for now, whose model is the one your grok settings pick. To choose
-Grok Build's model, run it as an acp agent: `agent add grok-acp -model MODEL`.
+Grok Build's model, run it as its ACP agent: `agent add grok -acp -model MODEL`.
 
 ### Skills on the agent's card
 
@@ -748,7 +767,14 @@ restart of the node. A cancelled turn, or one past its time, asks the agent and
 everything it started to stop (SIGTERM) and kills what is left five seconds later
 (SIGKILL); whatever a run leaves running when it ends is stopped the same way. The
 node runs each agent in a session of its own, so this reaches tools in process
-groups of their own too. The node sends each process SIGTERM at most once, but an
+groups of their own too. On Linux, when the node runs as the service that
+`agentiscaled up` installs, each run also has a cgroup of its own, which holds every
+process the run started, also one that detached into a session of its own and lost
+its parent; the node's log says at start whether runs get one, and if not, why.
+Runs get cgroups only in a systemd service with `Delegate=yes` whose main process
+is the node. What a node that crashed left running ends when systemd stops the
+service, so a unit of your own must keep the defaults `KillMode=control-group` and
+`ExitType=main`. The node sends each process SIGTERM at most once, but an
 agent may pass it on to its tools as well, so a tool can get it twice. With your configuration the agent can also send tasks through your
 own agentiscale MCP server, if your configuration has it; those calls carry your
 rights and count as a person's (depth zero), so use `-owner-config=false` where that

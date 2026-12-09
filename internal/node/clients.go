@@ -6,16 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // mcpEntry is a client's MCP server entry that starts `agentiscaled mcp`.
@@ -23,6 +26,9 @@ type mcpEntry struct {
 	Command string            `json:"command"`
 	Args    []string          `json:"args"`
 	Env     map[string]string `json:"env,omitempty"`
+	// Forwarded names the variables the client passes on from its own
+	// environment (Codex's env_vars), whose values only it knows.
+	Forwarded []string `json:"-"`
 	// Disabled is an entry the client keeps but does not start.
 	Disabled bool `json:"-"`
 }
@@ -144,28 +150,35 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	if !strings.HasPrefix(filepath.Base(e.Command), "agentiscaled") || len(e.Args) == 0 || e.Args[0] != "mcp" {
 		return false
 	}
-	dir := ""
-	for i := 1; i < len(e.Args); i++ {
-		a := strings.TrimPrefix(strings.TrimPrefix(e.Args[i], "-"), "-")
-		if a == "data-dir" && i+1 < len(e.Args) {
-			i++
-			dir = e.Args[i]
-		} else if v, ok := strings.CutPrefix(a, "data-dir="); ok {
-			dir = v
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dir := fs.String("data-dir", e.Env[nodestate.DataDirEnv], "")
+	if err := fs.Parse(e.Args[1:]); err != nil {
+		return false
+	}
+	if fs.NFlag() != 0 {
+		// An explicit empty directory leaves socket lookup relative to the
+		// client's working directory, which we cannot determine here.
+		return *dir != "" && realAbs(*dir) == realAbs(dataDir)
+	}
+	// Without the flag, a directory the client forwards from its own
+	// environment is unknown here: the entry may serve any node, so it
+	// serves none, and nothing removes or reuses it.
+	if slices.Contains(e.Forwarded, nodestate.DataDirEnv) {
+		return false
+	}
+	if *dir != "" {
+		return realAbs(*dir) == realAbs(dataDir)
+	}
+
+	// An entry that sets or forwards its own home may have a different
+	// default.
+	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		if _, ok := e.Env[k]; ok || slices.Contains(e.Forwarded, k) {
+			return false
 		}
 	}
-	if dir == "" {
-		// The default data directory comes from the environment, and an entry
-		// that sets its own may mean another node, so only a default that
-		// this process would see counts.
-		for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
-			if _, ok := e.Env[k]; ok {
-				return false
-			}
-		}
-		dir = defaultDataDir()
-	}
-	return realAbs(dir) == realAbs(dataDir)
+	return realAbs(defaultDataDir()) == realAbs(dataDir)
 }
 
 // connectClients adds this node to each client's MCP configuration. It never
@@ -281,9 +294,10 @@ func waitForEnter(ctx context.Context, in *bufio.Reader) bool {
 }
 
 // dataDirFlag is the -data-dir flag a command for the node in dataDir
-// needs, with a leading space, or "" for the default data directory.
+// needs, with a leading space, or "" for the default data directory when
+// AGENTISCALE_DATA_DIR does not select another.
 func dataDirFlag(dataDir string) string {
-	if realAbs(dataDir) == realAbs(defaultDataDir()) {
+	if realAbs(dataDir) == realAbs(defaultDataDir()) && os.Getenv(nodestate.DataDirEnv) == "" {
 		return ""
 	}
 	return " -data-dir " + shellQuote(dataDir)
@@ -558,6 +572,8 @@ func (c *codexClient) entries(ctx context.Context) (map[string]mcpEntry, error) 
 			Command string            `json:"command"`
 			Args    []string          `json:"args"`
 			Env     map[string]string `json:"env"`
+			// EnvVars are names, or {"name": ..., "source": ...}.
+			EnvVars []json.RawMessage `json:"env_vars"`
 		} `json:"transport"`
 	}
 	if err := json.Unmarshal(b, &list); err != nil {
@@ -565,11 +581,26 @@ func (c *codexClient) entries(ctx context.Context) (map[string]mcpEntry, error) 
 	}
 	have := map[string]mcpEntry{}
 	for _, s := range list {
+		var forwarded []string
+		for _, raw := range s.Transport.EnvVars {
+			var name string
+			var named struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &name) != nil {
+				if err := json.Unmarshal(raw, &named); err != nil {
+					return nil, fmt.Errorf("codex mcp list --json: %s env_vars: %w", s.Name, err)
+				}
+				name = named.Name
+			}
+			forwarded = append(forwarded, name)
+		}
 		have[s.Name] = mcpEntry{
-			Command:  s.Transport.Command,
-			Args:     s.Transport.Args,
-			Env:      s.Transport.Env,
-			Disabled: s.Enabled != nil && !*s.Enabled,
+			Command:   s.Transport.Command,
+			Args:      s.Transport.Args,
+			Env:       s.Transport.Env,
+			Forwarded: forwarded,
+			Disabled:  s.Enabled != nil && !*s.Enabled,
 		}
 	}
 	return have, nil

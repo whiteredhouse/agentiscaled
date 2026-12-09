@@ -36,7 +36,7 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("unknown client command %q\n%s", cmd, clientsUsage)
 	}
 	fs := flag.NewFlagSet("client "+cmd, flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	names, err := parseInterleaved(fs, args[1:])
 	if err != nil {
 		return err
@@ -63,7 +63,7 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 	}
 	s, err := loadSettings(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("no node set up in %s; run 'agentiscaled up' first", dir)
+		return fmt.Errorf("no node set up in %s; run %s first", dir, quoteCommand(upCommand(dir)))
 	} else if err != nil {
 		return err
 	}

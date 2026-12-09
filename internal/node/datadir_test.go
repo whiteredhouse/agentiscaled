@@ -1,0 +1,256 @@
+package node
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
+)
+
+// The node's own commands take their -data-dir default from
+// AGENTISCALE_DATA_DIR, as the client commands do, so an exported variable
+// never splits the node from its clients.
+func TestDataDirFromEnvironment(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("APPDATA", home)
+	platformDir := nodestate.DefaultDataDir()
+	envDir := filepath.Join(home, "environment node")
+	flagDir := filepath.Join(home, "explicit node")
+	for dir, name := range map[string]string{platformDir: "platform-agent", envDir: "environment-agent", flagDir: "explicit-agent"} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeSettings(t, dir, settings{Agents: []agentConfig{{Runtime: "codex", Name: name, Dir: home}}})
+	}
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+		want string
+	}{
+		{"platform default", "", nil, "platform-agent"},
+		{"environment", envDir, nil, "environment-agent"},
+		{"explicit flag", envDir, []string{"-data-dir", flagDir}, "explicit-agent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(nodestate.DataDirEnv, tc.env)
+			var out bytes.Buffer
+			if err := RunAgent(context.Background(), append([]string{"list"}, tc.args...), &out); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), tc.want) {
+				t.Fatalf("agent list shows another node's agents, want %s:\n%s", tc.want, out.String())
+			}
+		})
+	}
+}
+
+// A node in the variable's directory is still not the default node: its
+// service, client entry and printed commands name its directory, so they
+// work from a shell without the variable.
+func TestDataDirFromEnvironmentIsNotDefault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("APPDATA", home)
+	envDir := filepath.Join(home, "environment node")
+	t.Setenv(nodestate.DataDirEnv, envDir)
+	if got := upCommand(envDir); !strings.Contains(got, "-data-dir") {
+		t.Errorf("upCommand(%q) = %q, want -data-dir", envDir, got)
+	}
+	if serviceSuffix(envDir) == "" {
+		t.Errorf("serviceSuffix(%q) is the default node's", envDir)
+	}
+	if e := mcpEntryFor("/x/agentiscaled", envDir); len(e.Args) < 3 || e.Args[2] != envDir {
+		t.Errorf("mcpEntryFor(%q) = %v, want -data-dir", envDir, e.Args)
+	}
+	if got := clientEntryName(envDir); got == "agentiscale" {
+		t.Errorf("clientEntryName(%q) is the default node's", envDir)
+	}
+}
+
+// The printed fix names the halted node's directory even for the default
+// node: in a shell whose AGENTISCALE_DATA_DIR selects a second node, a
+// bare 'agentiscaled reset' would clear the second node's enrollment.
+func TestRecoveryCommandsNameTheDefaultNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, filepath.Join(t.TempDir(), "second node"))
+	if err := os.MkdirAll(def, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := newHalt(haltRemoved, "net-1", def)
+	for _, want := range []string{resetCommand(def), upCommand(def), "reset -data-dir " + shellQuote(def), "up -data-dir " + shellQuote(def)} {
+		if !strings.Contains(h.Message, want) {
+			t.Errorf("halt line %q lacks %q", h.Message, want)
+		}
+	}
+	if strings.Contains(h.Message, "'agentiscaled reset'") || strings.Contains(h.Message, "'agentiscaled up'") {
+		t.Errorf("halt line has a bare command: %q", h.Message)
+	}
+
+	// A halt an older version saved, with bare commands, is worded anew
+	// wherever it is read, the client commands' check before any other
+	// read included, and reading never writes it: a reset between two
+	// reads of status stays done.
+	old := h
+	old.Message = "This node stopped: it was removed from network net-1. Run 'agentiscaled reset', then 'agentiscaled up', to join again as a new node."
+	if err := saveHalt(def, old); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(def, haltFile)
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodestate.CheckHalt(def); err == nil || err.Error() != h.Message {
+		t.Errorf("CheckHalt = %v, want %q", err, h.Message)
+	}
+	got, err := loadHalt(def)
+	if err != nil || got == nil || got.Message != h.Message || !got.At.Equal(old.At) {
+		t.Fatalf("loadHalt = %+v, %v; want message %q", got, err, h.Message)
+	}
+	statusOf(t, def)
+	if after, err := os.ReadFile(file); err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("reading the halt changed its file: %v\n%s", err, after)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	statusOf(t, def)
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("status after reset brought the halt back: %v", err)
+	}
+}
+
+// Codex can forward variables from its own environment (env_vars), whose
+// values the node cannot see: an entry forwarding AGENTISCALE_DATA_DIR
+// without -data-dir may serve any node, so disconnecting the default node
+// leaves it alone.
+func TestCodexForwardedDataDirIsNotTheDefaultNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	dir := t.TempDir()
+	listFile, log := filepath.Join(dir, "list.json"), filepath.Join(dir, "calls")
+	list := `[` +
+		`{"name":"second","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":["AGENTISCALE_DATA_DIR"]}},` +
+		`{"name":"third","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":[{"name":"AGENTISCALE_DATA_DIR","source":"local"}]}},` +
+		`{"name":"home","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":["HOME"]}},` +
+		`{"name":"pinned","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp","-data-dir",` + strconv.Quote(def) + `],"env_vars":["AGENTISCALE_DATA_DIR"]}}` +
+		`]`
+	if err := os.WriteFile(listFile, []byte(list), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\n*) shift; echo \"$*\" >> " + shellQuote(log) + ";;\nesac\n"
+	cmd := filepath.Join(dir, "codex")
+	if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(dir, "home")
+	if err := os.Mkdir(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c := &codexClient{command: cmd, home: home}
+
+	have, err := c.entries(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"second": false, "third": false, "home": false, "pinned": true} {
+		if got := servesNode(have[name], def); got != want {
+			t.Errorf("servesNode(%s %+v, default) = %v, want %v", name, have[name], got, want)
+		}
+	}
+
+	var out bytes.Buffer
+	disconnectClients(context.Background(), &out, []agentClient{c}, def)
+	b, _ := os.ReadFile(log)
+	if calls := strings.TrimSpace(string(b)); calls != "remove pinned" {
+		t.Errorf("codex calls %q, want only the pinned entry removed\n%s", calls, &out)
+	}
+}
+
+// A named private check reaches the named agent's profile in the node that
+// AGENTISCALE_DATA_DIR selects; an unnamed one keeps a new empty directory,
+// so the variable never puts check profiles in a node's directory.
+func TestRuntimeCheckDataDirFromEnvironment(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	data, fixtures := t.TempDir(), t.TempDir()
+	t.Setenv(nodestate.DataDirEnv, data)
+	script := filepath.Join(fixtures, "record-profile.sh")
+	record := filepath.Join(fixtures, "observed")
+	if err := os.WriteFile(script, []byte("printf '%s' \"$AGENTISCALE_CONFIG_DIR\" > \"$1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := "sh " + shellQuote(script) + " " + shellQuote(record)
+	check := func(extra ...string) string {
+		t.Helper()
+		args := append([]string{"-owner-config=false", "-command", command}, extra...)
+		if err := runRuntimeCheck(t.Context(), args, io.Discard); err == nil {
+			t.Fatal("the recording agent did not reply to initialize")
+		}
+		raw, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if got, want := check("-name", "reviewer"), filepath.Join(data, "agents", "reviewer", "profile"); got != want {
+		t.Errorf("named check profile %q, want %q", got, want)
+	}
+	if got := check(); strings.HasPrefix(got, data+string(filepath.Separator)) {
+		t.Errorf("unnamed check put its profile in the node's directory: %q", got)
+	}
+	other := t.TempDir()
+	if got, want := check("-name", "reviewer", "-data-dir", other), filepath.Join(other, "agents", "reviewer", "profile"); got != want {
+		t.Errorf("-data-dir check profile %q, want %q", got, want)
+	}
+	// An explicit empty -data-dir still asks for a new directory.
+	if got := check("-name", "reviewer", "-data-dir="); strings.HasPrefix(got, data+string(filepath.Separator)) {
+		t.Errorf("-data-dir= check used the variable's node: %q", got)
+	}
+
+	// A renamed agent keeps the key of its first name, which another agent
+	// can then take as its name: the check finds each by the settings.
+	writeSettings(t, data, settings{Agents: []agentConfig{
+		{Runtime: "acp", Name: "code-reviewer", ID: "reviewer", Command: "sh", Dir: fixtures},
+		{Runtime: "acp", Name: "reviewer", ID: "reviewer-2", Command: "sh", Dir: fixtures},
+	}})
+	if got, want := check("-name", "reviewer"), filepath.Join(data, "agents", "reviewer-2", "profile"); got != want {
+		t.Errorf("reused name's profile %q, want %q", got, want)
+	}
+	if got, want := check("-name", "code-reviewer"), filepath.Join(data, "agents", "reviewer", "profile"); got != want {
+		t.Errorf("renamed agent's profile %q, want %q", got, want)
+	}
+	writeSettings(t, data, settings{Agents: []agentConfig{
+		{Runtime: "acp", Name: "code-reviewer", ID: "reviewer", Command: "sh", Dir: fixtures},
+	}})
+	err := runRuntimeCheck(t.Context(), []string{"-owner-config=false", "-command", command, "-name", "reviewer"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), `"code-reviewer"`) {
+		t.Errorf("a name that is another agent's key: %v", err)
+	}
+
+	// A check with the owner's configuration opens no profile, so neither
+	// that name nor settings that don't parse stop it before launch.
+	ownerCheck := func() {
+		t.Helper()
+		os.Remove(record)
+		if err := runRuntimeCheck(t.Context(), []string{"-command", command, "-name", "reviewer", "-data-dir", data}, io.Discard); err == nil || strings.Contains(err.Error(), "code-reviewer") || strings.Contains(err.Error(), "load settings") {
+			t.Errorf("owner-config check stopped on the node's settings: %v", err)
+		}
+		if _, err := os.Stat(record); err != nil {
+			t.Errorf("owner-config check never launched the agent: %v", err)
+		}
+	}
+	ownerCheck()
+	if err := os.WriteFile(filepath.Join(data, settingsFile), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownerCheck()
+}

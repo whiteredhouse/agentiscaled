@@ -19,7 +19,7 @@ import (
 
 // agentSetFlags are the flags of `agent set` that change a setting, as
 // opposed to those that say how (-data-dir, -force, -y).
-var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network"}
+var agentSetFlags = []string{"name", "runtime", "acp", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network"}
 
 // runAgentSet is `agent set`: it changes the settings of an agent this
 // machine offers that it is given, and keeps the rest, the agent's state
@@ -27,12 +27,13 @@ var agentSetFlags = []string{"name", "runtime", "dir", "description", "command",
 // only adds, so that a mistyped name never changes another agent.
 func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent set", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node that offers the agent")
 	name := fs.String("name", "", "New name of the agent in your network; callers that use the old name must use this one")
-	runtimeFlag := fs.String("runtime", "", "Runtime that runs the agent's tasks ("+strings.Join(runtimeChoices(), ", ")+"); a new runtime takes its own default command unless -command is given, and grok-acp is acp with \"grok agent stdio\"")
+	runtimeFlag := fs.String("runtime", "", "Runtime that runs the agent's tasks ("+strings.Join(runtimeNames(), ", ")+"); a new runtime takes its own default command unless -command is given")
 	dir := fs.String("dir", "", "Directory the agent works in")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card; -description= takes the runtime's")
 	command := fs.String("command", "", "Command of the agent CLI; for acp, the command line that starts the agent on stdio, split into words as in a shell, so a part with a space or a backslash is quoted; -command= takes the runtime's")
+	acp := fs.Bool("acp", false, acpFlagUsage+"; -acp=false goes back to headless runs, and either takes the mode's default command unless -command is given")
 	model := fs.String("model", "", modelFlagUsage+"; -model= takes the default")
 	definition := fs.String("definition", "", "Subagent definition that gives the agent its role (.claude/agents/NAME.md or .codex/agents/NAME.toml), copied as 'agent add' copies it, also to take a changed file; -definition= takes the role away")
 	var policy agentPolicy
@@ -93,28 +94,41 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	runtimeChanged := false
 	if set["runtime"] {
 		rt := *runtimeFlag
-		preset, isPreset := acpPresets[rt]
-		if isPreset {
-			rt = "acp"
-		}
 		if _, ok := runtimes[rt]; !ok {
-			return fmt.Errorf("-runtime %q: unknown (have %s)", *runtimeFlag, strings.Join(runtimeChoices(), ", "))
+			return fmt.Errorf("-runtime %q: unknown (have %s)", *runtimeFlag, strings.Join(runtimeNames(), ", "))
 		}
 		runtimeChanged = rt != old.Runtime
 		a.Runtime = rt
-		// A preset's command line is the agent's unless -command is given.
-		if isPreset && !set["command"] {
-			set["command"], *command = true, preset
+	}
+	// Another runtime runs headless unless -acp says otherwise; -acp
+	// alone changes how this one runs.
+	if runtimeChanged {
+		a.ACP = false
+	}
+	if set["acp"] {
+		a.ACP = *acp
+	}
+	acpLine := ""
+	if a.ACP {
+		if acpLine, err = runtimeACPCommand(a.Runtime); err != nil {
+			return err
 		}
 	}
-	// Another runtime's command is not this one's.
-	if runtimeChanged && !set["command"] {
+	modeChanged := a.ACP != old.ACP
+	// Another runtime's command is not this one's, nor is a headless
+	// run's an ACP agent's.
+	if (runtimeChanged || modeChanged) && !set["command"] {
 		a.Command, a.Args = "", nil
+		if a.ACP {
+			if a.Command, a.Args, err = splitACPCommand(acpLine); err != nil {
+				return err
+			}
+		}
 	}
 	if set["model"] {
 		a.Model = *model
 	}
-	if err := checkModel(a.Runtime, a.Model); err != nil {
+	if err := checkModel(modelRuntimeOf(a.Runtime, a.ACP), a.Model); err != nil {
 		if !set["model"] {
 			return fmt.Errorf("%w, or take the agent's model away with -model=", err)
 		}
@@ -125,8 +139,13 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if set["command"] {
 		a.Command, a.Args = *command, nil
-		if a.Runtime == "acp" {
-			if a.Command, a.Args, err = splitACPCommand(*command); err != nil {
+		line := *command
+		// -command= takes the runtime's, which for -acp is its ACP line.
+		if line == "" && a.ACP {
+			line = acpLine
+		}
+		if a.runsACP() {
+			if a.Command, a.Args, err = splitACPCommand(line); err != nil {
 				return err
 			}
 		}
@@ -216,7 +235,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	// owner's, may need a sign-in, which a terminal can take now.
 	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged) {
 		ask := &wizard{in: bufio.NewReader(os.Stdin), out: out}
-		offer := &agentOffer{runtime: a.Runtime, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
+		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
 		}
@@ -314,7 +333,7 @@ func busyAgentsError(ctx context.Context, dataDir string, nodeRuns bool, only ..
 // runAgentRename is `agent rename OLD NEW`, which is `agent set OLD -name NEW`.
 func runAgentRename(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent rename", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node that offers the agent")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node that offers the agent")
 	force := fs.Bool("force", false, "Rename the agent even while it has a task running or waiting for an answer, which the change cancels")
 	fs.Usage = func() {
 		fmt.Fprint(fs.Output(), "usage: agentiscaled agent rename OLD NEW\n\nGives an agent this machine offers a new name in your network, as 'agentiscaled agent set OLD -name NEW' does.\nIt keeps its state; whatever calls it by its old name needs the new one.\n\n")

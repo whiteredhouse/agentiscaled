@@ -7,8 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 )
+
+// DataDirEnv selects the node's data directory for every command that
+// takes -data-dir, unless the flag is given.
+const DataDirEnv = "AGENTISCALE_DATA_DIR"
 
 // DefaultDataDir locates this user's node data.
 func DefaultDataDir() string {
@@ -17,6 +24,17 @@ func DefaultDataDir() string {
 		return ".agentiscale"
 	}
 	return filepath.Join(dir, "agentiscale")
+}
+
+// SelectedDataDir is the default of a command's -data-dir: a nonempty
+// DataDirEnv, else DefaultDataDir. Only the flag's default changes: a node
+// in another directory than DefaultDataDir is still told apart from the
+// default one (its service, client entry and printed commands name it).
+func SelectedDataDir() string {
+	if dir := os.Getenv(DataDirEnv); dir != "" {
+		return dir
+	}
+	return DefaultDataDir()
 }
 
 // RuntimeConfigDir resolves the configured or default owner runtime directory.
@@ -60,7 +78,68 @@ func LoadHalt(dataDir string) (*Halt, error) {
 	if err := json.Unmarshal(b, &h); err != nil {
 		return nil, fmt.Errorf("%s: %w", HaltFile, err)
 	}
+	// The line is worded here, in memory, for every reader: a halt saved by
+	// an older version names a bare 'agentiscaled reset', which in a shell
+	// whose DataDirEnv selects another node would clear that node. Reading
+	// never writes the file, so a reset between two reads stays done.
+	dir := dataDir
+	if abs, err := filepath.Abs(dataDir); err == nil {
+		dir = abs
+	}
+	if msg := HaltMessage(h.Reason, h.Network, dir); msg != "" {
+		h.Message = msg
+	}
 	return &h, nil
+}
+
+// Reasons a node halts.
+const (
+	HaltNetworkGone        = "network_gone"
+	HaltRemoved            = "removed"
+	HaltCredentialRefused  = "credential_refused"
+	HaltSigningKeyRejected = "signing_key_rejected"
+)
+
+// HaltMessage is a halt's one line, which names the fix for the node in
+// dataDir, or "" for a reason it does not know.
+func HaltMessage(reason, network, dataDir string) string {
+	fix := fmt.Sprintf("Run %s, then %s,", QuoteCommand(ResetCommand(dataDir)), QuoteCommand(UpCommand(dataDir)))
+	name := "network " + network
+	if network == "" {
+		name = "its network"
+	}
+	switch reason {
+	case HaltNetworkGone:
+		return fmt.Sprintf("This node stopped: %s no longer exists. %s to join your current network.", name, fix)
+	case HaltRemoved:
+		return fmt.Sprintf("This node stopped: it was removed from %s. %s to join again as a new node.", name, fix)
+	case HaltCredentialRefused:
+		return fmt.Sprintf("This node stopped: %s no longer accepts its credential. %s to join again.", name, fix)
+	case HaltSigningKeyRejected:
+		return fmt.Sprintf("This node stopped: %s is signed with a key this node no longer trusts. %s to join again.", name, fix)
+	}
+	return ""
+}
+
+// UpCommand and ResetCommand name the node's directory even for the
+// default node: they may run in a shell whose DataDirEnv selects another
+// node, which a bare reset would clear.
+func UpCommand(dataDir string) string {
+	return "agentiscaled up -data-dir " + cli.ShellQuote(dataDir)
+}
+
+// ResetCommand is UpCommand's reset.
+func ResetCommand(dataDir string) string {
+	return "agentiscaled reset -data-dir " + cli.ShellQuote(dataDir)
+}
+
+// QuoteCommand sets a command apart in a sentence: in single quotes, or in
+// double quotes when it quotes a path itself.
+func QuoteCommand(command string) string {
+	if strings.Contains(command, "'") {
+		return `"` + command + `"`
+	}
+	return "'" + command + "'"
 }
 
 // CheckHalt returns the node's own diagnostic before a client tries its socket.

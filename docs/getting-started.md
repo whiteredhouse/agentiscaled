@@ -438,6 +438,12 @@ A node in a data directory of its own, such as one run apart for testing, takes
 agent apps, if you connect it with `client connect -data-dir <dir>`, is named after
 the directory, such as `agentiscale-reviewer`.
 
+Instead of `-data-dir` on each command, you can set `AGENTISCALE_DATA_DIR` to the
+node's directory: every command that takes `-data-dir` uses it unless you pass the
+flag (`runtime check` only with `-name`). The node it selects is still a node of its own, not the default one: its
+service, its server in your agent apps and the commands that `agentiscaled` prints
+name its directory, so they work from a shell without the variable.
+
 Nodes set up by older versions for one agent each, in directories such as
 `agentiscale-codex-2` or `agentiscale-<name>`, stay independent: this version does not
 move their agents or remove their services. To move such an agent onto the default

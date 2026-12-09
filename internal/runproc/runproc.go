@@ -30,11 +30,20 @@
 // its parent, and the ID come round again, all within that moment.
 //
 // A process that both starts a session of its own and outlives its parent
-// before the run is stopped is out of reach: only a cgroup (Linux) can hold
-// such a process.
+// before the run is stopped is out of reach of all this. Where the node has
+// a cgroup to give each run (Contain), the run's cgroup is what holds its
+// processes instead: the kernel puts each process a run starts in it, the
+// agent starts in it, and nothing a process does to its session or parent
+// takes it out. A stop then asks each process in the cgroup once, as above,
+// and the kill at the end of the grace period is the kernel's, of the whole
+// cgroup at once (cgroup.kill), so that a process forked as it happens is
+// killed too. A process in the cgroup stays listed until it exits, so the
+// run's processes are found, and their IDs checked, also after the agent
+// has been reaped.
 package runproc
 
 import (
+	"fmt"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -48,6 +57,8 @@ const pollEvery = 50 * time.Millisecond
 type Run struct {
 	cmd   *exec.Cmd
 	grace time.Duration
+	// cg, once the run has started, is its cgroup, if it has one.
+	cg *runCgroup
 
 	mu sync.Mutex
 	// seen are the run's processes found while the agent still ran, by
@@ -84,14 +95,38 @@ func New(cmd *exec.Cmd, grace time.Duration) *Run {
 
 // Run starts the command and waits for it.
 func (r *Run) Run() error {
-	if err := r.cmd.Start(); err != nil {
+	if err := r.Start(); err != nil {
 		return err
 	}
 	return r.Wait()
 }
 
-// Start starts the command.
-func (r *Run) Start() error { return r.cmd.Start() }
+// Start starts the command, in a cgroup of its own where Contain found
+// where to make one.
+func (r *Run) Start() error {
+	cg, err := newRunCgroup()
+	if err != nil {
+		return fmt.Errorf("give the run a cgroup of its own: %w", err)
+	}
+	if cg == nil {
+		return r.cmd.Start()
+	}
+	cg.attach(r.cmd.SysProcAttr)
+	// Set first: a cancel of the command's context may stop the run as
+	// soon as it has started.
+	r.mu.Lock()
+	r.cg = cg
+	r.mu.Unlock()
+	err = r.cmd.Start()
+	cg.started()
+	if err != nil {
+		r.mu.Lock()
+		r.cg = nil
+		r.mu.Unlock()
+		cg.remove()
+	}
+	return err
+}
 
 // Wait waits for the agent to exit, stops what it left running, and then
 // reaps it, returning what cmd.Wait does.
@@ -102,18 +137,28 @@ func (r *Run) Wait() error {
 	return r.Reap()
 }
 
-// Reap reaps the agent, once it has exited (cmd.Wait). No signal goes to
-// the run's processes from then on, since their IDs may be others'.
+// Reap reaps the agent, once it has exited (cmd.Wait). Without a cgroup,
+// no signal goes to the run's processes from then on, since their IDs may
+// be others'. With one, whatever is still in it is stopped as leftovers
+// are, and the cgroup removed.
 func (r *Run) Reap() error {
 	r.end()
-	return r.cmd.Wait()
+	err := r.cmd.Wait()
+	r.mu.Lock()
+	cg := r.cg
+	r.mu.Unlock()
+	if cg != nil {
+		r.EndLeftovers()
+		cg.remove()
+	}
+	return err
 }
 
 // Stop asks the run's processes to stop, also those found later, and kills
 // what is left of them after the grace period. Only the first stop counts.
 func (r *Run) Stop() {
 	r.mu.Lock()
-	if r.over || !r.deadline.IsZero() {
+	if !r.reachableLocked() || !r.deadline.IsZero() {
 		r.mu.Unlock()
 		return
 	}
@@ -130,7 +175,7 @@ func (r *Run) Stop() {
 func (r *Run) ask(deadline time.Time) bool {
 	for {
 		r.mu.Lock()
-		if r.over {
+		if !r.reachableLocked() {
 			r.mu.Unlock()
 			return false
 		}
@@ -151,7 +196,7 @@ func (r *Run) ask(deadline time.Time) bool {
 func (r *Run) Kill() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.over {
+	if r.reachableLocked() {
 		r.signalLocked(syscall.SIGKILL)
 	}
 }
@@ -162,7 +207,7 @@ func (r *Run) Kill() {
 // stopped when asked.
 func (r *Run) EndLeftovers() {
 	r.mu.Lock()
-	if r.over {
+	if !r.reachableLocked() {
 		r.mu.Unlock()
 		return
 	}
@@ -174,6 +219,10 @@ func (r *Run) EndLeftovers() {
 	r.mu.Unlock()
 	r.ask(deadline)
 }
+
+// reachableLocked says whether a signal may go to the run's processes: with
+// a cgroup always, else until the agent is about to be reaped.
+func (r *Run) reachableLocked() bool { return r.cg != nil || !r.over }
 
 // end marks the agent as about to be reaped.
 func (r *Run) end() {
@@ -188,6 +237,18 @@ func (r *Run) end() {
 // before its grace period is over.
 func (r *Run) signalLocked(sig syscall.Signal) int {
 	members := r.membersLocked()
+	left := len(members)
+	if r.cg != nil && left == 0 && r.cg.populated() {
+		// A process the scan missed, such as one that moved into a
+		// cgroup below the run's as the scan read them, is still there:
+		// it counts, so that a stop looks again until its grace period
+		// is over.
+		left = 1
+	}
+	if sig == syscall.SIGKILL && r.cg != nil {
+		r.cg.kill()
+		return left
+	}
 	for _, p := range members {
 		if sig == syscall.SIGTERM {
 			key := proc{pid: p.pid, start: p.start}
@@ -198,16 +259,20 @@ func (r *Run) signalLocked(sig syscall.Signal) int {
 		}
 		send(p, sig)
 	}
-	return len(members)
+	return left
 }
 
-// membersLocked finds the run's live processes: the members of its session,
-// the processes seen before that are still the same, and the descendants
-// of all of these. It remembers them, so that one that leaves the session
-// and loses its parent is still found.
+// membersLocked finds the run's live processes: those in its cgroup, if it
+// has one. Else the members of its session, the processes seen before that
+// are still the same, and the descendants of all of these. It remembers
+// them, so that one that leaves the session and loses its parent is still
+// found.
 func (r *Run) membersLocked() []proc {
 	if r.cmd.Process == nil {
 		return nil
+	}
+	if r.cg != nil {
+		return r.cg.members()
 	}
 	leader := r.cmd.Process.Pid
 	procs, err := list()
