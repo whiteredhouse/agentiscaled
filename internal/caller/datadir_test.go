@@ -129,3 +129,33 @@ func TestHostedTaskFollowUpUsesTurnNetwork(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// A halt an older version saved names a bare 'agentiscaled reset'. The
+// first client command after an upgrade shows the fix for the node it
+// asked, by directory, not one the shell's AGENTISCALE_DATA_DIR would
+// reset.
+func TestClientShowsLegacyHaltWithItsDirectory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("APPDATA", home)
+	t.Setenv(NetworkURLEnv, "")
+	t.Setenv(NetworkTokenEnv, "")
+	def := nodestate.DefaultDataDir()
+	t.Setenv("AGENTISCALE_DATA_DIR", filepath.Join(home, "second node"))
+	if err := os.MkdirAll(def, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := `{"reason":"removed","network":"net-1","message":"This node stopped: it was removed from network net-1. Run 'agentiscaled reset', then 'agentiscaled up', to join again as a new node."}`
+	if err := os.WriteFile(filepath.Join(def, nodestate.HaltFile), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := RunNetwork(t.Context(), []string{"agent", "list", "-data-dir", def}, nil, io.Discard, io.Discard)
+	want := nodestate.QuoteCommand(nodestate.ResetCommand(def))
+	if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "'agentiscaled reset'") {
+		t.Fatalf("got %v, want the fix %s", err, want)
+	}
+	if b, _ := os.ReadFile(filepath.Join(def, nodestate.HaltFile)); string(b) != legacy {
+		t.Errorf("the client rewrote the halt:\n%s", b)
+	}
+}

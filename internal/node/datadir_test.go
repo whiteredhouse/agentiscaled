@@ -95,19 +95,37 @@ func TestRecoveryCommandsNameTheDefaultNode(t *testing.T) {
 		t.Errorf("halt line has a bare command: %q", h.Message)
 	}
 
-	// A halt an older version saved, with bare commands, is worded again
-	// when the node reads it, so the clients that show it read the fix too.
+	// A halt an older version saved, with bare commands, is worded anew
+	// wherever it is read, the client commands' check before any other
+	// read included, and reading never writes it: a reset between two
+	// reads of status stays done.
 	old := h
 	old.Message = "This node stopped: it was removed from network net-1. Run 'agentiscaled reset', then 'agentiscaled up', to join again as a new node."
 	if err := saveHalt(def, old); err != nil {
 		t.Fatal(err)
 	}
+	file := filepath.Join(def, haltFile)
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := nodestate.CheckHalt(def); err == nil || err.Error() != h.Message {
+		t.Errorf("CheckHalt = %v, want %q", err, h.Message)
+	}
 	got, err := loadHalt(def)
 	if err != nil || got == nil || got.Message != h.Message || !got.At.Equal(old.At) {
 		t.Fatalf("loadHalt = %+v, %v; want message %q", got, err, h.Message)
 	}
-	if err := nodestate.CheckHalt(def); err == nil || err.Error() != h.Message {
-		t.Errorf("CheckHalt after loadHalt = %v, want %q", err, h.Message)
+	statusOf(t, def)
+	if after, err := os.ReadFile(file); err != nil || !bytes.Equal(after, before) {
+		t.Fatalf("reading the halt changed its file: %v\n%s", err, after)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	statusOf(t, def)
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("status after reset brought the halt back: %v", err)
 	}
 }
 
