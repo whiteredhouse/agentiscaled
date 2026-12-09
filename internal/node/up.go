@@ -172,7 +172,7 @@ func networkFromMeshURL(meshURL string) string {
 // node in the foreground with the settings `up` saved.
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -795,7 +795,7 @@ var (
 // and `up` starts it again without signing in.
 func RunDown(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -817,7 +817,7 @@ func RunDown(args []string, out io.Writer) error {
 // RunStatus is `agentiscaled status`.
 func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "Data directory of the node")
+	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

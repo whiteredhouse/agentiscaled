@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -17,13 +16,6 @@ import (
 )
 
 const DefaultTaskDeadline = 15 * time.Minute
-
-func defaultClientDataDir() string {
-	if dir := os.Getenv(nodestate.ClientDataDirEnv); dir != "" {
-		return dir
-	}
-	return nodestate.DefaultDataDir()
-}
 
 const MaxProgressLine = 200
 
@@ -73,7 +65,7 @@ func openClient(ctx context.Context, dataDir string) (*Client, error) {
 // RunMCP serves the owner's MCP bridge on standard input and output.
 func RunMCP(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	dir := fs.String("data-dir", defaultClientDataDir(), "Data directory of the running agentiscaled")
+	dir := fs.String("data-dir", nodestate.SelectedDataDir(), "Data directory of the running agentiscaled")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

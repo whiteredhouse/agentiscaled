@@ -19,8 +19,8 @@ as `up` does.
 
 An integration that launches the CLI can set `AGENTISCALE_DATA_DIR` in the
 child process's environment. Set it to the absolute path of the running node's
-data directory. The `network`, `task` and `mcp` commands use the first
-configured directory in this list.
+data directory. Every command that takes `-data-dir`, such as `network`, `task`,
+`mcp`, `agent` and `up`, uses the first configured directory in this list.
 
 1. The subcommand's `-data-dir` flag.
 2. A nonempty `AGENTISCALE_DATA_DIR`.

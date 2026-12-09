@@ -16,6 +16,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 const taskSendUsage = `usage: agentiscaled task send [flags] AGENT [MESSAGE]
@@ -80,7 +81,7 @@ func RunTaskSend(ctx context.Context, args []string, stdin io.Reader, out, errOu
 		fmt.Fprint(errOut, taskSendUsage)
 		fs.PrintDefaults()
 	}
-	fs.StringVar(&o.dataDir, "data-dir", defaultClientDataDir(), "Data directory of the running node that sends the task")
+	fs.StringVar(&o.dataDir, "data-dir", nodestate.SelectedDataDir(), "Data directory of the running node that sends the task")
 	fs.StringVar(&o.peer, "peer", "", "Peer ID of the node that offers AGENT, when several do")
 	fs.StringVar(&o.taskID, "task", "", "Reference (PEER/AGENT/TASK-ID) of a task waiting for your answer (input required): MESSAGE answers its question")
 	fs.DurationVar(&o.timeout, "timeout", DefaultTaskDeadline, "Give up and cancel the task after this long")

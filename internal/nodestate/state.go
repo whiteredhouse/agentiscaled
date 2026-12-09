@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// ClientDataDirEnv selects the running node for a client command.
-const ClientDataDirEnv = "AGENTISCALE_DATA_DIR"
+// DataDirEnv selects the node's data directory for every command that
+// takes -data-dir, unless the flag is given.
+const DataDirEnv = "AGENTISCALE_DATA_DIR"
 
 // DefaultDataDir locates this user's node data.
 func DefaultDataDir() string {
@@ -20,6 +21,17 @@ func DefaultDataDir() string {
 		return ".agentiscale"
 	}
 	return filepath.Join(dir, "agentiscale")
+}
+
+// SelectedDataDir is the default of a command's -data-dir: a nonempty
+// DataDirEnv, else DefaultDataDir. Only the flag's default changes: a node
+// in another directory than DefaultDataDir is still told apart from the
+// default one (its service, client entry and printed commands name it).
+func SelectedDataDir() string {
+	if dir := os.Getenv(DataDirEnv); dir != "" {
+		return dir
+	}
+	return DefaultDataDir()
 }
 
 // RuntimeConfigDir resolves the configured or default owner runtime directory.

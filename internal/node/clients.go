@@ -148,7 +148,7 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	}
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	dir := fs.String("data-dir", e.Env[nodestate.ClientDataDirEnv], "")
+	dir := fs.String("data-dir", e.Env[nodestate.DataDirEnv], "")
 	if err := fs.Parse(e.Args[1:]); err != nil {
 		return false
 	}
