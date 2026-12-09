@@ -69,7 +69,7 @@ func saveHalt(dataDir string, h nodeHalt) error {
 
 // newHalt is a halt with its one line, which names the fix.
 func newHalt(reason, network, dataDir string) nodeHalt {
-	fix := fmt.Sprintf("Run '%s', then '%s',", resetCommand(dataDir), upCommand(dataDir))
+	fix := fmt.Sprintf("Run %s, then %s,", quoteCommand(resetCommand(dataDir)), quoteCommand(upCommand(dataDir)))
 	name := "network " + network
 	if network == "" {
 		name = "its network"
@@ -86,6 +86,15 @@ func newHalt(reason, network, dataDir string) nodeHalt {
 		msg = fmt.Sprintf("This node stopped: %s is signed with a key this node no longer trusts. %s to join again.", name, fix)
 	}
 	return nodeHalt{Reason: reason, Network: network, Message: msg, At: time.Now().UTC()}
+}
+
+// quoteCommand sets a command apart in a sentence: in single quotes, or in
+// double quotes when it quotes a path itself.
+func quoteCommand(command string) string {
+	if strings.Contains(command, "'") {
+		return `"` + command + `"`
+	}
+	return "'" + command + "'"
 }
 
 // upCommand and resetCommand name the node's directory even for the

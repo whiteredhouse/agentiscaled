@@ -86,6 +86,7 @@ func TestAgentSetChangesOnlyWhatItIsGiven(t *testing.T) {
 	}{
 		{[]string{"set", "-data-dir", def, "helper", "-runtime", "nope"}, "unknown"},
 		{[]string{"set", "-data-dir", def, "helper", "-runtime", "acp"}, "needs the agent's command"},
+		{[]string{"set", "-data-dir", def, "helper", "-runtime", "acp", "-command", `"my-agent acp`}, "never closed"},
 		{[]string{"set", "-data-dir", def, "helper", "-name", "Bad.Name"}, "lowercase"},
 		{[]string{"set", "-data-dir", def, "helper", "-dir", filepath.Join(other, "missing")}, "not a directory"},
 	} {
@@ -558,7 +559,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 	if err := fs.Parse([]string{"-agent", "codex", "-agent-dir", t.TempDir(), "-agent-command", command}); err != nil {
 		t.Fatal(err)
 	}
-	c.agents = []agentConfig{*agent()}
+	c.agents = []agentConfig{*parsedAgent(t, agent)}
 	if agents, err = newAgents(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
@@ -854,8 +855,73 @@ func TestAgentNetworkSetting(t *testing.T) {
 		if err := fs.Parse(append([]string{"-agent", "codex", "-agent-dir", t.TempDir(), "-agent-command", command}, tc.args...)); err != nil {
 			t.Fatal(err)
 		}
-		if a := agent(); a.NoNetwork != tc.want {
+		if a := parsedAgent(t, agent); a.NoNetwork != tc.want {
 			t.Errorf("run %v: NoNetwork %v, want %v", tc.args, a.NoNetwork, tc.want)
 		}
+	}
+}
+
+// -model is saved with the agent, which agent list shows, and agent set
+// changes or clears it; a runtime that cannot take one refuses it
+// (RT-CFG-4).
+func TestAgentModelSetting(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-model", "gpt-5-codex"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].Model != "gpt-5-codex" {
+		t.Fatalf("saved: %+v", s.Agents[0])
+	}
+	if out, err := runAgentOut(def, "list"); err != nil || !strings.Contains(out, "gpt-5-codex") {
+		t.Fatalf("list: %v\n%s", err, out)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"add", "-data-dir", def, "agy", "-y", "-name", "other", "-dir", t.TempDir(), "-model", "x"}, "cannot take a model"},
+		{[]string{"add", "-data-dir", def, "codex", "-y", "-name", "other", "-dir", t.TempDir(), "-command", command, "-model", "son net"}, "-model"},
+		{[]string{"set", "-data-dir", def, "helper", "-runtime", "agy"}, "-model="},
+		{[]string{"set", "-data-dir", def, "helper", "-model", "a b"}, "-model"},
+	} {
+		if err := RunAgent(ctx, tc.args, io.Discard); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: %v, want %q", tc.args, err, tc.want)
+		}
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-model", "gpt-5"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].Model != "gpt-5" {
+		t.Fatalf("after set -model: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-model="}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); s.Agents[0].Model != "" {
+		t.Fatalf("after set -model=: %+v", s.Agents[0])
+	}
+}
+
+// parsedAgent is the agent of agentFlags once its flags are parsed.
+func parsedAgent(t *testing.T, agent func() (*agentConfig, error)) *agentConfig {
+	t.Helper()
+	a, err := agent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// A node run in the foreground reports an ACP command line it can't split,
+// rather than looking for a program named by the whole line.
+func TestRunAgentReportsAMalformedACPCommand(t *testing.T) {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	agent := agentFlags(fs)
+	if err := fs.Parse([]string{"-agent", "acp", "-agent-dir", t.TempDir(), "-agent-command", "'my-agent acp"}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := agent(); err == nil || !strings.Contains(err.Error(), "-agent-command") || !strings.Contains(err.Error(), "never closed") {
+		t.Fatalf("agent %+v, %v; want the unclosed quote reported", a, err)
 	}
 }

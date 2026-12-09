@@ -79,7 +79,7 @@ for a in "$@"; do if [ "$a" = resume ]; then answer='{"status":"done","text":"he
 while [ $# -gt 0 ]; do if [ "$1" = --output-last-message ]; then echo "$answer" > "$2"; fi; shift; done
 echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001"}'
 `
-	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+	if err := writeExecutable(helper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	codexHome := t.TempDir()

@@ -123,8 +123,9 @@ agent](getting-started.md#drain-an-agent)). The table's STATUS column says
 Each agent also shows what runs it, as its node says: the table's RUNTIME column
 and `runtime` in JSON (`codex`, `claude`, `agy`, `opencode`, `grok` or `acp`). An agent on a node too old to
 say has none, and the table shows `-`. The MODEL column and `model` in JSON say
-which model the agent asks for: the one its [definition](#give-an-agent-a-subagents-role)
-sets, or `(default)` in the table (`""` in JSON) when it sets none and its runtime
+which model the agent asks for: the one `-model` gives it (see [Choose an agent's
+model](#choose-an-agents-model)), else the one its [definition](#give-an-agent-a-subagents-role)
+sets, or `(default)` in the table (`""` in JSON) when neither does and its runtime
 picks the model when it runs, from your own settings for example. A node too
 old to say leaves `model` out, and the table shows `-`. The node writes these
 values itself, so they describe the agent but grant nothing.
@@ -549,7 +550,7 @@ approval, which the node refuses unless you run it with `--always-approve`.
 
 `agent add acp` offers any agent that speaks the
 [Agent Client Protocol](https://agentclientprotocol.com) on stdio. Give its command
-line, split at spaces:
+line, quoting a part that holds a space or a backslash as you would in a shell:
 
 ```sh
 agentiscaled agent add acp -command "my-agent acp" -dir ~/work/my-project
@@ -567,6 +568,38 @@ that the agent needs to sign in, check the node log for the local login command.
 Vendors can check their agents with `agentiscaled runtime check -command "my-agent acp"`.
 For the capabilities the check exercises and how to enable calls to other agents,
 see [Add agentiscale support to your agent](add-agentiscale-support.md).
+
+### Choose an agent's model
+
+`-model` gives an agent the model it runs with, on `agent add` and `agent set`
+(`-model=` takes it away again):
+
+```sh
+agentiscaled agent add acp -command "grok agent stdio" -model MODEL
+agentiscaled agent set reviewer -model opus
+```
+
+Claude Code takes it as `--model`, Codex and OpenCode as `-m`: one word that
+starts with a letter or digit. An acp agent takes it as its sessions' model
+option, written exactly as the agent lists it, such as `review[effort=fast]`,
+`_review` or `review model`: the node sets it with ACP's `session/set_config_option`
+after each `session/new` and `session/load`. A task fails rather than run with
+another model when the agent lists no model option, does not offer that model, or
+still shows another model current in its answer to `session/set_config_option`.
+An agent may also switch models itself, falling back on rate limits for example,
+and report it (`config_option_update`): before a prompt, the node sets the model
+again when the agent's last report shows another; a report of another model from
+then until the turn ends fails the turn.
+
+`agent list` shows the model you gave, but callers see only a model of up to 128
+letters, digits and `._:/@[]-`, so `network agent list` shows `-` for another. The
+node's log lists the models an acp agent offers, and `agentiscaled runtime check
+-command "my-agent acp"` shows them too; with `-model`, its `model` line says whether
+the agent took the model. `-model` wins over a definition's model. Antigravity (agy)
+has no way to take a model, so `agent add agy` refuses `-model`; so does the headless
+`agent add grok` for now, whose model is the one your grok settings pick. To choose
+Grok Build's model, run it as an acp agent: `agent add acp -command "grok agent
+stdio" -model MODEL`.
 
 ### Skills on the agent's card
 
@@ -679,8 +712,8 @@ written for, and never widens the agent's permissions; on the other runtime
 (to those of Read, Grep and Glob it names, with `-owner-config=false`); MCP tools
 in that list are not built-in and are left out. A Codex agent's `model` and
 `model_reasoning_effort` apply, and `sandbox_mode = "read-only"` makes a run with
-your configuration read-only; other sandbox modes are ignored. The model the
-file sets is the agent's model in `agent list`, `network agent list` and the
+your configuration read-only; other sandbox modes are ignored. Unless `-model`
+gives the agent another, the model the file sets is the agent's model in `agent list`, `network agent list` and the
 console; on the other runtime, and without a definition, the tables say `(default)`.
 
 Each task starts a fresh session with none of the caller's conversation, so it
@@ -724,7 +757,14 @@ restart of the node. A cancelled turn, or one past its time, asks the agent and
 everything it started to stop (SIGTERM) and kills what is left five seconds later
 (SIGKILL); whatever a run leaves running when it ends is stopped the same way. The
 node runs each agent in a session of its own, so this reaches tools in process
-groups of their own too. The node sends each process SIGTERM at most once, but an
+groups of their own too. On Linux, when the node runs as the service that
+`agentiscaled up` installs, each run also has a cgroup of its own, which holds every
+process the run started, also one that detached into a session of its own and lost
+its parent; the node's log says at start whether runs get one, and if not, why.
+Runs get cgroups only in a systemd service with `Delegate=yes` whose main process
+is the node. What a node that crashed left running ends when systemd stops the
+service, so a unit of your own must keep the defaults `KillMode=control-group` and
+`ExitType=main`. The node sends each process SIGTERM at most once, but an
 agent may pass it on to its tools as well, so a tool can get it twice. With your configuration the agent can also send tasks through your
 own agentiscale MCP server, if your configuration has it; those calls carry your
 rights and count as a person's (depth zero), so use `-owner-config=false` where that
@@ -787,8 +827,12 @@ from its own credential (`/oauth/token` on its local API) and seals: it allows o
 A2A calls (`a2a://*`), names the node, so it works only through it, and expires
 when the task's running time is up. The agent's run reaches it as one more MCP
 server, `agentiscale-network`, on a loopback port of the node, with a bearer
-credential of its own: a secret of that server's, the same over the task's turns,
-which is no credential anywhere else and whose tools run only while a turn runs. The server holds the turn's token and makes the calls with it: `--mcp-config` in a file only you can read, outside the
+credential of its own: a secret of that server's, which is no credential anywhere
+else and whose tools run only while a turn runs. A Claude Code, Codex or grok run
+gets a bearer of that run's own, which the node revokes when the run ends, so a
+bearer seen in one turn does not work in the task's later turns. An ACP agent that
+takes the server over HTTP, whose process may stay for the task's next turn, gets the
+task's bearer, the same over the task's turns. The server holds the turn's token and makes the calls with it: `--mcp-config` in a file only you can read, outside the
 agent's directory, with its tools allowed, for Claude Code; `-c mcp_servers.agentiscale-network.*`
 with the bearer in `AGENTISCALE_NETWORK_TOKEN`, which the commands Codex runs do not
 get, and its tools approved, for Codex. agy takes an MCP server for one run only

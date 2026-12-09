@@ -47,7 +47,7 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	if !savedSettings {
 		// A node run directly with flags has a store but no saved settings.
 		if _, err := os.Stat(filepath.Join(dir, meshnode.StoreFile)); errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("no node set up in %s: run 'agentiscaled up'", dir)
+			return fmt.Errorf("no node set up in %s: run %s", dir, quoteCommand(upCommand(dir)))
 		} else if err != nil {
 			return err
 		}

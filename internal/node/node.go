@@ -27,6 +27,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 type config struct {
@@ -78,7 +79,9 @@ func RunForeground(ctx context.Context) error {
 	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
 	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
 	flag.Parse()
-	if a := agent(); a != nil {
+	if a, err := agent(); err != nil {
+		return err
+	} else if a != nil {
 		c.agents = []agentConfig{*a}
 	}
 	// A join code is redeemed at a control service, the hosted one unless
@@ -133,6 +136,11 @@ type agentConfig struct {
 	// it only from the agent's state (definitionCopy), whatever directory
 	// this names.
 	Definition string `json:"definition,omitempty"`
+	// Model is the model the agent asks its runtime for (-model), which
+	// wins over its definition's; empty for the definition's or the
+	// runtime's default. An acp agent chooses it in each session by its
+	// model configuration option (acpRuntime.chooseModel).
+	Model string `json:"model,omitempty"`
 	// What the agent may not take from Dir or the owner; it takes all when
 	// these are unset (agentPolicy).
 	IgnoreDirInstructions bool `json:"ignore_dir_instructions,omitempty"`
@@ -235,8 +243,9 @@ func (a *agentConfig) setPolicy(p agentPolicy) {
 
 // agentFlags are the flags of the one agent a node run in the foreground
 // without `up` may offer. The returned function gives that agent after the
-// flags are parsed, or nil without -agent.
-func agentFlags(fs *flag.FlagSet) func() *agentConfig {
+// flags are parsed, or nil without -agent, or the error of an ACP command
+// line it can't split.
+func agentFlags(fs *flag.FlagSet) func() (*agentConfig, error) {
 	var a agentConfig
 	var policy agentPolicy
 	fs.StringVar(&a.Runtime, "agent", "", "Serve an A2A agent to the network, run by this runtime ("+strings.Join(runtimeNames(), ", ")+"); empty serves none")
@@ -248,9 +257,9 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 	fs.BoolVar(&policy.DirSkills, "agent-dir-skills", true, "Let the agent load the skills of -agent-dir; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "agent-owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in -data-dir")
 	network := fs.Bool("agent-network", true, networkFlagUsage("-agent-owner-config"))
-	return func() *agentConfig {
+	return func() (*agentConfig, error) {
 		if a.Runtime == "" {
-			return nil
+			return nil, nil
 		}
 		a.setPolicy(policy)
 		a.NoNetwork = !*network
@@ -261,10 +270,12 @@ func agentFlags(fs *flag.FlagSet) func() *agentConfig {
 		}
 		if a.Runtime == "acp" {
 			// An empty command fails when the agent is checked.
-			a.splitCommand()
+			if err := a.splitCommand(); err != nil {
+				return nil, fmt.Errorf("-agent-command: %w", err)
+			}
 		}
 		a.Name = a.effectiveName()
-		return &a
+		return &a, nil
 	}
 }
 
@@ -423,12 +434,22 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 			return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 		}
 	}
+	if a.Model != "" {
+		if !validModelChoice(a.Runtime, a.Model) {
+			return nil, fmt.Errorf("agent %s: %w", a.Name, errModelChoice(a.Runtime, a.Model))
+		}
+		mr, ok := rt.(modelRuntime)
+		if !ok {
+			return nil, fmt.Errorf("agent %s: %w", a.Name, errNoModel(a.Runtime))
+		}
+		mr.setModel(a.Model)
+	}
 	s, err := newAgentService(dir, rt, dataDir, name, a.stateKey())
 	if err != nil {
 		return nil, err
 	}
 	s.runtimeName = a.Runtime
-	s.model = def.modelOn(a.Runtime)
+	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description
 	if s.description == "" && def != nil {
 		s.description = def.Description
@@ -468,6 +489,11 @@ func run(ctx context.Context, c config) error {
 		return err
 	} else if h != nil {
 		return waitHalted(ctx, *h)
+	}
+	if err := runproc.Contain(); err != nil {
+		log.Printf("agent runs: no cgroup of their own (%v); a stop finds their processes by session instead", err)
+	} else {
+		log.Printf("agent runs: each in a cgroup of its own under %s", runproc.CgroupDir())
 	}
 	store, err := meshnode.NewStore(c.dataDir)
 	if err != nil {

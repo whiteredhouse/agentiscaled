@@ -36,6 +36,9 @@ type codexRuntime struct {
 	policy agentPolicy
 	// def, when set, is the agent's definition (-definition).
 	def *agentDefinition
+	// model, when set, is the model the owner chose (-model), which wins
+	// over the definition's.
+	model string
 	// extra goes before the prompt argument; tests point Codex at a fake
 	// model with it.
 	extra []string
@@ -82,6 +85,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 }
 
 func (r *codexRuntime) setDefinition(d *agentDefinition) { r.def = d }
+func (r *codexRuntime) setModel(m string)                { r.model = m }
 
 // codexHome is the run's CODEX_HOME: with policy.OwnerConfig the owner's,
 // as Codex finds it with the agent's configuration (env's CODEX_HOME, else
@@ -360,6 +364,8 @@ func (r *codexRuntime) skillRules() codexSkillRules {
 //   - With req.Network, the run also has the network's other agents as the
 //     MCP server agentiscale-network; its token is in the environment of
 //     Codex only (AGENTISCALE_NETWORK_TOKEN), not of the commands it runs.
+//     The token is the run's own (runBearer), revoked when the run ends, so
+//     a later turn of the task does not take it.
 //   - Each task is a Codex session, kept in the run's CODEX_HOME like any
 //     other. The run ends with an answer in turnSchema (--output-schema),
 //     and the caller's answer to a question resumes the session.
@@ -419,9 +425,6 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	if d := r.def; d != nil {
 		args = append(args, "-c", "developer_instructions="+tomlString(d.Instructions))
 		if d.WrittenFor == "codex" {
-			if d.Model != "" {
-				args = append(args, "-m", d.Model)
-			}
 			if d.ReasoningEffort != "" {
 				args = append(args, "-c", "model_reasoning_effort="+tomlString(d.ReasoningEffort))
 			}
@@ -432,6 +435,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 				args = append(args, "-c", `sandbox_mode="read-only"`)
 			}
 		}
+	}
+	if model := runModel(r.model, r.def, "codex"); model != "" {
+		args = append(args, "-m", model)
 	}
 	if req.Session == "" {
 		args = append(args, "-C", dir)
@@ -463,7 +469,12 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		cmd.Env = codexEnv(os.Environ(), r.home)
 	}
 	if req.Network != nil {
-		cmd.Env = append(withoutEnv(cmd.Env, []string{networkTokenEnv}), networkTokenEnv+"="+req.Network.Token)
+		bearer, revoke, err := req.Network.runBearer()
+		if err != nil {
+			return turnResult{}, err
+		}
+		defer revoke()
+		cmd.Env = append(withoutEnv(cmd.Env, []string{networkTokenEnv}), networkTokenEnv+"="+bearer)
 	}
 	cmd.Stdin = strings.NewReader(taskPrompt(req))
 	// Its events stream on stdout: each step goes to req.Progress as it

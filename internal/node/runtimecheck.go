@@ -39,13 +39,17 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "=false checks the agent with the directory's instruction files turned off")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "=false checks the agent with the directory's skills turned off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "=false checks the agent with a configuration of its own")
+	model := fs.String("model", "", "Model each turn runs with, which the agent's sessions take by their model option (session/set_config_option)")
 	timeout := fs.Duration("timeout", 5*time.Minute, "How long each turn may take")
 	fs.SetOutput(out)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*command) == "" {
-		return errors.New(`usage: agentiscaled runtime check -command "my-agent acp" [-dir DIR] [-name NAME] [-owner-config=false] [-dir-instructions=false] [-dir-skills=false]`)
+		return errors.New(`usage: agentiscaled runtime check -command "my-agent acp" [-dir DIR] [-name NAME] [-model MODEL] [-owner-config=false] [-dir-instructions=false] [-dir-skills=false]`)
+	}
+	if err := checkModel("acp", *model); err != nil {
+		return err
 	}
 	temp := func(p *string, pattern string) error {
 		if *p != "" {
@@ -94,7 +98,7 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	if checkDir != "" {
 		checkDir = *dir // absolute now
 	}
-	a := agentConfig{Name: *name, Command: program, Args: programArgs, Dir: *dir}
+	a := agentConfig{Name: *name, Command: program, Args: programArgs, Dir: *dir, Model: *model}
 	a.setPolicy(policy)
 	rt, err := newACPRuntime(ctx, a, *dataDir, checkDir)
 	if err != nil {
@@ -139,7 +143,23 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return res, int(steps.Load()), err
 	}
+	// The model line says what the first session listed and, with -model,
+	// how choosing the model went, which is what the turns run with.
+	var options []acpConfigOption
+	configured := false
+	var chosen error
+	r.configured = func(o []acpConfigOption) { options, configured = o, true }
+	r.modelChosen = func(err error) { chosen = err }
 	res, steps, err := turn(ctx, "runtime-check-result", checkDoneTask, "")
+	r.configured, r.modelChosen = nil, nil
+	if configured {
+		result, detail := checkModelOption(options, *model, chosen)
+		report(result, "model", detail)
+		if result == "FAIL" {
+			// Every turn would fail the same way before its prompt.
+			return fmt.Errorf("the agent cannot run with -model %s, which the other checks need; run the check without -model to check the rest", *model)
+		}
+	}
 	switch {
 	case err != nil:
 		report("FAIL", "turn", err.Error())
@@ -241,6 +261,39 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("%d checks failed", failed)
 	}
 	return nil
+}
+
+// checkModelOption reports the model option a new session listed and,
+// when the check runs with a model, whether choosing it worked: chosen is
+// chooseModel's outcome, nil once the session runs with model.
+func checkModelOption(options []acpConfigOption, model string, chosen error) (result, detail string) {
+	o := acpModelOption(options)
+	switch {
+	case len(options) == 0:
+		detail = "session/new lists no configuration options"
+	case o == nil:
+		detail = "no model option"
+	default:
+		values := o.values()
+		offered := "offers " + strings.Join(values, ", ")
+		if len(values) > 20 {
+			offered = fmt.Sprintf("offers %s and %d more", strings.Join(values[:20], ", "), len(values)-20)
+		} else if len(values) == 0 {
+			offered = "lists no values"
+		}
+		detail = fmt.Sprintf("option %s starts at %s, %s", o.ID, o.current(), offered)
+	}
+	switch {
+	case model == "" && len(options) == 0:
+		return "INFO", detail + "; -model would ask for the option model anyway"
+	case model == "" && o == nil:
+		return "INFO", detail + ": the agent cannot run with -model"
+	case model == "":
+		return "INFO", detail
+	case chosen != nil:
+		return "FAIL", fmt.Sprintf("cannot run with %s: %v; %s", model, chosen, detail)
+	}
+	return "PASS", fmt.Sprintf("the turns run with %s; %s", model, detail)
 }
 
 // checkHasWords accepts the requested words in any order or surrounding prose.

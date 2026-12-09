@@ -99,6 +99,24 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+  test-cgroup:
+    # The stopper's tests with a cgroup per run: the test binary runs as a
+    # systemd service with Delegate=yes, as the node's own service does.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test runs in cgroups of their own
+        run: |
+          go test -c -race -o "$RUNNER_TEMP/runproc.test" ./internal/runproc
+          sudo systemd-run --wait --pipe --collect --quiet \
+            -p Delegate=yes -p User="$(id -un)" \
+            --working-directory="$GITHUB_WORKSPACE/internal/runproc" \
+            -E AGENTISCALE_TEST_CGROUP=1 -E GORACE=atexit_sleep_ms=0 -E PATH="$PATH" \
+            "$RUNNER_TEMP/runproc.test" -test.v -test.count=1
+
   test-agentmesh:
     # The Agent Mesh fork's patched packages, beside the main suite.
     runs-on: ubuntu-latest
@@ -116,6 +134,22 @@ jobs:
           cd "$mesh"
           go build ./...
           go test -race ./internal/controlplane ./internal/router ./internal/identity ./internal/node
+
+  test-spaced-tmpdir:
+    # The suite again with a temporary folder whose path has a space, like
+    # macOS's Application Support: a fake, a test or a runtime that splits
+    # a path at spaces fails here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test
+        run: |
+          export TMPDIR="$RUNNER_TEMP/temp dir"
+          mkdir -p "$TMPDIR"
+          go test ./...
 
   test-macos:
     # The Codex tests again on macOS, where Codex runs under Seatbelt

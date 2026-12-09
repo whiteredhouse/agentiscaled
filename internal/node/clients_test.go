@@ -267,7 +267,7 @@ func fakeCodexClient(t *testing.T, list string) (*codexClient, string) {
 	}
 	script := "#!/bin/sh\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\nadd) shift 2; echo \"$*\" >> " + shellQuote(log) + ";;\nesac\n"
 	cmd := filepath.Join(dir, "codex")
-	if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
+	if err := writeExecutable(cmd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	home := filepath.Join(dir, "home")

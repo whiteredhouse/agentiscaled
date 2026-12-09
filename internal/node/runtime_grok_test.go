@@ -421,7 +421,16 @@ func TestGrokRuntimeNetworkCLIPath(t *testing.T) {
 	cli := filepath.Join(t.TempDir(), "Application Support", "agentiscaled")
 	r := &grokRuntime{command: command, cli: cli}
 	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) { return "turn-bearer", func() {}, nil }}
-	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
+	_, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access})
+	// The link goes in the turn's folder under TMPDIR, which can't hold it
+	// either when its path needs quoting.
+	if !grokPlainPath.MatchString(filepath.Join(os.TempDir(), "agentiscale-grok-x", "agentiscaled")) {
+		if err == nil || !strings.Contains(err.Error(), "set TMPDIR") {
+			t.Fatalf("a turn with TMPDIR %q: %v, want a refusal that names TMPDIR", os.TempDir(), err)
+		}
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	allow, _ := argAfter(fakeArgs(t, record), "--allow")

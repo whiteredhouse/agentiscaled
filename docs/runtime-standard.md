@@ -31,7 +31,7 @@ runtime meets these rules on behalf of the agents that use it.
 | ID | Rule |
 | --- | --- |
 | RT-RUN-1 | One run of the agent per turn. Nothing adds a second model run to a turn, such as a classifier or a retry, without a check with the real CLI that the extra run can't run tools or use up the task's deadline. |
-| RT-RUN-2 | Stopping a turn stops every process it started, including tools the CLI put in process groups of their own: each gets SIGTERM, then SIGKILL after a grace period. |
+| RT-RUN-2 | Stopping a turn stops every process it started, including tools the CLI put in process groups of their own: each gets SIGTERM, then SIGKILL after a grace period. On Linux with a cgroup delegated to the node, each run has a cgroup of its own, and the kill is of the whole cgroup. |
 | RT-RUN-3 | When a task ends or is cancelled, the tasks it sent to other agents are cancelled too. |
 
 ## Turns
@@ -76,6 +76,7 @@ runtime meets these rules on behalf of the agents that use it.
 | RT-CFG-1 | The variables that locate the owner's configuration of the CLI (such as `CODEX_HOME`) are saved at `agent add` and given to each run of that agent, never taken from the node's environment, which its agents share. |
 | RT-CFG-2 | The owner's policy flags of `agent add` (`-dir-instructions`, `-dir-skills`, `-owner-config`) are enforced, or refused at `agent add`, never ignored. |
 | RT-CFG-3 | `agent add` checks that the CLI is signed in and prints the exact command that signs it in, instead of letting the first task fail. |
+| RT-CFG-4 | The owner can choose the agent's model (`-model`). It reaches every run and wins over a definition's model, and it is never ignored: a runtime that can't pass it refuses it at `agent add`, and a run whose CLI can be seen not to take it fails before the prompt instead of running with another model. |
 
 ## Tests
 
@@ -106,7 +107,7 @@ it.
 | RT-TURN-3 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-TURN-4 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-TURN-5 | No | No | Yes | No | Yes | No |
-| RT-NET-1 | No: the task's bearer | No: the task's bearer | Yes | Yes | Yes | No: kept processes reuse the task's bearer |
+| RT-NET-1 | Yes | Yes | Yes | Yes | Yes | No: kept processes reuse the task's bearer |
 | RT-NET-2 | Not checked | Partly: a 0600 file the agent's shell can read | Yes | Yes | Partly: the run's bearer, in the environment by design | Partly: the agent's process holds it |
 | RT-NET-3 | Not checked | No | No | No | Yes | No |
 | RT-NET-4 | Yes | Yes | Not checked | Not checked | Yes | No |
@@ -119,6 +120,7 @@ it.
 | RT-CFG-1 | Yes | Yes | Not checked | Not checked | Yes | Up to the agent |
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-CFG-3 | Yes | Yes | No | No | No | Up to the agent |
+| RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused, a headless run passes no model yet | Yes |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
 | RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | No: by hand | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |

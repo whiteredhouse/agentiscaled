@@ -70,7 +70,8 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	dir := fs.String("dir", "", "Directory the agent works in (default: a new workspace of its own)")
 	name := fs.String("name", "", "Name of the agent in your network (default: the runtime's)")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card (default: the runtime's)")
-	command := fs.String("command", "", "Command of the agent CLI (default: the runtime's, e.g. codex); for acp, the command line that starts the agent on stdio, split at spaces (required)")
+	command := fs.String("command", "", "Command of the agent CLI (default: the runtime's, e.g. codex); for acp, the command line that starts the agent on stdio, split into words as in a shell, so a part with a space or a backslash is quoted (required)")
+	model := fs.String("model", "", modelFlagUsage)
 	definition := fs.String("definition", "", "Subagent definition to give the agent its role: a Claude Code agent file (.claude/agents/NAME.md) or a Codex agent file (.codex/agents/NAME.toml). Either runtime runs either format: its instructions join the system prompt of each task. It also sets the default name, description and directory (the project it is in)")
 	var policy agentPolicy
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "Let the agent load the instruction files (AGENTS.md, CLAUDE.md) of its directory; =false ignores them")
@@ -134,6 +135,9 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 		if _, ok := runtimes[rt]; !ok {
 			return fmt.Errorf("unknown runtime %q (have %s)", rt, strings.Join(runtimeNames(), ", "))
 		}
+		if err := checkModel(rt, *model); err != nil {
+			return err
+		}
 		offer = &agentOffer{runtime: rt, name: *name, description: *description, agentDir: *dir, policy: policy}
 		if def != nil {
 			warnIgnoredDefinition(out, def, defPath, rt)
@@ -147,12 +151,16 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 		if rt == "acp" && strings.TrimSpace(*command) == "" {
 			return errors.New("the acp runtime needs the agent's command: agentiscaled agent add acp -command \"my-agent acp\"")
 		}
-		if offer.name == "" {
-			program, _, _ := splitACPCommand(*command)
-			if rt != "acp" {
-				program = *command
+		// An ACP command line is parsed once, here, so that a malformed
+		// one is reported before it names the agent or makes a workspace.
+		offer.command = *command
+		if rt == "acp" {
+			if offer.command, offer.args, err = splitACPCommand(*command); err != nil {
+				return err
 			}
-			offer.name = runtimeDefaultName(rt, program)
+		}
+		if offer.name == "" {
+			offer.name = runtimeDefaultName(rt, offer.command)
 		}
 		if !validAgentName(offer.name) {
 			return fmt.Errorf("-name %q: use up to 63 lowercase letters, digits and dashes", offer.name)
@@ -164,7 +172,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 			}
 		}
 	case ask != nil:
-		for _, f := range []string{"dir", "name", "description", "command", "definition"} {
+		for _, f := range []string{"dir", "name", "description", "command", "definition", "model"} {
 			if set[f] {
 				return fmt.Errorf("-%s needs a runtime: agentiscaled agent add %s -%s …", f, strings.Join(runtimeNames(), "|"), f)
 			}
@@ -191,8 +199,8 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	}
 
 	offer.noNetwork = !*network
-	offer.command = *command
-	if offer.runtime == "acp" {
+	offer.model = *model
+	if offer.runtime == "acp" && offer.command == "" {
 		if offer.command, offer.args, err = splitACPCommand(*command); err != nil {
 			return err
 		}
@@ -273,7 +281,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 
 // notJoinedError is what `agent add` says on a node that has not joined.
 func notJoinedError(dataDir string) error {
-	return fmt.Errorf("this machine has not joined your network: run '%s' first; it can offer the agent too", upCommand(dataDir))
+	return fmt.Errorf("this machine has not joined your network: run %s first; it can offer the agent too", quoteCommand(upCommand(dataDir)))
 }
 
 func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
@@ -410,11 +418,19 @@ func shortPath(path string) string {
 }
 
 // savedAgentModel is the model a saved agent asks its runtime for, as agent
-// list shows it: the one its definition's copy sets (agentDefinition.modelOn),
-// "(default)" when it sets none, and "-" when the copy cannot be read or its
-// model is not one callers would see.
+// list shows it: its own (-model), else the one its definition's copy sets
+// (agentDefinition.modelOn), "(default)" when neither does, and "-" when the
+// copy cannot be read or the model is not one callers would see. The
+// owner's own choice shows whenever the agent can take it (checkModel),
+// even when callers would not see it.
 func savedAgentModel(dataDir string, a agentConfig) string {
 	var def *agentDefinition
+	if a.Model != "" {
+		if checkModel(a.Runtime, a.Model) != nil {
+			return "-"
+		}
+		return a.Model
+	}
 	if a.Definition != "" {
 		d, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition))
 		if err != nil {

@@ -223,7 +223,7 @@ func TestUpDropsTheOldDefaultBindAddr(t *testing.T) {
 		if got.BindAddr != tc.want {
 			t.Errorf("saved %q, args %q: bind_addr %q, want %q", tc.saved, tc.args, got.BindAddr, tc.want)
 		}
-		note := "Streamable HTTP on 127.0.0.1:8080 is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run '" + upCommand(dir) + " -bind-addr 127.0.0.1:8080'.\n"
+		note := "Streamable HTTP on 127.0.0.1:8080 is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run " + quoteCommand(upCommand(dir)+" -bind-addr 127.0.0.1:8080") + ".\n"
 		if strings.Contains(out.String(), note) != tc.note {
 			t.Errorf("saved %q, args %q: output\n%s", tc.saved, tc.args, out.String())
 		}
