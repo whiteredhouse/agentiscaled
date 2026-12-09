@@ -934,7 +934,7 @@ func (r *acpRuntime) start(ctx context.Context, dir string, progress func(string
 	if err != nil {
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	if err := s.run.Start(); err != nil {
 		return nil, fmt.Errorf("start %s: %w", r.command, err)
 	}
 	s.stdin = stdin

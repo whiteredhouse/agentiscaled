@@ -227,7 +227,10 @@ agent leaves running when it exits gets SIGTERM, and SIGKILL five seconds later.
 node asks each process once, but a tool you asked to stop that is still running then is
 asked a second time, so wait for the tools you stop before you exit. A
 process that starts a session of its own and outlives its parent is out of the
-node's reach, so do not detach tools that way.
+node's reach, so do not detach tools that way. On Linux, when the node runs as the
+service that `agentiscaled up` installs, each run also has a cgroup of its own: the
+node then finds every process your agent started there, detached or not, and kills
+what is left with the cgroup.
 
 ## Permissions
 

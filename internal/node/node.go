@@ -27,6 +27,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 type config struct {
@@ -479,6 +480,11 @@ func run(ctx context.Context, c config) error {
 		return err
 	} else if h != nil {
 		return waitHalted(ctx, *h)
+	}
+	if err := runproc.Contain(); err != nil {
+		log.Printf("agent runs: no cgroup of their own (%v); a stop finds their processes by session instead", err)
+	} else {
+		log.Printf("agent runs: each in a cgroup of its own under %s", runproc.CgroupDir())
 	}
 	store, err := meshnode.NewStore(c.dataDir)
 	if err != nil {
