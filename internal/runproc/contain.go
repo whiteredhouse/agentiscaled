@@ -19,7 +19,7 @@ var (
 // started, whatever session it is in or whichever parent it lost, and the
 // kill at the end of the grace period is the kernel's, of the whole cgroup
 // at once. It needs a cgroup that the service manager delegated to this
-// process, such as systemd's for a unit with Delegate=yes, and moves the
+// process, systemd's for a service with Delegate=yes, and moves the
 // process into a leaf of it. Elsewhere it says why not, and runs are
 // stopped as the package doc tells. Only the first call counts.
 func Contain() error {

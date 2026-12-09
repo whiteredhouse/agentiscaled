@@ -60,6 +60,13 @@ func contain() (*tree, error) {
 	if own == "/" {
 		return nil, errors.New("the node runs in the root cgroup")
 	}
+	// Only a service's cgroup lives as long as the node: systemd stops a
+	// service, and so ends what its runs left, when its main process
+	// exits. A scope lives on while any process in it does, so what a
+	// node that exited left there would outlive it.
+	if !strings.HasSuffix(filepath.Base(own), ".service") {
+		return nil, fmt.Errorf("the node does not run as a service (its cgroup is %s)", own)
+	}
 	dir := filepath.Join(cgroupFS, own)
 	if !delegated(dir, own) {
 		return nil, fmt.Errorf("cgroup %s was not delegated to the node (the service that 'agentiscaled up' installs has one)", own)
@@ -105,9 +112,10 @@ func ownCgroup() (string, error) {
 	return "", errors.New("the node has no cgroup v2")
 }
 
-// delegated says whether the service manager delegated cgroup dir, at path
-// in the hierarchy, to this process. systemd 251 and later mark such a
-// cgroup with an extended attribute; earlier ones are asked about the unit.
+// delegated says whether the service manager delegated cgroup dir, a
+// service's, at path in the hierarchy, to this process. systemd 251 and
+// later mark such a cgroup with an extended attribute; earlier ones are
+// asked about the unit.
 func delegated(dir, path string) bool {
 	buf := make([]byte, 8)
 	for _, attr := range []string{"trusted.delegate", "user.delegate"} {
@@ -115,11 +123,7 @@ func delegated(dir, path string) bool {
 			return true
 		}
 	}
-	unit := filepath.Base(path)
-	if !strings.HasSuffix(unit, ".service") && !strings.HasSuffix(unit, ".scope") {
-		return false
-	}
-	args := []string{"show", "--property=Delegate", "--value", unit}
+	args := []string{"show", "--property=Delegate", "--value", filepath.Base(path)}
 	if strings.Contains(path, "/user@") {
 		args = append([]string{"--user"}, args...)
 	}
