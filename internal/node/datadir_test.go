@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -172,5 +173,42 @@ func TestCodexForwardedDataDirIsNotTheDefaultNode(t *testing.T) {
 	b, _ := os.ReadFile(log)
 	if calls := strings.TrimSpace(string(b)); calls != "remove pinned" {
 		t.Errorf("codex calls %q, want only the pinned entry removed\n%s", calls, &out)
+	}
+}
+
+// A named private check reaches the named agent's profile in the node that
+// AGENTISCALE_DATA_DIR selects; an unnamed one keeps a new empty directory,
+// so the variable never puts check profiles in a node's directory.
+func TestRuntimeCheckDataDirFromEnvironment(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	data, fixtures := t.TempDir(), t.TempDir()
+	t.Setenv(nodestate.DataDirEnv, data)
+	script := filepath.Join(fixtures, "record-profile.sh")
+	record := filepath.Join(fixtures, "observed")
+	if err := os.WriteFile(script, []byte("printf '%s' \"$AGENTISCALE_CONFIG_DIR\" > \"$1\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := "sh " + shellQuote(script) + " " + shellQuote(record)
+	check := func(extra ...string) string {
+		t.Helper()
+		args := append([]string{"-owner-config=false", "-command", command}, extra...)
+		if err := runRuntimeCheck(t.Context(), args, io.Discard); err == nil {
+			t.Fatal("the recording agent did not reply to initialize")
+		}
+		raw, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	if got, want := check("-name", "reviewer"), filepath.Join(data, "agents", "reviewer", "profile"); got != want {
+		t.Errorf("named check profile %q, want %q", got, want)
+	}
+	if got := check(); strings.HasPrefix(got, data+string(filepath.Separator)) {
+		t.Errorf("unnamed check put its profile in the node's directory: %q", got)
+	}
+	other := t.TempDir()
+	if got, want := check("-name", "reviewer", "-data-dir", other), filepath.Join(other, "agents", "reviewer", "profile"); got != want {
+		t.Errorf("-data-dir check profile %q, want %q", got, want)
 	}
 }

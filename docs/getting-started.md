@@ -440,7 +440,7 @@ the directory, such as `agentiscale-reviewer`.
 
 Instead of `-data-dir` on each command, you can set `AGENTISCALE_DATA_DIR` to the
 node's directory: every command that takes `-data-dir` uses it unless you pass the
-flag. The node it selects is still a node of its own, not the default one: its
+flag (`runtime check` only with `-name`). The node it selects is still a node of its own, not the default one: its
 service, its server in your agent apps and the commands that `agentiscaled` prints
 name its directory, so they work from a shell without the variable.
 

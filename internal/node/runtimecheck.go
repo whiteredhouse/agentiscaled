@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/whiteredhouse/agentiscaled/internal/checkprompt"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // The prompts of runtime check's turns.
@@ -34,7 +35,7 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	command := fs.String("command", "", "Command line of the agent, which speaks ACP on stdio (required)")
 	name := fs.String("name", "", "Select the named agent's private configuration when checking with -owner-config=false and its -data-dir")
 	dir := fs.String("dir", "", "Directory the agent works in (default: a new empty one)")
-	dataDir := fs.String("data-dir", "", "Directory for the agent's own configuration with -owner-config=false (default: a new empty one)")
+	dataDir := fs.String("data-dir", "", "Directory for the agent's own configuration with -owner-config=false (default: with -name, $AGENTISCALE_DATA_DIR if set; otherwise a new empty one)")
 	var policy agentPolicy
 	fs.BoolVar(&policy.DirInstructions, "dir-instructions", true, "=false checks the agent with the directory's instruction files turned off")
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "=false checks the agent with the directory's skills turned off")
@@ -61,6 +62,13 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		}
 		*p = d
 		return nil
+	}
+	// With -name, the directory is a node's, which AGENTISCALE_DATA_DIR
+	// selects as it does for every other command. An unnamed check keeps a
+	// new empty one, so an exported variable never puts check profiles in a
+	// node's directory.
+	if *dataDir == "" && *name != "" {
+		*dataDir = os.Getenv(nodestate.DataDirEnv)
 	}
 	// Only an explicit directory contributes to an unnamed check's profile.
 	checkDir := *dir
