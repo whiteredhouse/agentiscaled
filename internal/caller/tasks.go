@@ -79,6 +79,9 @@ type Task struct {
 	Message        string `json:"message,omitempty"`
 	Result         string `json:"result,omitempty"`
 	ExecutionBegun *bool  `json:"execution_begun,omitempty"`
+	// Usage is the time the task has taken, once a turn of it has ended:
+	// with its end, or with the agent's question.
+	Usage *Usage `json:"usage,omitempty"`
 }
 
 // LocalInfo is what the local agent API says about the node: its peer
@@ -488,6 +491,10 @@ func DescribeTask(task *a2a.Task) Task {
 	out.Result = strings.Join(results, "\n")
 	if v, ok := task.Metadata[MetaExecutionBegun].(bool); ok {
 		out.ExecutionBegun = &v
+	}
+	// A working task still carries the usage of its turn before.
+	if task.Status.State.Terminal() || task.Status.State == a2a.TaskStateInputRequired {
+		out.Usage = usageOf(task.Metadata[MetaUsage])
 	}
 	return out
 }

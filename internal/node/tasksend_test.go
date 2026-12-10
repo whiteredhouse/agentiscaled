@@ -148,6 +148,10 @@ func TestTaskSendCancelsOnTimeout(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "no answer within 1s; cancelled it") {
 		t.Fatalf("got %v", err)
 	}
+	// What the task took until it was cancelled goes with the steps.
+	if e := run.errOut.String(); !strings.Contains(e, "helper: cancelled after ") || !strings.Contains(e, "(active ") {
+		t.Fatalf("stderr: %s", e)
+	}
 	id := strings.Fields(strings.TrimPrefix(err.Error(), "task "))[0]
 	_, got, gerr := tasks.GetTool(context.Background(), nil, caller.GetInput{TaskInput: caller.TaskInput{Target: caller.Target{Service: "helper"}, TaskID: strings.TrimSuffix(id, ":")}})
 	if gerr != nil || got.Terminal != "cancelled" {

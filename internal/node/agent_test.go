@@ -29,6 +29,8 @@ type fixture struct {
 	// steps are progress lines the run reports before it ends.
 	steps chan string
 	err   error
+	// usage is the tokens each run reports, with its result or err.
+	usage *turnUsage
 }
 
 func newFixture() *fixture {
@@ -40,7 +42,7 @@ func (f *fixture) Describe(card *a2a.AgentCard) { card.Description = "fixture" }
 func (f *fixture) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
 	f.prompts <- req
 	if f.err != nil {
-		return turnResult{}, f.err
+		return turnResult{Usage: f.usage}, f.err
 	}
 	session := req.Session
 	if session == "" {
@@ -51,9 +53,9 @@ func (f *fixture) Run(ctx context.Context, dir string, req taskRequest) (turnRes
 		case step := <-f.steps:
 			req.progress(step)
 		case out := <-f.release:
-			return turnResult{Text: out, Session: session}, nil
+			return turnResult{Text: out, Session: session, Usage: f.usage}, nil
 		case q := <-f.ask:
-			return turnResult{Text: q, Question: true, Session: session}, nil
+			return turnResult{Text: q, Question: true, Session: session, Usage: f.usage}, nil
 		case <-ctx.Done():
 			return turnResult{}, ctx.Err()
 		}

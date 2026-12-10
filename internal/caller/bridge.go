@@ -47,7 +47,7 @@ func AddTools(server *mcp.Server, t *Client) {
 	}, t.SendTool)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_task",
-		Description: "Get the state and result of a task sent with send_task, optionally waiting for it to end or to ask you a question (state input_required, the question in message). While the task is working, message is the agent's latest step, such as the program it runs or the file it edits.",
+		Description: "Get the state and result of a task sent with send_task, optionally waiting for it to end or to ask you a question (state input_required, the question in message). While the task is working, message is the agent's latest step, such as the program it runs or the file it edits. Once it ends or asks, usage says what it took: its time, and its tokens and estimated cost when the agent's runtime reports them.",
 	}, t.GetTool)
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "cancel_task",

@@ -73,6 +73,11 @@ func TestClaudeCallsTheNetwork(t *testing.T) {
 			if out.Text != "done" {
 				t.Fatalf("answer %q", out.Text)
 			}
+			// Each model response used 1 token in and at least 1 out; the
+			// result event reports their sum.
+			if u := out.Usage; u == nil || u.Input < 1 || u.Output < 1 || u.Total {
+				t.Errorf("tokens: %+v", u)
+			}
 			results := model.seen()
 			t.Logf("tool results %q", results)
 			if len(results) < 2 {

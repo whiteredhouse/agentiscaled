@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -426,13 +427,80 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 		}
 		return turnResult{}, fmt.Errorf("claude -p: unreadable result: %v", err)
 	}
+	// A turn that failed may have used tokens too.
+	usage := claudeUsage(resultEvent)
 	if result.IsError || runErr != nil {
-		return turnResult{}, fmt.Errorf("claude -p: %s", strings.TrimSpace(result.Result+" "+failureLines(stderr.String(), 3)))
+		return turnResult{Usage: usage}, fmt.Errorf("claude -p: %s", strings.TrimSpace(result.Result+" "+failureLines(stderr.String(), 3)))
 	}
+	var out turnResult
+	var err error
 	if result.Structured != nil {
-		return result.Structured.result(session)
+		out, err = result.Structured.result(session)
+	} else {
+		out, err = parseTurn(result.Result, session)
 	}
-	return parseTurn(result.Result, session)
+	out.Usage = usage
+	return out, err
+}
+
+// claudeUsage reads the tokens and cost of a run from its result event,
+// nil when it has none. modelUsage counts every model of the run,
+// subagents and Claude Code's own small requests included, so it is the
+// source when present; usage counts only the main model's. Both, and
+// total_cost_usd, are the process's running totals, and each turn is a
+// process of its own: a resumed session starts from zero.
+func claudeUsage(event []byte) *turnUsage {
+	var ev struct {
+		Cost  *float64 `json:"total_cost_usd"`
+		Usage *struct {
+			Input      int64 `json:"input_tokens"`
+			Output     int64 `json:"output_tokens"`
+			CacheRead  int64 `json:"cache_read_input_tokens"`
+			CacheWrite int64 `json:"cache_creation_input_tokens"`
+			Details    struct {
+				Thinking int64 `json:"thinking_tokens"`
+			} `json:"output_tokens_details"`
+		} `json:"usage"`
+		Models map[string]struct {
+			Input      int64 `json:"inputTokens"`
+			Output     int64 `json:"outputTokens"`
+			CacheRead  int64 `json:"cacheReadInputTokens"`
+			CacheWrite int64 `json:"cacheCreationInputTokens"`
+		} `json:"modelUsage"`
+	}
+	if json.Unmarshal(event, &ev) != nil {
+		return nil
+	}
+	var u turnUsage
+	switch {
+	case len(ev.Models) > 0:
+		names := slices.Sorted(maps.Keys(ev.Models))
+		for _, name := range names {
+			m := ev.Models[name]
+			u.Input += m.Input + m.CacheRead + m.CacheWrite
+			u.Output += m.Output
+			u.CacheRead += m.CacheRead
+			u.CacheWrite += m.CacheWrite
+		}
+		u.Models = names
+	case ev.Usage != nil:
+		m := ev.Usage
+		u.Input = m.Input + m.CacheRead + m.CacheWrite
+		u.Output, u.CacheRead, u.CacheWrite = m.Output, m.CacheRead, m.CacheWrite
+	default:
+		return nil
+	}
+	// Claude counts input apart from what the cache gave or took, which
+	// is added in above, and gives thinking, a part of output, only for the
+	// main model.
+	if ev.Usage != nil && ev.Usage.Details.Thinking <= u.Output {
+		u.Reasoning = ev.Usage.Details.Thinking
+	}
+	if ev.Cost != nil && *ev.Cost >= 0 {
+		cost := *ev.Cost
+		u.CostUSD = &cost
+	}
+	return &u
 }
 
 // claudeEnv adds the agent's CLAUDE_CONFIG_DIR to the filtered environment,

@@ -160,7 +160,7 @@ func waitForTask(ctx context.Context, deadline time.Time, tasks agentNetwork, re
 		}
 		if task.Terminal != "" || task.State == StateName(a2a.TaskStateInputRequired) {
 			// It settled as time ran out.
-			return settle(out, o, target, agent, task)
+			return settle(out, errOut, o, target, agent, task)
 		}
 		state := "has not settled"
 		if task.State != "" {
@@ -173,7 +173,7 @@ func waitForTask(ctx context.Context, deadline time.Time, tasks agentNetwork, re
 	if err != nil {
 		return err
 	}
-	return settle(out, o, target, agent, task)
+	return settle(out, errOut, o, target, agent, task)
 }
 
 // waitCommand is the command that waits for task ref, whose ID is a plain

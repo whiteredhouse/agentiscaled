@@ -194,7 +194,7 @@ func sendAndFollow(ctx context.Context, deadline time.Time, tasks agentNetwork, 
 		// The agent may have taken the task before the caller went: stop
 		// the task it knows, and say that a new one may still run.
 		if o.answer.ID != "" {
-			return stopTask(ctx, tasks, o.answer.Target, o, out, Task{TaskID: o.answer.ID}, err)
+			return stopTask(ctx, tasks, o.answer.Target, agent, o, out, errOut, Task{TaskID: o.answer.ID}, err)
 		}
 		return withExit(timeoutExit(ctx), fmt.Errorf("%s before %s confirmed the task, which may still run: %w", endedBy(ctx, o.timeout), agent, err))
 	}
@@ -228,12 +228,12 @@ func sendAndFollow(ctx context.Context, deadline time.Time, tasks agentNetwork, 
 	task, err := followTask(ctx, tasks, target, agent, sent, deadline, errOut)
 	if ctx.Err() != nil {
 		// The caller is gone, or out of time: the agent should stop too.
-		return stopTask(ctx, tasks, target, o, out, task, nil)
+		return stopTask(ctx, tasks, target, agent, o, out, errOut, task, nil)
 	}
 	if err != nil {
 		return err
 	}
-	return settle(out, o, target, agent, task)
+	return settle(out, errOut, o, target, agent, task)
 }
 
 // followTask follows task until it ends or asks a question, the deadline
@@ -268,7 +268,10 @@ func followTask(ctx context.Context, tasks agentNetwork, target Target, agent Ag
 
 // settle reports a task that ended or asks a question: the answer of a
 // completed task, else an error whose exit status says which.
-func settle(out io.Writer, o taskSendOptions, target Target, agent AgentName, task Task) error {
+func settle(out, errOut io.Writer, o taskSendOptions, target Target, agent AgentName, task Task) error {
+	// How long it took goes with the steps, so that out keeps the result
+	// alone.
+	printSummary(errOut, agent, task)
 	switch {
 	case task.Terminal == "completed":
 		return report(out, o, task, nil)
@@ -307,7 +310,7 @@ func endedBy(ctx context.Context, timeout time.Duration) string {
 // stopTask cancels task once ctx is done, so that the agent stops when the
 // caller does, and reports how that went; cause is what the caller was
 // doing when it stopped, if it failed.
-func stopTask(ctx context.Context, tasks agentNetwork, target Target, o taskSendOptions, out io.Writer, task Task, cause error) error {
+func stopTask(ctx context.Context, tasks agentNetwork, target Target, agent AgentName, o taskSendOptions, out, errOut io.Writer, task Task, cause error) error {
 	why := endedBy(ctx, o.timeout)
 	if cause != nil {
 		why += fmt.Sprintf(" (%v)", cause)
@@ -317,6 +320,9 @@ func stopTask(ctx context.Context, tasks agentNetwork, target Target, o taskSend
 	stopCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), cancelTimeout)
 	defer stop()
 	if cancelled, err := tasks.Cancel(stopCtx, target, task.TaskID); err == nil {
+		// What the task took until then goes with the steps, as when it
+		// settles.
+		printSummary(errOut, agent, cancelled)
 		return report(out, o, cancelled, withExit(code, fmt.Errorf("task %s: %s; cancelled it", id, why)))
 	}
 	return report(out, o, task, withExit(code, fmt.Errorf("task %s: %s; cancelling it failed, it may still run", id, why)))
