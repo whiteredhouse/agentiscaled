@@ -438,7 +438,7 @@ func shortPath(path string) string {
 func savedAgentModel(dataDir string, a agentConfig) string {
 	var def *agentDefinition
 	if a.Model != "" {
-		if checkModel(a.Runtime, a.Model) != nil {
+		if checkModel(a.modelRuntime(), a.Model) != nil {
 			return "-"
 		}
 		return a.Model

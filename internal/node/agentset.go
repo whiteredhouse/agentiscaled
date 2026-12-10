@@ -114,10 +114,10 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 	}
-	modeChanged := a.ACP != old.ACP
 	// Another runtime's command is not this one's, nor is a headless
-	// run's an ACP agent's.
-	if (runtimeChanged || modeChanged) && !set["command"] {
+	// run's an ACP agent's; -acp or -acp=false, given at all, takes the
+	// mode's default command, as its usage says.
+	if (runtimeChanged || set["acp"]) && !set["command"] {
 		a.Command, a.Args = "", nil
 		if a.ACP {
 			if a.Command, a.Args, err = splitACPCommand(acpLine); err != nil {
@@ -128,7 +128,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if set["model"] {
 		a.Model = *model
 	}
-	if err := checkModel(modelRuntimeOf(a.Runtime, a.ACP), a.Model); err != nil {
+	if err := checkModel(a.modelRuntime(), a.Model); err != nil {
 		if !set["model"] {
 			return fmt.Errorf("%w, or take the agent's model away with -model=", err)
 		}

@@ -219,6 +219,11 @@ func modelRuntimeOf(rt string, acp bool) string {
 	return rt
 }
 
+// modelRuntime is the runtime whose rules the model the owner gives a
+// follows, wherever it is checked: agent add and set, the node's start and
+// agent list (modelRuntimeOf).
+func (a agentConfig) modelRuntime() string { return modelRuntimeOf(a.Runtime, a.ACP) }
+
 // splitCommand splits the -command line of an agent that runs on the acp
 // runtime (runsACP) into Command and Args; other agents take Command as it
 // is.
@@ -485,8 +490,8 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		}
 	}
 	if a.Model != "" {
-		if !validModelChoice(a.Runtime, a.Model) {
-			return nil, fmt.Errorf("agent %s: %w", a.Name, errModelChoice(a.Runtime, a.Model))
+		if !validModelChoice(a.modelRuntime(), a.Model) {
+			return nil, fmt.Errorf("agent %s: %w", a.Name, errModelChoice(a.modelRuntime(), a.Model))
 		}
 		mr, ok := rt.(modelRuntime)
 		if !ok {

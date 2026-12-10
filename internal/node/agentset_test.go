@@ -949,8 +949,14 @@ func TestGrokACP(t *testing.T) {
 	if a := s.Agents[0]; a.Runtime != "grok" || !a.ACP || a.Name != "grok" || filepath.Base(a.Command) != "grok" || !slices.Equal(a.Args, []string{"agent", "stdio"}) || a.Model != "grok code fast" {
 		t.Fatalf("grok agent: %+v", a)
 	}
-	if out, err := runAgentOut(def, "list"); err != nil || !strings.Contains(out, "grok (acp)") {
+	// agent list shows the model, and the node starts the agent with it,
+	// on acp's rules, as add took it.
+	if out, err := runAgentOut(def, "list"); err != nil || !strings.Contains(out, "grok (acp)") || !strings.Contains(out, "grok code fast") {
 		t.Fatalf("list: %v\n%s", err, out)
+	}
+	saved := s.Agents[0]
+	if _, err := newAgent(ctx, &saved, def, nil); err != nil {
+		t.Fatalf("start the saved agent: %v", err)
 	}
 	// -command replaces Grok Build's line.
 	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok", "-acp", "-y", "-name", "brave", "-dir", t.TempDir(), "-command", "grok agent --always-approve stdio"}, io.Discard); err != nil {
@@ -958,6 +964,13 @@ func TestGrokACP(t *testing.T) {
 	}
 	if s, _ = loadSettings(def); !s.Agents[1].ACP || !slices.Equal(s.Agents[1].Args, []string{"agent", "--always-approve", "stdio"}) {
 		t.Fatalf("grok agent with -command: %+v", s.Agents[1])
+	}
+	// -acp, given again, takes Grok Build's line back.
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "brave", "-acp"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = loadSettings(def); !s.Agents[1].ACP || !slices.Equal(s.Agents[1].Args, []string{"agent", "stdio"}) {
+		t.Fatalf("after -acp again: %+v", s.Agents[1])
 	}
 	// Headless runs take no model, and say how to choose one.
 	err := RunAgent(ctx, []string{"set", "-data-dir", def, "grok", "-acp=false"}, io.Discard)
