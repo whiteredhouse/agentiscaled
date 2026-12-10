@@ -996,13 +996,19 @@ func TestGrokACP(t *testing.T) {
 	if s, _ = loadSettings(def); s.Agents[1].ACP || len(s.Agents[1].Args) > 0 {
 		t.Fatalf("after -runtime codex: %+v", s.Agents[1])
 	}
+	// brave is a codex agent with a command of its own, which -acp=false
+	// must not reset.
 	for _, args := range [][]string{
 		{"set", "-data-dir", def, "brave", "-acp"},
+		{"set", "-data-dir", def, "brave", "-acp=false"},
 		{"add", "-data-dir", def, "codex", "-acp", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command},
 		{"add", "-data-dir", def, "acp", "-acp", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", "grok agent stdio"},
 	} {
 		if err := RunAgent(ctx, args, io.Discard); err == nil || !strings.Contains(err.Error(), "-acp:") {
 			t.Fatalf("%v: %v", args, err)
 		}
+	}
+	if s, _ = loadSettings(def); s.Agents[1].Command != command {
+		t.Fatalf("codex agent after the refused -acp: %+v", s.Agents[1])
 	}
 }

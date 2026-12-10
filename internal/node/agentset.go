@@ -108,8 +108,10 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if set["acp"] {
 		a.ACP = *acp
 	}
+	// -acp, either way, is only for a runtime whose CLI has an ACP agent,
+	// so that -acp=false never resets another runtime's command.
 	acpLine := ""
-	if a.ACP {
+	if a.ACP || set["acp"] {
 		if acpLine, err = runtimeACPCommand(a.Runtime); err != nil {
 			return err
 		}
