@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // TestCodexAgainstAHostileCheckout runs the real Codex CLI, given by
@@ -405,6 +407,17 @@ func TestCodexResumesTheTaskAfterAQuestion(t *testing.T) {
 			}
 			if second.Question || second.Text != "Reviewed main.go" || second.Session != first.Session {
 				t.Fatalf("second turn: %+v", second)
+			}
+			// Each model response used 1 token in and 1 out. The resumed
+			// turn reports the session's running total, which the task's
+			// sum counts once.
+			if u := first.Usage; u == nil || u.Input != 1 || u.Output != 1 || !u.Total {
+				t.Errorf("first turn's tokens: %+v", u)
+			}
+			var tokens caller.Usage
+			taskTokens{}.add(first.Usage).add(second.Usage).usage(&tokens)
+			if tk := tokens.Tokens; tk == nil || tk.Input != 2 || tk.Output != 2 || tk.Partial {
+				t.Errorf("task's tokens: %+v (second turn reported %+v)", tk, second.Usage)
 			}
 			requests := model.seen()
 			if len(requests) != 2 {
