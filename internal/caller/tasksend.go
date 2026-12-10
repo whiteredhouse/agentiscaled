@@ -233,7 +233,7 @@ func sendAndFollow(ctx context.Context, deadline time.Time, tasks agentNetwork, 
 	if err != nil {
 		return err
 	}
-	return settle(out, o, target, agent, task)
+	return settle(out, errOut, o, target, agent, task)
 }
 
 // followTask follows task until it ends or asks a question, the deadline
@@ -268,7 +268,12 @@ func followTask(ctx context.Context, tasks agentNetwork, target Target, agent Ag
 
 // settle reports a task that ended or asks a question: the answer of a
 // completed task, else an error whose exit status says which.
-func settle(out io.Writer, o taskSendOptions, target Target, agent AgentName, task Task) error {
+func settle(out, errOut io.Writer, o taskSendOptions, target Target, agent AgentName, task Task) error {
+	// How long it took goes with the steps, so that out keeps the result
+	// alone.
+	if line := task.Usage.Summary(task); line != "" {
+		fmt.Fprintf(errOut, "%s: %s\n", agent, line)
+	}
 	switch {
 	case task.Terminal == "completed":
 		return report(out, o, task, nil)
