@@ -3,6 +3,7 @@ package caller
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -66,6 +67,9 @@ type Cost struct {
 	Basis string `json:"basis"`
 }
 
+// currencyCode is an ISO 4217 currency code, such as USD.
+var currencyCode = regexp.MustCompile(`^[A-Z]{3}$`)
+
 // usageOf reads the Usage in task metadata, nil when there is none or it
 // is not a Usage. Metadata that came over the wire holds it as a JSON
 // object, and metadata made in this process as a Usage.
@@ -85,7 +89,8 @@ func usageOf(v any) *Usage {
 	if t := u.Tokens; t != nil && (t.Input < 0 || t.Output < 0 || t.CacheRead < 0 || t.CacheWrite < 0 || t.Reasoning < 0) {
 		u.Tokens = nil
 	}
-	if c := u.Cost; c != nil && (c.Amount < 0 || c.Currency == "") {
+	// The currency is printed, so it is an ISO 4217 code and nothing else.
+	if c := u.Cost; c != nil && (c.Amount < 0 || !currencyCode.MatchString(c.Currency)) {
 		u.Cost = nil
 	}
 	return &u
@@ -130,7 +135,7 @@ func (u *Usage) Summary(task Task) string {
 			line += " (some turns not counted)"
 		}
 	}
-	if c := u.Cost; c != nil {
+	if c := u.Cost; c != nil && currencyCode.MatchString(c.Currency) {
 		line += " · " + estimate(*c)
 	}
 	return line

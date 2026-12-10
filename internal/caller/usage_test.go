@@ -45,6 +45,16 @@ func TestUsageOf(t *testing.T) {
 	if u := usageOf(odd); u == nil || u.Tokens != nil || u.Cost != nil {
 		t.Fatalf("odd counts: %+v", u)
 	}
+	// The currency is printed, so only a currency code is taken.
+	for _, currency := range []string{"\x1b]0;owned\x07", "usd", "US$", "USDT"} {
+		wire := map[string]any{"turns": 1, "cost": map[string]any{"amount": 0.1, "currency": currency, "basis": "list_price"}}
+		if u := usageOf(wire); u == nil || u.Cost != nil {
+			t.Errorf("currency %q read as %+v", currency, u)
+		}
+	}
+	if line := (&Usage{Turns: 1, Cost: &Cost{Amount: 1, Currency: "\x1b[2J"}}).Summary(Task{Terminal: "completed"}); strings.Contains(line, "\x1b") {
+		t.Errorf("summary %q", line)
+	}
 	for _, bad := range []any{nil, "3m", map[string]any{"turns": 0}, map[string]any{"turns": 1, "active_ms": -1}} {
 		if u := usageOf(bad); u != nil {
 			t.Errorf("%v read as %+v", bad, u)

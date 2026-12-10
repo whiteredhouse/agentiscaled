@@ -211,10 +211,13 @@ func (r *agyRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 }
 
 // agyUsage reads the tokens of a run from its result, nil when it has
-// none. agy counts them Gemini's way: cached input is a part of input, and
-// thinking comes apart from output unless total_tokens says it is a part of
-// it. Each run is a process of its own, which counts its own tokens. agy
-// gives no cost.
+// none. agy's input_tokens leaves out what it read from the cache, which
+// is added in here: in agy's documented two-turn session the result after
+// the second turn reports 30,662 input and 30,214 cache reads over a first of 30,384, so
+// its fresh input was only 278 tokens. Thinking is a part of output when
+// total_tokens is input and output, as in every documented result, and is
+// added otherwise. The counts are the process's running total, and each run
+// is a process of its own. agy gives no cost.
 func agyUsage(result []byte) *turnUsage {
 	var res struct {
 		Usage *struct {
@@ -233,7 +236,7 @@ func agyUsage(result []byte) *turnUsage {
 	if u.Total == nil || *u.Total != u.Input+u.Output {
 		out += u.Thinking
 	}
-	return &turnUsage{Input: u.Input, Output: out, CacheRead: u.CacheRead, Reasoning: u.Thinking}
+	return &turnUsage{Input: u.Input + u.CacheRead, Output: out, CacheRead: u.CacheRead, Reasoning: u.Thinking}
 }
 
 // agyResult reads the run's result event.

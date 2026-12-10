@@ -92,6 +92,24 @@ type runtime interface {
 	Run(ctx context.Context, dir string, req taskRequest) (turnResult, error)
 }
 
+// A tokenReporter is a runtime whose turns report their tokens
+// (turnResult.Usage) when they end with a result: a turn of it with none was
+// stopped before it could, and the task's count is partial.
+type tokenReporter interface {
+	reportsTokens()
+}
+
+func (*claudeRuntime) reportsTokens() {}
+func (*codexRuntime) reportsTokens()  {}
+func (*agyRuntime) reportsTokens()    {}
+
+// countsTokens says whether a turn's tokens, u, count: those it reported,
+// and a turn without them of a runtime that reports them.
+func (s *agentService) countsTokens(u *turnUsage) bool {
+	_, ok := s.rt.(tokenReporter)
+	return u != nil || ok
+}
+
 // taskRequest is one remote request, as the runtime gets it. Text is
 // untrusted.
 type taskRequest struct {
@@ -736,9 +754,11 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		}
 		out, err := res.out, res.err
 		// The turn's tokens count however it ended.
-		s.mu.Lock()
-		run.clock = run.clock.counted(out.Usage)
-		s.mu.Unlock()
+		if s.countsTokens(out.Usage) {
+			s.mu.Lock()
+			run.clock = run.clock.counted(out.Usage)
+			s.mu.Unlock()
+		}
 
 		switch cause := context.Cause(runCtx); {
 		case errors.Is(cause, errCancelledByCaller):
@@ -1363,8 +1383,12 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 			begun = begun || run.begun
 			run.cancel(errCancelledByCaller)
 			if run.begun {
-				// The stopped turn's runtime reports no tokens.
-				u := run.clock.ended(run.started, now).counted(nil).usage(now)
+				// The stopped turn reports no tokens.
+				clock := run.clock.ended(run.started, now)
+				if s.countsTokens(nil) {
+					clock = clock.counted(nil)
+				}
+				u := clock.usage(now)
 				usage = &u
 			}
 		}

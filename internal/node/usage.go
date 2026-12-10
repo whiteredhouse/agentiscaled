@@ -103,9 +103,11 @@ func (t taskTokens) add(u *turnUsage) taskTokens {
 }
 
 // usage sets what the caller sees of the tokens in u: nothing when no turn
-// reported them.
+// counted, as with a runtime that reports none, and a partial count of
+// what the turns reported when one of them was stopped before it could,
+// even the first.
 func (t taskTokens) usage(u *caller.Usage) {
-	if t.counted == 0 {
+	if t.counted == 0 && t.missed == 0 {
 		return
 	}
 	s := t.sum

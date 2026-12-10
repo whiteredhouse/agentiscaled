@@ -91,8 +91,21 @@ func TestAgyRuntimeReportsTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := (&turnUsage{Input: 9000, Output: 420, CacheRead: 4000, Reasoning: 120}); !reflect.DeepEqual(out.Usage, want) {
+	if want := (&turnUsage{Input: 13000, Output: 420, CacheRead: 4000, Reasoning: 120}); !reflect.DeepEqual(out.Usage, want) {
 		t.Fatalf("usage: %+v, want %+v", out.Usage, want)
+	}
+}
+
+// agy's documented results: input leaves out cache reads, and output
+// holds thinking (total_tokens is input and output).
+func TestAgyUsageOfTheDocumentedResults(t *testing.T) {
+	for result, want := range map[string]turnUsage{
+		`{"usage":{"input_tokens":10415,"output_tokens":657,"thinking_tokens":616,"cache_read_tokens":8113,"total_tokens":11072}}`: {Input: 18528, Output: 657, CacheRead: 8113, Reasoning: 616},
+		`{"usage":{"input_tokens":30662,"output_tokens":8,"thinking_tokens":0,"cache_read_tokens":30214,"total_tokens":30670}}`:    {Input: 60876, Output: 8, CacheRead: 30214},
+	} {
+		if u := agyUsage([]byte(result)); u == nil || !reflect.DeepEqual(*u, want) {
+			t.Errorf("%s: got %+v, want %+v", result, u, want)
+		}
 	}
 }
 

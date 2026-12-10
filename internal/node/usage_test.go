@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 	"time"
@@ -183,11 +184,18 @@ func TestTaskTokens(t *testing.T) {
 		t.Fatalf("after a turn without tokens: %+v", u.Tokens)
 	}
 
-	// No turn that reported tokens: none to show.
+	// No turn counted, as with a runtime that reports no tokens: none to
+	// show.
 	u = caller.Usage{}
-	taskTokens{}.add(nil).usage(&u)
+	taskTokens{}.usage(&u)
 	if u.Tokens != nil || u.Cost != nil {
 		t.Fatalf("no tokens: %+v", u)
+	}
+	// A first turn stopped before it reported: a partial count of none.
+	u = caller.Usage{}
+	taskTokens{}.add(nil).usage(&u)
+	if !reflect.DeepEqual(u.Tokens, &caller.Tokens{Partial: true}) || u.Cost != nil {
+		t.Fatalf("a stopped first turn: %+v", u.Tokens)
 	}
 }
 
@@ -226,5 +234,44 @@ func TestUsageMetaRoundTrips(t *testing.T) {
 	task := &a2a.Task{Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}, Metadata: map[string]any{metaUsage: wire}}
 	if got := caller.DescribeTask(task).Usage; got == nil || !reflect.DeepEqual(*got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+// reportingFixture is the fixture as a runtime that reports tokens.
+type reportingFixture struct{ *fixture }
+
+func (reportingFixture) reportsTokens() {}
+
+// A first turn of a runtime that reports tokens, stopped before it could,
+// leaves a partial count, unlike a runtime that reports none.
+func TestAStoppedFirstTurnIsPartial(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fix := newFixture()
+	svc, err := newAgentService(dir, reportingFixture{fix}, dir, "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(svc.handler("codex", "secret"))
+	t.Cleanup(srv.Close)
+	h := &agentHarness{svc: svc, fix: fix, url: srv.URL, dir: dir, client: a2aClient(t, srv.URL, meshHeaders{"secret", testSender})}
+
+	running := h.send(t, "", "run", nil)
+	<-fix.prompts
+	cancelled, err := h.client.CancelTask(context.Background(), &a2a.CancelTaskRequest{ID: running.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := caller.DescribeTask(cancelled).Usage; u == nil || !reflect.DeepEqual(u.Tokens, &caller.Tokens{Partial: true}) {
+		t.Fatalf("usage of the cancelled task: %+v", u)
+	}
+
+	// A turn that failed without counts, such as one that timed out.
+	waitIdle(t, svc)
+	fix.err = errors.New("killed")
+	failed := h.send(t, "", "fail", nil)
+	<-fix.prompts
+	if u := caller.DescribeTask(h.await(t, failed.ID, a2a.TaskStateFailed)).Usage; u == nil || !reflect.DeepEqual(u.Tokens, &caller.Tokens{Partial: true}) {
+		t.Fatalf("usage of the failed task: %+v", u)
 	}
 }
