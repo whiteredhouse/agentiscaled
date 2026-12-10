@@ -480,11 +480,14 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	// Its events stream on stdout: each step goes to req.Progress as it
 	// happens, and thread.started names the session.
 	var thread, failure string
+	var usage *turnUsage
 	stdout := &lineWriter{line: func(line []byte) {
 		if t := codexThread(line); t != "" && thread == "" {
 			thread = t
 		} else if f := codexFailure(line); f != "" {
 			failure = f
+		} else if u := codexUsage(line); u != nil {
+			usage = u
 		} else if p := codexProgress(line); p != "" {
 			req.progress(p)
 		}
@@ -501,19 +504,45 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// Why the turn failed, such as a model the account cannot use, is
 		// in the event stream; stderr has only Codex's own warnings then.
 		if failure != "" {
-			return turnResult{}, fmt.Errorf("codex exec: %v: %s", runErr, failure)
+			return turnResult{Usage: usage}, fmt.Errorf("codex exec: %v: %s", runErr, failure)
 		}
-		return turnResult{}, fmt.Errorf("codex exec: %v: %s", runErr, failureLines(stderr.String(), 3))
+		return turnResult{Usage: usage}, fmt.Errorf("codex exec: %v: %s", runErr, failureLines(stderr.String(), 3))
 	}
 	b, err := os.ReadFile(last)
 	if err != nil {
-		return turnResult{}, err
+		return turnResult{Usage: usage}, err
 	}
 	session := req.Session
 	if session == "" {
 		session = thread
 	}
-	return parseTurn(string(b), session)
+	out, err := parseTurn(string(b), session)
+	out.Usage = usage
+	return out, err
+}
+
+// codexUsage reads the tokens of a turn.completed event of `codex exec
+// --json`, or nil for another event. Codex counts them OpenAI's way:
+// cached input is a part of input, and reasoning a part of output. They are
+// the running total of the session (Codex's thread), the turns of the runs
+// it resumed included, and a failed turn reports none: the next one's total
+// counts it. Codex names neither the model nor a cost.
+func codexUsage(event []byte) *turnUsage {
+	var ev struct {
+		Type  string `json:"type"`
+		Usage *struct {
+			Input      int64 `json:"input_tokens"`
+			Cached     int64 `json:"cached_input_tokens"`
+			CacheWrite int64 `json:"cache_write_input_tokens"`
+			Output     int64 `json:"output_tokens"`
+			Reasoning  int64 `json:"reasoning_output_tokens"`
+		} `json:"usage"`
+	}
+	if json.Unmarshal(event, &ev) != nil || ev.Type != "turn.completed" || ev.Usage == nil {
+		return nil
+	}
+	u := ev.Usage
+	return &turnUsage{Input: u.Input, Output: u.Output, CacheRead: u.Cached, CacheWrite: u.CacheWrite, Reasoning: u.Reasoning, Total: true}
 }
 
 // codexFailure is the message of a turn.failed or error event of `codex

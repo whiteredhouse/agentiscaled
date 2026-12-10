@@ -128,6 +128,10 @@ type turnResult struct {
 	// Session is the runtime's session of the turn, which the next turn
 	// resumes.
 	Session string
+	// Usage is the turn's tokens, as its runtime reported them, nil when it
+	// reports none. A runtime may report them with an error too, for a
+	// turn that failed after it used them.
+	Usage *turnUsage
 }
 
 // agentPolicy is what the agent may take from the directory it works in,
@@ -731,6 +735,10 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			}
 		}
 		out, err := res.out, res.err
+		// The turn's tokens count however it ended.
+		s.mu.Lock()
+		run.clock = run.clock.counted(out.Usage)
+		s.mu.Unlock()
 
 		switch cause := context.Cause(runCtx); {
 		case errors.Is(cause, errCancelledByCaller):
@@ -1355,7 +1363,8 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 			begun = begun || run.begun
 			run.cancel(errCancelledByCaller)
 			if run.begun {
-				u := run.clock.ended(run.started, now).usage(now)
+				// The stopped turn's runtime reports no tokens.
+				u := run.clock.ended(run.started, now).counted(nil).usage(now)
 				usage = &u
 			}
 		}

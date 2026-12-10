@@ -2,7 +2,9 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -77,7 +79,7 @@ func TestTaskClock(t *testing.T) {
 	second := nextTurn(&waitingTask{clock: asked, since: t0.Add(time.Minute)}, t0.Add(3*time.Minute))
 	got := second.ended(t0.Add(3*time.Minute), t0.Add(4*time.Minute)).usage(t0.Add(4 * time.Minute))
 	want := caller.Usage{Turns: 2, ActiveMS: 120000, WaitingMS: 120000, WallMS: 240000}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
@@ -98,5 +100,131 @@ func TestACancelledQuestionReportsItsWait(t *testing.T) {
 	}
 	if u := caller.DescribeTask(cancelled).Usage; u == nil || u.Turns != 1 || u.WaitingMS < 20 {
 		t.Fatalf("usage of a cancelled question: %+v", u)
+	}
+}
+
+// The tokens of each turn add up over the task, with the cost and the
+// models, and reach the caller with the time.
+func TestATaskReportsItsTokens(t *testing.T) {
+	t.Parallel()
+	h := newAgentHarness(t, testSender)
+	cost := 0.02
+	h.fix.usage = &turnUsage{Input: 1000, Output: 50, CacheRead: 800, CacheWrite: 100, Reasoning: 10, CostUSD: &cost, Models: []string{"claude-opus-5-5"}}
+	task := h.send(t, "", "double a number", nil)
+	<-h.fix.prompts
+	h.fix.ask <- "Which number?"
+	asked := caller.DescribeTask(h.await(t, task.ID, a2a.TaskStateInputRequired)).Usage
+	want := &caller.Tokens{Input: 1000, Output: 50, CacheRead: 800, CacheWrite: 100, Reasoning: 10}
+	if asked == nil || !reflect.DeepEqual(asked.Tokens, want) || asked.Cost == nil || asked.Cost.Amount != 0.02 {
+		t.Fatalf("usage of the question: %+v", asked)
+	}
+
+	waitIdle(t, h.svc)
+	h.answer(t, task.ID, "", "21")
+	<-h.fix.prompts
+	h.fix.release <- "42"
+	done := caller.DescribeTask(h.await(t, task.ID, a2a.TaskStateCompleted)).Usage
+	want = &caller.Tokens{Input: 2000, Output: 100, CacheRead: 1600, CacheWrite: 200, Reasoning: 20}
+	if done == nil || !reflect.DeepEqual(done.Tokens, want) {
+		t.Fatalf("tokens at the end: %+v", done)
+	}
+	if c := done.Cost; c == nil || c.Amount != 0.04 || c.Currency != "USD" || c.Basis != "list_price" {
+		t.Fatalf("cost at the end: %+v", c)
+	}
+	if !reflect.DeepEqual(done.Models, []string{"claude-opus-5-5"}) {
+		t.Fatalf("models: %v", done.Models)
+	}
+}
+
+// A turn that failed after it used tokens counts them.
+func TestAFailedTurnReportsItsTokens(t *testing.T) {
+	t.Parallel()
+	h := newAgentHarness(t, testSender)
+	h.fix.err = errors.New("boom")
+	h.fix.usage = &turnUsage{Input: 300, Output: 7}
+	task := h.send(t, "", "fail", nil)
+	<-h.fix.prompts
+	u := caller.DescribeTask(h.await(t, task.ID, a2a.TaskStateFailed)).Usage
+	if u == nil || u.Tokens == nil || u.Tokens.Input != 300 || u.Tokens.Output != 7 || u.Tokens.Partial || u.Cost != nil {
+		t.Fatalf("usage of a failed turn: %+v", u)
+	}
+}
+
+// A runtime that reports no tokens leaves them out, and its time stands.
+func TestNoTokensWithoutTheRuntimes(t *testing.T) {
+	t.Parallel()
+	h := newAgentHarness(t, testSender)
+	task := h.send(t, "", "run", nil)
+	<-h.fix.prompts
+	h.fix.release <- "done"
+	u := caller.DescribeTask(h.await(t, task.ID, a2a.TaskStateCompleted)).Usage
+	if u == nil || u.Turns != 1 || u.Tokens != nil || u.Cost != nil || u.Models != nil {
+		t.Fatalf("usage: %+v", u)
+	}
+}
+
+func TestTaskTokens(t *testing.T) {
+	cost := func(v float64) *float64 { return &v }
+	var tt taskTokens
+	tt = tt.add(&turnUsage{Input: 10, Output: 2, CostUSD: cost(0.5), Models: []string{"a"}})
+	tt = tt.add(&turnUsage{Input: 5, Output: 1, CostUSD: cost(0.25), Models: []string{"b", "a"}})
+	var u caller.Usage
+	tt.usage(&u)
+	if !reflect.DeepEqual(u.Tokens, &caller.Tokens{Input: 15, Output: 3}) || u.Cost.Amount != 0.75 || !reflect.DeepEqual(u.Models, []string{"a", "b"}) {
+		t.Fatalf("turns of their own: %+v %+v %v", u.Tokens, u.Cost, u.Models)
+	}
+
+	// A turn that reports none, as when it was stopped, makes the count
+	// partial.
+	tt = tt.add(nil)
+	u = caller.Usage{}
+	tt.usage(&u)
+	if !u.Tokens.Partial || u.Tokens.Input != 15 {
+		t.Fatalf("after a turn without tokens: %+v", u.Tokens)
+	}
+
+	// No turn that reported tokens: none to show.
+	u = caller.Usage{}
+	taskTokens{}.add(nil).usage(&u)
+	if u.Tokens != nil || u.Cost != nil {
+		t.Fatalf("no tokens: %+v", u)
+	}
+}
+
+// Running totals (Codex) add what they grew by; a total that did not grow
+// belongs to a session that started afresh and adds as it stands.
+func TestTaskTokensOfRunningTotals(t *testing.T) {
+	var tt taskTokens
+	for _, total := range []turnUsage{
+		{Input: 100, Output: 10, CacheRead: 50, Reasoning: 4, Total: true},
+		{Input: 250, Output: 30, CacheRead: 180, Reasoning: 9, Total: true},
+		{Input: 40, Output: 5, Total: true},
+	} {
+		tt = tt.add(&total)
+	}
+	var u caller.Usage
+	tt.usage(&u)
+	if want := (&caller.Tokens{Input: 290, Output: 35, CacheRead: 180, Reasoning: 9}); !reflect.DeepEqual(u.Tokens, want) {
+		t.Fatalf("got %+v, want %+v", u.Tokens, want)
+	}
+}
+
+// The usage keeps its tokens, cost and models through the wire's JSON.
+func TestUsageMetaRoundTrips(t *testing.T) {
+	want := caller.Usage{Turns: 2, ActiveMS: 5, WallMS: 9,
+		Tokens: &caller.Tokens{Input: 48200, Output: 2100, CacheRead: 40000, Partial: true},
+		Cost:   &caller.Cost{Amount: 0.31, Currency: "USD", Basis: "list_price"},
+		Models: []string{"claude-opus-5-5", "claude-haiku-5-5"}}
+	b, err := json.Marshal(usageMeta(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire any
+	if err := json.Unmarshal(b, &wire); err != nil {
+		t.Fatal(err)
+	}
+	task := &a2a.Task{Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}, Metadata: map[string]any{metaUsage: wire}}
+	if got := caller.DescribeTask(task).Usage; got == nil || !reflect.DeepEqual(*got, want) {
+		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
