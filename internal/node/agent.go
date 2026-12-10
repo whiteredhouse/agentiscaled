@@ -205,22 +205,26 @@ var runtimes = map[string]struct {
 	// ownerPolicyOnly is for a runtime that runs only as the owner's own
 	// would (agentPolicy all true), so that `agent add` does not ask.
 	ownerPolicyOnly bool
+	// acpCommand is the command line that starts the runtime's CLI as an
+	// ACP agent on stdio, for an agent that runs it so (agentConfig.ACP,
+	// -acp); "" for a runtime whose CLI has none.
+	acpCommand string
 }{
-	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false},
+	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false, ""},
 	// acp agents are made from their command and arguments
 	// (agentConfig.newRuntime).
 	"acp": {},
 	// agy keeps its sign-in and settings where it alone finds them, and runs
 	// only with the owner's configuration (newAgyRuntime).
 	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, ownerPolicyOnly: true},
-	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false},
+	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false, ""},
 	// opencode, like agy, runs only with the owner's configuration. It is
 	// checked in the agent's directory (agentConfig.newRuntime).
 	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
 	// grok, like opencode, runs only with the owner's configuration and is
-	// checked in the agent's directory, with the agent's own GROK_HOME. Its
-	// ACP agent runs on acp instead.
-	"grok": {defaultName: "grok", defaultCommand: "grok", ownerConfigDir: grokOwnerConfigDir, ownerEnv: grokOwnerEnv, ownerPolicyOnly: true},
+	// checked in the agent's directory, with the agent's own GROK_HOME. With
+	// -acp it runs Grok Build's own ACP agent instead of headless runs.
+	"grok": {defaultName: "grok", defaultCommand: "grok", ownerConfigDir: grokOwnerConfigDir, ownerEnv: grokOwnerEnv, ownerPolicyOnly: true, acpCommand: "grok agent stdio"},
 }
 
 // ownerSettings is an agent's own value of each variable that locates the

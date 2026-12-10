@@ -75,7 +75,11 @@ type acpRuntime struct {
 	// the owner's configuration (AGENTISCALE_CONFIG_DIR).
 	config string
 	policy agentPolicy
-	def    *agentDefinition
+	// owner is the agent's own configuration of its runtime, such as
+	// GROK_HOME for grok run as its ACP agent (agentConfig.ACP), which the
+	// process gets with the owner's configuration; nil for an acp agent.
+	owner ownerSettings
+	def   *agentDefinition
 	// model, when set, is the model each session runs with, chosen by its
 	// model configuration option (chooseModel).
 	model string
@@ -210,7 +214,11 @@ func (a agentConfig) acpConfigDir(dataDir, checkDir string) (string, error) {
 }
 
 // newACPRuntime probes the offered command in its configured working directory.
-func newACPRuntime(ctx context.Context, a agentConfig, dataDir, checkDir string) (runtime, error) {
+//
+// owner is the agent's own configuration of its runtime (ownerVars) for an
+// agent of another runtime run as its CLI's ACP agent (agentConfig.ACP),
+// nil for an acp agent.
+func newACPRuntime(ctx context.Context, a agentConfig, dataDir, checkDir string, owner ownerSettings) (runtime, error) {
 	if a.Command == "" {
 		return nil, errors.New("the acp runtime needs the agent's command: -command \"my-agent acp\"")
 	}
@@ -233,7 +241,7 @@ func newACPRuntime(ctx context.Context, a agentConfig, dataDir, checkDir string)
 			return nil, err
 		}
 	}
-	r := &acpRuntime{command: a.Command, args: a.Args, config: config, policy: a.policy(), model: a.Model}
+	r := &acpRuntime{command: a.Command, args: a.Args, config: config, policy: a.policy(), owner: owner, model: a.Model}
 	if bridge, err := bridgeExecutable(); err == nil {
 		r.bridge = bridge
 	}
@@ -281,7 +289,7 @@ func (r *acpRuntime) checkPolicy() error {
 func (r *acpRuntime) env() []string {
 	var env []string
 	if r.policy.OwnerConfig {
-		env = withoutEnv(os.Environ(), []string{"AGENTISCALE_ENV", "AGENTISCALE_CONTRACT", "AGENTISCALE_CONFIG_DIR", "AGENTISCALE_DIR_INSTRUCTIONS", "AGENTISCALE_DIR_SKILLS"})
+		env = withoutEnv(r.owner.environ(os.Environ()), []string{"AGENTISCALE_ENV", "AGENTISCALE_CONTRACT", "AGENTISCALE_CONFIG_DIR", "AGENTISCALE_DIR_INSTRUCTIONS", "AGENTISCALE_DIR_SKILLS"})
 	} else {
 		env = processEnv(os.Environ())
 		env = append(env, "AGENTISCALE_CONFIG_DIR="+r.config)

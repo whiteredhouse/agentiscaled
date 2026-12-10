@@ -925,3 +925,90 @@ func TestRunAgentReportsAMalformedACPCommand(t *testing.T) {
 		t.Fatalf("agent %+v, %v; want the unclosed quote reported", a, err)
 	}
 }
+
+// agent add grok -acp runs Grok Build's own ACP agent, "grok agent stdio",
+// on the acp runtime, as a grok agent that can take a model; agent set -acp
+// switches an agent between that and headless runs, and other runtimes
+// refuse -acp.
+func TestGrokACP(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	bin := t.TempDir()
+	program, _, _ := splitACPCommand(fakeACPCommand(t, "-status"))
+	// The fake answers --version as a headless grok would check it, and
+	// speaks ACP otherwise.
+	write(t, filepath.Join(bin, "grok"), "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'grok 1.0.104 (test) [stable]'; exit 0; fi\nexec '"+program+"' \"$@\"\n")
+	if err := os.Chmod(filepath.Join(bin, "grok"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok", "-acp", "-y", "-dir", t.TempDir(), "-model", "grok code fast"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := loadSettings(def)
+	if a := s.Agents[0]; a.Runtime != "grok" || !a.ACP || a.Name != "grok" || filepath.Base(a.Command) != "grok" || !slices.Equal(a.Args, []string{"agent", "stdio"}) || a.Model != "grok code fast" {
+		t.Fatalf("grok agent: %+v", a)
+	}
+	// agent list shows the model, and the node starts the agent with it,
+	// on acp's rules, as add took it.
+	if out, err := runAgentOut(def, "list"); err != nil || !strings.Contains(out, "grok (acp)") || !strings.Contains(out, "grok code fast") {
+		t.Fatalf("list: %v\n%s", err, out)
+	}
+	saved := s.Agents[0]
+	if _, err := newAgent(ctx, &saved, def, nil); err != nil {
+		t.Fatalf("start the saved agent: %v", err)
+	}
+	// -command replaces Grok Build's line.
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "grok", "-acp", "-y", "-name", "brave", "-dir", t.TempDir(), "-command", "grok agent --always-approve stdio"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = loadSettings(def); !s.Agents[1].ACP || !slices.Equal(s.Agents[1].Args, []string{"agent", "--always-approve", "stdio"}) {
+		t.Fatalf("grok agent with -command: %+v", s.Agents[1])
+	}
+	// -acp, given again, takes Grok Build's line back.
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "brave", "-acp"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = loadSettings(def); !s.Agents[1].ACP || !slices.Equal(s.Agents[1].Args, []string{"agent", "stdio"}) {
+		t.Fatalf("after -acp again: %+v", s.Agents[1])
+	}
+	// Headless runs take no model, and say how to choose one.
+	err := RunAgent(ctx, []string{"set", "-data-dir", def, "grok", "-acp=false"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "-acp") || !strings.Contains(err.Error(), "-model=") {
+		t.Fatalf("headless grok with a model: %v", err)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "grok", "-acp=false", "-model="}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = loadSettings(def); s.Agents[0].ACP || len(s.Agents[0].Args) > 0 || filepath.Base(s.Agents[0].Command) != "grok" {
+		t.Fatalf("after -acp=false: %+v", s.Agents[0])
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "grok", "-acp"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = loadSettings(def); !s.Agents[0].ACP || !slices.Equal(s.Agents[0].Args, []string{"agent", "stdio"}) {
+		t.Fatalf("after -acp: %+v", s.Agents[0])
+	}
+	// Another runtime runs headless, and has no ACP agent of its own.
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "brave", "-runtime", "codex", "-command", command}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ = loadSettings(def); s.Agents[1].ACP || len(s.Agents[1].Args) > 0 {
+		t.Fatalf("after -runtime codex: %+v", s.Agents[1])
+	}
+	// brave is a codex agent with a command of its own, which -acp=false
+	// must not reset.
+	for _, args := range [][]string{
+		{"set", "-data-dir", def, "brave", "-acp"},
+		{"set", "-data-dir", def, "brave", "-acp=false"},
+		{"add", "-data-dir", def, "codex", "-acp", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command},
+		{"add", "-data-dir", def, "acp", "-acp", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", "grok agent stdio"},
+	} {
+		if err := RunAgent(ctx, args, io.Discard); err == nil || !strings.Contains(err.Error(), "-acp:") {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	if s, _ = loadSettings(def); s.Agents[1].Command != command {
+		t.Fatalf("codex agent after the refused -acp: %+v", s.Agents[1])
+	}
+}

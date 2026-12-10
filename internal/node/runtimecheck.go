@@ -118,7 +118,7 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 	a.setPolicy(policy)
-	rt, err := newACPRuntime(ctx, a, *dataDir, checkDir)
+	rt, err := newACPRuntime(ctx, a, *dataDir, checkDir, nil)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

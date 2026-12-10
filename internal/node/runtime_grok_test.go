@@ -249,7 +249,7 @@ func TestGrokRuntimeNetworkOnBackgroundService(t *testing.T) {
 	command, record := fakeGrok(t, t.TempDir(), fakeOutput{Out: grokTurnEvents})
 	wantErr := func(t *testing.T, err error) {
 		t.Helper()
-		for _, want := range []string{"grok 2.0.9 runs headless turns through Grok's background service", "grok update --channel legacy-stable", "grok-acp", "-network=false"} {
+		for _, want := range []string{"grok 2.0.9 runs headless turns through Grok's background service", "grok update --channel legacy-stable", "-acp", "-network=false"} {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("error %v, want %q", err, want)
 			}

@@ -593,6 +593,19 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	if err := agentNameError(a.Name); err != nil {
 		return err
 	}
+	// An agent run as its CLI's ACP agent without a command line of its
+	// own runs the runtime's.
+	if a.ACP && a.Runtime != "acp" {
+		line, err := runtimeACPCommand(a.Runtime)
+		if err != nil {
+			return fmt.Errorf("agent %s: %w; %s", a.Name, err, fixInSettings(dataDir))
+		}
+		if a.Command == "" {
+			if a.Command, a.Args, err = splitACPCommand(line); err != nil {
+				return err
+			}
+		}
+	}
 	if err := agentIDError(a.ID); err != nil {
 		return fmt.Errorf("agent %s: %w; %s", a.Name, err, fixInSettings(dataDir))
 	}

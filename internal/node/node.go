@@ -141,6 +141,11 @@ type agentConfig struct {
 	// runtime's default. An acp agent chooses it in each session by its
 	// model configuration option (acpRuntime.chooseModel).
 	Model string `json:"model,omitempty"`
+	// ACP runs the runtime's CLI as its own ACP agent (-acp), such as
+	// grok's `grok agent stdio`, on the acp runtime: Command and Args are
+	// that command line, and the agent keeps its runtime's name and
+	// configuration of the owner (ownerVars), such as GROK_HOME.
+	ACP bool `json:"acp,omitempty"`
 	// What the agent may not take from Dir or the owner; it takes all when
 	// these are unset (agentPolicy).
 	IgnoreDirInstructions bool `json:"ignore_dir_instructions,omitempty"`
@@ -158,8 +163,8 @@ type agentConfig struct {
 // newRuntime makes the agent's runtime, which checks that it can run, with
 // the agent's own configuration of it (env, agentConfig.ownerVars).
 func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSettings) (runtime, error) {
-	if a.Runtime == "acp" {
-		return newACPRuntime(ctx, a, dataDir, "")
+	if a.runsACP() {
+		return newACPRuntime(ctx, a, dataDir, "", env)
 	}
 	if a.Runtime == "opencode" {
 		return newOpencodeRuntime(ctx, a.Command, a.Dir, a.policy())
@@ -170,10 +175,60 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
 
-// splitCommand splits an acp agent's -command line into Command and Args;
-// other runtimes take Command as it is.
+// runsACP reports whether the agent runs on the acp runtime: an acp agent,
+// or one of another runtime run as its CLI's ACP agent (ACP).
+func (a agentConfig) runsACP() bool { return a.Runtime == "acp" || a.ACP }
+
+// acpFlagUsage is -acp's usage in agent add and agent set.
+const acpFlagUsage = "Run the runtime's CLI as its own ACP agent, on the acp runtime, instead of its headless runs: grok runs \"grok agent stdio\", which can take -model (-command replaces that line)"
+
+// runtimeACPCommand is the command line that runs runtime rt's CLI as its
+// ACP agent (-acp), or the error for a runtime whose CLI has none.
+func runtimeACPCommand(rt string) (string, error) {
+	if line := runtimes[rt].acpCommand; line != "" {
+		return line, nil
+	}
+	if rt == "acp" {
+		return "", errors.New("-acp: an acp agent runs on ACP already")
+	}
+	var have []string
+	for _, name := range runtimeNames() {
+		if runtimes[name].acpCommand != "" {
+			have = append(have, name)
+		}
+	}
+	return "", fmt.Errorf("-acp: %s has no ACP agent of its own (only %s has); run another ACP agent on acp: agentiscaled agent add acp -command \"my-agent acp\"", rt, strings.Join(have, ", "))
+}
+
+// shownRuntime is the agent's runtime as agent list shows it: an agent run
+// as its CLI's ACP agent says so, such as "grok (acp)".
+func (a agentConfig) shownRuntime() string {
+	if a.ACP && a.Runtime != "acp" {
+		return a.Runtime + " (acp)"
+	}
+	return a.Runtime
+}
+
+// modelRuntimeOf is the runtime whose rules a model the owner gives an
+// agent of runtime rt follows (checkModel): acp's for one run as its CLI's
+// ACP agent (acp), else rt's.
+func modelRuntimeOf(rt string, acp bool) string {
+	if acp {
+		return "acp"
+	}
+	return rt
+}
+
+// modelRuntime is the runtime whose rules the model the owner gives a
+// follows, wherever it is checked: agent add and set, the node's start and
+// agent list (modelRuntimeOf).
+func (a agentConfig) modelRuntime() string { return modelRuntimeOf(a.Runtime, a.ACP) }
+
+// splitCommand splits the -command line of an agent that runs on the acp
+// runtime (runsACP) into Command and Args; other agents take Command as it
+// is.
 func (a *agentConfig) splitCommand() error {
-	if a.Runtime != "acp" || len(a.Args) > 0 {
+	if !a.runsACP() || len(a.Args) > 0 {
 		return nil
 	}
 	program, args, err := splitACPCommand(a.Command)
@@ -435,8 +490,8 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		}
 	}
 	if a.Model != "" {
-		if !validModelChoice(a.Runtime, a.Model) {
-			return nil, fmt.Errorf("agent %s: %w", a.Name, errModelChoice(a.Runtime, a.Model))
+		if !validModelChoice(a.modelRuntime(), a.Model) {
+			return nil, fmt.Errorf("agent %s: %w", a.Name, errModelChoice(a.modelRuntime(), a.Model))
 		}
 		mr, ok := rt.(modelRuntime)
 		if !ok {

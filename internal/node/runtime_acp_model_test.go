@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -408,5 +409,16 @@ func TestGrokTakesNoModel(t *testing.T) {
 	t.Parallel()
 	if err := checkModel("grok", "x"); err == nil {
 		t.Error("grok took a model")
+	}
+}
+
+// An agent run as its CLI's ACP agent gets its own configuration of its
+// runtime, such as GROK_HOME, in the process's environment.
+func TestACPOwnerSettings(t *testing.T) {
+	t.Setenv("GROK_HOME", "/node/grok")
+	r := &acpRuntime{policy: agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}, owner: ownerSettings{"GROK_HOME": "/agent/grok"}}
+	env := r.env()
+	if !slices.Contains(env, "GROK_HOME=/agent/grok") || slices.Contains(env, "GROK_HOME=/node/grok") {
+		t.Fatalf("env: %v", env)
 	}
 }

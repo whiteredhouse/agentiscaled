@@ -541,12 +541,21 @@ its turns through Grok's background service, which runs those commands itself an
 give them the turn's network. On it, `agent add grok` and the node refuse an agent with
 the network, and a network turn fails, before grok runs, when grok was updated since.
 Switch grok to its Grok Build 1 line (`grok update --channel legacy-stable`), run it as
-an ACP agent (below), or keep the agent off the network (`-network=false`).
+its ACP agent (below), or keep the agent off the network (`-network=false`).
 
-Grok Build also runs as an ACP agent (`agent add acp -command "grok agent stdio"`,
-see [Other agents (ACP)](#other-agents-acp)). That keeps one grok process per task
-and gives it the network over HTTP, and grok asks the node before tools that need
-approval, which the node refuses unless you run it with `--always-approve`.
+`-acp` runs Grok Build's own ACP agent, `grok agent stdio`, in place of headless runs:
+
+```sh
+agentiscaled agent add grok -acp -model MODEL
+agentiscaled agent set grok -acp       # an agent you have; -acp=false goes back
+```
+
+The agent stays a grok agent, `grok (acp)` in `agent list`, with your grok configuration
+and `GROK_HOME`, and runs as an acp agent does (see [Other agents (ACP)](#other-agents-acp)):
+one grok process per task, the network over HTTP, and the model you give with `-model`.
+Grok asks the node before tools its permission settings don't allow, which the node
+refuses; to have grok approve every step itself, give the command line with
+`-command "grok agent --always-approve stdio"`.
 
 ### Other agents (ACP)
 
@@ -577,12 +586,12 @@ see [Add agentiscale support to your agent](add-agentiscale-support.md).
 (`-model=` takes it away again):
 
 ```sh
-agentiscaled agent add acp -command "grok agent stdio" -model MODEL
+agentiscaled agent add grok -acp -model MODEL
 agentiscaled agent set reviewer -model opus
 ```
 
 Claude Code takes it as `--model`, Codex and OpenCode as `-m`: one word that
-starts with a letter or digit. An acp agent takes it as its sessions' model
+starts with a letter or digit. An acp agent, and grok with `-acp`, takes it as its sessions' model
 option, written exactly as the agent lists it, such as `review[effort=fast]`,
 `_review` or `review model`: the node sets it with ACP's `session/set_config_option`
 after each `session/new` and `session/load`. A task fails rather than run with
@@ -600,8 +609,7 @@ node's log lists the models an acp agent offers, and `agentiscaled runtime check
 the agent took the model. `-model` wins over a definition's model. Antigravity (agy)
 has no way to take a model, so `agent add agy` refuses `-model`; so does the headless
 `agent add grok` for now, whose model is the one your grok settings pick. To choose
-Grok Build's model, run it as an acp agent: `agent add acp -command "grok agent
-stdio" -model MODEL`.
+Grok Build's model, run it as its ACP agent: `agent add grok -acp -model MODEL`.
 
 ### Skills on the agent's card
 

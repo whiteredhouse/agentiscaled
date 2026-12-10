@@ -19,7 +19,7 @@ import (
 
 // agentSetFlags are the flags of `agent set` that change a setting, as
 // opposed to those that say how (-data-dir, -force, -y).
-var agentSetFlags = []string{"name", "runtime", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network"}
+var agentSetFlags = []string{"name", "runtime", "acp", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network"}
 
 // runAgentSet is `agent set`: it changes the settings of an agent this
 // machine offers that it is given, and keeps the rest, the agent's state
@@ -33,6 +33,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	dir := fs.String("dir", "", "Directory the agent works in")
 	description := fs.String("description", "", "What the agent does, as other agents see it on its card; -description= takes the runtime's")
 	command := fs.String("command", "", "Command of the agent CLI; for acp, the command line that starts the agent on stdio, split into words as in a shell, so a part with a space or a backslash is quoted; -command= takes the runtime's")
+	acp := fs.Bool("acp", false, acpFlagUsage+"; -acp=false goes back to headless runs, and either takes the mode's default command unless -command is given")
 	model := fs.String("model", "", modelFlagUsage+"; -model= takes the default")
 	definition := fs.String("definition", "", "Subagent definition that gives the agent its role (.claude/agents/NAME.md or .codex/agents/NAME.toml), copied as 'agent add' copies it, also to take a changed file; -definition= takes the role away")
 	var policy agentPolicy
@@ -99,14 +100,37 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		runtimeChanged = rt != old.Runtime
 		a.Runtime = rt
 	}
-	// Another runtime's command is not this one's.
-	if runtimeChanged && !set["command"] {
+	// Another runtime runs headless unless -acp says otherwise; -acp
+	// alone changes how this one runs.
+	if runtimeChanged {
+		a.ACP = false
+	}
+	if set["acp"] {
+		a.ACP = *acp
+	}
+	// -acp, either way, is only for a runtime whose CLI has an ACP agent,
+	// so that -acp=false never resets another runtime's command.
+	acpLine := ""
+	if a.ACP || set["acp"] {
+		if acpLine, err = runtimeACPCommand(a.Runtime); err != nil {
+			return err
+		}
+	}
+	// Another runtime's command is not this one's, nor is a headless
+	// run's an ACP agent's; -acp or -acp=false, given at all, takes the
+	// mode's default command, as its usage says.
+	if (runtimeChanged || set["acp"]) && !set["command"] {
 		a.Command, a.Args = "", nil
+		if a.ACP {
+			if a.Command, a.Args, err = splitACPCommand(acpLine); err != nil {
+				return err
+			}
+		}
 	}
 	if set["model"] {
 		a.Model = *model
 	}
-	if err := checkModel(a.Runtime, a.Model); err != nil {
+	if err := checkModel(a.modelRuntime(), a.Model); err != nil {
 		if !set["model"] {
 			return fmt.Errorf("%w, or take the agent's model away with -model=", err)
 		}
@@ -117,8 +141,13 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if set["command"] {
 		a.Command, a.Args = *command, nil
-		if a.Runtime == "acp" {
-			if a.Command, a.Args, err = splitACPCommand(*command); err != nil {
+		line := *command
+		// -command= takes the runtime's, which for -acp is its ACP line.
+		if line == "" && a.ACP {
+			line = acpLine
+		}
+		if a.runsACP() {
+			if a.Command, a.Args, err = splitACPCommand(line); err != nil {
 				return err
 			}
 		}
@@ -208,7 +237,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	// owner's, may need a sign-in, which a terminal can take now.
 	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged) {
 		ask := &wizard{in: bufio.NewReader(os.Stdin), out: out}
-		offer := &agentOffer{runtime: a.Runtime, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
+		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
 		}
