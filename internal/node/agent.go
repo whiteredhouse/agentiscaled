@@ -402,10 +402,12 @@ type agentService struct {
 }
 
 type agentRun struct {
-	taskID  a2a.TaskID
-	cancel  context.CancelCauseFunc
-	begun   bool
-	started time.Time
+	taskID a2a.TaskID
+	cancel context.CancelCauseFunc
+	// begun says the task has executed, in an earlier turn or this one, and
+	// turnBegun that this turn has reached the runtime.
+	begun, turnBegun bool
+	started          time.Time
 	// release ends the network's count of the turn (holdRun).
 	release func()
 	// clock is the task's time up to this turn, which began at started.
@@ -674,7 +676,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		defer stopDeadline()
 
 		s.mu.Lock()
-		run.begun = true
+		run.begun, run.turnBegun = true, true
 		s.mu.Unlock()
 		started := run.started
 		// spent is the task's time once this turn has ended, as the
@@ -1382,12 +1384,21 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 		if run := s.current; run != nil && run.taskID == execCtx.TaskID {
 			begun = begun || run.begun
 			run.cancel(errCancelledByCaller)
-			if run.begun {
+			switch {
+			case run.turnBegun:
 				// The stopped turn reports no tokens.
 				clock := run.clock.ended(run.started, now)
 				if s.countsTokens(nil) {
 					clock = clock.counted(nil)
 				}
+				u := clock.usage(now)
+				usage = &u
+			case run.begun:
+				// An answer whose turn has not reached the runtime: the
+				// task's earlier turns, its wait lasting until now.
+				clock := run.clock
+				clock.turns--
+				clock.waited += max(now.Sub(run.started), 0)
 				u := clock.usage(now)
 				usage = &u
 			}

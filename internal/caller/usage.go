@@ -3,6 +3,7 @@ package caller
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -126,8 +127,11 @@ func (u *Usage) Summary(task Task) string {
 		line = fmt.Sprintf("done in %s (%s)", wall, detail)
 	case "timeout":
 		line = fmt.Sprintf("timed out after %s (%s)", wall, detail)
-	default:
+	case "cancelled", "failed", "rejected":
 		line = fmt.Sprintf("%s after %s (%s)", task.Terminal, wall, detail)
+	default:
+		// Another name came from the agent's node: not printed.
+		line = fmt.Sprintf("ended after %s (%s)", wall, detail)
 	}
 	if t := u.Tokens; t != nil {
 		line += fmt.Sprintf(" · %s in / %s out", shortCount(t.Input), shortCount(t.Output))
@@ -139,6 +143,14 @@ func (u *Usage) Summary(task Task) string {
 		line += " · " + estimate(*c)
 	}
 	return line
+}
+
+// printSummary prints the Summary of task's usage on errOut, which has the
+// agent's steps, as one line without what could drive a terminal.
+func printSummary(errOut io.Writer, agent AgentName, task Task) {
+	if line := task.Usage.Summary(task); line != "" {
+		fmt.Fprintf(errOut, "%s: %s\n", agent, strings.ReplaceAll(terminalSafe(line), "\n", " "))
+	}
 }
 
 // shortCount rounds a token count for people: 812, 48.2k, 1.3M.

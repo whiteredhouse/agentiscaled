@@ -271,9 +271,7 @@ func followTask(ctx context.Context, tasks agentNetwork, target Target, agent Ag
 func settle(out, errOut io.Writer, o taskSendOptions, target Target, agent AgentName, task Task) error {
 	// How long it took goes with the steps, so that out keeps the result
 	// alone.
-	if line := task.Usage.Summary(task); line != "" {
-		fmt.Fprintf(errOut, "%s: %s\n", agent, line)
-	}
+	printSummary(errOut, agent, task)
 	switch {
 	case task.Terminal == "completed":
 		return report(out, o, task, nil)
@@ -324,9 +322,7 @@ func stopTask(ctx context.Context, tasks agentNetwork, target Target, agent Agen
 	if cancelled, err := tasks.Cancel(stopCtx, target, task.TaskID); err == nil {
 		// What the task took until then goes with the steps, as when it
 		// settles.
-		if line := cancelled.Usage.Summary(cancelled); line != "" {
-			fmt.Fprintf(errOut, "%s: %s\n", agent, line)
-		}
+		printSummary(errOut, agent, cancelled)
 		return report(out, o, cancelled, withExit(code, fmt.Errorf("task %s: %s; cancelled it", id, why)))
 	}
 	return report(out, o, task, withExit(code, fmt.Errorf("task %s: %s; cancelling it failed, it may still run", id, why)))

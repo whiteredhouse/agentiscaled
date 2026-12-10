@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
@@ -273,5 +274,28 @@ func TestAStoppedFirstTurnIsPartial(t *testing.T) {
 	<-fix.prompts
 	if u := caller.DescribeTask(h.await(t, failed.ID, a2a.TaskStateFailed)).Usage; u == nil || !reflect.DeepEqual(u.Tokens, &caller.Tokens{Partial: true}) {
 		t.Fatalf("usage of the failed task: %+v", u)
+	}
+}
+
+// An answer cancelled before its turn reached the runtime reports the
+// task's earlier turns as they were, not one more stopped without counts.
+func TestACancelledAnswerBeforeItsTurnRan(t *testing.T) {
+	h := newAgentHarness(t, testSender)
+	t0 := time.Now().Add(-time.Minute)
+	prior := taskClock{created: t0, turns: 1, active: 20 * time.Second}.counted(&turnUsage{Input: 100, Output: 5})
+	started := time.Now().Add(-time.Second)
+	h.svc.mu.Lock()
+	h.svc.current = &agentRun{taskID: "task", cancel: func(error) {}, begun: true, started: started,
+		clock: nextTurn(&waitingTask{clock: prior, since: t0.Add(20 * time.Second)}, started)}
+	h.svc.mu.Unlock()
+	var got *caller.Usage
+	for ev := range h.svc.Cancel(t.Context(), &a2asrv.ExecutorContext{TaskID: "task"}) {
+		if e, ok := ev.(*a2a.TaskStatusUpdateEvent); ok {
+			got = caller.DescribeTask(&a2a.Task{Status: e.Status, Metadata: e.Metadata}).Usage
+		}
+	}
+	if got == nil || got.Turns != 1 || got.ActiveMS != 20000 || got.WaitingMS < 40000 ||
+		!reflect.DeepEqual(got.Tokens, &caller.Tokens{Input: 100, Output: 5}) {
+		t.Fatalf("usage: %+v %+v", got, got.Tokens)
 	}
 }

@@ -19,6 +19,7 @@ func TestUsageSummary(t *testing.T) {
 		{Task{Terminal: "timeout"}, &Usage{Turns: 1, ActiveMS: 900000, WallMS: 900000}, "timed out after 15m0s (active 15m0s)"},
 		{Task{Terminal: "failed"}, &Usage{Turns: 1, ActiveMS: 1234, WallMS: 1260}, "failed after 1.3s (active 1.2s)"},
 		{Task{State: "working"}, &Usage{Turns: 1}, ""},
+		{Task{Terminal: "\x1b]0;owned\x07"}, &Usage{Turns: 1, ActiveMS: 1000, WallMS: 1000}, "ended after 1s (active 1s)"},
 		{Task{Terminal: "completed"}, nil, ""},
 		{Task{Terminal: "completed"}, &Usage{Turns: 1, ActiveMS: 190400, WallMS: 192100,
 			Tokens: &Tokens{Input: 48230, Output: 2100}, Cost: &Cost{Amount: 0.312, Currency: "USD", Basis: "list_price"}},
