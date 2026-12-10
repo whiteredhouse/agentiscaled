@@ -404,14 +404,45 @@ type agentService struct {
 type agentRun struct {
 	taskID a2a.TaskID
 	cancel context.CancelCauseFunc
-	// begun says the task has executed, in an earlier turn or this one, and
-	// turnBegun that this turn has reached the runtime.
-	begun, turnBegun bool
-	started          time.Time
+	// begun says the task has executed, in an earlier turn or this one,
+	// turnBegun that this turn has reached the runtime, and turnEnded that
+	// the runtime has returned it, its tokens counted in clock.
+	begun, turnBegun, turnEnded bool
+	started                     time.Time
 	// release ends the network's count of the turn (holdRun).
 	release func()
 	// clock is the task's time up to this turn, which began at started.
 	clock taskClock
+}
+
+// usageAt is the task's usage when its run is cancelled at now, nil when
+// the task never executed. Every state of the run's turn is here, under
+// the service's lock, so that the cancel and the turn's own end cannot
+// count it twice:
+//   - Not yet at the runtime (an answer that just came): the task's
+//     earlier turns, its wait lasting until now.
+//   - At the runtime: one more turn, stopped without counts, which makes
+//     the tokens partial when reports says the runtime reports them.
+//   - Returned by the runtime: its counts are in clock already.
+func (r *agentRun) usageAt(now time.Time, reports bool) *caller.Usage {
+	var clock taskClock
+	switch {
+	case !r.begun:
+		return nil
+	case !r.turnBegun:
+		clock = r.clock
+		clock.turns--
+		clock.waited += max(now.Sub(r.started), 0)
+	case !r.turnEnded:
+		clock = r.clock.ended(r.started, now)
+		if reports {
+			clock = clock.counted(nil)
+		}
+	default:
+		clock = r.clock.ended(r.started, now)
+	}
+	u := clock.usage(now)
+	return &u
 }
 
 // waitingTask is a task that waits for the caller's answer to its agent's
@@ -756,11 +787,12 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		}
 		out, err := res.out, res.err
 		// The turn's tokens count however it ended.
+		s.mu.Lock()
 		if s.countsTokens(out.Usage) {
-			s.mu.Lock()
 			run.clock = run.clock.counted(out.Usage)
-			s.mu.Unlock()
 		}
+		run.turnEnded = true
+		s.mu.Unlock()
 
 		switch cause := context.Cause(runCtx); {
 		case errors.Is(cause, errCancelledByCaller):
@@ -1384,24 +1416,7 @@ func (s *agentService) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorConte
 		if run := s.current; run != nil && run.taskID == execCtx.TaskID {
 			begun = begun || run.begun
 			run.cancel(errCancelledByCaller)
-			switch {
-			case run.turnBegun:
-				// The stopped turn reports no tokens.
-				clock := run.clock.ended(run.started, now)
-				if s.countsTokens(nil) {
-					clock = clock.counted(nil)
-				}
-				u := clock.usage(now)
-				usage = &u
-			case run.begun:
-				// An answer whose turn has not reached the runtime: the
-				// task's earlier turns, its wait lasting until now.
-				clock := run.clock
-				clock.turns--
-				clock.waited += max(now.Sub(run.started), 0)
-				u := clock.usage(now)
-				usage = &u
-			}
+			usage = run.usageAt(now, s.countsTokens(nil))
 		}
 		id := execCtx.TaskID
 		waiting, pending := s.waiting[id], s.ending[id]

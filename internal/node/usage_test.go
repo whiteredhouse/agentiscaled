@@ -299,3 +299,31 @@ func TestACancelledAnswerBeforeItsTurnRan(t *testing.T) {
 		t.Fatalf("usage: %+v %+v", got, got.Tokens)
 	}
 }
+
+// A cancel counts the turn by how far it got: not at all before the
+// runtime has it, as stopped without counts while the runtime runs it, and
+// with the counts the runtime returned once it has.
+func TestUsageAtEachStateOfTheTurn(t *testing.T) {
+	now := time.Now()
+	started := now.Add(-10 * time.Second)
+	prior := taskClock{created: now.Add(-time.Minute), turns: 1, active: 20 * time.Second}.counted(&turnUsage{Input: 100, Output: 5})
+	clock := nextTurn(&waitingTask{clock: prior, since: now.Add(-30 * time.Second)}, started)
+	returned := clock.counted(&turnUsage{Input: 50, Output: 2})
+	for name, c := range map[string]struct {
+		run    agentRun
+		turns  int
+		tokens *caller.Tokens
+	}{
+		"before the runtime": {agentRun{begun: true, started: started, clock: clock}, 1, &caller.Tokens{Input: 100, Output: 5}},
+		"at the runtime":     {agentRun{begun: true, turnBegun: true, started: started, clock: clock}, 2, &caller.Tokens{Input: 100, Output: 5, Partial: true}},
+		"returned":           {agentRun{begun: true, turnBegun: true, turnEnded: true, started: started, clock: returned}, 2, &caller.Tokens{Input: 150, Output: 7}},
+	} {
+		u := c.run.usageAt(now, true)
+		if u == nil || u.Turns != c.turns || !reflect.DeepEqual(u.Tokens, c.tokens) {
+			t.Errorf("%s: %+v %+v", name, u, u.Tokens)
+		}
+	}
+	if u := (&agentRun{}).usageAt(now, true); u != nil {
+		t.Errorf("a task that never ran: %+v", u)
+	}
+}
