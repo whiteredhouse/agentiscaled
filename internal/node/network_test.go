@@ -106,8 +106,10 @@ func TestCodexRuntimeNetwork(t *testing.T) {
 		if strings.Contains(args, "task-token") || strings.Contains(args, "run-token") {
 			t.Errorf("the token is on the command line: %q", args)
 		}
+		// The task's token is no variable's value; the runner's own
+		// variables, such as a branch name, may hold the words.
 		env := readRecord(t, record+".env")
-		if !strings.Contains(env, networkTokenEnv+"=run-token\n") || strings.Contains(env, "task-token") || strings.Contains(env, "previous-task-token-7e1c") {
+		if !strings.Contains(env, networkTokenEnv+"=run-token\n") || strings.Contains(env, "=task-token\n") || strings.Contains(env, "previous-task-token-7e1c") {
 			t.Errorf("codex environment %q", env)
 		}
 	}
