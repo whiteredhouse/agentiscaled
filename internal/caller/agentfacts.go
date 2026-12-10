@@ -5,6 +5,19 @@ import (
 	"regexp"
 )
 
+// AgentIDMetadataKey is the service metadata key under which a node says
+// its ID for one of its agents: the key of the agent's state on the node,
+// which a rename keeps. With the node's peer ID it names the agent across
+// renames, as the owner's console does to group agents. The node writes it
+// for itself; it names an agent of that node only.
+const AgentIDMetadataKey = "agentiscale.agent_id"
+
+var agentIDWord = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ValidAgentID reports whether id can be an agent's ID as callers see it:
+// up to 128 letters, digits and ._- starting with a letter or digit.
+func ValidAgentID(id string) bool { return agentIDWord.MatchString(id) }
+
 // RuntimeMetadataKey is the service metadata key under which a node says
 // what runs one of its agents (codex, claude, acp). The node writes it for
 // itself, so it informs what callers and the owner's console show; nothing

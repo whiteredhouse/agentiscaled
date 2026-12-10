@@ -24,7 +24,7 @@ func TestServiceMetadataFitsTheSkills(t *testing.T) {
 		names = append(names, fmt.Sprintf("%02d-%s", i, strings.Repeat("s", maxSkillNameLen-3)))
 	}
 	for _, drain := range []*drainMark{nil, {Reason: strings.Repeat("\"", caller.MaxDrainReasonBytes), Since: time.Now(), By: caller.DrainSetOnNode, Drained: true}} {
-		md := agentActivity{Runtime: strings.Repeat("r", 32), Drain: drain, Skills: names}.serviceMetadata()
+		md := agentActivity{ID: strings.Repeat("i", 128), Runtime: strings.Repeat("r", 32), Drain: drain, Skills: names}.serviceMetadata()
 		if err := api.ValidateServiceMetadata(md); err != nil {
 			t.Fatalf("drain %v: %v", drain != nil, err)
 		}
@@ -195,4 +195,23 @@ func runReporters(ctx context.Context, agents []*agentService, setStatus func(st
 	wg.Go(func() { refreshSkillsEvery(ctx, agents) })
 	wg.Go(func() { reportActivity(ctx, func() []*agentService { return agents }, setStatus, setMetadata) })
 	return wg.Wait
+}
+
+// The metadata names the agent by the node's ID for it, which is the key of
+// its state and stays the same when the owner renames the agent; an ID
+// that is not a valid one is left out.
+func TestServiceMetadataCarriesTheAgentID(t *testing.T) {
+	data := t.TempDir()
+	svc, err := newAgentService(t.TempDir(), &codexRuntime{}, data, "renamed", "a1b2c3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if md := svc.activity().serviceMetadata(); md[caller.AgentIDMetadataKey] != "a1b2c3" {
+		t.Fatalf("metadata %v, want the agent's ID", md)
+	}
+	for _, id := range []string{"", "-x", "a/b", strings.Repeat("i", 129)} {
+		if md := (agentActivity{ID: id}).serviceMetadata(); md[caller.AgentIDMetadataKey] != "" {
+			t.Fatalf("ID %q: metadata %v", id, md)
+		}
+	}
 }

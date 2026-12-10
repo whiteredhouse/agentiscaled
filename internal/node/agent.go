@@ -399,6 +399,9 @@ type agentService struct {
 	// skills names the skills the agent's card listed when the node last
 	// looked (refreshSkills), for its service metadata.
 	skills []string
+	// id is the node's ID for the agent (agentConfig.stateKey), which a
+	// rename keeps, for its service metadata.
+	id string
 }
 
 type agentRun struct {
@@ -481,7 +484,7 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 	if err != nil {
 		return nil, err
 	}
-	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
+	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key), id: key}, nil
 }
 
 // drain is the owner's drain of the agent, or nil while it takes new tasks.
@@ -1204,6 +1207,9 @@ type agentActivity struct {
 	// Skills names the skills the agent loads, as the node last looked
 	// (refreshSkills). Only the service metadata carries them.
 	Skills []string `json:"-"`
+	// ID is the node's ID for the agent, which a rename keeps. Only the
+	// service metadata carries it.
+	ID string `json:"-"`
 }
 
 const (
@@ -1248,7 +1254,7 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1295,12 +1301,15 @@ func (a agentActivity) serviceStatus() *api.ServiceStatus {
 var activityEvery = time.Second
 
 // serviceMetadata is the agent's service metadata, which callers see when
-// they discover it and the owner's console with its catalog: its runtime,
-// its model, its drain and its skills. A runtime or model that is not a
-// valid one is left out, and the skills list as many names as the room the
-// rest leaves allows.
+// they discover it and the owner's console with its catalog: its ID, its
+// runtime, its model, its drain and its skills. An ID, runtime or model
+// that is not a valid one is left out, and the skills list as many names
+// as the room the rest leaves allows.
 func (a agentActivity) serviceMetadata() map[string]string {
 	md := map[string]string{}
+	if caller.ValidAgentID(a.ID) {
+		md[caller.AgentIDMetadataKey] = a.ID
+	}
 	if caller.ValidRuntime(a.Runtime) {
 		md[caller.RuntimeMetadataKey] = a.Runtime
 	}

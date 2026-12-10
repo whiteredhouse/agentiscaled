@@ -187,9 +187,9 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	activityEvery = 5 * time.Millisecond
 	h := newAgentHarness(t, testSender)
 	h.svc.runtimeName = "codex"
-	// Every report says what runs the agent, drained or not, and that it
-	// runs its runtime's default model.
-	facts := map[string]string{caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: ""}
+	// Every report names the agent and says what runs it, drained or not,
+	// and that it runs its runtime's default model.
+	facts := map[string]string{caller.AgentIDMetadataKey: "helper", caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: ""}
 	published := make(chan map[string]string, 64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
