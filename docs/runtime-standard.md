@@ -88,7 +88,6 @@ level for nodes on servers, in CI and in the cloud.
 | RT-LVL-3 | At `harness` and `vm`, the commands the agent runs get only the core environment variables (`HOME`, `PATH`, `USER` and the like) and those the owner names at `agent add`, never the rest of the owner's environment. |
 | RT-LVL-4 | At `harness` and `vm`, network requests go through a proxy that allows only the agent's allowlist, which the owner sets at `agent add`. Link-local and cloud metadata addresses, paste sites and webhook catchers are on a deny list that the node ships and that no allowlist overrides. |
 | RT-LVL-5 | At `vm`, each agent has a microVM of its own, with only the agent's directory mounted and the agent's own sign-in inside. From inside, the node is reachable only through the run's network endpoint, with the run's bearer. A `vm` agent uses its own configuration, so `agent add` refuses it with `-owner-config`. |
-| RT-LVL-6 | The agent's card shows its level, so that callers and the network's rules can require one. |
 
 ## Versions
 
@@ -148,7 +147,6 @@ it.
 | RT-LVL-3 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
 | RT-LVL-4 | No | No | No | No | No | Up to the agent |
 | RT-LVL-5 | No | No | No | No | No | No |
-| RT-LVL-6 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
