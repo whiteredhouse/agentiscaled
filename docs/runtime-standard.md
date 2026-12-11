@@ -62,6 +62,37 @@ with `-acp` included.
 | RT-ISO-2 | Every request on the node's sockets carries a token. A turn gets only its own, revoked when the turn ends. Admin requests need the operator: the caller's user when the node runs as its own user, else an operator token. |
 | RT-ISO-3 | Where the runtime's CLI has a sandbox of its own, the configuration the node writes for it denies the node's data folder and sockets. |
 
+## Isolation levels
+
+The owner chooses an isolation level for each agent at `agent add`. The level
+says where the boundary between the agent and the rest of the machine is. It is
+separate from `-owner-config`, which says whose settings and sign-in the agent
+uses. RT-ISO-1 to RT-ISO-3 hold at every level, `off` included: a level adds to
+them and never replaces them.
+
+| Level | Boundary | What the agent can write | What it can read | Network |
+| --- | --- | --- | --- | --- |
+| `off` | The owner's own configuration of the CLI, as when the owner runs it, plus RT-ISO-3 | What that configuration allows | What that configuration allows, except the node's data folder and sockets | What that configuration allows |
+| `harness` | The CLI's own sandbox and permission rules, configured by the node | The agent's directory and the run's temporary folder | System files the tools need, the agent's directory, and folders the owner names as read-only. Nothing else in the home folder | Through the CLI's proxy: the agent's allowlist, and never the deny list |
+| `vm` | A microVM for the agent, with the CLI inside | The agent's directory, mounted into the VM | What is in the VM, and the agent's directory | Through a proxy outside the VM, for the CLI too: the agent's allowlist, and never the deny list |
+
+`off` is the default. An agent with `-owner-config=false` runs at `harness` or
+`vm`: its read-only profile is a stricter `harness`. At `harness` the CLI's own
+process is not confined, and it holds its sign-in; only at `vm` does the
+allowlist also hold for the CLI's own requests, which makes it the level for
+nodes on servers, in CI and in the cloud. At every level, what the agent writes
+is untrusted: the owner reviews it before running it, building it or opening
+the directory in a tool that runs its files.
+
+| ID | Rule |
+| --- | --- |
+| RT-LVL-1 | A runtime enforces the level the owner chose, or `agent add` refuses that level. The check is made again for each turn, and a turn whose CLI or machine can no longer enforce the level fails before the prompt. An agent never runs at a lower level than its own. |
+| RT-LVL-2 | At `harness` and `vm`, the limits hold for everything the agent acts through: the commands it runs and the processes they start, the CLI's built-in file and web tools, and the MCP servers, hooks and plugins the CLI starts. What the CLI can't confine is turned off for the run, except the node's own network server. The CLI's ways around its sandbox (unsandboxed retries, excluded commands, full-access modes) are off, and where the node's settings and the owner's configuration disagree, the node's win. |
+| RT-LVL-3 | At `harness` and `vm`, the agent writes only in its directory and the run's temporary folder, and reads only what the table above lists. The node's data folder and sockets, `~/.ssh`, the CLI's sign-in, and the directory's `.git/config` and `.git/hooks` are never writable, and the first four never readable, whatever the owner names. |
+| RT-LVL-4 | At `harness` and `vm`, the commands the agent runs get only the core environment variables (`HOME`, `PATH`, `USER` and the like) and those the owner names at `agent add`. Where the CLI has to be started with its sign-in variables, they are unset for its commands. |
+| RT-LVL-5 | At `harness` and `vm`, network requests go through a proxy that allows only the agent's allowlist, which is empty unless the owner sets it at `agent add`. A deny list that no allowlist overrides covers loopback, link-local and private addresses, also when a name resolves to one, except the run's own network endpoint; cloud metadata names; and paste sites and webhook catchers. The CLI's built-in web tools follow the same allowlist or are off, and a web search the model provider runs serves cached results or is off. |
+| RT-LVL-6 | At `vm`, each agent has a microVM of its own, with only the agent's directory mounted and the agent's own sign-in inside. The allowlist also covers the CLI's requests, to which the node adds the model provider's endpoints of that runtime. From inside, the node is reachable only through the run's network endpoint, with the run's bearer. A `vm` agent uses its own configuration, so `agent add` refuses it with `-owner-config`. |
+
 ## Versions
 
 | ID | Rule |
@@ -115,6 +146,12 @@ it.
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Not checked | Not checked | Not checked | Up to the agent |
+| RT-LVL-1 | No | No | No | No | No | No |
+| RT-LVL-2 | No | No | No | No | No | Up to the agent |
+| RT-LVL-3 | No | No | No | No | No | Up to the agent |
+| RT-LVL-4 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
+| RT-LVL-5 | No | No | No | No | No | Up to the agent |
+| RT-LVL-6 | No | No | No | No | No | No |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
