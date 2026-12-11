@@ -8,7 +8,7 @@ runs:
         python-version: '3.13.9'
     - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
       with:
-        go-version: '1.26.6'
+        go-version: '1.26.12'
         cache: false
     - name: Install reviewed Python tools
       shell: bash
