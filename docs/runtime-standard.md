@@ -62,6 +62,34 @@ with `-acp` included.
 | RT-ISO-2 | Every request on the node's sockets carries a token. A turn gets only its own, revoked when the turn ends. Admin requests need the operator: the caller's user when the node runs as its own user, else an operator token. |
 | RT-ISO-3 | Where the runtime's CLI has a sandbox of its own, the configuration the node writes for it denies the node's data folder and sockets. |
 
+## Isolation levels
+
+The owner chooses an isolation level for each agent at `agent add`. The level
+says where the boundary between the agent and the rest of the machine is. It is
+separate from `-owner-config`, which says whose settings and sign-in the agent
+uses. RT-ISO-1 to RT-ISO-3 hold at every level: a level adds to them and never
+replaces them.
+
+| Level | Boundary | What the agent's commands can write | What they can't read | Network |
+| --- | --- | --- | --- | --- |
+| `off` | The owner's own configuration of the CLI, as when the owner runs it | What that configuration allows | What that configuration denies | What that configuration allows |
+| `harness` | The CLI's own sandbox, configured by the node | The agent's directory and the run's temporary folder | The node's data folder and sockets, `~/.ssh`, and the CLI's sign-in | Through the CLI's proxy: the agent's allowlist, and never the deny list |
+| `vm` | A microVM for the agent, with the CLI inside | The agent's directory, mounted into the VM | Anything outside the VM except that directory | Through a proxy outside the VM, for the CLI too: the agent's allowlist, and never the deny list |
+
+`off` is the default. At `harness` only the commands and tools the agent runs
+are confined: the CLI's own process is not, and it holds its sign-in. Only at
+`vm` does the allowlist also hold for the CLI's own requests, which makes it the
+level for nodes on servers, in CI and in the cloud.
+
+| ID | Rule |
+| --- | --- |
+| RT-LVL-1 | A runtime enforces the level the owner chose, or `agent add` refuses that level. An agent never runs at a lower level than its own. |
+| RT-LVL-2 | At `harness` and `vm`, the commands and tools the agent runs write only in the agent's directory and the run's temporary folder, and can't read the node's data folder and sockets, `~/.ssh`, or the CLI's sign-in. Where the node's settings and the owner's configuration of the CLI disagree, the node's win. |
+| RT-LVL-3 | At `harness` and `vm`, the commands the agent runs get only the core environment variables (`HOME`, `PATH`, `USER` and the like) and those the owner names at `agent add`, never the rest of the owner's environment. |
+| RT-LVL-4 | At `harness` and `vm`, network requests go through a proxy that allows only the agent's allowlist, which the owner sets at `agent add`. Link-local and cloud metadata addresses, paste sites and webhook catchers are on a deny list that the node ships and that no allowlist overrides. |
+| RT-LVL-5 | At `vm`, each agent has a microVM of its own, with only the agent's directory mounted and the agent's own sign-in inside. From inside, the node is reachable only through the run's network endpoint, with the run's bearer. A `vm` agent uses its own configuration, so `agent add` refuses it with `-owner-config`. |
+| RT-LVL-6 | The agent's card shows its level, so that callers and the network's rules can require one. |
+
 ## Versions
 
 | ID | Rule |
@@ -115,6 +143,12 @@ it.
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Not checked | Not checked | Not checked | Up to the agent |
+| RT-LVL-1 | No | No | No | No | No | No |
+| RT-LVL-2 | No | No | No | No | No | Up to the agent |
+| RT-LVL-3 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
+| RT-LVL-4 | No | No | No | No | No | Up to the agent |
+| RT-LVL-5 | No | No | No | No | No | No |
+| RT-LVL-6 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
