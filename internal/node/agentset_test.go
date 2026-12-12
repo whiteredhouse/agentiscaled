@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // agentSetNode is a joined node with a fake codex, for the agent set tests,
@@ -1011,4 +1013,74 @@ func TestGrokACP(t *testing.T) {
 	if s, _ = loadSettings(def); s.Agents[1].Command != command {
 		t.Fatalf("codex agent after the refused -acp: %+v", s.Agents[1])
 	}
+}
+
+// An agent's ID in the network is its own: `agent set` and a rename keep
+// it, while -replace and an agent added again after a removal get a new
+// one, though they take the same state key back.
+func TestAgentUIDIsNeverReused(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	work := t.TempDir()
+	add := func(extra ...string) agentConfig {
+		t.Helper()
+		args := append([]string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", work, "-command", command}, extra...)
+		if err := RunAgent(ctx, args, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return savedAgent(t, def)
+	}
+	seen := map[string]bool{}
+	fresh := func(a agentConfig, what string) {
+		t.Helper()
+		if !caller.ValidAgentID(a.UID) || len(a.UID) != 32 || seen[a.UID] {
+			t.Fatalf("%s: uid %q, seen %v", what, a.UID, seen)
+		}
+		if a.ID != "helper" {
+			t.Fatalf("%s: state key %q", what, a.ID)
+		}
+		seen[a.UID] = true
+	}
+	first := add()
+	fresh(first, "add")
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-description", "Helps."}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if a := savedAgent(t, def); a.UID != first.UID {
+		t.Fatalf("set changed the uid: %q, was %q", a.UID, first.UID)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-name", "renamed"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if a := savedAgent(t, def); a.UID != first.UID || a.Name != "renamed" {
+		t.Fatalf("rename: %+v, uid was %q", a, first.UID)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "renamed", "-name", "helper"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fresh(add("-replace"), "add -replace")
+	if err := RunAgent(ctx, []string{"remove", "-data-dir", def, "helper"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fresh(add(), "add after remove")
+
+	// An agent saved before UIDs gets one with its next change.
+	s, _ := loadSettings(def)
+	s.Agents[0].UID = ""
+	if err := saveSettings(def, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-description", "Helps more."}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fresh(savedAgent(t, def), "set of an agent without a uid")
+}
+
+func savedAgent(t *testing.T, def string) agentConfig {
+	t.Helper()
+	s, err := loadSettings(def)
+	if err != nil || len(s.Agents) != 1 {
+		t.Fatalf("saved agents: %+v, %v", s.Agents, err)
+	}
+	return s.Agents[0]
 }

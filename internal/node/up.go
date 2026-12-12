@@ -518,6 +518,11 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
 		return err
 	}
+	// A new agent, or one set up anew, gets an ID in the network no agent
+	// had; a changed one keeps its own, and one saved before UIDs gets one.
+	if a.UID == "" {
+		a.UID = newAgentUID()
+	}
 	if a.ID == "" {
 		if i := slices.IndexFunc(c.agents, func(o agentConfig) bool { return o.Name == a.Name }); i >= 0 {
 			a.ID = c.agents[i].stateKey()

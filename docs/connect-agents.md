@@ -668,6 +668,12 @@ runtime can sign in to different accounts. If you switch an agent to another
 runtime with `agent set -runtime`, the new runtime uses the same profile and can
 read the files already there.
 
+The service key only places the agent's state on this machine. Your network
+knows the agent by a separate random ID that `agent add` makes and `agent set`
+keeps. An agent set up anew with `agent add -replace`, or added again after
+`agent remove`, gets a new ID even when it takes the old name and profile back,
+so access your network gave the earlier agent doesn't pass to it.
+
 All three runtimes inherit the node's proxy settings, including any credentials
 in a proxy URL.
 
