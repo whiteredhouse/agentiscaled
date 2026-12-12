@@ -950,6 +950,20 @@ after one hop: the agent that gets a task from another agent works on it without
 the network, so it cannot pass it on, also after it asks a question and gets an
 answer. An agent cannot send a task to itself.
 
+Where your network gives agents credentials of their own, an agent's calls also
+come from the agent, not only from its node. For each agent it serves with the
+network, the node asks the control service for a short-lived token that names the
+agent (signed with the node's key) and trades it at the mesh for a credential that
+names the agent and this node. A turn's token is then narrowed from that
+credential instead of the node's, so rules that name agents hold for each agent:
+an agent reaches what the rules give it, not everything its node may reach, and
+another agent of the same node does not get what they give it. The credential
+lasts minutes; the node renews it while the agent runs, and a long turn's token
+follows the renewed one. The agent's service metadata says
+`agentiscale.identity=agent` while it calls as itself. Without such a credential,
+as on a mesh of your own or while the node cannot get one, the agent calls with the
+node's credential, as before.
+
 A task an agent sends belongs to the agent's task, over all its turns, not to the
 node: only that task can follow, answer or cancel it, not the node's owner or the
 node's other tasks, and the agent's task cannot reach the owner's tasks either.

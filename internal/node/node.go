@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -682,6 +683,19 @@ func run(ctx context.Context, c config) error {
 		if err != nil {
 			return fmt.Errorf("start the agents' network API: %w", err)
 		}
+		// Each agent calls as itself where the network makes agents
+		// credentials of their own; the node's otherwise.
+		network.identity = newAgentIdentity(diag.control, diag.network, priv, node.Host.ID().String(), func() []string {
+			var ids []string
+			for _, s := range host.services() {
+				if s.network != nil && caller.ValidAgentID(s.id) {
+					ids = append(ids, s.id)
+				}
+			}
+			return ids
+		}, func(ctx context.Context, token string) (agentCredential, error) {
+			return exchangeAgentToken(ctx, node, token)
+		})
 		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
 		host.started = func(ctx context.Context, a *hostedAgent) {
 			// Each agent's skills are read on their own, first right
@@ -715,6 +729,7 @@ func run(ctx context.Context, c config) error {
 		if err := host.start(agents, savedAgents); err != nil {
 			return err
 		}
+		go network.identity.run(nodeCtx)
 		// The catalog reports say what each agent is doing, for the owner's
 		// console; never what a task asks or returns.
 		go reportActivity(nodeCtx, host.services, func(name string, status *api.ServiceStatus) {
@@ -1095,4 +1110,23 @@ func parseAddrs(addrs []string) []multiaddr.Multiaddr {
 		out = append(out, ma)
 	}
 	return out
+}
+
+// exchangeAgentToken trades an agent token from the control service for the
+// agent's own credential at the node's mesh. A mesh without the exchange
+// makes no agent credentials.
+func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token string) (agentCredential, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	resp, err := node.ExchangeSubjectJWT(ctx, token, api.TokenTypeJWT, nil, false)
+	if errors.Is(err, meshnode.ErrControlPlaneNotFound) {
+		return agentCredential{}, fmt.Errorf("%w: the mesh makes no agent credentials", errAgentIdentityOff)
+	}
+	if err != nil {
+		return agentCredential{}, err
+	}
+	if len(resp.GetBiscuitToken()) == 0 || !resp.GetExpireTime().IsValid() {
+		return agentCredential{}, errors.New("the mesh answered without a credential")
+	}
+	return agentCredential{token: base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), expires: resp.GetExpireTime().AsTime()}, nil
 }
