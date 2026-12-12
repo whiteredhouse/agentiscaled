@@ -122,6 +122,15 @@ type agentConfig struct {
 	// and its name for key (stateKey) until `agent set` saves that as its
 	// ID.
 	ID string `json:"id,omitempty"`
+	// UID is the agent's ID in the network, which the node publishes with
+	// it (caller.AgentIDMetadataKey) and the network's access rules name:
+	// random, made when `agent add` adds the agent or sets it up anew
+	// (-replace), and kept by `agent set` and renames. Unlike ID, which an
+	// agent added later under the same name takes again so that it finds
+	// that name's state, no other agent ever gets it, so access given to
+	// this agent never passes to another. An agent saved before UIDs has
+	// none and publishes no ID until `agent set` saves one.
+	UID string `json:"uid,omitempty"`
 	// Dir is the directory the agent works in.
 	Dir string `json:"dir"`
 	// Command is the agent CLI, as an absolute path once checked.
@@ -263,6 +272,16 @@ func (a agentConfig) stateKey() string {
 	return a.effectiveName()
 }
 
+// newAgentUID is a new agent's ID in the network (agentConfig.UID): 128
+// random bits in hex.
+func newAgentUID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // crypto/rand.Read never fails
+	}
+	return hex.EncodeToString(b)
+}
+
 // newAgentID is the ID of a new agent named name next to agents: the name
 // itself, so that its state reads as it did before IDs and an add retried
 // after a sign-in finds the profile it signed in, unless another agent's
@@ -395,6 +414,7 @@ type hostedAgent struct {
 func agentsTogether(agents []agentConfig, dataDir string) error {
 	names := map[string]bool{}
 	keys := map[string]bool{}
+	uids := map[string]bool{}
 	for _, a := range agents {
 		name := a.effectiveName()
 		if names[name] {
@@ -408,6 +428,16 @@ func agentsTogether(agents []agentConfig, dataDir string) error {
 			return fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
 		}
 		keys[a.stateKey()] = true
+		if a.UID == "" {
+			continue
+		}
+		if !caller.ValidAgentID(a.UID) {
+			return fmt.Errorf("agent %s: uid %q is not 1 to 128 letters, digits and ._- starting with a letter or digit; %s", caller.ShownAgentName(name), a.UID, fixInSettings(dataDir))
+		}
+		if uids[a.UID] {
+			return fmt.Errorf("two agents have the uid %s; each agent needs a uid of its own: %s", a.UID, fixInSettings(dataDir))
+		}
+		uids[a.UID] = true
 	}
 	if slices.ContainsFunc(agents, func(a agentConfig) bool { return a.policy().OwnerConfig }) {
 		if _, err := pinnedOwnerVars(dataDir); err != nil {
@@ -503,6 +533,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	if err != nil {
 		return nil, err
 	}
+	s.id = a.UID
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description

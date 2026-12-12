@@ -6,10 +6,12 @@ import (
 )
 
 // AgentIDMetadataKey is the service metadata key under which a node says
-// its ID for one of its agents: the key of the agent's state on the node,
-// which a rename keeps. With the node's peer ID it names the agent across
-// renames, as the owner's console does to group agents. The node writes it
-// for itself; it names an agent of that node only.
+// its ID for one of its agents: random, made when the agent was added and
+// never given to another agent, even one added later under the same name,
+// and kept across renames. With the node's peer ID it names the agent
+// across renames, as the owner's console does to group agents and access
+// rules do to name it. The node writes it for itself; it names an agent of
+// that node only.
 const AgentIDMetadataKey = "agentiscale.agent_id"
 
 var agentIDWord = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)

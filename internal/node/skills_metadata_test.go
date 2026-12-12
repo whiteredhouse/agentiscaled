@@ -197,15 +197,16 @@ func runReporters(ctx context.Context, agents []*agentService, setStatus func(st
 	return wg.Wait
 }
 
-// The metadata names the agent by the node's ID for it, which is the key of
-// its state and stays the same when the owner renames the agent; an ID
-// that is not a valid one is left out.
+// The metadata names the agent by its ID in the network (agentConfig.UID),
+// which stays the same when the owner renames the agent; an ID that is not
+// a valid one is left out.
 func TestServiceMetadataCarriesTheAgentID(t *testing.T) {
 	data := t.TempDir()
-	svc, err := newAgentService(t.TempDir(), &codexRuntime{}, data, "renamed", "a1b2c3")
+	svc, err := newAgentService(t.TempDir(), &codexRuntime{}, data, "renamed", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}
+	svc.id = "a1b2c3"
 	if md := svc.activity().serviceMetadata(); md[caller.AgentIDMetadataKey] != "a1b2c3" {
 		t.Fatalf("metadata %v, want the agent's ID", md)
 	}

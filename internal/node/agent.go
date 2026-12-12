@@ -399,8 +399,8 @@ type agentService struct {
 	// skills names the skills the agent's card listed when the node last
 	// looked (refreshSkills), for its service metadata.
 	skills []string
-	// id is the node's ID for the agent (agentConfig.stateKey), which a
-	// rename keeps, for its service metadata.
+	// id is the agent's ID in the network (agentConfig.UID), which a
+	// rename keeps, for its service metadata; "" for none.
 	id string
 }
 
@@ -484,7 +484,7 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 	if err != nil {
 		return nil, err
 	}
-	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key), id: key}, nil
+	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
 }
 
 // drain is the owner's drain of the agent, or nil while it takes new tasks.

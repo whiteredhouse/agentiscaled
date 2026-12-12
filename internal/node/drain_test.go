@@ -187,6 +187,7 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	activityEvery = 5 * time.Millisecond
 	h := newAgentHarness(t, testSender)
 	h.svc.runtimeName = "codex"
+	h.svc.id = "helper"
 	// Every report names the agent and says what runs it, drained or not,
 	// and that it runs its runtime's default model.
 	facts := map[string]string{caller.AgentIDMetadataKey: "helper", caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: ""}
