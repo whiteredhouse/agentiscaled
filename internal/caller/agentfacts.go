@@ -20,6 +20,16 @@ var agentIDWord = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // up to 128 letters, digits and ._- starting with a letter or digit.
 func ValidAgentID(id string) bool { return agentIDWord.MatchString(id) }
 
+// IdentityMetadataKey is the service metadata key under which a node says
+// that one of its agents calls other agents as itself, with a credential
+// the mesh made for that agent alone, and not with the node's credential.
+// Its one value is IdentityAgent. The network's access rules then name the
+// agent and not its node.
+const IdentityMetadataKey = "agentiscale.identity"
+
+// IdentityAgent is IdentityMetadataKey's value.
+const IdentityAgent = "agent"
+
 // RuntimeMetadataKey is the service metadata key under which a node says
 // what runs one of its agents (codex, claude, acp). The node writes it for
 // itself, so it informs what callers and the owner's console show; nothing

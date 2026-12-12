@@ -739,7 +739,7 @@ func TestNetworkGrantEndsWithRunContext(t *testing.T) {
 	})}
 	runCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	_, release, err := network.grant(runCtx, "caller", "t-1", time.Minute, 1)
+	_, release, err := network.grant(runCtx, "caller", "", "t-1", time.Minute, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,7 +792,7 @@ func TestGrantGivesTheEndpointWithoutAToken(t *testing.T) {
 	defer cancel()
 	network, calls := fakeNodeNetworkServer(t)
 	network.node = nodeclient.SocketClient(filepath.Join(shortTempDir(t), "missing.sock"))
-	access, release, err := network.grant(ctx, "caller", "t-1", time.Minute, 1)
+	access, release, err := network.grant(ctx, "caller", "", "t-1", time.Minute, 1)
 	if err == nil || access == nil {
 		t.Fatalf("grant without a node to mint: %v %v", access, err)
 	}

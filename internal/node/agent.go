@@ -741,7 +741,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		release := func() {}
 		if s.network != nil && depth < maxDelegationDepth {
 			left := s.deadline - run.clock.active
-			access, revoke, err := s.network.grant(runCtx, s.name, execCtx.TaskID, left, depth+1)
+			access, revoke, err := s.network.grant(runCtx, s.name, s.id, execCtx.TaskID, left, depth+1)
 			if err != nil {
 				log.Printf("agent %s: this turn of task %s runs without the network: %v", s.name, execCtx.TaskID, err)
 			}
@@ -1210,6 +1210,10 @@ type agentActivity struct {
 	// ID is the node's ID for the agent, which a rename keeps. Only the
 	// service metadata carries it.
 	ID string `json:"-"`
+	// OwnIdentity says the agent calls other agents with a credential of
+	// its own now, not the node's (agentIdentity). Only the service
+	// metadata carries it.
+	OwnIdentity bool `json:"-"`
 }
 
 const (
@@ -1255,6 +1259,9 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
 	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id}
+	if s.network != nil {
+		a.OwnIdentity = s.network.identity.holds(s.id)
+	}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1301,14 +1308,17 @@ func (a agentActivity) serviceStatus() *api.ServiceStatus {
 var activityEvery = time.Second
 
 // serviceMetadata is the agent's service metadata, which callers see when
-// they discover it and the owner's console with its catalog: its ID, its
-// runtime, its model, its drain and its skills. An ID, runtime or model
+// they discover it and the owner's console with its catalog: its ID and
+// whether it calls as itself, its runtime, its model, its drain and its skills. An ID, runtime or model
 // that is not a valid one is left out, and the skills list as many names
 // as the room the rest leaves allows.
 func (a agentActivity) serviceMetadata() map[string]string {
 	md := map[string]string{}
 	if caller.ValidAgentID(a.ID) {
 		md[caller.AgentIDMetadataKey] = a.ID
+		if a.OwnIdentity {
+			md[caller.IdentityMetadataKey] = caller.IdentityAgent
+		}
 	}
 	if caller.ValidRuntime(a.Runtime) {
 		md[caller.RuntimeMetadataKey] = a.Runtime
