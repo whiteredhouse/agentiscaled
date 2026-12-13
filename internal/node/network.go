@@ -697,6 +697,10 @@ func (n *taskNetwork) forget(task a2a.TaskID) {
 // sentCancelTimeout bounds the cancel of the tasks an ended task sent.
 const sentCancelTimeout = 30 * time.Second
 
+// sentCancelRetry is how long an ended task's sent tasks wait to be
+// cancelled for its agent to have a credential again.
+var sentCancelRetry = 10 * time.Minute
+
 // cancelSent cancels the tasks that an ended task sent, and each one whose
 // send's answer comes later. Nothing can follow, answer or take the result
 // of such a task now: only the task that sent it could, as its sender. So
@@ -725,11 +729,30 @@ func (n *taskNetwork) cancelTasks(claim, id string, sends []sentTask) {
 		// No turn of the task got a token, so it sent nothing.
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sentCancelTimeout)
+	// An agent without a credential right now, such as while a renewal
+	// fails, cancels once it has one again, within sentCancelRetry.
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+		minted turnToken
+		err    error
+	)
+	giveUp := time.Now().Add(sentCancelRetry)
+	for waited := false; ; waited = true {
+		ctx, cancel = context.WithTimeout(context.Background(), sentCancelTimeout)
+		// The credential need only last as long as the cancels may take.
+		deadline, _ := ctx.Deadline()
+		minted, err = n.mintFor(ctx, id, claim, deadline, deadline)
+		if !errors.Is(err, errNoAgentCredential) || !time.Now().Add(agentIdentityEvery).Before(giveUp) {
+			break
+		}
+		cancel()
+		if !waited {
+			log.Printf("the %d tasks that ended task %s sent are cancelled once its agent has a credential again", len(sends), claim)
+		}
+		time.Sleep(agentIdentityEvery)
+	}
 	defer cancel()
-	// The credential need only last as long as the cancels may take.
-	deadline, _ := ctx.Deadline()
-	minted, err := n.mintFor(ctx, id, claim, deadline, deadline)
 	token := minted.token
 	if err != nil {
 		log.Printf("cancel the %d tasks that ended task %s sent: %v", len(sends), claim, err)

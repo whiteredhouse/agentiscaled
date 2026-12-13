@@ -31,9 +31,10 @@ import (
 // Whether a network's agents call as themselves is decided once per run of
 // the node, by the control service's first clear answer, and never changes
 // until the node restarts: agent tokens (the mode "agent"), or no agent
-// tokens from the control service or for the network's mesh (404 without a
-// code, 501), which puts the agents on the node's credential for the run,
-// as the network's rules then name nodes. Until that answer, as when the
+// tokens from the control service or for the network's mesh, which it says
+// in a 501 of its own (agentTokensOffCode) and which puts the agents on the
+// node's credential for the run, as the network's rules then name nodes.
+// Until that answer, as on any other failure, such as a bare 404, or when the
 // control service can't be reached, the agents wait. An exchange the mesh
 // refuses, or a credential of no role, holds back that agent alone. In
 // "agent" mode an agent calls only with its own credential: while it has
@@ -50,6 +51,10 @@ import (
 
 // agentTokensPath is the control service's route for agent tokens.
 const agentTokensPath = "/v1/agent-tokens"
+
+// agentTokensOffCode is the code of the control service's 501 that says
+// the network's agents call with their nodes' credentials.
+const agentTokensOffCode = "agent_tokens_off"
 
 var (
 	// agentIdentityEvery is how often the node looks for agents whose
@@ -243,7 +248,6 @@ func (i *agentIdentity) renew(ctx context.Context) {
 	slices.Sort(due)
 	due = due[:min(len(due), maxAgentTokenRequest)]
 	tokens, notOffered, err := i.ask(ctx, due)
-	got := 0
 	if err == nil {
 		i.mu.Lock()
 		i.decide(false, nil)
@@ -267,7 +271,6 @@ func (i *agentIdentity) renew(ctx context.Context) {
 			delete(i.agentWait, t.AgentID)
 			delete(i.agentFailures, t.AgentID)
 			i.mu.Unlock()
-			got++
 			if !had {
 				log.Printf("agent %s calls other agents as itself until %s, and on with renewed credentials", t.AgentID, c.expires.Format(time.RFC3339))
 			}
@@ -281,9 +284,10 @@ func (i *agentIdentity) renew(ctx context.Context) {
 	}
 	switch {
 	case err != nil:
-		// Also a 404 or 501 after the agents got credentials of their
-		// own, such as from a control service rolled back: the mode
-		// stays, and the agents wait.
+		// Also a 501 that says the network makes no agent tokens after
+		// the agents got credentials of their own, such as from a
+		// control service rolled back: the mode stays, and the agents
+		// wait.
 		i.failures++
 		wait := min(agentIdentityEvery<<min(i.failures-1, 8), agentIdentityMaxWait)
 		i.wait = now.Add(wait)
@@ -291,10 +295,12 @@ func (i *agentIdentity) renew(ctx context.Context) {
 	default:
 		i.failures = 0
 		i.wait = time.Time{}
-		if len(notOffered) > 0 && got == 0 {
-			// The network has not seen these agents yet: the node's
-			// next report shows them.
-			i.wait = now.Add(2 * agentIdentityEvery)
+		for _, id := range notOffered {
+			// The network has not seen this agent yet, which the node's
+			// next report shows; it waits on its own, so the next
+			// request names the agents after it.
+			i.agentFailures[id]++
+			i.agentWait[id] = now.Add(min(agentIdentityEvery<<min(i.agentFailures[id]-1, 8), agentIdentityMaxWait))
 		}
 	}
 }
@@ -341,10 +347,10 @@ func (i *agentIdentity) ask(ctx context.Context, ids []string) (tokens []issuedA
 	_ = json.Unmarshal(raw, &answer)
 	switch {
 	case resp.StatusCode == http.StatusOK:
-	case resp.StatusCode == http.StatusNotFound && answer.Code == "":
-		// A control service without agent tokens.
-		return nil, nil, fmt.Errorf("%w: the control service makes no agent tokens", errAgentIdentityOff)
-	case resp.StatusCode == http.StatusNotImplemented:
+	case resp.StatusCode == http.StatusNotImplemented && answer.Code == agentTokensOffCode:
+		// Said, by a control service without agent tokens or for a
+		// mesh that exchanges none. A bare 404 or 501, as from a lost
+		// route or a proxy, says nothing: the agents wait.
 		return nil, nil, fmt.Errorf("%w: %s", errAgentIdentityOff, answer.Error)
 	default:
 		reason := answer.Error
