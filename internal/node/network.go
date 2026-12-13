@@ -626,16 +626,28 @@ func (n *taskNetwork) renewTurn(turn *grantTurn, id, claim string, minted *minte
 
 // mintFor mints a token for claim until expires. On a node without agent
 // identity, or a network whose agents call with the node's credential, it
-// is made from the node's credential, and says when the network's agents
-// call as themselves (turnToken.agentsOn). Otherwise it is made only from
+// is made from the node's credential, ends when that answer of the
+// network's stops holding (agentIdentity.offUntil), and says when the
+// network's agents call as themselves (turnToken.agentsOn). Otherwise it is made only from
 // the agent's own credential, one that lasts past after, and without one
 // mintFor fails with errNoAgentCredential (errNoAgentID for an agent
 // without an ID). The token ends with the credential it is made from, if
 // that ends first.
 func (n *taskNetwork) mintFor(ctx context.Context, id, claim string, expires, after time.Time) (turnToken, error) {
-	if node, agentsOn := n.identity.mode(); node {
-		token, err := n.mint(ctx, claim, expires)
-		return turnToken{token: token, expires: expires, agentsOn: agentsOn}, err
+	if node, until, agentsOn := n.identity.mode(); node {
+		ends := expires
+		if !until.IsZero() {
+			// The node's credential serves only as long as the
+			// network's answer that the agents use it holds.
+			if !until.After(after) {
+				return turnToken{}, errNoAgentCredential
+			}
+			if until.Before(ends) {
+				ends = until
+			}
+		}
+		token, err := n.mint(ctx, claim, ends)
+		return turnToken{token: token, expires: ends, agentsOn: agentsOn}, err
 	}
 	if id == "" {
 		return turnToken{}, errNoAgentID

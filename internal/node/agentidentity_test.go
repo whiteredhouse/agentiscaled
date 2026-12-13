@@ -272,14 +272,24 @@ func TestAgentIdentityWaits(t *testing.T) {
 	ctx := t.Context()
 
 	// A control service without agent tokens: no agent calls as itself,
-	// and the node asks again only after a while.
+	// and the node asks again only after a while. That answer holds for
+	// a while only: without a fresh one the agents wait.
 	control.set(func(c *fakeAgentControl) { c.status = http.StatusNotFound })
 	i.renew(ctx)
 	i.renew(ctx)
-	if got := control.requests(); len(got) != 1 || i.holds("a-agent") {
+	if got := control.requests(); len(got) != 1 || i.holds("a-agent") || !i.usesNode() {
 		t.Fatalf("off: %v", got)
 	}
 	*clock = clock.Add(agentIdentityOffWait)
+	control.set(func(c *fakeAgentControl) { c.status = http.StatusServiceUnavailable })
+	for range 4 {
+		i.renew(ctx)
+		*clock = clock.Add(agentIdentityOffWait / 4)
+	}
+	if i.usesNode() {
+		t.Fatal("agents call with the node's credential on an answer that no longer holds")
+	}
+	*clock = clock.Add(agentIdentityMaxWait)
 	control.set(func(c *fakeAgentControl) { c.status = 0; c.notOffered["b-agent"] = true })
 	i.renew(ctx)
 	// An agent the control service does not see yet gets none; the others
@@ -321,25 +331,57 @@ func TestAgentIdentityWaits(t *testing.T) {
 	if c, _ := i.credential("a-agent", *clock); !c.expires.After(clock.Add(10 * time.Minute)) {
 		t.Fatalf("not renewed after failures: %+v", c)
 	}
-	// A network whose agents call with the node's credential, as the
-	// control service says for the whole network: the agents say so at
-	// once and call with the node's credential.
-	for _, off := range []func(c *fakeAgentControl){
-		func(c *fakeAgentControl) { c.mode = "node" },
-		func(c *fakeAgentControl) { c.status = http.StatusNotImplemented },
-	} {
-		*clock = clock.Add(agentIdentityOffWait)
-		control.set(func(c *fakeAgentControl) { c.status, c.mode = 0, "" })
-		i.renew(ctx)
-		if !i.holds("a-agent") || i.usesNode() {
-			t.Fatal("the agents did not call as themselves again")
-		}
+	// Once the network said "agent", a bare 404 or 501 does not move the
+	// agents to the node's credential: they wait for their own.
+	for _, status := range []int{http.StatusNotFound, http.StatusNotImplemented} {
 		*clock = clock.Add(11 * time.Minute)
-		control.set(off)
+		control.set(func(c *fakeAgentControl) { c.status = status })
 		i.renew(ctx)
-		if _, ok := i.credential("a-agent", *clock); ok || i.holds("a-agent") || i.holds("b-agent") || !i.usesNode() {
-			t.Fatal("the agents still call as themselves on a network that says they call with the node's credential")
+		if i.usesNode() || !i.holds("a-agent") {
+			t.Fatalf("HTTP %d moved the agents to the node's credential", status)
 		}
+		*clock = clock.Add(agentIdentityMaxWait)
+		control.set(func(c *fakeAgentControl) { c.status = 0 })
+		i.renew(ctx)
+	}
+	// Only the control service's saying "node" does: the agents say so at
+	// once and call with the node's credential.
+	*clock = clock.Add(11 * time.Minute)
+	control.set(func(c *fakeAgentControl) { c.mode = "node" })
+	i.renew(ctx)
+	if _, ok := i.credential("a-agent", *clock); ok || i.holds("a-agent") || i.holds("b-agent") || !i.usesNode() {
+		t.Fatal("the agents still call as themselves on a network that says they call with the node's credential")
+	}
+}
+
+// The answer "agent" takes effect before the node exchanges any token.
+func TestAgentIdentityModeBeforeExchanges(t *testing.T) {
+	t.Parallel()
+	control := newFakeAgentControl(t, "https://mesh.test")
+	agents := []string{"a-agent", "b-agent"}
+	i, clock := testIdentity(t, control, &agents)
+	ctx := t.Context()
+	control.set(func(c *fakeAgentControl) { c.status = http.StatusNotFound })
+	i.renew(ctx)
+	_, _, agentsOn := i.mode()
+	if !i.usesNode() || agentsOn == nil {
+		t.Fatal("not on the node's credential")
+	}
+	*clock = clock.Add(agentIdentityOffWait)
+	control.set(func(c *fakeAgentControl) { c.status = 0 })
+	exchanged := 0
+	i.exchange = func(ctx context.Context, token string) (agentCredential, error) {
+		exchanged++
+		select {
+		case <-agentsOn:
+		default:
+			t.Error("an exchange ran while agents still called with the node's credential")
+		}
+		return agentCredential{}, errors.New("slow mesh")
+	}
+	i.renew(ctx)
+	if exchanged != 2 || i.usesNode() {
+		t.Fatalf("%d exchanges; on the node's credential: %v", exchanged, i.usesNode())
 	}
 }
 
@@ -455,7 +497,7 @@ func TestTurnDropsNodeTokenWhenAgentsCallAsThemselves(t *testing.T) {
 	t.Cleanup(func() { turnTokenRenew, agentCredentialMinLife, agentIdentityEvery = saved[0], saved[1], saved[2] })
 	ctx := t.Context()
 	n, minted, revoked := fakeMintingNetwork(t)
-	identity := &agentIdentity{creds: map[string]agentCredential{}, now: time.Now, off: true, agentsOn: make(chan struct{})}
+	identity := &agentIdentity{creds: map[string]agentCredential{}, now: time.Now, off: true, offUntil: time.Now().Add(time.Hour), agentsOn: make(chan struct{})}
 	n.identity = identity
 	_, release, err := n.grant(ctx, "caller", "a1", "t-1", time.Minute, 1)
 	if err != nil {
@@ -466,10 +508,18 @@ func TestTurnDropsNodeTokenWhenAgentsCallAsThemselves(t *testing.T) {
 	if !strings.HasPrefix(node, "token--") || time.Until(ends) < 50*time.Second {
 		t.Fatalf("token %q ends in %v", node, time.Until(ends))
 	}
+	// A node token ends when the network's answer stops holding.
 	identity.mu.Lock()
-	identity.off = false
-	close(identity.agentsOn)
-	identity.agentsOn = make(chan struct{})
+	until := identity.offUntil
+	identity.offUntil = time.Now().Add(20 * time.Second)
+	identity.mu.Unlock()
+	short, err := n.mintFor(ctx, "a1", "agentiscale-task/1/t-4", time.Now().Add(time.Minute), time.Now())
+	if err != nil || short.expires.After(time.Now().Add(20*time.Second)) || short.agentsOn == nil {
+		t.Fatalf("node token %+v: %v", short, err)
+	}
+	identity.mu.Lock()
+	identity.offUntil = until
+	identity.agentsCallAsThemselves()
 	identity.mu.Unlock()
 	waitFor(t, func() bool { return slices.Contains(revoked(), node) })
 	if token, _ := turn.currentToken(); token != "" {
@@ -479,7 +529,7 @@ func TestTurnDropsNodeTokenWhenAgentsCallAsThemselves(t *testing.T) {
 	identity.creds["a1"] = agentCredential{token: "cred-1", expires: time.Now().Add(time.Minute)}
 	identity.mu.Unlock()
 	waitFor(t, func() bool { tok, _ := turn.currentToken(); return strings.HasPrefix(tok, "token-cred-1-") })
-	if f := minted(); len(f) != 2 || f[1].Get("subject_token") != "cred-1" {
+	if f := minted(); len(f) != 3 || f[2].Get("subject_token") != "cred-1" {
 		t.Fatalf("minted %v", f)
 	}
 	// An agent without an ID gets no token of the node's on such a

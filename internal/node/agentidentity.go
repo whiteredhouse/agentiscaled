@@ -28,19 +28,23 @@ import (
 // the agent: an agent in a project reaches its project's agents, and
 // another agent of the same node does not.
 //
-// Whether a network's agents call as themselves is the network's to say,
-// for all its agents at once: the control service's answer states the
-// mode, "agent" or "node", and a control service that makes no agent
-// tokens means "node". Nothing else moves the node to the node's
-// credential: an exchange the mesh refuses, or a credential of no role,
-// holds back that agent alone. In "agent" mode an agent calls only with its
-// own credential: while it has none, as when the node has just started or
-// a renewal fails, its turns wait for one rather than call with the node's
-// credential, which the network's rules may let reach agents that the
-// agent's own may not, such as those of a project the owner made this node
-// a caller of. When the mode becomes "agent", the turns that hold tokens
-// made from the node's credential drop them at once (agentIdentity.mode).
-// Until the network has answered, agents wait too.
+// Whether a network's agents call as themselves is the control service's
+// to say, for all its agents at once, and it depends on the network's mesh,
+// not on its rules. Its answer states the mode "agent" (or "node"); a
+// control service or mesh without agent tokens (404 without a code, 501)
+// means the agents call with the node's credential, but only before the
+// node has heard "agent" and only until a fresh answer is overdue
+// (agentIdentity.offUntil): after that the agents wait. Nothing else moves
+// the node to the node's credential: an exchange the mesh refuses, or a
+// credential of no role, holds back that agent alone. In "agent" mode an
+// agent calls only with its own credential: while it has none, as when the
+// node has just started or a renewal fails, its turns wait for one rather
+// than call with the node's credential, which the network's rules may let
+// reach agents that the agent's own may not, such as those of a project
+// the owner made this node a caller of. The answer "agent" takes effect as
+// soon as it comes, before any exchange: the turns that hold tokens made
+// from the node's credential drop them (agentIdentity.mode). Until the
+// network has answered, agents wait too.
 //
 // Once an agent has had a credential, the node goes on saying it calls as
 // itself (agentIdentity.holds), also while a renewal fails, until the
@@ -61,8 +65,9 @@ var (
 	agentCredentialRenew = 5 * time.Minute
 	// agentIdentityOffWait is how long the node waits to ask again after
 	// the control service said the network's agents call with the node's
-	// credential.
-	agentIdentityOffWait = 15 * time.Minute
+	// credential. That answer holds for twice as long, and then the
+	// agents wait until the next one.
+	agentIdentityOffWait = 5 * time.Minute
 	// agentIdentityMaxWait bounds the wait after failures.
 	agentIdentityMaxWait = 15 * time.Minute
 	// agentCredentialMinLife is the least time a credential must have
@@ -80,9 +85,14 @@ type agentCredential struct {
 	expires time.Time
 }
 
-// errAgentIdentityOff says that the control service makes no agent
-// credentials for this network now: its agents call with the node's.
+// errAgentIdentityOff says that the control service or the network's mesh
+// makes no agent tokens: its agents call with the node's credential, if
+// the node has not heard otherwise.
 var errAgentIdentityOff = errors.New("this network's agents call with their node's credential")
+
+// errNodeMode says that the control service states the mode "node" for the
+// network: its agents call with the node's credential.
+var errNodeMode = fmt.Errorf("%w: the control service says so", errAgentIdentityOff)
 
 // errNoAgentCredential says that the agent has no credential of its own now
 // on a network that makes them: its turns wait for one.
@@ -118,9 +128,13 @@ type agentIdentity struct {
 	agentWait     map[string]time.Time
 	agentFailures map[string]int
 	// off says the network's agents call with the node's credential, as
-	// the control service said. Until it has answered, off is false: no
-	// agent calls with the node's credential before then.
-	off bool
+	// the control service said, until offUntil. Until it has answered,
+	// and after offUntil, they don't.
+	off      bool
+	offUntil time.Time
+	// heardAgent says the control service has said "agent": from then on
+	// only its saying "node" puts the agents on the node's credential.
+	heardAgent bool
 	// agentsOn is closed when off ends, for the turns that hold tokens
 	// made from the node's credential to drop them.
 	agentsOn chan struct{}
@@ -129,24 +143,37 @@ type agentIdentity struct {
 // usesNode says the agents call with the node's credential: on a node
 // without agent identity, or on a network that says so.
 func (i *agentIdentity) usesNode() bool {
-	uses, _ := i.mode()
+	uses, _, _ := i.mode()
 	return uses
 }
 
 // mode says whether the agents call with the node's credential, and, if
-// they do on a node with agent identity, gives a channel closed once they
-// no longer do. It is nil on a node without agent identity, which never
-// changes.
-func (i *agentIdentity) mode() (usesNode bool, agentsOn <-chan struct{}) {
+// they do on a node with agent identity, until when at most, and gives a
+// channel closed once they no longer do. On a node without agent identity,
+// which never changes, until is zero and the channel nil.
+func (i *agentIdentity) mode() (usesNode bool, until time.Time, agentsOn <-chan struct{}) {
 	if i == nil {
-		return true, nil
+		return true, time.Time{}, nil
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if !i.off {
-		return false, nil
+	if !i.off || !i.now().Before(i.offUntil) {
+		return false, time.Time{}, nil
 	}
-	return true, i.agentsOn
+	return true, i.offUntil, i.agentsOn
+}
+
+// agentsCallAsThemselves puts the agents on their own credentials, and
+// has the turns drop tokens made from the node's. i.mu is held.
+func (i *agentIdentity) agentsCallAsThemselves() {
+	if i.off {
+		log.Printf("agents call other agents as themselves: the network gives them credentials of their own")
+		close(i.agentsOn)
+		i.agentsOn = make(chan struct{})
+	}
+	i.off = false
+	i.offUntil = time.Time{}
+	i.heardAgent = true
 }
 
 // newAgentIdentity is nil, and so off, without a control service or a
@@ -249,6 +276,10 @@ func (i *agentIdentity) renew(ctx context.Context) {
 	tokens, notOffered, err := i.ask(ctx, due)
 	got := 0
 	if err == nil {
+		// The mode takes effect before any exchange, which may be slow.
+		i.mu.Lock()
+		i.agentsCallAsThemselves()
+		i.mu.Unlock()
 		for _, t := range tokens {
 			c, xerr := i.exchange(ctx, t.Token)
 			i.mu.Lock()
@@ -276,12 +307,20 @@ func (i *agentIdentity) renew(ctx context.Context) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.heardAgent && errors.Is(err, errAgentIdentityOff) && !errors.Is(err, errNodeMode) {
+		// Only the control service's saying "node" undoes "agent": a
+		// bare 404 or 501, such as from a control service rolled back,
+		// says nothing about the network's rules. The agents wait.
+		err = fmt.Errorf("%v, but it said agents call as themselves before; they go on waiting for credentials of their own", err)
+	}
 	switch {
 	case errors.Is(err, errAgentIdentityOff):
 		if !i.off {
 			log.Printf("agents call other agents with this node's credential: %v", err)
 		}
 		i.off = true
+		i.heardAgent = false
+		i.offUntil = now.Add(2 * agentIdentityOffWait)
 		clear(i.own)
 		clear(i.creds)
 		i.failures = 0
@@ -292,12 +331,6 @@ func (i *agentIdentity) renew(ctx context.Context) {
 		i.wait = now.Add(wait)
 		log.Printf("agent credentials: %v; next try in %s", err, wait)
 	default:
-		if i.off {
-			log.Printf("agents call other agents as themselves: the network gives them credentials of their own")
-			close(i.agentsOn)
-			i.agentsOn = make(chan struct{})
-		}
-		i.off = false
 		i.failures = 0
 		i.wait = time.Time{}
 		if len(notOffered) > 0 && got == 0 {
@@ -365,7 +398,7 @@ func (i *agentIdentity) ask(ctx context.Context, ids []string) (tokens []issuedA
 	switch answer.Mode {
 	case "agent":
 	case "node":
-		return nil, nil, fmt.Errorf("%w: the network has no projects", errAgentIdentityOff)
+		return nil, nil, errNodeMode
 	default:
 		return nil, nil, fmt.Errorf("the control service answered agent tokens in an unknown mode %q", answer.Mode)
 	}
