@@ -362,7 +362,7 @@ type triggerHarness struct {
 	t      *triggerInbox
 }
 
-var reviewer = []triggerAgent{{ID: "reviewer", Name: "reviewer", Triggers: []string{"github:acme/app"}}}
+var reviewer = []triggerAgent{{ID: "reviewer", Name: "reviewer"}}
 
 func newTriggerHarness(t *testing.T) *triggerHarness {
 	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
@@ -385,7 +385,7 @@ func prEvent(id int64, data map[string]any) inboxEvent {
 		d[k] = v
 	}
 	b, _ := json.Marshal(d)
-	return inboxEvent{ID: id, Source: "github", Event: "pull_request", Action: "opened", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	return inboxEvent{ID: id, Source: "github", Agent: "reviewer", Event: "pull_request", Action: "opened", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 }
 
 // A pull request event becomes a task for the agent that takes GitHub
@@ -432,7 +432,7 @@ func TestTriggerReviewsPullRequest(t *testing.T) {
 func TestTriggerAnswersComment(t *testing.T) {
 	h := newTriggerHarness(t)
 	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
-	ev := inboxEvent{ID: 2, Source: "github", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
 	if len(h.runner.tasks) != 1 || !strings.Contains(h.runner.tasks[0], "@hubot mentioned you") || !strings.Contains(h.runner.tasks[0], "what does this change?") {
 		t.Fatalf("tasks %v", h.runner.tasks)
@@ -537,10 +537,12 @@ func TestTriggerInboxLoop(t *testing.T) {
 	if len(h.inbox.pulls) != 0 {
 		t.Fatal("pulled without an agent that takes triggers")
 	}
-	h.inbox.events = []inboxEvent{prEvent(6, nil)}
+	ev := prEvent(6, nil)
+	ev.Agent = "reviewer-2"
+	h.inbox.events = []inboxEvent{ev}
 	h.inbox.mu.Unlock()
 	mu.Lock()
-	agents = []triggerAgent{{ID: "reviewer-2", Name: "reviewer", Triggers: []string{"github:acme/app"}}}
+	agents = []triggerAgent{{ID: "reviewer-2", Name: "reviewer"}}
 	mu.Unlock()
 	deadline := time.Now().Add(5 * time.Second)
 	for len(h.inbox.ackedLeases()) == 0 && time.Now().Before(deadline) {
@@ -582,7 +584,7 @@ func TestTriggerChecksPullRequestNow(t *testing.T) {
 		maps.Copy(h.gh.pr, c.pr)
 		ev := c.event
 		if ev.ID == 0 {
-			ev = inboxEvent{ID: 8, Source: "github", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: comment, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+			ev = inboxEvent{ID: 8, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: comment, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 		}
 		h.t.handleAll(context.Background(), []inboxEvent{ev})
 		if len(h.runner.tasks) != 0 || len(h.gh.compared) != 0 || len(h.inbox.ackedLeases()) != 1 {
@@ -613,7 +615,7 @@ func TestTriggerWaitsForBusyAgent(t *testing.T) {
 	h.runner.refuse = 2
 	h.runner.delay = 20 * time.Millisecond
 	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
-	comment := inboxEvent{ID: 9, Source: "github", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	comment := inboxEvent{ID: 9, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil), comment})
 	if len(h.runner.tasks) != 2 || h.runner.most != 1 || len(h.inbox.ackedLeases()) != 2 {
 		t.Fatalf("tasks %d, at once %d, acked %v", len(h.runner.tasks), h.runner.most, h.inbox.ackedLeases())
@@ -655,7 +657,7 @@ func TestTriggerRechecksAgentAtDispatch(t *testing.T) {
 func TestTriggerAgentsLeaveOutDrained(t *testing.T) {
 	dir := t.TempDir()
 	agent := func(name string) *runningAgent {
-		c := agentConfig{Name: name, Runtime: "codex", OwnConfig: true, NoNetwork: true, Triggers: []string{"github:acme/app"}}
+		c := agentConfig{Name: name, UID: "uid-" + name, Runtime: "codex", OwnConfig: true, NoNetwork: true}
 		return &runningAgent{hostedAgent: &hostedAgent{agentConfig: c, svc: &agentService{drainFile: drainPath(dir, c.stateKey())}}, saved: c}
 	}
 	busy, drained := agent("busy"), agent("drained")
@@ -739,38 +741,20 @@ func TestTriggerKeepsLeaseToPost(t *testing.T) {
 	}
 }
 
+// An event goes only to the agent it names, by its ID in the network.
 func TestAgentFor(t *testing.T) {
-	agents := []triggerAgent{{ID: "a", Name: "a", Triggers: []string{"github:acme/app"}}, {ID: "b", Name: "b", Triggers: []string{"github:acme/app", "github:Acme/Other"}}}
+	agents := []triggerAgent{{ID: "a", Name: "a"}, {ID: "b", Name: "b"}}
 	for _, c := range []struct {
-		agent, repo string
-		want        string
+		agent, want string
 		ok          bool
 	}{
-		{"", "acme/app", "a", true},
-		{"b", "acme/app", "b", true},
-		{"c", "acme/app", "", false},
-		// A repository an agent isn't set to never goes to it, named or not.
-		{"", "acme/other", "b", true},
-		{"a", "acme/other", "", false},
-		{"", "evil/app", "", false},
+		{"b", "b", true},
+		{"c", "", false},
+		{"", "", false},
 	} {
-		got, ok := agentFor(inboxEvent{Source: "github", Agent: c.agent}, c.repo, agents)
+		got, ok := agentFor(inboxEvent{Source: "github", Agent: c.agent}, agents)
 		if ok != c.ok || got.Name != c.want {
-			t.Fatalf("agent %q repo %q: %v %v", c.agent, c.repo, got, ok)
-		}
-	}
-}
-
-func TestValidTriggers(t *testing.T) {
-	if got, err := validTriggers("triggers", " github:acme/app, github:Acme/App ,github:acme/web.site"); err != nil || !slices.Equal(got, []string{"github:acme/app", "github:acme/web.site"}) {
-		t.Fatalf("%v %v", got, err)
-	}
-	if got, err := validTriggers("triggers", ""); err != nil || got != nil {
-		t.Fatalf("%v %v", got, err)
-	}
-	for _, bad := range []string{"github", "github:", "github:acme", "github:acme/app/x", "gitlab:acme/app", "github:-acme/app"} {
-		if _, err := validTriggers("triggers", bad); err == nil || !strings.Contains(err.Error(), "-triggers") {
-			t.Fatalf("%q: %v", bad, err)
+			t.Fatalf("agent %q: %v %v", c.agent, got, ok)
 		}
 	}
 }
@@ -788,39 +772,38 @@ func TestTriggerPromptCutsDiff(t *testing.T) {
 
 // Only an agent that runs a trigger's task read-only, confined to its own
 // directory, with none of the owner's configuration and no other agent to
-// call, takes triggers: the node refuses settings that say otherwise.
+// call, and that has an ID in the network for the console to name, takes
+// triggers; the node lists no other and says so in its metadata.
 func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
-	safe := agentConfig{Name: "reviewer", Runtime: "claude", OwnConfig: true, NoNetwork: true, Triggers: []string{"github:acme/app"}}
-	if err := triggersError(safe); err != nil {
-		t.Fatal(err)
+	safe := agentConfig{Name: "reviewer", UID: "u1", Runtime: "claude", OwnConfig: true, NoNetwork: true}
+	if !takesTriggers(safe) {
+		t.Fatal("isolated agent refused")
 	}
+	dir := t.TempDir()
 	for name, change := range map[string]func(a *agentConfig){
 		"owner's configuration": func(a *agentConfig) { a.OwnConfig = false },
 		"network":               func(a *agentConfig) { a.NoNetwork = false },
 		"other runtime":         func(a *agentConfig) { a.Runtime = "opencode" },
 		"over ACP":              func(a *agentConfig) { a.ACP = true },
+		"no ID":                 func(a *agentConfig) { a.UID = "" },
 	} {
 		a := safe
 		change(&a)
-		if err := triggersError(a); err == nil {
+		if takesTriggers(a) {
 			t.Fatalf("%s: taken", name)
 		}
-		if err := agentsTogether([]agentConfig{a}, t.TempDir()); err == nil || !strings.Contains(err.Error(), "-triggers") {
-			t.Fatalf("%s: %v", name, err)
-		}
-		a.Triggers = nil
-		if err := triggersError(a); err != nil {
-			t.Fatalf("%s without triggers: %v", name, err)
+		// A node never hands a trigger to such an agent.
+		h := &agentHost{running: []*runningAgent{{hostedAgent: &hostedAgent{agentConfig: a, svc: &agentService{drainFile: drainPath(dir, "reviewer")}}, saved: a}}}
+		if got := h.triggerAgents(); len(got) != 0 {
+			t.Fatalf("%s: %+v", name, got)
 		}
 	}
-	// A node never hands a trigger to such an agent, whatever its settings
-	// say.
-	dir := t.TempDir()
-	unsafe := safe
-	unsafe.OwnConfig = false
-	h := &agentHost{running: []*runningAgent{{hostedAgent: &hostedAgent{agentConfig: unsafe, svc: &agentService{drainFile: drainPath(dir, "reviewer")}}, saved: unsafe}}}
-	if got := h.triggerAgents(); len(got) != 0 {
-		t.Fatalf("%+v", got)
+	md := agentActivity{Name: "reviewer", Triggers: true}.serviceMetadata()
+	if md[caller.TriggersMetadataKey] != "github" {
+		t.Fatalf("metadata %v", md)
+	}
+	if md := (agentActivity{Name: "reviewer"}).serviceMetadata(); md[caller.TriggersMetadataKey] != "" {
+		t.Fatalf("metadata of an agent that takes none: %v", md)
 	}
 }
 
@@ -868,19 +851,15 @@ func TestCallerRunnerCancelsTheSentTask(t *testing.T) {
 	}
 }
 
-// An event that names no agent goes to one that runs no task, when one
-// does; an event that names one waits for it.
-func TestTriggerPicksAFreeAgent(t *testing.T) {
+// An event that names no agent is acknowledged without a task: the
+// owner's rule names the agent of every event.
+func TestTriggerAcksEventsWithoutAnAgent(t *testing.T) {
 	h := newTriggerHarness(t)
-	h.t.agents = func() []triggerAgent {
-		return []triggerAgent{{ID: "a", Name: "a", Triggers: []string{"github:acme/app"}, Busy: true}, {ID: "b", Name: "b", Triggers: []string{"github:acme/app"}}}
-	}
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if !slices.Equal(h.runner.agents, []string{"b"}) {
-		t.Fatalf("ran with %v", h.runner.agents)
-	}
-	if got, ok := h.t.freeAgentFor(inboxEvent{Source: triggerGitHub, Agent: "a"}, "acme/app"); !ok || got.ID != "a" {
-		t.Fatalf("named event: %v %v", got, ok)
+	ev := prEvent(1, nil)
+	ev.Agent = ""
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.runner.tasks) != 0 || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("tasks %d acked %v", len(h.runner.tasks), h.inbox.ackedLeases())
 	}
 }
 
@@ -981,7 +960,7 @@ func TestTriggerRechecksPullRequestBeforePosting(t *testing.T) {
 		ev := prEvent(1, nil)
 		if c.comment {
 			b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
-			ev = inboxEvent{ID: 1, Source: "github", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+			ev = inboxEvent{ID: 1, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 		}
 		h.t.handleAll(context.Background(), []inboxEvent{ev})
 		if got := len(h.gh.reviews) + len(h.gh.comments); len(h.runner.tasks) != 1 || got != c.posts || len(h.inbox.ackedLeases()) != 1 {

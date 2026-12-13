@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,11 +23,12 @@ import (
 )
 
 // Triggers start tasks from events outside the network, the Agentiscale
-// GitHub App first. The control service queues each event for the
-// network; a node that hosts an agent set to take the event's source
-// (agent add/set -triggers github) takes it from the control service's
-// inbox, signed with its own key as for node status, runs a task with that
-// agent and posts the answer back to the source. For GitHub the node gets
+// GitHub App first. The owner routes each repository to an agent in the
+// console, and the control service queues the repository's events for that
+// agent; the node that hosts it takes them from the control service's
+// inbox, signed with its own key as for node status, runs a task with the
+// agent and posts the answer back to the source. The node lets only an
+// isolated agent take them (takesTriggers). For GitHub the node gets
 // a short-lived token of the App for the event's repository and keeps it
 // to itself: the agent reads the pull request in its task and never holds
 // the token, and the node posts its answer as a review comment, never an
@@ -86,77 +86,28 @@ const defaultGitHubAPI = "https://api.github.com"
 
 // triggerAgent is an agent the node hosts that takes trigger events.
 type triggerAgent struct {
-	// ID is the node's ID for the agent (agentConfig.stateKey), which an
-	// event may name and the inbox pull lists.
+	// ID is the agent's ID in the network (agentConfig.UID), which an
+	// event names and the inbox pull lists.
 	ID string
 	// Name is the agent's name in the network, which tasks are sent to.
 	Name string
-	// Triggers are the sources and repositories the agent takes events
-	// from, as source:owner/name (agentConfig.Triggers).
-	Triggers []string
 	// Busy says the agent runs a task, so it would refuse another now.
 	Busy bool
 }
 
-// githubRepoName is a GitHub repository's full name, owner/name.
-var githubRepoName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$`)
-
-// validTriggers checks the list flag gives, each a source and the
-// repository whose events the agent takes, as github:owner/name, and
-// returns it sorted, without repeats (GitHub names differ in case only as
-// written); "" is none. An agent can read its directory and its answers
-// are posted where the event came from, so it takes events only of the
-// repositories it is set to.
-func validTriggers(flag, list string) ([]string, error) {
-	var out []string
-	for s := range strings.SplitSeq(list, ",") {
-		s = strings.TrimSpace(s)
-		if s == "" {
-			continue
-		}
-		source, repo, _ := strings.Cut(s, ":")
-		if !slices.Contains(triggerSources, source) {
-			return nil, fmt.Errorf("-%s: %q is not a trigger source (%s) and a repository, such as github:owner/name", flag, s, strings.Join(triggerSources, ", "))
-		}
-		if !githubRepoName.MatchString(repo) {
-			return nil, fmt.Errorf("-%s: %q names no repository: give each one the agent takes events of, such as %s:owner/name", flag, s, source)
-		}
-		if !slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, s) }) {
-			out = append(out, s)
-		}
-	}
-	slices.Sort(out)
-	return out, nil
-}
-
-// takesTrigger reports whether triggers name source's repository repo.
-func takesTrigger(triggers []string, source, repo string) bool {
-	return repo != "" && slices.ContainsFunc(triggers, func(t string) bool { return strings.EqualFold(t, source+":"+repo) })
-}
-
-// triggersFlagUsage is -triggers' usage in agent add and agent set.
-const triggersFlagUsage = "Repositories whose events start tasks for the agent, comma-separated, as github:owner/name: it takes pull requests and @mentions from those your network linked to the Agentiscale GitHub App, and posts its answer as a review comment. Only a codex or claude agent with -owner-config=false and -network=false takes them; it can read its directory, so give it one with nothing the repositories may not see"
-
-// triggersError says why agent a may not take the trigger sources it is
-// set to, nil when it may. A trigger's task is written by people outside
-// the node and its answer is posted unattended, so the agent runs it
-// read-only and confined to its own directory, with none of the owner's
-// tools, MCP servers or sign-ins, and calls no other agent: the isolated
-// configuration of codex and claude (-owner-config=false), the only
-// runtimes whose isolated configuration is read-only, without the network
-// (-network=false).
-func triggersError(a agentConfig) error {
-	switch {
-	case len(a.Triggers) == 0:
-		return nil
-	case a.Runtime != "codex" && a.Runtime != "claude" || a.ACP:
-		return errors.New("only a codex or claude agent, not run over ACP, takes triggers: theirs is the only isolated configuration that is read-only")
-	case a.policy().OwnerConfig:
-		return errors.New("an agent that takes triggers runs with an isolated read-only configuration, not your own: set -owner-config=false")
-	case !a.NoNetwork:
-		return errors.New("an agent that takes triggers calls no other agent: set -network=false")
-	}
-	return nil
+// takesTriggers reports whether the node lets agent a take trigger events,
+// which the owner routes to it from the console (Settings > GitHub). A
+// trigger's task is written by people outside the node and its answer is
+// posted unattended, so only an agent that runs it read-only and confined
+// to its own directory, with none of the owner's tools, MCP servers or
+// sign-ins, and that calls no other agent, takes them: a codex or claude
+// agent (not over ACP) with the isolated configuration
+// (-owner-config=false), the only runtimes whose isolated configuration is
+// read-only, without the network (-network=false). The console names it by
+// its ID in the network, so an agent saved before IDs takes none until it
+// has one.
+func takesTriggers(a agentConfig) bool {
+	return (a.Runtime == "codex" || a.Runtime == "claude") && !a.ACP && !a.policy().OwnerConfig && a.NoNetwork && a.UID != ""
 }
 
 // --- The control service's inbox ---
@@ -576,16 +527,16 @@ func (t *triggerInbox) keepLease(ctx context.Context, l inboxLease, d time.Durat
 // dispatch runs ev's task, from repository repo, once its agent is free
 // and returns the agent's name, its answer and whether it gave one. The
 // agent is picked again right before the task starts, from the agents as
-// the node hosts them then: one set to take no more of the repository's
-// events, or drained, gets no task; and the agent that the task reaches by
-// its name checks again that it takes them before it starts it, so a
-// reload in between can't hand it to another. An agent runs one task at a
+// the node hosts them then: one that no longer takes events, or is
+// drained, gets no task; and the agent that the task reaches by its name
+// checks again that it takes them before it starts it, so a reload in
+// between can't hand it to another. An agent runs one task at a
 // time, so the event waits while its agent runs another, up to
 // triggerBusyWait; err is set when the task did not run.
 func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text string) (string, string, bool, error) {
 	giveUp := time.Now().Add(triggerBusyWait)
 	for {
-		agent, ok := t.freeAgentFor(ev, repo)
+		agent, ok := agentFor(ev, t.agents())
 		if !ok {
 			return "", "", false, errors.New("no agent here takes the event now")
 		}
@@ -604,24 +555,6 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text s
 			return agent.Name, "", false, ctx.Err()
 		}
 	}
-}
-
-// freeAgentFor picks ev's agent from the agents as the node hosts them
-// now: the one ev names, or for an event that names none, one that takes
-// its source and runs no task, else the first that takes it.
-func (t *triggerInbox) freeAgentFor(ev inboxEvent, repo string) (triggerAgent, bool) {
-	agents := t.agents()
-	if ev.Agent == "" {
-		t.mu.Lock()
-		i := slices.IndexFunc(agents, func(a triggerAgent) bool {
-			return takesTrigger(a.Triggers, ev.Source, repo) && !a.Busy && !t.running[a.ID]
-		})
-		t.mu.Unlock()
-		if i >= 0 {
-			return agents[i], true
-		}
-	}
-	return agentFor(ev, repo, agents)
 }
 
 // take marks the agent with ID id as running a trigger task, unless it
@@ -656,7 +589,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// triggerAgents are the agents h serves that take a trigger source, as its
+// triggerAgents are the agents h serves that take trigger events, as its
 // latest reload left them, without those the owner drained: a drained
 // agent takes no new task.
 func (h *agentHost) triggerAgents() []triggerAgent {
@@ -664,10 +597,10 @@ func (h *agentHost) triggerAgents() []triggerAgent {
 	defer h.mu.RUnlock()
 	var out []triggerAgent
 	for _, r := range h.running {
-		if len(r.saved.Triggers) == 0 || triggersError(r.saved) != nil || r.svc.drain() != nil {
+		if !takesTriggers(r.saved) || r.svc.drain() != nil {
 			continue
 		}
-		out = append(out, triggerAgent{ID: r.saved.stateKey(), Name: r.Name, Triggers: slices.Clone(r.saved.Triggers), Busy: r.svc.busy()})
+		out = append(out, triggerAgent{ID: r.saved.UID, Name: r.Name, Busy: r.svc.busy()})
 	}
 	return out
 }

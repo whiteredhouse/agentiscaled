@@ -65,11 +65,18 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.ack(ctx, ev)
 		return
 	}
-	if _, ok := agentFor(ev, data.Repository, t.agents()); !ok {
-		// The control service sends only events for the node's agents or
-		// none in particular; one of a repository no agent here takes is
-		// left to another node or to expire.
-		log.Printf("triggers: event %d: no agent here takes events of %s", ev.ID, data.Repository)
+	if ev.Agent == "" {
+		// The owner's rule names the agent of every event the control
+		// service queues for GitHub.
+		log.Printf("triggers: event %d: names no agent", ev.ID)
+		t.ack(ctx, ev)
+		return
+	}
+	if _, ok := agentFor(ev, t.agents()); !ok {
+		// The control service sends an event only to the node that hosts
+		// its agent; one a reload took away, or drained, is left for later
+		// or to expire.
+		log.Printf("triggers: event %d: its agent takes no events here now", ev.ID)
 		return
 	}
 	if why := data.skipReason(); why != "" {
@@ -250,12 +257,11 @@ func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, why string) {
 	t.ack(ctx, ev)
 }
 
-// agentFor picks the agent for ev, of repository repo: the one it names,
-// if the node hosts it and it takes the repository's events, or for an
-// event that names none, the first that takes them.
-func agentFor(ev inboxEvent, repo string, agents []triggerAgent) (triggerAgent, bool) {
+// agentFor picks the agent ev names, if the node hosts it and it takes
+// events.
+func agentFor(ev inboxEvent, agents []triggerAgent) (triggerAgent, bool) {
 	for _, a := range agents {
-		if (ev.Agent == "" || a.ID == ev.Agent) && takesTrigger(a.Triggers, ev.Source, repo) {
+		if ev.Agent != "" && a.ID == ev.Agent {
 			return a, true
 		}
 	}

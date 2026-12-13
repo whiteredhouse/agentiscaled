@@ -165,9 +165,6 @@ type agentConfig struct {
 	// agents: the node gives its runs no agentiscale-network server and no
 	// token (-network=false). Other agents can still call it.
 	NoNetwork bool `json:"no_network,omitempty"`
-	// Triggers are the trigger sources whose events start tasks for the
-	// agent (-triggers): github (triggers.go).
-	Triggers []string `json:"triggers,omitempty"`
 	// Env locates the owner's configuration of the agent's runtime, such
 	// as CODEX_HOME, as `agent add` found it (agentOwnerEnv).
 	Env []string `json:"env,omitempty"`
@@ -335,17 +332,12 @@ func agentFlags(fs *flag.FlagSet) func() (*agentConfig, error) {
 	fs.BoolVar(&policy.DirSkills, "agent-dir-skills", true, "Let the agent load the skills of -agent-dir; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "agent-owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in -data-dir")
 	network := fs.Bool("agent-network", true, networkFlagUsage("-agent-owner-config"))
-	triggers := fs.String("agent-triggers", "", triggersFlagUsage)
 	return func() (*agentConfig, error) {
 		if a.Runtime == "" {
 			return nil, nil
 		}
 		a.setPolicy(policy)
 		a.NoNetwork = !*network
-		var err error
-		if a.Triggers, err = validTriggers("agent-triggers", *triggers); err != nil {
-			return nil, err
-		}
 		// It runs with the owner's configuration as this shell has it,
 		// such as its CODEX_HOME (agentConfig.ownerVars).
 		if _, ok := runtimes[a.Runtime]; ok {
@@ -435,9 +427,6 @@ func agentsTogether(agents []agentConfig, dataDir string) error {
 		}
 		if keys[a.stateKey()] {
 			return fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
-		}
-		if err := triggersError(a); err != nil {
-			return fmt.Errorf("agent %s: -triggers: %w", caller.ShownAgentName(name), err)
 		}
 		keys[a.stateKey()] = true
 		if a.UID == "" {
@@ -546,11 +535,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	s.id = a.UID
-	// An agent that may not take triggers (triggersError) takes none, as
-	// the node refuses to start it.
-	if triggersError(*a) == nil {
-		s.triggers = slices.Clone(a.Triggers)
-	}
+	s.takesTriggers = takesTriggers(*a)
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description

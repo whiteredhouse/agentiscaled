@@ -854,25 +854,19 @@ func TestAgentNameRule(t *testing.T) {
 	}
 }
 
-// A task that says it comes from a trigger starts only on an agent set to
-// take that trigger's repository: the agent itself checks, so no task
+// A task that says it comes from a trigger starts only on an agent its
+// node lets take trigger events: the agent itself checks, so no task
 // reaches an agent that took the name of the one it was sent to.
 func TestTriggerTasksNeedTheAgentToTakeThem(t *testing.T) {
 	t.Parallel()
 	h := newAgentHarness(t, testSender)
-	h.svc.triggers = []string{"github:acme/app"}
-	for _, trigger := range []any{"github:acme/other", "github", 7} {
-		task := h.send(t, "", "review", map[string]any{caller.TriggerMetadataKey: trigger})
-		if refused := h.await(t, task.ID, a2a.TaskStateRejected); !strings.Contains(statusText(refused), "takes no events") {
-			t.Fatalf("%v: %q", trigger, statusText(refused))
-		}
+	task := h.send(t, "", "review", map[string]any{caller.TriggerMetadataKey: "github:acme/app"})
+	if refused := h.await(t, task.ID, a2a.TaskStateRejected); !strings.Contains(statusText(refused), "takes no trigger events") {
+		t.Fatalf("%q", statusText(refused))
 	}
-	task := h.send(t, "", "review", map[string]any{caller.TriggerMetadataKey: "github:Acme/App"})
+	h.svc.takesTriggers = true
+	task = h.send(t, "", "review", map[string]any{caller.TriggerMetadataKey: "github:acme/app"})
 	<-h.fix.prompts
 	h.fix.release <- "No findings"
 	h.await(t, task.ID, a2a.TaskStateCompleted)
-	// An agent set to take no triggers takes none.
-	h.svc.triggers = nil
-	task = h.send(t, "", "review", map[string]any{caller.TriggerMetadataKey: "github:acme/app"})
-	h.await(t, task.ID, a2a.TaskStateRejected)
 }
