@@ -50,10 +50,11 @@ func (e githubEvent) skipReason() string {
 
 // handle handles one event: it skips what starts no task, reads the pull
 // request with the event's token, runs the agent's task and posts its
-// answer, and acknowledges the event once it is handled. An event it could
-// not handle (the control service, GitHub or the agent was out of reach,
-// the agent stayed busy, or the lease was lost) stays unacknowledged, so
-// it is taken again after its lease.
+// answer, and acknowledges the event once it is handled. An event whose
+// agent is busy, or that GitHub's limits hold up, is deferred; one it
+// could not handle otherwise (the control service, GitHub or the agent was
+// out of reach, or the lease was lost) stays unacknowledged, so it is
+// taken again after its lease.
 func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	if ctx.Err() != nil {
 		// Its lease was lost while it waited its turn.
@@ -77,6 +78,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// its agent; one a reload took away, or drained, is left for later
 		// or to expire.
 		log.Printf("triggers: event %d: its agent takes no events here now", ev.ID)
+		return
+	}
+	if t.busyFor(ev) {
+		t.deferBusy(ctx, ev)
 		return
 	}
 	if why := data.skipReason(); why != "" {
@@ -145,6 +150,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	case ctx.Err() != nil:
 		// The lease was lost or the node is stopping: nothing is posted.
 		return
+	case errors.Is(err, errAgentBusy):
+		// The next attempt reads the pull request again.
+		t.deferBusy(ctx, ev)
+		return
 	case err != nil:
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		return
@@ -175,10 +184,18 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, "a newer commit replaced "+pr.HeadSHA+" while the agent reviewed it")
 		return
 	}
+	if data.CommentID == 0 && now.BaseRef != pr.BaseRef {
+		// Its diff is another now; the change of base queues no event, so
+		// the review runs again on the next attempt.
+		t.deferFor(ctx, ev, triggerBusyDefer, "its base branch changed from "+pr.BaseRef+" to "+now.BaseRef+" while the agent reviewed it")
+		return
+	}
 	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) error {
 		// The post must end while the node holds the lease: after it,
-		// another node may have the event.
-		if !t.keepLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
+		// another node may have the event. The control service confirms
+		// the lease right before, so an event the owner's rule no longer
+		// gives this agent posts nothing.
+		if !t.confirmLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
 			return errLeaseEnding
 		}
 		return t.github.post(ctx, tok, ev, data, pr, answer)
@@ -243,12 +260,25 @@ func (t *triggerInbox) deferLimited(ctx context.Context, ev inboxEvent, err erro
 	if wait <= 0 {
 		return false
 	}
-	if held, derr := t.inbox.deferLease(ctx, ev.lease(), wait); derr != nil || !held {
-		log.Printf("triggers: %s: GitHub limits the App's calls for %s, and the event could not be deferred (%v); it is taken again after its lease", ev.Subject, wait, derr)
-		return true
-	}
-	log.Printf("triggers: %s: GitHub limits the App's calls; the event waits %s", ev.Subject, wait)
+	t.deferFor(ctx, ev, wait, "GitHub limits the App's calls")
 	return true
+}
+
+// deferBusy defers ev while its agent runs another task, so the event
+// holds no worker meanwhile.
+func (t *triggerInbox) deferBusy(ctx context.Context, ev inboxEvent) {
+	t.deferFor(ctx, ev, triggerBusyDefer, "its agent runs another task")
+}
+
+// deferFor gives ev back to the control service for wait, without
+// spending an attempt; it is handled from the start afterwards. A control
+// service from before deferrals leaves it to its lease.
+func (t *triggerInbox) deferFor(ctx context.Context, ev inboxEvent, wait time.Duration, why string) {
+	if held, err := t.inbox.deferLease(ctx, ev.lease(), wait); err != nil || !held {
+		log.Printf("triggers: %s: %s, and the event could not be deferred (%v); it is taken again after its lease", ev.Subject, why, err)
+		return
+	}
+	log.Printf("triggers: %s: %s; the event waits %s", ev.Subject, why, wait)
 }
 
 // skip acknowledges an event that starts no task, saying why.
@@ -409,8 +439,11 @@ type pullRequest struct {
 	FromFork bool
 	HeadSHA  string
 	BaseSHA  string
-	Diff     string
-	DiffCut  bool
+	// BaseRef is the branch the pull request would merge into, which the
+	// author can change while the head stays.
+	BaseRef string
+	Diff    string
+	DiffCut bool
 	// Comment and Commenter are the comment that mentioned the App, for a
 	// comment event.
 	Comment   string
@@ -456,6 +489,7 @@ func (g githubAPI) pull(ctx context.Context, tok githubToken, number int) (pullR
 		} `json:"head"`
 		Base struct {
 			SHA  string `json:"sha"`
+			Ref  string `json:"ref"`
 			Repo *repo  `json:"repo"`
 		} `json:"base"`
 	}
@@ -467,7 +501,7 @@ func (g githubAPI) pull(ctx context.Context, tok githubToken, number int) (pullR
 	}
 	return pullRequest{
 		Repository: tok.Repository, Number: number, Title: cut(p.Title, maxGitHubText), Body: cut(p.Body, maxGitHubText), Author: p.User.Login,
-		State: p.State, Draft: p.Draft, FromFork: p.Head.Repo == nil || p.Head.Repo.ID != p.Base.Repo.ID, HeadSHA: p.Head.SHA, BaseSHA: p.Base.SHA,
+		State: p.State, Draft: p.Draft, FromFork: p.Head.Repo == nil || p.Head.Repo.ID != p.Base.Repo.ID, HeadSHA: p.Head.SHA, BaseSHA: p.Base.SHA, BaseRef: p.Base.Ref,
 	}, nil
 }
 

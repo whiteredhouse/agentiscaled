@@ -493,10 +493,14 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 
 // takesTriggerOf reports whether the agent may start a task whose message
 // has metadata md: one that says it comes from a trigger only when the
-// agent takes trigger events.
+// agent takes trigger events and is the agent the task names by its ID,
+// not another that took its name in a reload.
 func (s *agentService) takesTriggerOf(md map[string]any) bool {
-	_, ok := md[caller.TriggerMetadataKey]
-	return !ok || s.takesTriggers
+	if _, ok := md[caller.TriggerMetadataKey]; !ok {
+		return true
+	}
+	id, _ := md[caller.TriggerAgentMetadataKey].(string)
+	return s.takesTriggers && s.id != "" && id == s.id
 }
 
 // busy reports whether the agent runs a task, so it refuses a new one.
@@ -1160,7 +1164,7 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	case strings.TrimSpace(request) == "":
 		return nil, prior, "refused: the request has no text", nil
 	case prior == nil && !s.takesTriggerOf(execCtx.Message.Metadata):
-		return nil, prior, "refused: " + s.name.String() + " takes no trigger events", nil
+		return nil, prior, "refused: " + s.name.String() + " takes no trigger events, or is not the agent the task names", nil
 	}
 	if first, ok := s.delivered.first(sender, execCtx.Message.ID); ok {
 		return nil, prior, fmt.Sprintf("refused: message %s was already delivered as task %s", execCtx.Message.ID, first), map[string]any{metaDuplicateOf: string(first)}

@@ -54,12 +54,9 @@ var (
 	inboxMaxBackoff = time.Minute
 	// triggerWorkers bounds the events a node handles at once.
 	triggerWorkers = 2
-	// triggerBusyWait bounds how long an event waits for its agent to
-	// finish another task: a task ends within its deadline.
-	triggerBusyWait = taskDeadline + time.Minute
-	// triggerBusyCheck is how often a waiting event looks at its agent
-	// again, a read in the node itself.
-	triggerBusyCheck = 5 * time.Second
+	// triggerBusyDefer is how long an event waits, deferred, while its
+	// agent runs another task.
+	triggerBusyDefer = 30 * time.Second
 	// leaseMargin is taken off each lease's end, for the control
 	// service's clock read to the second (the Date header) and the
 	// answer's trip.
@@ -316,7 +313,7 @@ func (c inboxClient) token(ctx context.Context, lease inboxLease) (githubToken, 
 // repository the task comes from (source:owner/name), which the agent
 // itself checks it takes before it starts the task (caller.TriggerMetadataKey).
 type taskRunner interface {
-	runTask(ctx context.Context, agent, text, trigger string) (answer string, done bool, err error)
+	runTask(ctx context.Context, agent, agentID, text, trigger string) (answer string, done bool, err error)
 }
 
 // errTaskRefused is an agent's refusal of a new task: it runs another, is
@@ -468,8 +465,8 @@ func (t *triggerInbox) leaseLeft(l inboxLease) time.Duration {
 // the one the control service confirms, and cancels the handling of each
 // that no longer extends: another node may have it by now. When the
 // control service is out of reach, each lease still ends at its last
-// confirmed end.
-func (t *triggerInbox) extendHeld(ctx context.Context) {
+// confirmed end. It reports whether the control service answered.
+func (t *triggerInbox) extendHeld(ctx context.Context) bool {
 	t.mu.Lock()
 	leases := make([]inboxLease, 0, len(t.held))
 	for l := range t.held {
@@ -477,7 +474,7 @@ func (t *triggerInbox) extendHeld(ctx context.Context) {
 	}
 	t.mu.Unlock()
 	if len(leases) == 0 {
-		return
+		return false
 	}
 	slices.SortFunc(leases, func(a, b inboxLease) int { return int(a.ID - b.ID) })
 	extended, err := t.inbox.extend(ctx, leases)
@@ -485,7 +482,7 @@ func (t *triggerInbox) extendHeld(ctx context.Context) {
 		var refused *inboxError
 		if !errors.As(err, &refused) || !refused.gone() {
 			log.Printf("triggers: extend: %v", err)
-			return
+			return false
 		}
 		extended = nil
 	}
@@ -512,49 +509,58 @@ func (t *triggerInbox) extendHeld(ctx context.Context) {
 		h.cancel()
 		delete(t.held, l)
 	}
+	return true
 }
 
-// keepLease makes sure the node holds l for at least d more, extending it
-// now when it ends sooner.
-func (t *triggerInbox) keepLease(ctx context.Context, l inboxLease, d time.Duration) bool {
-	if t.leaseLeft(l) >= d {
-		return true
-	}
-	t.extendHeld(ctx)
-	return t.leaseLeft(l) >= d
+// confirmLease extends the leases the node holds now and reports whether
+// the control service confirms l for at least d more. An event the
+// control service took back meanwhile, as when the owner changed its
+// repository's rule, no longer extends, so nothing is posted for it; nor
+// while the control service can't be asked.
+func (t *triggerInbox) confirmLease(ctx context.Context, l inboxLease, d time.Duration) bool {
+	return t.extendHeld(ctx) && t.leaseLeft(l) >= d
 }
 
-// dispatch runs ev's task, from repository repo, once its agent is free
-// and returns the agent's name, its answer and whether it gave one. The
-// agent is picked again right before the task starts, from the agents as
-// the node hosts them then: one that no longer takes events, or is
-// drained, gets no task; and the agent that the task reaches by its name
-// checks again that it takes them before it starts it, so a reload in
-// between can't hand it to another. An agent runs one task at a
-// time, so the event waits while its agent runs another, up to
-// triggerBusyWait; err is set when the task did not run.
+// dispatch runs ev's task, from repository repo, and returns the agent's
+// name, its answer and whether it gave one. The agent is picked again
+// right before the task starts, from the agents as the node hosts them
+// then: one that no longer takes events, or is drained, gets no task. The
+// task names the agent by its ID as well as its name, and the agent that
+// the task reaches checks both before it starts it, so a reload in between
+// can't hand it to another agent under the same name. An agent runs one
+// task at a time: errAgentBusy says it runs another, or refused the task,
+// and the event is deferred rather than holding a worker.
 func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text string) (string, string, bool, error) {
-	giveUp := time.Now().Add(triggerBusyWait)
-	for {
-		agent, ok := agentFor(ev, t.agents())
-		if !ok {
-			return "", "", false, errors.New("no agent here takes the event now")
-		}
-		if !agent.Busy && t.take(agent.ID) {
-			log.Printf("triggers: %s %s: task for %s", ev.Event, ev.Subject, agent.Name)
-			answer, done, err := t.runner.runTask(ctx, agent.Name, text, ev.Source+":"+repo)
-			t.free(agent.ID)
-			if !errors.Is(err, errTaskRefused) {
-				return agent.Name, answer, done, err
-			}
-		}
-		if time.Now().After(giveUp) {
-			return agent.Name, "", false, fmt.Errorf("agent %s stayed busy", agent.Name)
-		}
-		if !sleepCtx(ctx, triggerBusyCheck) {
-			return agent.Name, "", false, ctx.Err()
-		}
+	agent, ok := agentFor(ev, t.agents())
+	if !ok {
+		return "", "", false, errors.New("no agent here takes the event now")
 	}
+	if agent.Busy || !t.take(agent.ID) {
+		return agent.Name, "", false, errAgentBusy
+	}
+	defer t.free(agent.ID)
+	log.Printf("triggers: %s %s: task for %s", ev.Event, ev.Subject, agent.Name)
+	answer, done, err := t.runner.runTask(ctx, agent.Name, agent.ID, text, ev.Source+":"+repo)
+	if errors.Is(err, errTaskRefused) {
+		log.Printf("triggers: %s: %v", ev.Subject, err)
+		return agent.Name, "", false, errAgentBusy
+	}
+	return agent.Name, answer, done, err
+}
+
+// errAgentBusy says an event's agent runs another task or refused its
+// task now.
+var errAgentBusy = errors.New("the agent is busy")
+
+// busyFor reports whether ev's agent runs a task now.
+func (t *triggerInbox) busyFor(ev inboxEvent) bool {
+	agent, ok := agentFor(ev, t.agents())
+	if !ok {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return agent.Busy || t.running[agent.ID]
 }
 
 // take marks the agent with ID id as running a trigger task, unless it
@@ -617,13 +623,13 @@ type taskClient interface {
 	Cancel(ctx context.Context, target caller.Target, id string) (caller.Task, error)
 }
 
-func (r callerRunner) runTask(ctx context.Context, agent, text, trigger string) (string, bool, error) {
+func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger string) (string, bool, error) {
 	name, err := caller.ParseAgentName(agent)
 	if err != nil {
 		return "", false, err
 	}
 	target := caller.Target{Service: name}
-	sent, err := r.client.SendWithMetadata(ctx, target, text, map[string]any{caller.TriggerMetadataKey: trigger})
+	sent, err := r.client.SendWithMetadata(ctx, target, text, map[string]any{caller.TriggerMetadataKey: trigger, caller.TriggerAgentMetadataKey: agentID})
 	if err != nil {
 		return "", false, err
 	}

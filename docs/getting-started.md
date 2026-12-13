@@ -469,8 +469,10 @@ apart from you.
 - Only the node that hosts the agent you picked takes the repository's events.
   An event the node could not handle, such as when GitHub is unreachable, goes
   to it again a few minutes later. While GitHub limits the App's calls, the node gives the event back until GitHub takes
-  calls again, which doesn't count as one of its tries. An event waits while
-  its agent runs another task; a drained agent takes none.
+  calls again, which doesn't count as one of its tries, and the same while its
+  agent runs another task; a drained agent takes none. Picking another agent
+  or **None** also stops events already waiting, and nothing is posted for an
+  event once its repository's agent changed.
 
 ## More than one node on a machine
 

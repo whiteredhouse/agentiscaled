@@ -27,6 +27,11 @@ func ValidAgentID(id string) bool { return agentIDWord.MatchString(id) }
 // may not, whatever answers to the name it was sent to.
 const TriggerMetadataKey = "agentiscale.trigger"
 
+// TriggerAgentMetadataKey is the message metadata key under which a
+// node's trigger task names the agent it is for, by its ID in the network:
+// an agent that answers to the name but has another ID refuses it.
+const TriggerAgentMetadataKey = "agentiscale.trigger_agent"
+
 // TriggersMetadataKey is the service metadata key under which a node lists
 // the trigger sources whose events it lets an agent take, separated by
 // commas, so the owner's console offers the agent for them.
