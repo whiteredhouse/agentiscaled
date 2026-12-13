@@ -50,7 +50,7 @@ type fakeAgentControl struct {
 	notOffered map[string]bool
 	// mode is the network's mode the answer states; empty is "agent".
 	mode string
-	ttl        time.Duration
+	ttl  time.Duration
 	// now is the control service's clock.
 	now func() time.Time
 }
