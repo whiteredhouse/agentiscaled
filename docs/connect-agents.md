@@ -966,18 +966,16 @@ follows the renewed one. From the agent's first credential on, its service
 metadata says `agentiscale.identity=agent`, so the rules name the agent. It keeps
 saying so while a renewal fails, so that the rules do not move back and forth.
 
-Whether agents call as themselves is the network's to say, for all its agents at
-once, and it depends on the network's mesh, not on its rules. Once the control
-service says so, an agent never borrows its node's credential while the node
-runs: at start and while a renewal fails, its calls to other agents wait and are
-refused with a message to try again in a minute, and a running turn picks up the
-new credential as soon as the node gets it. One agent's refused trade holds back
-that agent alone. When the control service starts saying so, running turns drop
-the tokens they made from the node's credential at once. Where the control
-service or the mesh makes no such credentials, or on a mesh of your own without
-a control service, agents call with the node's credential, as before; the node
-asks again every 5 minutes, and if it gets no answer for 10, the agents wait
-rather than go on with the node's. An agent you serve with `agentiscaled -agent`,
+Whether agents call as themselves is settled once each time the node starts, by
+the control service's first clear answer, and does not change until the node
+restarts. Where the network's mesh takes such credentials, an agent never
+borrows its node's credential: until the first answer, and while a renewal
+fails, its calls to other agents wait and are refused with a message to try
+again in a minute, and a running turn picks up the new credential as soon as the
+node gets it. One agent's refused trade holds back that agent alone. Where the
+control service or the mesh makes no such credentials, or on a mesh of your own
+without a control service, agents call with the node's credential for the run,
+as before. An agent you serve with `agentiscaled -agent`,
 without `up`, keeps its ID in the network in its state directory in the data
 directory.
 

@@ -175,14 +175,10 @@ type grantTurn struct {
 	token turnToken
 }
 
-// turnToken is a token a turn's calls present, until expires. One made
-// from the node's credential on a node with agent identity has agentsOn,
-// closed once the network's agents call as themselves: the turn then drops
-// it (taskNetwork.renewTurn).
+// turnToken is a token a turn's calls present, until expires.
 type turnToken struct {
-	token    string
-	expires  time.Time
-	agentsOn <-chan struct{}
+	token   string
+	expires time.Time
 }
 
 // currentToken is the token the turn's calls present now.
@@ -516,7 +512,7 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, id stri
 	if token.token != "" {
 		minted.tokens = []string{token.token}
 	}
-	if token.expires.Before(expires) || token.agentsOn != nil {
+	if token.expires.Before(expires) {
 		n.renewing.Go(func() { n.renewTurn(turn, id, claim, minted) })
 	}
 	release = func() {
@@ -566,32 +562,18 @@ var turnTokenRenew = 2 * time.Minute
 // agent's renewed credential, or, on a network whose agents call with the
 // node's credential, from the node's. Without either, the turn's calls
 // wait. A token in use is not revoked when its successor comes: calls in
-// flight keep it until it ends or the turn does. A token made from the
-// node's credential is revoked as soon as the network's agents call as
-// themselves, so no call of the agent goes on with the node's access.
+// flight keep it until it ends or the turn does.
 func (n *taskNetwork) renewTurn(turn *grantTurn, id, claim string, minted *mintedTokens) {
 	waiting := false
 	for {
 		held := turn.held()
-		if !held.expires.Before(turn.expires) && held.agentsOn == nil {
+		if !held.expires.Before(turn.expires) {
 			return
-		}
-		var renew <-chan time.Time
-		if held.expires.Before(turn.expires) {
-			renew = time.After(time.Until(held.expires.Add(-turnTokenRenew)))
 		}
 		select {
 		case <-turn.life.Done():
 			return
-		case <-renew:
-		case <-held.agentsOn:
-			turn.swap(turnToken{})
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			if err := n.revoke(ctx, held.token); err != nil {
-				log.Printf("revoke the node's network token of task %s: %v", claim, err)
-			}
-			cancel()
-			continue
+		case <-time.After(time.Until(held.expires.Add(-turnTokenRenew))):
 		}
 		after := held.expires
 		if least := time.Now().Add(agentCredentialMinLife); after.Before(least) {
@@ -625,29 +607,16 @@ func (n *taskNetwork) renewTurn(turn *grantTurn, id, claim string, minted *minte
 }
 
 // mintFor mints a token for claim until expires. On a node without agent
-// identity, or a network whose agents call with the node's credential, it
-// is made from the node's credential, ends when that answer of the
-// network's stops holding (agentIdentity.offUntil), and says when the
-// network's agents call as themselves (turnToken.agentsOn). Otherwise it is made only from
-// the agent's own credential, one that lasts past after, and without one
-// mintFor fails with errNoAgentCredential (errNoAgentID for an agent
-// without an ID). The token ends with the credential it is made from, if
-// that ends first.
+// identity, or a network whose agents call with the node's credential for
+// this run, it is made from the node's credential. Otherwise it is made
+// only from the agent's own credential, one that lasts past after, and
+// without one mintFor fails with errNoAgentCredential (errNoAgentID for an
+// agent without an ID), also before the network has answered. The token
+// ends with the credential it is made from, if that ends first.
 func (n *taskNetwork) mintFor(ctx context.Context, id, claim string, expires, after time.Time) (turnToken, error) {
-	if node, until, agentsOn := n.identity.mode(); node {
-		ends := expires
-		if !until.IsZero() {
-			// The node's credential serves only as long as the
-			// network's answer that the agents use it holds.
-			if !until.After(after) {
-				return turnToken{}, errNoAgentCredential
-			}
-			if until.Before(ends) {
-				ends = until
-			}
-		}
-		token, err := n.mint(ctx, claim, ends)
-		return turnToken{token: token, expires: ends, agentsOn: agentsOn}, err
+	if n.identity.usesNode() {
+		token, err := n.mint(ctx, claim, expires)
+		return turnToken{token: token, expires: expires}, err
 	}
 	if id == "" {
 		return turnToken{}, errNoAgentID
