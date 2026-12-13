@@ -959,10 +959,12 @@ credential instead of the node's, so rules that name agents hold for each agent:
 an agent reaches what the rules give it, not everything its node may reach, and
 another agent of the same node does not get what they give it. The credential
 lasts minutes; the node renews it while the agent runs, and a long turn's token
-follows the renewed one. The agent's service metadata says
-`agentiscale.identity=agent` while it calls as itself. Without such a credential,
-as on a mesh of your own or while the node cannot get one, the agent calls with the
-node's credential, as before.
+follows the renewed one. From the agent's first credential on, its service
+metadata says `agentiscale.identity=agent`, so the rules name the agent. It keeps
+saying so while a renewal fails, so that the rules do not move back and forth;
+the agent then calls with the node's credential, which reaches only agents in no
+project, until it gets a new one. Without such credentials, as on a mesh of your
+own, the agent calls with the node's credential, as before.
 
 A task an agent sends belongs to the agent's task, over all its turns, not to the
 node: only that task can follow, answer or cancel it, not the node's owner or the

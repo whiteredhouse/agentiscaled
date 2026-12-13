@@ -32,6 +32,13 @@ import (
 // its node's credential, as does any failure: the node's credential reaches
 // no agent that the agent's own does not, since rules that name the agent
 // bind it only once the node says it calls as itself (agentIdentity.holds).
+//
+// Once an agent has had a credential, the node goes on saying it calls as
+// itself, also while a renewal fails, until the network says it makes no
+// agent credentials or the agent goes: the network's rules follow what the
+// node says, and would otherwise move the agent's access back and forth
+// with each failure. Meanwhile the agent calls with the node's credential,
+// which reaches the agents in no project.
 
 // agentTokensPath is the control service's route for agent tokens.
 const agentTokensPath = "/v1/agent-tokens"
@@ -83,6 +90,9 @@ type agentIdentity struct {
 
 	mu    sync.Mutex
 	creds map[string]agentCredential
+	// own are the agents that have had a credential, which say they call
+	// as themselves (holds).
+	own map[string]bool
 	// wait is when the node may ask again, after failures or a refusal.
 	wait     time.Time
 	failures int
@@ -98,7 +108,7 @@ func newAgentIdentity(control, network string, priv crypto.PrivKey, peer string,
 	return &agentIdentity{
 		control: strings.TrimSuffix(control, "/"), network: network, priv: priv, peer: peer,
 		agents: agents, exchange: exchange, client: httpClient, now: time.Now,
-		creds: map[string]agentCredential{},
+		creds: map[string]agentCredential{}, own: map[string]bool{},
 	}
 }
 
@@ -117,11 +127,16 @@ func (i *agentIdentity) credential(id string) (agentCredential, bool) {
 	return c, true
 }
 
-// holds says whether the agent calls as itself now, which its service
-// metadata says (caller.IdentityMetadataKey).
+// holds says whether the agent calls as itself, which its service metadata
+// says (caller.IdentityMetadataKey): from its first credential on, until
+// the network makes none or the agent goes.
 func (i *agentIdentity) holds(id string) bool {
-	_, ok := i.credential(id)
-	return ok
+	if i == nil || id == "" {
+		return false
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.own[id]
 }
 
 // run keeps the agents' credentials until ctx ends.
@@ -152,6 +167,11 @@ func (i *agentIdentity) renew(ctx context.Context) {
 			delete(i.creds, id)
 		}
 	}
+	for id := range i.own {
+		if !slices.Contains(served, id) {
+			delete(i.own, id)
+		}
+	}
 	var due []string
 	for _, id := range served {
 		if c, ok := i.creds[id]; !ok || !now.Add(agentCredentialRenew).Before(c.expires) {
@@ -175,8 +195,9 @@ func (i *agentIdentity) renew(ctx context.Context) {
 				break
 			}
 			i.mu.Lock()
-			_, had := i.creds[t.AgentID]
+			had := i.own[t.AgentID]
 			i.creds[t.AgentID] = c
+			i.own[t.AgentID] = true
 			i.mu.Unlock()
 			got++
 			if !had {
@@ -192,6 +213,8 @@ func (i *agentIdentity) renew(ctx context.Context) {
 			log.Printf("agents call other agents with this node's credential: %v", err)
 		}
 		i.off = true
+		clear(i.own)
+		clear(i.creds)
 		i.failures = 0
 		i.wait = now.Add(agentIdentityOffWait)
 	case err != nil:

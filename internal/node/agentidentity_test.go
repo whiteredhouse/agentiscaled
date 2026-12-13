@@ -239,10 +239,14 @@ func TestAgentIdentity(t *testing.T) {
 		t.Fatal("a removed agent kept its credential")
 	}
 
-	// A credential about to end makes no turn's token.
+	// A credential about to end makes no turn's token, but the agent
+	// still says it calls as itself: the rules that name it stay.
 	*clock = clock.Add(15*time.Minute - 30*time.Second)
-	if i.holds("a-agent") {
+	if _, ok := i.credential("a-agent"); ok {
 		t.Fatal("a credential with 30 seconds left makes tokens")
+	}
+	if !i.holds("a-agent") {
+		t.Fatal("the agent stopped saying it calls as itself while its credential is renewed")
 	}
 }
 
@@ -276,9 +280,12 @@ func TestAgentIdentityWaits(t *testing.T) {
 		t.Fatal("the agent did not get its credential once offered")
 	}
 
-	// Failures back off, and a success ends the wait.
+	// Failures back off, and a success ends the wait. Meanwhile the
+	// agents still say they call as themselves, also once their
+	// credentials end.
 	*clock = clock.Add(11 * time.Minute)
 	control.set(func(c *fakeAgentControl) { c.status = http.StatusServiceUnavailable })
+
 	before := len(control.requests())
 	i.renew(ctx)
 	i.renew(ctx)
@@ -289,12 +296,26 @@ func TestAgentIdentityWaits(t *testing.T) {
 	if got := len(control.requests()) - before; got != 2 {
 		t.Fatalf("%d requests while failing; want 2 (the second waits twice as long)", got)
 	}
+	*clock = clock.Add(5 * time.Minute)
+	if _, ok := i.credential("a-agent"); ok || !i.holds("a-agent") || !i.holds("b-agent") {
+		t.Fatal("a failing renewal changed what the agents say")
+	}
+	*clock = clock.Add(-5 * time.Minute)
 	control.set(func(c *fakeAgentControl) { c.status = 0 })
 	*clock = clock.Add(agentIdentityEvery)
 	i.renew(ctx)
 	if c, _ := i.credential("a-agent"); !c.expires.After(clock.Add(10 * time.Minute)) {
 		t.Fatalf("not renewed after failures: %+v", c)
 	}
+	// A network that stops making agent credentials: the agents say so
+	// at once and call with the node's credential.
+	*clock = clock.Add(11 * time.Minute)
+	control.set(func(c *fakeAgentControl) { c.status = http.StatusNotImplemented })
+	i.renew(ctx)
+	if _, ok := i.credential("a-agent"); ok || i.holds("a-agent") || i.holds("b-agent") {
+		t.Fatal("the agents still call as themselves on a network that makes no agent credentials")
+	}
+	control.set(func(c *fakeAgentControl) { c.status = 0 })
 }
 
 func TestAgentIdentityOff(t *testing.T) {
