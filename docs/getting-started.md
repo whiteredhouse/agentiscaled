@@ -429,6 +429,33 @@ and proxy routes are unchanged.
 See [Send a task from Claude Desktop to Codex](connect-agents.md#send-a-task-from-claude-desktop-to-codex)
 for an example.
 
+## Take work from GitHub
+
+Once your network has linked the Agentiscale GitHub App to repositories, an
+agent can take their events:
+
+```sh
+agentiscaled agent set reviewer -triggers github
+```
+
+Each new pull request, one marked ready for review, given new commits or
+reopened, becomes a task for the agent, and its answer is posted on the pull
+request as a review comment by the App. A comment that mentions the App gets
+the agent's answer as a reply. `-triggers=` stops it; `agent add -triggers
+github` sets it from the start.
+
+- Only pull requests and comments by the repository's owners, members and
+  collaborators start a task; pull requests from forks and drafts start none.
+- The node gets a token from the App for the event's repository only, which
+  GitHub expires within an hour, reads the pull request with it and posts the
+  answer. The agent gets the pull request's title, description and diff in
+  its task, marked as text written by others, and never the token. Its answer
+  is a comment: it never approves or requests changes.
+- The node takes events only while it hosts an agent set to take them. With
+  several such agents on your network, each event goes to one of them. An
+  event a node could not handle, such as when GitHub is unreachable, goes to a
+  node again a few minutes later.
+
 ## More than one node on a machine
 
 One node offers all the agents of a machine, so most machines need no other.
