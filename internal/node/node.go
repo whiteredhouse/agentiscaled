@@ -128,8 +128,9 @@ type agentConfig struct {
 	// (-replace), and kept by `agent set` and renames. Unlike ID, which an
 	// agent added later under the same name takes again so that it finds
 	// that name's state, no other agent ever gets it, so access given to
-	// this agent never passes to another. An agent saved before UIDs has
-	// none and publishes no ID until `agent set` saves one.
+	// this agent never passes to another. An agent saved before UIDs gets
+	// one when the node next starts (saveAgentUIDs) or `up` or `agent set`
+	// saves it.
 	UID string `json:"uid,omitempty"`
 	// Dir is the directory the agent works in.
 	Dir string `json:"dir"`
@@ -717,7 +718,7 @@ func run(ctx context.Context, c config) error {
 		}
 		// The catalog reports say what each agent is doing, for the owner's
 		// console; never what a task asks or returns.
-		go reportActivity(nodeCtx, host.services, func(name string, status *api.ServiceStatus) {
+		go reportActivity(nodeCtx, host.services, host.whileServed, func(name string, status *api.ServiceStatus) {
 			// The times are the node's clock, which JSON can always render;
 			// a refusal would mean a clock past year 9999.
 			if err := node.SetServiceStatus(api.ServiceType_SERVICE_TYPE_A2A, name, status); err != nil {

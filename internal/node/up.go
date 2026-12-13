@@ -182,7 +182,58 @@ func RunSaved(ctx context.Context, args []string) error {
 	} else if err != nil {
 		return err
 	}
+	if s, err = saveAgentUIDs(*dataDir, s); err != nil {
+		return err
+	}
 	return run(ctx, s.config(*dataDir))
+}
+
+// saveAgentUIDs gives each of the saved agents that has no ID in the
+// network (agentConfig.UID), saved before UIDs, a new one and saves it,
+// so that an updated node names all its agents to the network without an
+// `agent set` for each. It returns the settings as the node then serves
+// them. While a command changes the settings, which may wait for this
+// node to start, it changes nothing: those agents get their IDs at a
+// later start.
+func saveAgentUIDs(dataDir string, s settings) (settings, error) {
+	if !slices.ContainsFunc(s.Agents, func(a agentConfig) bool { return a.UID == "" }) {
+		return s, nil
+	}
+	unlock, ok, err := tryLockSettings(dataDir)
+	if err != nil {
+		return s, err
+	}
+	if !ok {
+		log.Printf("agents without an ID in the network get one at the node's next start: another agentiscaled command is changing the settings")
+		return s, nil
+	}
+	defer unlock()
+	now, err := loadSettings(dataDir)
+	if err != nil {
+		return s, err
+	}
+	if !giveAgentUIDs(now.Agents) {
+		return now, nil
+	}
+	// An ID the node did not save would change at every start.
+	if err := saveSettings(dataDir, now); err != nil {
+		log.Printf("agents without an ID in the network keep none for now: save settings: %v", err)
+		return s, nil
+	}
+	return now, nil
+}
+
+// giveAgentUIDs gives each agent of agents without a UID a new one, and
+// reports whether any had none.
+func giveAgentUIDs(agents []agentConfig) bool {
+	gave := false
+	for i := range agents {
+		if agents[i].UID == "" {
+			agents[i].UID = newAgentUID()
+			gave = true
+		}
+	}
+	return gave
 }
 
 // RunUp is `agentiscaled up`: it signs the owner in through the
@@ -453,6 +504,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		NetworkID:      joined.networkID,
 		MeshURL:        joined.meshURL,
 	}
+	giveAgentUIDs(s.Agents)
 	if err := saveSettings(c.dataDir, s); err != nil {
 		return fmt.Errorf("save settings: %w", err)
 	}

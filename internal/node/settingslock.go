@@ -83,6 +83,27 @@ func lockSettings(ctx context.Context, dataDir string, out io.Writer, create boo
 	}
 }
 
+// tryLockSettings takes the settings lock of the node in dataDir if no
+// command holds it, without waiting; ok is false when one does.
+func tryLockSettings(dataDir string) (unlock func(), ok bool, err error) {
+	path := filepath.Join(dataDir, settingsLockFile)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, fmt.Errorf("open the settings lock: %w", err)
+	}
+	if err := tryLockFile(f); err != nil {
+		f.Close()
+		if errors.Is(err, errSettingsLocked) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("lock %s: %w", path, err)
+	}
+	return func() {
+		unlockFile(f)
+		f.Close()
+	}, true, nil
+}
+
 // once gives back unlock that gives the lock back the first time it is
 // called and does nothing after, for a command that gives its lock up
 // before it returns (agentEdit.unlock).

@@ -1084,3 +1084,39 @@ func savedAgent(t *testing.T, def string) agentConfig {
 	}
 	return s.Agents[0]
 }
+
+// A node updated past agent IDs gives each saved agent without one a new
+// one when it starts, and saves it, so the IDs stay the same from then on;
+// an agent that has one keeps it. While a command holds the settings lock,
+// it changes nothing.
+func TestSaveAgentUIDsAtStart(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, settings{Agents: []agentConfig{{Name: "old", Runtime: "codex", Dir: dir}, {Name: "new", Runtime: "codex", Dir: dir, UID: "kept"}}})
+	s, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockSettings(context.Background(), dir, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := saveAgentUIDs(dir, s); err != nil || got.Agents[0].UID != "" {
+		t.Fatalf("locked: %v %+v", err, got.Agents)
+	}
+	unlock()
+	got, err := saveAgentUIDs(dir, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caller.ValidAgentID(got.Agents[0].UID) || got.Agents[1].UID != "kept" || !reflect.DeepEqual(saved.Agents, got.Agents) {
+		t.Fatalf("served %+v, saved %+v", got.Agents, saved.Agents)
+	}
+	again, err := saveAgentUIDs(dir, saved)
+	if err != nil || !reflect.DeepEqual(again.Agents, got.Agents) {
+		t.Fatalf("second start: %v %+v", err, again.Agents)
+	}
+}

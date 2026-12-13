@@ -180,6 +180,21 @@ func (h *agentHost) services() []*agentService {
 	return svcs
 }
 
+// whileServed runs write while the node serves s, and reports whether it
+// did. It holds the lock a reload takes to change the agents it serves,
+// and a reload offers an agent in place of another of the same name only
+// once that one left them, so what write publishes under s's name is
+// never about an agent a reload replaced.
+func (h *agentHost) whileServed(s *agentService, write func()) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if !slices.ContainsFunc(h.running, func(r *runningAgent) bool { return r.svc == s }) {
+		return false
+	}
+	write()
+	return true
+}
+
 // proxy is how the local agent API reaches the agent named name, nil when
 // the node serves none.
 func (h *agentHost) proxy(name caller.AgentName) *httputil.ReverseProxy {

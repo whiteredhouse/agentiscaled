@@ -670,9 +670,12 @@ read the files already there.
 
 The service key only places the agent's state on this machine. Your network
 knows the agent by a separate random ID that `agent add` makes and `agent set`
-keeps. An agent set up anew with `agent add -replace`, or added again after
+keeps. An agent added before these IDs gets one when the node next starts. An
+agent set up anew with `agent add -replace`, or added again after
 `agent remove`, gets a new ID even when it takes the old name and profile back,
-so access your network gave the earlier agent doesn't pass to it.
+so your network no longer counts it in the earlier agent's projects. Until your
+network next updates its access rules, about every half minute, the new agent
+keeps the earlier agent's access, because those rules name agents by name.
 
 All three runtimes inherit the node's proxy settings, including any credentials
 in a proxy URL.
