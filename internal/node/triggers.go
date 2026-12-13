@@ -224,13 +224,14 @@ func (c inboxClient) call(ctx context.Context, path string, payload func(peerID 
 	return ahead, json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
 }
 
-// pull leases the network's events for agents, waiting up to wait for one.
-func (c inboxClient) pull(ctx context.Context, agents []string, wait time.Duration) ([]inboxEvent, error) {
+// pull leases at most most of the network's events for agents, waiting up
+// to wait for one.
+func (c inboxClient) pull(ctx context.Context, agents []string, wait time.Duration, most int) ([]inboxEvent, error) {
 	var out struct {
 		Events []inboxEvent `json:"events"`
 	}
 	ahead, err := c.call(ctx, "/v1/node-inbox", func(pid string, ts int64) []byte { return inboxPayload(c.network, pid, ts, agents) },
-		map[string]any{"agents": agents, "wait_ms": wait.Milliseconds()}, &out)
+		map[string]any{"agents": agents, "wait_ms": wait.Milliseconds(), "max": most}, &out)
 	for i := range out.Events {
 		out.Events[i].LeasedUntil = out.Events[i].LeasedUntil.Add(-ahead)
 	}
@@ -348,12 +349,34 @@ type heldLease struct {
 }
 
 // run pulls events and handles them until ctx ends or the network no
-// longer admits the node.
+// longer admits the node. It pulls whenever a worker is free, for as many
+// events as are free, so a long task holds up only its own worker; it
+// extends every lease it holds until its event is handled.
 func (t *triggerInbox) run(ctx context.Context) {
+	extending, stopExtending := context.WithCancel(ctx)
+	defer stopExtending()
+	go t.extendEvery(extending)
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	// free holds a token per worker that is free.
+	free := make(chan struct{}, triggerWorkers)
+	for range triggerWorkers {
+		free <- struct{}{}
+	}
 	backoff := time.Second
 	for ctx.Err() == nil {
+		n := takeFree(ctx, free)
+		if n == 0 {
+			return
+		}
+		giveBack := func(k int) {
+			for range k {
+				free <- struct{}{}
+			}
+		}
 		agents := t.agents()
 		if len(agents) == 0 {
+			giveBack(n)
 			if !sleepCtx(ctx, inboxIdleCheck) {
 				return
 			}
@@ -363,7 +386,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 		for i, a := range agents {
 			ids[i] = a.ID
 		}
-		events, err := t.inbox.pull(ctx, ids, inboxWait)
+		events, err := t.inbox.pull(ctx, ids, inboxWait, n)
 		var refused *inboxError
 		switch {
 		case ctx.Err() != nil:
@@ -373,6 +396,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 			log.Printf("triggers: %v; taking no more events", err)
 			return
 		case err != nil:
+			giveBack(n)
 			log.Printf("triggers: inbox: %v; trying again in %s", err, backoff)
 			if !sleepCtx(ctx, backoff) {
 				return
@@ -381,62 +405,81 @@ func (t *triggerInbox) run(ctx context.Context) {
 			continue
 		}
 		backoff = time.Second
-		t.handleAll(ctx, events)
+		contexts := make([]context.Context, len(events))
+		for i, ev := range events {
+			contexts[i] = t.hold(ctx, ev)
+		}
+		for i, ev := range events {
+			if i >= n {
+				// A control service from before max sends more than the
+				// node asked for: they wait for a worker, their leases
+				// extended meanwhile.
+				select {
+				case <-free:
+				case <-ctx.Done():
+					return
+				}
+			}
+			workers.Go(func() {
+				defer func() { free <- struct{}{} }()
+				t.handle(contexts[i], ev)
+				t.release(ev.lease())
+			})
+		}
+		giveBack(max(0, n-len(events)))
 	}
 }
 
-// handleAll handles a batch of events, a few at a time, extending every
-// lease it holds until its event is handled. An event's handling stops
-// when its lease ends unextended.
-func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent) {
-	if len(events) == 0 {
-		return
+// takeFree waits for a free worker and takes it with every other one free
+// now: the number it took, 0 once ctx ends.
+func takeFree(ctx context.Context, free chan struct{}) int {
+	select {
+	case <-free:
+	case <-ctx.Done():
+		return 0
 	}
-	contexts := make(map[inboxLease]context.Context, len(events))
-	t.mu.Lock()
-	t.held = make(map[inboxLease]*heldLease, len(events))
-	for _, ev := range events {
-		evCtx, cancel := context.WithCancel(ctx)
-		contexts[ev.lease()] = evCtx
-		h := &heldLease{cancel: cancel, until: ev.LeasedUntil}
-		h.timer = time.AfterFunc(time.Until(ev.LeasedUntil)-leaseMargin, func() {
-			log.Printf("triggers: event %d: lease ended; leaving the event", ev.ID)
-			cancel()
-		})
-		t.held[ev.lease()] = h
-	}
-	t.mu.Unlock()
-
-	extending, stopExtending := context.WithCancel(ctx)
-	defer stopExtending()
-	go func() {
-		tick := time.NewTicker(inboxExtendEvery)
-		defer tick.Stop()
-		for {
-			select {
-			case <-extending.Done():
-				return
-			case <-tick.C:
-				t.extendHeld(extending)
-			}
+	n := 1
+	for {
+		select {
+		case <-free:
+			n++
+		default:
+			return n
 		}
-	}()
+	}
+}
 
-	work := make(chan inboxEvent)
-	var wg sync.WaitGroup
-	for range min(triggerWorkers, len(events)) {
-		wg.Go(func() {
-			for ev := range work {
-				t.handle(contexts[ev.lease()], ev)
-				t.release(ev.lease())
-			}
-		})
+// hold starts holding ev's lease: the context its handling runs in, which
+// ends when the lease does unextended.
+func (t *triggerInbox) hold(ctx context.Context, ev inboxEvent) context.Context {
+	evCtx, cancel := context.WithCancel(ctx)
+	h := &heldLease{cancel: cancel, until: ev.LeasedUntil}
+	h.timer = time.AfterFunc(time.Until(ev.LeasedUntil)-leaseMargin, func() {
+		log.Printf("triggers: event %d: lease ended; leaving the event", ev.ID)
+		cancel()
+	})
+	t.mu.Lock()
+	if t.held == nil {
+		t.held = make(map[inboxLease]*heldLease)
 	}
-	for _, ev := range events {
-		work <- ev
+	t.held[ev.lease()] = h
+	t.mu.Unlock()
+	return evCtx
+}
+
+// extendEvery extends the leases the node holds every inboxExtendEvery
+// until ctx ends.
+func (t *triggerInbox) extendEvery(ctx context.Context) {
+	tick := time.NewTicker(inboxExtendEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			t.extendHeld(ctx)
+		}
 	}
-	close(work)
-	wg.Wait()
 }
 
 // release stops extending l, its event handled or left.

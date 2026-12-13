@@ -36,6 +36,7 @@ type fakeInbox struct {
 	mu       sync.Mutex
 	events   []inboxEvent
 	pulls    [][]string
+	maxes    []int
 	acked    []inboxLease
 	extended int
 	// lost are leases extend no longer renews.
@@ -72,6 +73,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			signedFields
 			Agents []string `json:"agents"`
 			WaitMs int64    `json:"wait_ms"`
+			Max    int      `json:"max"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox\n%s\n%s\n%d\n%s", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(req.Agents, ","))) {
@@ -85,8 +87,12 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			return
 		}
 		f.pulls = append(f.pulls, req.Agents)
+		f.maxes = append(f.maxes, req.Max)
 		events := f.events
 		f.events = nil
+		if req.Max > 0 && len(events) > req.Max {
+			events, f.events = events[:req.Max], events[req.Max:]
+		}
 		if events == nil {
 			events = []inboxEvent{}
 		}
@@ -221,6 +227,10 @@ type fakeGitHub struct {
 	comments []map[string]string
 	compared []string
 	auth     []string
+	// tips are the base branches' commits, "base1" for one not listed;
+	// diffs the diffs by base...head, the default diff for one not.
+	tips  map[string]string
+	diffs map[string]string
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -245,7 +255,22 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		io.WriteString(w, "diff --git a/main.go b/main.go\n+fmt.Println(\"hi\")\n")
+		f.mu.Lock()
+		d, ok := f.diffs[r.PathValue("basehead")]
+		f.mu.Unlock()
+		if !ok {
+			d = "diff --git a/main.go b/main.go\n+fmt.Println(\"hi\")\n"
+		}
+		io.WriteString(w, d)
+	})
+	mux.HandleFunc("GET /repos/acme/app/git/ref/heads/{ref...}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		tip, ok := f.tips[r.PathValue("ref")]
+		f.mu.Unlock()
+		if !ok {
+			tip = "base1"
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"object": map[string]string{"sha": tip}})
 	})
 	mux.HandleFunc("GET /repos/acme/app/issues/comments/99", func(w http.ResponseWriter, r *http.Request) {
 		writeTestJSON(w, http.StatusOK, map[string]any{"body": "@agentiscale-net what does this change?", "user": map[string]string{"login": "hubot"}})
@@ -566,6 +591,55 @@ func TestTriggerInboxLoop(t *testing.T) {
 	}
 }
 
+// The node pulls whenever a worker is free, for as many events as are: a
+// long task holds up only its own worker, and an event for another agent
+// runs meanwhile.
+func TestTriggerInboxRefillsWorkers(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.t.agents = func() []triggerAgent {
+		return []triggerAgent{{ID: "reviewer", Name: "reviewer"}, {ID: "writer", Name: "writer"}}
+	}
+	release := make(chan struct{})
+	h.runner.onTask = func() {
+		h.runner.mu.Lock()
+		first := len(h.runner.tasks) == 1
+		h.runner.mu.Unlock()
+		if first {
+			<-release
+		}
+	}
+	h.inbox.mu.Lock()
+	h.inbox.events = []inboxEvent{prEvent(1, nil)}
+	h.inbox.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { h.t.run(ctx); close(stopped) }()
+	defer func() { close(release); cancel(); <-stopped }()
+
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("waited for %s", what)
+			}
+		}
+	}
+	waitFor("the first task", func() bool { h.runner.mu.Lock(); defer h.runner.mu.Unlock(); return len(h.runner.tasks) == 1 })
+	second := prEvent(2, nil)
+	second.Agent = "writer"
+	h.inbox.mu.Lock()
+	h.inbox.events = []inboxEvent{second}
+	h.inbox.mu.Unlock()
+	waitFor("the second event, while the first runs", func() bool {
+		return slices.ContainsFunc(h.inbox.ackedLeases(), func(l inboxLease) bool { return l.ID == 2 })
+	})
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	if h.inbox.maxes[0] != triggerWorkers || !slices.Contains(h.inbox.maxes, 1) || slices.Contains(h.inbox.maxes, 0) {
+		t.Fatalf("pulled for %v events", h.inbox.maxes)
+	}
+}
+
 // A comment event says nothing of its pull request's fork or draft, so the
 // pull request GitHub gives decides: one closed, from a fork (or a fork
 // that is gone) or a draft starts no task, nor does an event whose commit
@@ -631,6 +705,21 @@ func TestTriggerDefersEventsForBusyAgents(t *testing.T) {
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 		if len(h.runner.tasks) != 0 || len(h.inbox.ackedLeases()) != 0 || len(h.inbox.deferred) != 1 || len(h.gh.reviews) != 0 {
 			t.Fatalf("%s: tasks %d acked %v deferred %v", name, len(h.runner.tasks), h.inbox.ackedLeases(), h.inbox.deferred)
+		}
+	}
+	// An event the node drops on what it says alone is dropped, not
+	// deferred, while its agent is busy.
+	for name, data := range map[string]map[string]any{
+		"draft":     {"draft": true},
+		"fork":      {"from_fork": true},
+		"untrusted": {"author_association": "NONE"},
+	} {
+		h := newTriggerHarness(t)
+		h.t.agents = func() []triggerAgent { return []triggerAgent{{ID: "reviewer", Name: "reviewer", Busy: true}} }
+		ev := prEvent(1, data)
+		h.t.handleAll(context.Background(), []inboxEvent{ev})
+		if acked := h.inbox.ackedLeases(); len(acked) != 1 || len(h.inbox.deferred) != 0 || h.inbox.tokens != 0 {
+			t.Fatalf("%s for a busy agent: acked %v deferred %v tokens %d", name, acked, h.inbox.deferred, h.inbox.tokens)
 		}
 	}
 	// A control service without deferrals leaves the event to its lease.
@@ -954,18 +1043,33 @@ func TestGitHubRetryAfter(t *testing.T) {
 	}
 }
 
-// A review whose pull request moved to another base branch while the agent
-// reviewed it is not posted: the event is deferred, to review the new diff.
-func TestTriggerRechecksBaseBranch(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.runner.onTask = func() {
-		h.gh.mu.Lock()
-		h.gh.pr["base"] = map[string]any{"sha": "base2", "ref": "release", "repo": map[string]int{"id": 10}}
-		h.gh.mu.Unlock()
-	}
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 || len(h.inbox.deferred) != 1 {
-		t.Fatalf("reviews %d acked %v deferred %v", len(h.gh.reviews), h.inbox.ackedLeases(), h.inbox.deferred)
+// A review is posted only while the pull request's diff is the one the
+// agent read: its base retargeted, or moved on and taking in some of the
+// pull request's commits, changes it with the same head, and the review
+// runs again later; a base that moved on with the diff unchanged doesn't.
+func TestTriggerRechecksTheDiff(t *testing.T) {
+	for name, c := range map[string]struct {
+		ref   string
+		tips  map[string]string
+		diffs map[string]string
+		posts int
+	}{
+		"unchanged":                 {"main", nil, nil, 1},
+		"retargeted":                {"release/1", map[string]string{"release/1": "rel1"}, map[string]string{"rel1...abc123": "diff --git a/other.go b/other.go\n"}, 0},
+		"base took in a commit":     {"main", map[string]string{"main": "base2"}, map[string]string{"base2...abc123": ""}, 0},
+		"base moved, diff the same": {"main", map[string]string{"main": "base2"}, nil, 1},
+	} {
+		h := newTriggerHarness(t)
+		h.runner.onTask = func() {
+			h.gh.mu.Lock()
+			h.gh.pr["base"] = map[string]any{"sha": "base1", "ref": c.ref, "repo": map[string]int{"id": 10}}
+			h.gh.tips, h.gh.diffs = c.tips, c.diffs
+			h.gh.mu.Unlock()
+		}
+		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+		if len(h.gh.reviews) != c.posts || len(h.inbox.ackedLeases()) != c.posts || len(h.inbox.deferred) != 1-c.posts {
+			t.Fatalf("%s: reviews %d acked %v deferred %v", name, len(h.gh.reviews), h.inbox.ackedLeases(), h.inbox.deferred)
+		}
 	}
 }
 
@@ -1001,4 +1105,28 @@ func TestTriggerRechecksPullRequestBeforePosting(t *testing.T) {
 			t.Fatalf("%s: tasks %d posts %d acked %v", name, len(h.runner.tasks), got, h.inbox.ackedLeases())
 		}
 	}
+}
+
+// handleAll handles events as run does once it pulled them, all leases
+// held at once and extended until each event is handled, and returns once
+// all are.
+func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent) {
+	extending, stop := context.WithCancel(ctx)
+	defer stop()
+	go t.extendEvery(extending)
+	contexts := make([]context.Context, len(events))
+	for i, ev := range events {
+		contexts[i] = t.hold(ctx, ev)
+	}
+	free := make(chan struct{}, triggerWorkers)
+	var wg sync.WaitGroup
+	for i, ev := range events {
+		free <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-free }()
+			t.handle(contexts[i], ev)
+			t.release(ev.lease())
+		})
+	}
+	wg.Wait()
 }

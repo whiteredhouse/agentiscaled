@@ -73,6 +73,11 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.ack(ctx, ev)
 		return
 	}
+	// What the event says is enough to drop it, whatever its agent does.
+	if why := data.skipReason(); why != "" {
+		t.skip(ctx, ev, why)
+		return
+	}
 	if _, ok := agentFor(ev, t.agents()); !ok {
 		// The control service sends an event only to the node that hosts
 		// its agent; one a reload took away, or drained, is left for later
@@ -82,10 +87,6 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	if t.busyFor(ev) {
 		t.deferBusy(ctx, ev)
-		return
-	}
-	if why := data.skipReason(); why != "" {
-		t.skip(ctx, ev, why)
 		return
 	}
 	tok, err := t.token(ctx, ev)
@@ -184,11 +185,22 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, "a newer commit replaced "+pr.HeadSHA+" while the agent reviewed it")
 		return
 	}
-	if data.CommentID == 0 && now.BaseRef != pr.BaseRef {
-		// Its diff is another now; the change of base queues no event, so
-		// the review runs again on the next attempt.
-		t.deferFor(ctx, ev, triggerBusyDefer, "its base branch changed from "+pr.BaseRef+" to "+now.BaseRef+" while the agent reviewed it")
-		return
+	if data.CommentID == 0 {
+		var same bool
+		err = t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
+			same, err = t.github.sameDiff(ctx, tok, pr, now)
+			return err
+		})
+		if err != nil {
+			t.githubFailed(ctx, ev, "read", err)
+			return
+		}
+		if !same {
+			// The change of base queues no event, so the review runs again
+			// on the next attempt, of the diff as it is then.
+			t.deferFor(ctx, ev, triggerBusyDefer, "its diff against "+now.BaseRef+" changed while the agent reviewed it")
+			return
+		}
 	}
 	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) error {
 		// The post must end while the node holds the lease: after it,
@@ -438,7 +450,9 @@ type pullRequest struct {
 	// that is gone.
 	FromFork bool
 	HeadSHA  string
-	BaseSHA  string
+	// BaseSHA is the base commit: as the pull request says, then, once
+	// read, the commit BaseRef pointed at for the diff.
+	BaseSHA string
 	// BaseRef is the branch the pull request would merge into, which the
 	// author can change while the head stays.
 	BaseRef string
@@ -506,25 +520,18 @@ func (g githubAPI) pull(ctx context.Context, tok githubToken, number int) (pullR
 }
 
 // read reads the rest of the task's pull request: its diff, of the head
-// commit pull read, whatever was pushed since, and, for a comment event,
-// the comment.
+// commit pull read against its base branch as it is now, whatever was
+// pushed since, and, for a comment event, the comment.
 func (g githubAPI) read(ctx context.Context, tok githubToken, pr *pullRequest, data githubEvent) error {
 	repo := repoPath(tok.Repository)
-	// The three-dot compare is what the pull request shows: the head's
-	// changes since it left the base.
-	diff, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(pr.BaseSHA), url.PathEscape(pr.HeadSHA)), "application/vnd.github.diff", nil, int64(maxDiffBytes)+1)
-	var status *githubStatusError
-	if errors.As(err, &status) && status.Status == http.StatusNotAcceptable {
-		// GitHub serves no diff this large.
-		diff, pr.DiffCut, err = nil, true, nil
-	}
+	tip, err := g.baseTip(ctx, tok, pr.BaseRef)
 	if err != nil {
 		return err
 	}
-	if len(diff) > maxDiffBytes {
-		diff, pr.DiffCut = diff[:maxDiffBytes], true
+	pr.BaseSHA = tip
+	if pr.Diff, pr.DiffCut, err = g.diff(ctx, tok, pr.BaseSHA, pr.HeadSHA); err != nil {
+		return err
 	}
-	pr.Diff = string(bytes.ToValidUTF8(diff, nil))
 	if data.CommentID > 0 {
 		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/comments/%d", repo, data.CommentID), "application/vnd.github+json", nil, 1<<20)
 		if err != nil {
@@ -605,6 +612,59 @@ func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, dat
 }
 
 // repoPath escapes owner/name for a URL path.
+// baseTip is the commit a pull request's base branch ref points at now.
+func (g githubAPI) baseTip(ctx context.Context, tok githubToken, ref string) (string, error) {
+	parts := strings.Split(ref, "/")
+	for i, p := range parts {
+		parts[i] = url.PathEscape(p)
+	}
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/git/ref/heads/%s", repoPath(tok.Repository), strings.Join(parts, "/")), "application/vnd.github+json", nil, 1<<16)
+	if err != nil {
+		return "", err
+	}
+	var r struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal(b, &r); err != nil || r.Object.SHA == "" {
+		return "", errors.New("unreadable base branch")
+	}
+	return r.Object.SHA, nil
+}
+
+// diff is the three-dot diff of base...head, what the pull request shows:
+// the head's changes since it left the base, which shrinks when the base
+// takes in some of them. It is cut at maxDiffBytes; GitHub serves none for
+// the largest.
+func (g githubAPI) diff(ctx context.Context, tok githubToken, base, head string) (string, bool, error) {
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/compare/%s...%s", repoPath(tok.Repository), url.PathEscape(base), url.PathEscape(head)), "application/vnd.github.diff", nil, int64(maxDiffBytes)+1)
+	var status *githubStatusError
+	if errors.As(err, &status) && status.Status == http.StatusNotAcceptable {
+		return "", true, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	cut := len(b) > maxDiffBytes
+	if cut {
+		b = b[:maxDiffBytes]
+	}
+	return string(bytes.ToValidUTF8(b, nil)), cut, nil
+}
+
+// sameDiff says whether pr's diff, which the agent reviewed, is still the
+// one now shows, of the same head commit: its base branch, retargeted or
+// moved on, may have taken in some of the pull request's changes.
+func (g githubAPI) sameDiff(ctx context.Context, tok githubToken, pr, now pullRequest) (bool, error) {
+	tip, err := g.baseTip(ctx, tok, now.BaseRef)
+	if err != nil || tip == pr.BaseSHA {
+		return err == nil, err
+	}
+	diff, cut, err := g.diff(ctx, tok, tip, now.HeadSHA)
+	return diff == pr.Diff && cut == pr.DiffCut, err
+}
+
 func repoPath(fullName string) string {
 	owner, name, _ := strings.Cut(fullName, "/")
 	return url.PathEscape(owner) + "/" + url.PathEscape(name)
