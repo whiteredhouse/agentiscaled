@@ -1120,3 +1120,30 @@ func TestSaveAgentUIDsAtStart(t *testing.T) {
 		t.Fatalf("second start: %v %+v", err, again.Agents)
 	}
 }
+
+// A change the command applies by saving the settings and restarting the
+// node, as against a node from before reloads, gives every agent saved
+// before IDs one: the restarted node starts while the command holds the
+// settings lock, so it gives none itself.
+func TestSaveAndRestartGivesAgentUIDs(t *testing.T) {
+	dir := t.TempDir()
+	s := settings{Foreground: true, Agents: []agentConfig{{Name: "edited", Runtime: "codex", Dir: dir}, {Name: "other", Runtime: "codex", Dir: dir}}}
+	writeSettings(t, dir, s)
+	s, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents := slices.Clone(s.Agents)
+	agents[0].Description = "changed"
+	agents[0].UID = newAgentUID()
+	if _, err := saveAndRestart(context.Background(), agentEdit{dataDir: dir, saved: s, agents: agents}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Agents[0].UID != agents[0].UID || !caller.ValidAgentID(saved.Agents[1].UID) || saved.Agents[0].Description != "changed" {
+		t.Fatalf("saved %+v", saved.Agents)
+	}
+}

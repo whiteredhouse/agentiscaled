@@ -191,7 +191,11 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 		}
 	}
 	next := e.saved
-	next.Agents = e.agents
+	// The node this restarts may start while this command still holds the
+	// settings lock, and so give no agent an ID (saveAgentUIDs): every
+	// agent saved before IDs gets one here, not only the changed one.
+	next.Agents = slices.Clone(e.agents)
+	giveAgentUIDs(next.Agents)
 	if err := saveSettings(dir, next); err != nil {
 		return false, errors.Join(fmt.Errorf("save settings: %w", err), undoDefinitions())
 	}
