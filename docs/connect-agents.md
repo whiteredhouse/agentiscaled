@@ -962,22 +962,18 @@ credential instead of the node's, so rules that name agents hold for each agent:
 an agent reaches what the rules give it, not everything its node may reach, and
 another agent of the same node does not get what they give it. The credential
 lasts minutes; the node renews it while the agent runs, and a long turn's token
-follows the renewed one. From the agent's first credential on, its service
-metadata says `agentiscale.identity=agent`, so the rules name the agent. It keeps
-saying so while a renewal fails, so that the rules do not move back and forth.
+follows the renewed one.
 
-Whether agents call as themselves is settled once each time the node starts, by
-the control service's first clear answer, and does not change until the node
-restarts. Where the network's mesh takes such credentials, an agent never
-borrows its node's credential: until the first answer, and while a renewal
-fails, its calls to other agents wait and are refused with a message to try
-again in a minute, and a running turn picks up the new credential as soon as the
-node gets it. One agent's refused trade holds back that agent alone. Where the
-control service or the mesh makes no such credentials, or on a mesh of your own
-without a control service, agents call with the node's credential for the run,
-as before. An agent you serve with `agentiscaled -agent`,
-without `up`, keeps its ID in the network in its state directory in the data
-directory.
+Whether a network gives agents credentials of their own depends on its mesh, and
+the node learns it from the control service's first clear answer each time it
+starts. Where the mesh takes them, an agent never borrows its node's credential:
+until that answer, and while a renewal fails, its calls to other agents wait and
+are refused with a message to try again in a minute, and a running turn picks up
+the new credential as soon as the node gets it. One agent's refused trade holds
+back that agent alone. Where the mesh makes no such credentials, or on a mesh of
+your own without a control service, agents call with the node's credential for
+the run, as before. An agent you serve with `agentiscaled -agent`, without `up`,
+keeps its ID in the network in its state directory in the data directory.
 
 A task an agent sends belongs to the agent's task, over all its turns, not to the
 node: only that task can follow, answer or cancel it, not the node's owner or the

@@ -43,11 +43,10 @@ import (
 // agents that the agent's own may not, such as those of a project the
 // owner made this node a caller of.
 //
-// Once an agent has had a credential, the node goes on saying it calls as
-// itself (agentIdentity.holds), also while a renewal fails, until the
-// agent goes: the network's rules follow what
-// the node says, and would otherwise move the agent's access back and
-// forth with each failure.
+// The network's rules don't follow what the node says: on a network whose
+// agents call as themselves, they name each agent, whatever the node
+// reports, so a restart or a failed renewal never moves an agent's access
+// to its node.
 
 // agentTokensPath is the control service's route for agent tokens.
 const agentTokensPath = "/v1/agent-tokens"
@@ -108,8 +107,7 @@ type agentIdentity struct {
 
 	mu    sync.Mutex
 	creds map[string]agentCredential
-	// own are the agents that have had a credential, which say they call
-	// as themselves (holds).
+	// own are the agents that have had a credential this run (holds).
 	own map[string]bool
 	// wait is when the node may ask again, after failures or a refusal.
 	wait     time.Time
@@ -180,9 +178,8 @@ func (i *agentIdentity) credential(id string, until time.Time) (agentCredential,
 	return c, true
 }
 
-// holds says whether the agent calls as itself, which its service metadata
-// says (caller.IdentityMetadataKey): from its first credential on, until
-// the network makes none or the agent goes.
+// holds says whether the agent has had a credential of its own this run,
+// until the agent goes.
 func (i *agentIdentity) holds(id string) bool {
 	if i == nil || id == "" {
 		return false

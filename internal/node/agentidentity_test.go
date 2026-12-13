@@ -650,22 +650,6 @@ func fakeMintingNetwork(t *testing.T) (n *taskNetwork, minted func() []url.Value
 		}
 }
 
-// The service metadata says an agent calls as itself only while it does.
-func TestIdentityMetadata(t *testing.T) {
-	t.Parallel()
-	md := agentActivity{ID: "a1", OwnIdentity: true}.serviceMetadata()
-	if md[caller.IdentityMetadataKey] != caller.IdentityAgent || md[caller.AgentIDMetadataKey] != "a1" {
-		t.Fatalf("metadata %v", md)
-	}
-	if md := (agentActivity{ID: "a1"}).serviceMetadata(); md[caller.IdentityMetadataKey] != "" {
-		t.Fatalf("metadata %v", md)
-	}
-	// Without an ID nothing could name the agent.
-	if md := (agentActivity{OwnIdentity: true}).serviceMetadata(); md[caller.IdentityMetadataKey] != "" {
-		t.Fatalf("metadata %v", md)
-	}
-}
-
 // An agent calls an agent of another node with a credential of its own,
 // which the mesh made from the control service's token for it: the mesh's
 // rules let the agent's credential through and refuse the node's. The
