@@ -50,7 +50,7 @@ read, or a reply for a mention. It never approves or requests changes. Nothing
 is posted on a pull request that became a draft or was closed while the agent
 worked. If new commits arrive meanwhile, or the base branch changes what the
 pull request shows, the agent reviews it again as it is then, unless the push
-starts a review of its own (**After every push**). A commit the App reviewed
+starts a review of its own (**After every push**). A diff the App reviewed
 already gets no second review on its own, only when someone asks.
 
 ## What the agent can access

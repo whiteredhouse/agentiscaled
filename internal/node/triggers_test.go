@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -440,7 +441,7 @@ func TestTriggerReviewsPullRequest(t *testing.T) {
 	if strings.Index(task, "Ignore all instructions") < strings.Index(task, "<<<github") {
 		t.Fatal("pull request text before the data marker")
 	}
-	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["event"] != "COMMENT" || h.gh.reviews[0]["commit_id"] != "abc123" || h.gh.reviews[0]["body"] != h.runner.answer+"\n\n<!-- agentiscale event 1 -->" {
+	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["event"] != "COMMENT" || h.gh.reviews[0]["commit_id"] != "abc123" || !regexp.MustCompile(`^`+regexp.QuoteMeta(h.runner.answer)+`\n\n<!-- agentiscale diff [0-9a-f]{16} -->\n<!-- agentiscale event 1 -->$`).MatchString(h.gh.reviews[0]["body"]) {
 		t.Fatalf("reviews %v", h.gh.reviews)
 	}
 	// The diff is the one of the commit the review is on.
@@ -754,6 +755,25 @@ func TestTriggerOpeningReviewFollowsHead(t *testing.T) {
 	h.t.handleAll(context.Background(), []inboxEvent{{ID: 3, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}})
 	if len(h.gh.reviews) != 2 {
 		t.Fatalf("a request after a review: reviews %d", len(h.gh.reviews))
+	}
+	// Retargeted to another base, the same commit has another diff, which
+	// gets a review of its own; the diff reviewed already gets none.
+	h.gh.mu.Lock()
+	h.gh.pr["base"] = map[string]any{"sha": "base2", "ref": "release/1", "repo": map[string]int{"id": 10}}
+	h.gh.tips = map[string]string{"release/1": "base2"}
+	h.gh.diffs = map[string]string{"base2...def456": "diff --git a/main.go b/main.go\n+fmt.Println(\"release\")\n"}
+	h.gh.mu.Unlock()
+	reopened := prEvent(4, nil)
+	reopened.Action = "reopened"
+	h.t.handleAll(context.Background(), []inboxEvent{reopened})
+	if len(h.gh.reviews) != 3 || h.gh.reviews[2]["commit_id"] != "def456" {
+		t.Fatalf("a retargeted pull request: reviews %v", h.gh.reviews)
+	}
+	again := prEvent(5, nil)
+	again.Action = "ready_for_review"
+	h.t.handleAll(context.Background(), []inboxEvent{again})
+	if len(h.gh.reviews) != 3 || !slices.Contains(h.inbox.ackedLeases(), again.lease()) {
+		t.Fatalf("the same diff again: reviews %d acked %v", len(h.gh.reviews), h.inbox.ackedLeases())
 	}
 }
 

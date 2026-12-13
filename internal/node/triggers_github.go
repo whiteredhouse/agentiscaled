@@ -3,6 +3,8 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,24 +143,6 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, "a newer commit replaced "+data.HeadSHA)
 		return
 	}
-	if ev.Event == "pull_request" {
-		// A review that follows the head and a push's own review can meet
-		// on one commit: the first posted is enough. A person who asks
-		// gets another.
-		var reviewed bool
-		err := t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
-			reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr.HeadSHA)
-			return err
-		})
-		if err != nil {
-			t.githubFailed(ctx, ev, "read", err)
-			return
-		}
-		if reviewed {
-			t.skip(ctx, ev, "the App already reviewed "+pr.HeadSHA)
-			return
-		}
-	}
 	if ev.Attempt > 1 {
 		// An earlier attempt may have posted and lost its acknowledgement.
 		var posted bool
@@ -178,6 +162,25 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	if err := t.githubCall(ctx, ev, &tok, func(tok githubToken) error { return t.github.read(ctx, tok, &pr, data) }); err != nil {
 		t.githubFailed(ctx, ev, "read", err)
 		return
+	}
+	if ev.Event == "pull_request" {
+		// A review that follows the head and a push's own review can meet
+		// on one diff: the first posted is enough. A diff that changed
+		// with the same head, its base retargeted, gets a review of its
+		// own, and a person who asks gets another.
+		var reviewed bool
+		err := t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
+			reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr)
+			return err
+		})
+		if err != nil {
+			t.githubFailed(ctx, ev, "read", err)
+			return
+		}
+		if reviewed {
+			t.skip(ctx, ev, "the App already reviewed this diff of "+pr.HeadSHA)
+			return
+		}
 	}
 	agent, answer, done, err := t.dispatch(ctx, ev, data.Repository, pr.prompt(ev, data))
 	switch {
@@ -596,6 +599,17 @@ func eventMark(ev inboxEvent) string { return fmt.Sprintf("%s%d -->", eventMarkP
 
 const eventMarkPrefix = "<!-- agentiscale event "
 
+// diffMark names the diff a review is of, by a hash of the diff the agent
+// read (and whether it was cut), so a later review event finds a review of
+// the same diff, and a diff that changed with the same head, its base
+// retargeted, isn't taken for one reviewed.
+func diffMark(pr pullRequest) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%t\x00%s", pr.HeadSHA, pr.DiffCut, pr.Diff)))
+	return diffMarkPrefix + hex.EncodeToString(sum[:8]) + " -->"
+}
+
+const diffMarkPrefix = "<!-- agentiscale diff "
+
 // posted reports whether an App's answer to ev is on the pull request
 // already: a review, or for a mention a comment since the event, by a
 // bot, that ends with the event's mark.
@@ -632,10 +646,10 @@ func (g githubAPI) posted(ctx context.Context, tok githubToken, ev inboxEvent, d
 	}
 }
 
-// reviewed reports whether the App posted a review of the pull request on
-// commit head already: one by a bot, on that commit, that ends with an
-// event's mark.
-func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, head string) (bool, error) {
+// reviewed reports whether the App posted a review of pr's diff already:
+// one by a bot, on its head commit, that carries the diff's mark.
+func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, pr pullRequest) (bool, error) {
+	mark := diffMark(pr)
 	const perPage = 100
 	for page := 1; ; page++ {
 		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=%d&page=%d", repoPath(tok.Repository), number, perPage, page), "application/vnd.github+json", nil, 16<<20)
@@ -654,7 +668,7 @@ func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, he
 		}
 		for _, it := range items {
 			body := strings.TrimSpace(it.Body)
-			if it.User.Type == "Bot" && it.CommitID == head && strings.Contains(body, eventMarkPrefix) && strings.HasSuffix(body, "-->") {
+			if it.User.Type == "Bot" && it.CommitID == pr.HeadSHA && strings.Contains(body, mark) {
 				return true, nil
 			}
 		}
@@ -671,8 +685,12 @@ func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, he
 func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent, pr pullRequest, answer string) error {
 	repo := repoPath(tok.Repository)
 	// The answer can't pass for another event's.
-	answer = strings.ReplaceAll(answer, eventMarkPrefix, "<!-- ")
-	body := cut(answer, maxGitHubComment-100) + "\n\n" + eventMark(ev)
+	answer = strings.NewReplacer(eventMarkPrefix, "<!-- ", diffMarkPrefix, "<!-- ").Replace(answer)
+	body := cut(answer, maxGitHubComment-200) + "\n\n"
+	if !data.answers() {
+		body += diffMark(pr) + "\n"
+	}
+	body += eventMark(ev)
 	if data.answers() {
 		_, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": body}, 1<<20)
 		return err
