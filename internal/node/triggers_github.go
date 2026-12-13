@@ -47,21 +47,21 @@ func (e githubEvent) skipReason() string {
 	return ""
 }
 
-// handle handles one event: it picks the agent, skips what starts no task,
-// reads the pull request with the event's token, runs the agent's task and
-// posts its answer, and acknowledges the event once it is handled. An event
-// it could not handle (the control service, GitHub or the agent was out of
-// reach, or the lease was lost) stays unacknowledged, so it is taken again
-// after its lease.
-func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent, agents []triggerAgent) {
+// handle handles one event: it skips what starts no task, reads the pull
+// request with the event's token, runs the agent's task and posts its
+// answer, and acknowledges the event once it is handled. An event it could
+// not handle (the control service, GitHub or the agent was out of reach,
+// the agent stayed busy, or the lease was lost) stays unacknowledged, so
+// it is taken again after its lease.
+func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	if ctx.Err() != nil {
 		// Its lease was lost while it waited its turn.
 		return
 	}
-	agent, ok := agentFor(ev, agents)
-	if !ok {
+	if _, ok := agentFor(ev, t.agents()); !ok {
 		// The control service sends only events for the node's agents or
-		// none in particular; one of another source is left to expire.
+		// none in particular; one this node no longer takes is left to
+		// another node or to expire.
 		log.Printf("triggers: event %d: no agent here takes %s events", ev.ID, ev.Source)
 		return
 	}
@@ -72,8 +72,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent, agents []trigg
 		return
 	}
 	if why := data.skipReason(); why != "" {
-		log.Printf("triggers: %s %s: no task: %s", ev.Event, ev.Subject, why)
-		t.ack(ctx, ev)
+		t.skip(ctx, ev, why)
 		return
 	}
 	tok, err := t.inbox.token(ctx, ev.lease())
@@ -89,26 +88,58 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent, agents []trigg
 		log.Printf("triggers: %s: no token: %v; the event is taken again later", ev.Subject, err)
 		return
 	}
-	pr, err := t.github.pullRequest(ctx, tok, data)
+	pr, err := t.github.pull(ctx, tok, data.Number)
 	if err != nil {
 		t.githubFailed(ctx, ev, "read", err)
 		return
 	}
-	text := pr.prompt(ev, data)
-	log.Printf("triggers: %s %s: task for %s", ev.Event, ev.Subject, agent.Name)
-	answer, done, err := t.runner.runTask(ctx, agent.Name, text)
+	// The pull request as it is now: a comment event says nothing of it,
+	// and it may have changed since the event.
+	if why := pr.skipReason(); why != "" {
+		t.skip(ctx, ev, why)
+		return
+	}
+	if data.HeadSHA != "" && data.HeadSHA != pr.HeadSHA {
+		// Each push queues an event of its own, which reviews the newer
+		// commit.
+		t.skip(ctx, ev, "a newer commit replaced "+data.HeadSHA)
+		return
+	}
+	if ev.Attempt > 1 {
+		// An earlier attempt may have posted and lost its acknowledgement.
+		posted, err := t.github.posted(ctx, tok, ev, data)
+		if err != nil {
+			t.githubFailed(ctx, ev, "read", err)
+			return
+		}
+		if posted {
+			t.skip(ctx, ev, "an earlier attempt posted the answer")
+			return
+		}
+	}
+	if err := t.github.read(ctx, tok, &pr, data); err != nil {
+		t.githubFailed(ctx, ev, "read", err)
+		return
+	}
+	agent, answer, done, err := t.dispatch(ctx, ev, pr.prompt(ev, data))
 	switch {
 	case ctx.Err() != nil:
 		// The lease was lost or the node is stopping: nothing is posted.
 		return
 	case err != nil:
-		log.Printf("triggers: %s: agent %s: %v; the event is taken again later", ev.Subject, agent.Name, err)
+		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		return
 	case !done || strings.TrimSpace(answer) == "":
 		// The task ran and ended without an answer: running it again
 		// would most likely end the same.
-		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent.Name)
+		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
 		t.ack(ctx, ev)
+		return
+	}
+	// The post must end while the node holds the lease: after it, another
+	// node may have the event.
+	if !t.keepLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
+		log.Printf("triggers: %s: the lease ends before the answer could be posted; the event is taken again later", ev.Subject)
 		return
 	}
 	// The task can take longer than its token lasts.
@@ -122,7 +153,13 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent, agents []trigg
 		t.githubFailed(ctx, ev, "post", err)
 		return
 	}
-	log.Printf("triggers: %s: posted agent %s's answer", ev.Subject, agent.Name)
+	log.Printf("triggers: %s: posted agent %s's answer", ev.Subject, agent)
+	t.ack(ctx, ev)
+}
+
+// skip acknowledges an event that starts no task, saying why.
+func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, why string) {
+	log.Printf("triggers: %s %s: no task: %s", ev.Event, ev.Subject, why)
 	t.ack(ctx, ev)
 }
 
@@ -228,45 +265,90 @@ type pullRequest struct {
 	Title      string
 	Body       string
 	Author     string
-	HeadSHA    string
-	Diff       string
-	DiffCut    bool
+	State      string
+	Draft      bool
+	// FromFork says the head branch is in another repository, or in one
+	// that is gone.
+	FromFork bool
+	HeadSHA  string
+	BaseSHA  string
+	Diff     string
+	DiffCut  bool
 	// Comment and Commenter are the comment that mentioned the App, for a
 	// comment event.
 	Comment   string
 	Commenter string
 }
 
-// pullRequest reads the event's pull request, its diff and, for a comment
-// event, the comment, with tok, from the repository tok reaches.
-func (g githubAPI) pullRequest(ctx context.Context, tok githubToken, data githubEvent) (pullRequest, error) {
-	repo := repoPath(tok.Repository)
-	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repo, data.Number), "application/vnd.github+json", nil, 4<<20)
+// skipReason says why the pull request starts no task, "" when it does:
+// it is closed, a draft or from a fork, whose code the repository's
+// people didn't write.
+func (pr pullRequest) skipReason() string {
+	switch {
+	case pr.State != "open":
+		return "the pull request is " + pr.State
+	case pr.FromFork:
+		return "the pull request comes from a fork"
+	case pr.Draft:
+		return "the pull request is a draft"
+	}
+	return ""
+}
+
+// pull reads pull request number, without its diff, from the repository
+// tok reaches.
+func (g githubAPI) pull(ctx context.Context, tok githubToken, number int) (pullRequest, error) {
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repoPath(tok.Repository), number), "application/vnd.github+json", nil, 4<<20)
 	if err != nil {
 		return pullRequest{}, err
+	}
+	type repo struct {
+		ID int64 `json:"id"`
 	}
 	var p struct {
 		Title string `json:"title"`
 		Body  string `json:"body"`
+		State string `json:"state"`
+		Draft bool   `json:"draft"`
 		User  struct {
 			Login string `json:"login"`
 		} `json:"user"`
 		Head struct {
-			SHA string `json:"sha"`
+			SHA  string `json:"sha"`
+			Repo *repo  `json:"repo"`
 		} `json:"head"`
+		Base struct {
+			SHA  string `json:"sha"`
+			Repo *repo  `json:"repo"`
+		} `json:"base"`
 	}
 	if err := json.Unmarshal(b, &p); err != nil {
 		return pullRequest{}, fmt.Errorf("unreadable pull request: %w", err)
 	}
-	pr := pullRequest{Repository: tok.Repository, Number: data.Number, Title: cut(p.Title, maxGitHubText), Body: cut(p.Body, maxGitHubText), Author: p.User.Login, HeadSHA: p.Head.SHA}
-	diff, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d", repo, data.Number), "application/vnd.github.diff", nil, int64(maxDiffBytes)+1)
+	if p.Head.SHA == "" || p.Base.SHA == "" || p.Base.Repo == nil {
+		return pullRequest{}, errors.New("unreadable pull request: no head or base")
+	}
+	return pullRequest{
+		Repository: tok.Repository, Number: number, Title: cut(p.Title, maxGitHubText), Body: cut(p.Body, maxGitHubText), Author: p.User.Login,
+		State: p.State, Draft: p.Draft, FromFork: p.Head.Repo == nil || p.Head.Repo.ID != p.Base.Repo.ID, HeadSHA: p.Head.SHA, BaseSHA: p.Base.SHA,
+	}, nil
+}
+
+// read reads the rest of the task's pull request: its diff, of the head
+// commit pull read, whatever was pushed since, and, for a comment event,
+// the comment.
+func (g githubAPI) read(ctx context.Context, tok githubToken, pr *pullRequest, data githubEvent) error {
+	repo := repoPath(tok.Repository)
+	// The three-dot compare is what the pull request shows: the head's
+	// changes since it left the base.
+	diff, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(pr.BaseSHA), url.PathEscape(pr.HeadSHA)), "application/vnd.github.diff", nil, int64(maxDiffBytes)+1)
 	var status *githubStatusError
 	if errors.As(err, &status) && status.Status == http.StatusNotAcceptable {
-		// GitHub serves no diff of a pull request this large.
+		// GitHub serves no diff this large.
 		diff, pr.DiffCut, err = nil, true, nil
 	}
 	if err != nil {
-		return pullRequest{}, err
+		return err
 	}
 	if len(diff) > maxDiffBytes {
 		diff, pr.DiffCut = diff[:maxDiffBytes], true
@@ -275,7 +357,7 @@ func (g githubAPI) pullRequest(ctx context.Context, tok githubToken, data github
 	if data.CommentID > 0 {
 		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/comments/%d", repo, data.CommentID), "application/vnd.github+json", nil, 1<<20)
 		if err != nil {
-			return pullRequest{}, err
+			return err
 		}
 		var c struct {
 			Body string `json:"body"`
@@ -284,30 +366,69 @@ func (g githubAPI) pullRequest(ctx context.Context, tok githubToken, data github
 			} `json:"user"`
 		}
 		if err := json.Unmarshal(b, &c); err != nil {
-			return pullRequest{}, fmt.Errorf("unreadable comment: %w", err)
+			return fmt.Errorf("unreadable comment: %w", err)
 		}
 		pr.Comment, pr.Commenter = cut(c.Body, maxGitHubText), c.User.Login
 	}
-	return pr, nil
+	return nil
 }
 
-// post posts the agent's answer: a review comment on the pull request's
-// head, never an approval, or, for a comment that mentioned the App, a
-// comment in the pull request's conversation.
+// eventMark is the hidden line that ends each answer the node posts,
+// naming its event, so that a later attempt finds it.
+func eventMark(ev inboxEvent) string { return fmt.Sprintf("%s%d -->", eventMarkPrefix, ev.ID) }
+
+const eventMarkPrefix = "<!-- agentiscale event "
+
+// posted reports whether an App's answer to ev is on the pull request
+// already: a review, or for a comment event a comment since the event, by
+// a bot, that ends with the event's mark.
+func (g githubAPI) posted(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent) (bool, error) {
+	const perPage = 100
+	repo := repoPath(tok.Repository)
+	path := fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=%d", repo, data.Number, perPage)
+	if data.CommentID > 0 {
+		path = fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=%d&since=%s", repo, data.Number, perPage, url.QueryEscape(ev.ReceivedAt.UTC().Format(time.RFC3339)))
+	}
+	mark := eventMark(ev)
+	for page := 1; ; page++ {
+		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("%s&page=%d", path, page), "application/vnd.github+json", nil, 16<<20)
+		if err != nil {
+			return false, err
+		}
+		var items []struct {
+			Body string `json:"body"`
+			User struct {
+				Type string `json:"type"`
+			} `json:"user"`
+		}
+		if err := json.Unmarshal(b, &items); err != nil {
+			return false, fmt.Errorf("unreadable list: %w", err)
+		}
+		for _, it := range items {
+			if it.User.Type == "Bot" && strings.HasSuffix(strings.TrimSpace(it.Body), mark) {
+				return true, nil
+			}
+		}
+		if len(items) < perPage {
+			return false, nil
+		}
+	}
+}
+
+// post posts the agent's answer, ending with the event's mark: a review
+// comment on the commit the task read, never an approval, or, for a
+// comment that mentioned the App, a comment in the pull request's
+// conversation.
 func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent, pr pullRequest, answer string) error {
 	repo := repoPath(tok.Repository)
-	body := cut(answer, maxGitHubComment-100)
+	// The answer can't pass for another event's.
+	answer = strings.ReplaceAll(answer, eventMarkPrefix, "<!-- ")
+	body := cut(answer, maxGitHubComment-100) + "\n\n" + eventMark(ev)
 	if data.CommentID > 0 {
 		_, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": body}, 1<<20)
 		return err
 	}
-	review := map[string]string{"body": body, "event": "COMMENT"}
-	// The review is of the commit the event was about, when it said.
-	if sha := data.HeadSHA; sha != "" {
-		review["commit_id"] = sha
-	} else if pr.HeadSHA != "" {
-		review["commit_id"] = pr.HeadSHA
-	}
+	review := map[string]string{"body": body, "event": "COMMENT", "commit_id": pr.HeadSHA}
 	_, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, data.Number), "application/vnd.github+json", review, 1<<20)
 	return err
 }

@@ -445,7 +445,8 @@ the agent's answer as a reply. `-triggers=` stops it; `agent add -triggers
 github` sets it from the start.
 
 - Only pull requests and comments by the repository's owners, members and
-  collaborators start a task; pull requests from forks and drafts start none.
+  collaborators start a task. Pull requests from forks, drafts and closed
+  ones start none, mentions in them included.
 - The node gets a token from the App for the event's repository only, which
   GitHub expires within an hour, reads the pull request with it and posts the
   answer. The agent gets the pull request's title, description and diff in
@@ -454,7 +455,8 @@ github` sets it from the start.
 - The node takes events only while it hosts an agent set to take them. With
   several such agents on your network, each event goes to one of them. An
   event a node could not handle, such as when GitHub is unreachable, goes to a
-  node again a few minutes later.
+  node again a few minutes later. An event waits while its agent runs another
+  task; a drained agent takes none.
 
 ## More than one node on a machine
 

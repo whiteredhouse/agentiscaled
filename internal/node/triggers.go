@@ -53,6 +53,16 @@ var (
 	inboxMaxBackoff = time.Minute
 	// triggerWorkers bounds the events a node handles at once.
 	triggerWorkers = 2
+	// triggerBusyWait bounds how long an event waits for its agent to
+	// finish another task: a task ends within its deadline.
+	triggerBusyWait = taskDeadline + time.Minute
+	// triggerBusyCheck is how often a waiting event looks at its agent
+	// again, a read in the node itself.
+	triggerBusyCheck = 5 * time.Second
+	// leaseMargin is taken off each lease's end, for the control
+	// service's clock read to the second (the Date header) and the
+	// answer's trip.
+	leaseMargin = 5 * time.Second
 	// triggerTaskWait bounds an event's task.
 	triggerTaskWait = taskDeadline + time.Minute
 	// maxDiffBytes bounds the diff a task gets; a larger one is cut.
@@ -81,6 +91,8 @@ type triggerAgent struct {
 	// Name is the agent's name in the network, which tasks are sent to.
 	Name    string
 	Sources []string
+	// Busy says the agent runs a task, so it would refuse another now.
+	Busy bool
 }
 
 // validTriggers checks the list flag gives and returns it sorted, without
@@ -134,6 +146,11 @@ type inboxEvent struct {
 	Data    json.RawMessage `json:"data"`
 	Agent   string          `json:"agent,omitempty"`
 	Attempt int             `json:"attempt"`
+	// ReceivedAt is when the control service took the event in.
+	ReceivedAt time.Time `json:"received_at"`
+	// LeasedUntil is when the lease ends, on the node's clock once pull
+	// returns it.
+	LeasedUntil time.Time `json:"leased_until"`
 }
 
 func (e inboxEvent) lease() inboxLease { return inboxLease{ID: e.ID, Attempt: e.Attempt} }
@@ -171,16 +188,18 @@ func inboxLeasesPayload(kind, network, peerID string, unixMs int64, leases []inb
 }
 
 // call signs payload for the node and posts body, with the signature's
-// fields, to path, decoding a 200 answer into out.
-func (c inboxClient) call(ctx context.Context, path string, payload func(peerID string, unixMs int64) []byte, body map[string]any, out any) error {
+// fields, to path, decoding a 200 answer into out. It returns how far the
+// control service's clock is ahead of the node's, as the answer's Date
+// header says (0 without one), to read the times it gives.
+func (c inboxClient) call(ctx context.Context, path string, payload func(peerID string, unixMs int64) []byte, body map[string]any, out any) (time.Duration, error) {
 	pid, err := peer.IDFromPrivateKey(c.priv)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	ts := time.Now().UnixMilli()
 	sig, err := c.priv.Sign(payload(pid.String(), ts))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req := map[string]any{"network_id": c.network, "peer_id": pid.String(), "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
 	for k, v := range body {
@@ -189,14 +208,18 @@ func (c inboxClient) call(ctx context.Context, path string, payload func(peerID 
 	b, _ := json.Marshal(req)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.control, "/")+path, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	r.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(r)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
+	var ahead time.Duration
+	if at, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+		ahead = at.Sub(time.Now())
+	}
 	if resp.StatusCode != http.StatusOK {
 		var answer struct {
 			Error string `json:"error"`
@@ -207,9 +230,9 @@ func (c inboxClient) call(ctx context.Context, path string, payload func(peerID 
 		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
 			e.RetryAfter = time.Duration(secs) * time.Second
 		}
-		return e
+		return 0, e
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
+	return ahead, json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
 }
 
 // pull leases the network's events for agents, waiting up to wait for one.
@@ -217,8 +240,11 @@ func (c inboxClient) pull(ctx context.Context, agents []string, wait time.Durati
 	var out struct {
 		Events []inboxEvent `json:"events"`
 	}
-	err := c.call(ctx, "/v1/node-inbox", func(pid string, ts int64) []byte { return inboxPayload(c.network, pid, ts, agents) },
+	ahead, err := c.call(ctx, "/v1/node-inbox", func(pid string, ts int64) []byte { return inboxPayload(c.network, pid, ts, agents) },
 		map[string]any{"agents": agents, "wait_ms": wait.Milliseconds()}, &out)
+	for i := range out.Events {
+		out.Events[i].LeasedUntil = out.Events[i].LeasedUntil.Add(-ahead)
+	}
 	return out.Events, err
 }
 
@@ -227,19 +253,30 @@ func (c inboxClient) ack(ctx context.Context, leases []inboxLease) error {
 	var out struct {
 		Acked []inboxLease `json:"acked"`
 	}
-	return c.call(ctx, "/v1/node-inbox/ack", func(pid string, ts int64) []byte {
+	_, err := c.call(ctx, "/v1/node-inbox/ack", func(pid string, ts int64) []byte {
 		return inboxLeasesPayload("agentiscale-node-inbox-ack", c.network, pid, ts, leases)
 	}, map[string]any{"leases": leases}, &out)
+	return err
+}
+
+// extendedLease is a lease extend renewed, with its new end on the node's
+// clock.
+type extendedLease struct {
+	inboxLease
+	LeasedUntil time.Time `json:"leased_until"`
 }
 
 // extend extends leases and returns those that were.
-func (c inboxClient) extend(ctx context.Context, leases []inboxLease) ([]inboxLease, error) {
+func (c inboxClient) extend(ctx context.Context, leases []inboxLease) ([]extendedLease, error) {
 	var out struct {
-		Extended []inboxLease `json:"extended"`
+		Extended []extendedLease `json:"extended"`
 	}
-	err := c.call(ctx, "/v1/node-inbox/extend", func(pid string, ts int64) []byte {
+	ahead, err := c.call(ctx, "/v1/node-inbox/extend", func(pid string, ts int64) []byte {
 		return inboxLeasesPayload("agentiscale-node-inbox-extend", c.network, pid, ts, leases)
 	}, map[string]any{"leases": leases}, &out)
+	for i := range out.Extended {
+		out.Extended[i].LeasedUntil = out.Extended[i].LeasedUntil.Add(-ahead)
+	}
 	return out.Extended, err
 }
 
@@ -254,7 +291,7 @@ type githubToken struct {
 func (c inboxClient) token(ctx context.Context, lease inboxLease) (githubToken, error) {
 	var out githubToken
 	leases := []inboxLease{lease}
-	err := c.call(ctx, "/v1/node-inbox/token", func(pid string, ts int64) []byte {
+	_, err := c.call(ctx, "/v1/node-inbox/token", func(pid string, ts int64) []byte {
 		return inboxLeasesPayload("agentiscale-node-inbox-token", c.network, pid, ts, leases)
 	}, map[string]any{"leases": leases}, &out)
 	if err == nil && (out.Token == "" || out.Repository == "") {
@@ -267,22 +304,41 @@ func (c inboxClient) token(ctx context.Context, lease inboxLease) (githubToken, 
 
 // taskRunner runs a task with one of the node's agents and returns its
 // answer: done is false when the task ended without one (it failed, timed
-// out, was cancelled or asked a question no one answers).
+// out, was cancelled or asked a question no one answers). A task the agent
+// refused to start returns errTaskRefused.
 type taskRunner interface {
 	runTask(ctx context.Context, agent, text string) (answer string, done bool, err error)
 }
 
+// errTaskRefused is an agent's refusal of a new task: it runs another, is
+// drained or being changed, or its node is stopping. None of it is the
+// event's doing, so the event is tried again.
+var errTaskRefused = errors.New("the agent refused the task")
+
 // triggerInbox takes the node's events and hands each to its agent.
 type triggerInbox struct {
-	inbox  inboxClient
+	inbox inboxClient
+	// agents are the agents that take triggers, as the node hosts them
+	// now: it is read again for each event before its task.
 	agents func() []triggerAgent
 	runner taskRunner
 	github githubAPI
 
 	mu sync.Mutex
-	// held are the leases the node holds, each with the cancel of its
-	// event's handling.
-	held map[inboxLease]context.CancelFunc
+	// held are the leases the node holds.
+	held map[inboxLease]*heldLease
+	// running are the agents a trigger task runs with, by ID: an agent
+	// runs one task at a time.
+	running map[string]bool
+}
+
+// heldLease is a lease the node holds: until is its end on the node's
+// clock, at which timer cancels the event's handling, since another node
+// may take the event from then on.
+type heldLease struct {
+	cancel context.CancelFunc
+	until  time.Time
+	timer  *time.Timer
 }
 
 // run pulls events and handles them until ctx ends or the network no
@@ -319,23 +375,29 @@ func (t *triggerInbox) run(ctx context.Context) {
 			continue
 		}
 		backoff = time.Second
-		t.handleAll(ctx, events, agents)
+		t.handleAll(ctx, events)
 	}
 }
 
 // handleAll handles a batch of events, a few at a time, extending every
-// lease it holds until its event is handled.
-func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent, agents []triggerAgent) {
+// lease it holds until its event is handled. An event's handling stops
+// when its lease ends unextended.
+func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent) {
 	if len(events) == 0 {
 		return
 	}
 	contexts := make(map[inboxLease]context.Context, len(events))
 	t.mu.Lock()
-	t.held = make(map[inboxLease]context.CancelFunc, len(events))
+	t.held = make(map[inboxLease]*heldLease, len(events))
 	for _, ev := range events {
 		evCtx, cancel := context.WithCancel(ctx)
 		contexts[ev.lease()] = evCtx
-		t.held[ev.lease()] = cancel
+		h := &heldLease{cancel: cancel, until: ev.LeasedUntil}
+		h.timer = time.AfterFunc(time.Until(ev.LeasedUntil)-leaseMargin, func() {
+			log.Printf("triggers: event %d: lease ended; leaving the event", ev.ID)
+			cancel()
+		})
+		t.held[ev.lease()] = h
 	}
 	t.mu.Unlock()
 
@@ -359,7 +421,7 @@ func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent, agent
 	for range min(triggerWorkers, len(events)) {
 		wg.Go(func() {
 			for ev := range work {
-				t.handle(contexts[ev.lease()], ev, agents)
+				t.handle(contexts[ev.lease()], ev)
 				t.release(ev.lease())
 			}
 		})
@@ -374,15 +436,30 @@ func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent, agent
 // release stops extending l, its event handled or left.
 func (t *triggerInbox) release(l inboxLease) {
 	t.mu.Lock()
-	if cancel, ok := t.held[l]; ok {
-		cancel()
+	if h, ok := t.held[l]; ok {
+		h.timer.Stop()
+		h.cancel()
 		delete(t.held, l)
 	}
 	t.mu.Unlock()
 }
 
-// extendHeld extends the leases the node holds, and cancels the handling
-// of each that no longer extends: another node may have it by now.
+// leaseLeft is how long the node still holds l, less leaseMargin.
+func (t *triggerInbox) leaseLeft(l inboxLease) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h, ok := t.held[l]
+	if !ok {
+		return 0
+	}
+	return time.Until(h.until) - leaseMargin
+}
+
+// extendHeld extends the leases the node holds, moving each one's end to
+// the one the control service confirms, and cancels the handling of each
+// that no longer extends: another node may have it by now. When the
+// control service is out of reach, each lease still ends at its last
+// confirmed end.
 func (t *triggerInbox) extendHeld(ctx context.Context) {
 	t.mu.Lock()
 	leases := make([]inboxLease, 0, len(t.held))
@@ -398,7 +475,6 @@ func (t *triggerInbox) extendHeld(ctx context.Context) {
 	if err != nil {
 		var refused *inboxError
 		if !errors.As(err, &refused) || !refused.gone() {
-			// An outage: the leases may still run, so try again next tick.
 			log.Printf("triggers: extend: %v", err)
 			return
 		}
@@ -407,15 +483,87 @@ func (t *triggerInbox) extendHeld(ctx context.Context) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, l := range leases {
-		if slices.Contains(extended, l) {
+		h, ok := t.held[l]
+		if !ok {
 			continue
 		}
-		if cancel, ok := t.held[l]; ok {
+		i := slices.IndexFunc(extended, func(e extendedLease) bool { return e.inboxLease == l })
+		// A timer that already fired has cancelled the handling.
+		if i >= 0 && h.timer.Stop() {
+			if until := extended[i].LeasedUntil; until.After(h.until) {
+				h.until = until
+			}
+			h.timer.Reset(time.Until(h.until) - leaseMargin)
+			continue
+		}
+		if i < 0 {
 			log.Printf("triggers: event %d: lease lost; leaving the event", l.ID)
-			cancel()
-			delete(t.held, l)
+		}
+		h.timer.Stop()
+		h.cancel()
+		delete(t.held, l)
+	}
+}
+
+// keepLease makes sure the node holds l for at least d more, extending it
+// now when it ends sooner.
+func (t *triggerInbox) keepLease(ctx context.Context, l inboxLease, d time.Duration) bool {
+	if t.leaseLeft(l) >= d {
+		return true
+	}
+	t.extendHeld(ctx)
+	return t.leaseLeft(l) >= d
+}
+
+// dispatch runs ev's task once its agent is free and returns the agent's
+// name, its answer and whether it gave one. The agent is picked again
+// right before the task starts, from the agents as the node hosts them
+// then: one set to take no more triggers, or drained, gets no task. An
+// agent runs one task at a time, so the event waits while its agent runs
+// another, up to triggerBusyWait; err is set when the task did not run.
+func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, text string) (string, string, bool, error) {
+	giveUp := time.Now().Add(triggerBusyWait)
+	for {
+		agent, ok := agentFor(ev, t.agents())
+		if !ok {
+			return "", "", false, errors.New("no agent here takes the event now")
+		}
+		if !agent.Busy && t.take(agent.ID) {
+			log.Printf("triggers: %s %s: task for %s", ev.Event, ev.Subject, agent.Name)
+			answer, done, err := t.runner.runTask(ctx, agent.Name, text)
+			t.free(agent.ID)
+			if !errors.Is(err, errTaskRefused) {
+				return agent.Name, answer, done, err
+			}
+		}
+		if time.Now().After(giveUp) {
+			return agent.Name, "", false, fmt.Errorf("agent %s stayed busy", agent.Name)
+		}
+		if !sleepCtx(ctx, triggerBusyCheck) {
+			return agent.Name, "", false, ctx.Err()
 		}
 	}
+}
+
+// take marks the agent with ID id as running a trigger task, unless it
+// already does.
+func (t *triggerInbox) take(id string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.running[id] {
+		return false
+	}
+	if t.running == nil {
+		t.running = map[string]bool{}
+	}
+	t.running[id] = true
+	return true
+}
+
+func (t *triggerInbox) free(id string) {
+	t.mu.Lock()
+	delete(t.running, id)
+	t.mu.Unlock()
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -430,15 +578,17 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 }
 
 // triggerAgents are the agents h serves that take a trigger source, as its
-// latest reload left them.
+// latest reload left them, without those the owner drained: a drained
+// agent takes no new task.
 func (h *agentHost) triggerAgents() []triggerAgent {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	var out []triggerAgent
 	for _, r := range h.running {
-		if len(r.saved.Triggers) > 0 {
-			out = append(out, triggerAgent{ID: r.saved.stateKey(), Name: r.Name, Sources: slices.Clone(r.saved.Triggers)})
+		if len(r.saved.Triggers) == 0 || r.svc.drain() != nil {
+			continue
 		}
+		out = append(out, triggerAgent{ID: r.saved.stateKey(), Name: r.Name, Sources: slices.Clone(r.saved.Triggers), Busy: r.svc.busy()})
 	}
 	return out
 }
@@ -459,12 +609,14 @@ func (r callerRunner) runTask(ctx context.Context, agent, text string) (string, 
 		return "", false, err
 	}
 	task, err = r.client.Watch(ctx, target, a2a.TaskID(task.TaskID), triggerTaskWait, nil)
-	if err == nil && task.State == caller.StateName(a2a.TaskStateInputRequired) {
+	switch {
+	case err == nil && task.State == caller.StateName(a2a.TaskStateRejected):
+		return "", false, fmt.Errorf("%w: %s", errTaskRefused, task.Message)
+	case err == nil && task.State == caller.StateName(a2a.TaskStateInputRequired):
 		// A question no one is there to answer: the task ends without one.
 		r.cancel(ctx, target, task.TaskID)
 		return "", false, nil
-	}
-	if err != nil || task.Terminal == "" {
+	case err != nil || task.Terminal == "":
 		// The lease was lost, the node is stopping, or the task outran its
 		// wait: it would answer no one.
 		r.cancel(ctx, target, task.TaskID)

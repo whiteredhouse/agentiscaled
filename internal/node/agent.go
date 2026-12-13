@@ -484,6 +484,13 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
 }
 
+// busy reports whether the agent runs a task, so it refuses a new one.
+func (s *agentService) busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current != nil
+}
+
 // drain is the owner's drain of the agent, or nil while it takes new tasks.
 func (s *agentService) drain() *drainMark {
 	if s.drainFile == "" {
