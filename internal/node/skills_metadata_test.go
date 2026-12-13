@@ -24,7 +24,7 @@ func TestServiceMetadataFitsTheSkills(t *testing.T) {
 		names = append(names, fmt.Sprintf("%02d-%s", i, strings.Repeat("s", maxSkillNameLen-3)))
 	}
 	for _, drain := range []*drainMark{nil, {Reason: strings.Repeat("\"", caller.MaxDrainReasonBytes), Since: time.Now(), By: caller.DrainSetOnNode, Drained: true}} {
-		md := agentActivity{Runtime: strings.Repeat("r", 32), Drain: drain, Skills: names}.serviceMetadata()
+		md := agentActivity{ID: strings.Repeat("i", 128), Runtime: strings.Repeat("r", 32), Drain: drain, Skills: names}.serviceMetadata()
 		if err := api.ValidateServiceMetadata(md); err != nil {
 			t.Fatalf("drain %v: %v", drain != nil, err)
 		}
@@ -193,6 +193,75 @@ func TestSlowSkillScanDoesNotHoldUpActivity(t *testing.T) {
 func runReporters(ctx context.Context, agents []*agentService, setStatus func(string, *api.ServiceStatus), setMetadata func(string, map[string]string)) func() {
 	var wg sync.WaitGroup
 	wg.Go(func() { refreshSkillsEvery(ctx, agents) })
-	wg.Go(func() { reportActivity(ctx, func() []*agentService { return agents }, setStatus, setMetadata) })
+	wg.Go(func() {
+		reportActivity(ctx, func() []*agentService { return agents }, func(_ *agentService, write func()) bool { write(); return true }, setStatus, setMetadata)
+	})
 	return wg.Wait
+}
+
+// The metadata names the agent by its ID in the network (agentConfig.UID),
+// which stays the same when the owner renames the agent; an ID that is not
+// a valid one is left out.
+func TestServiceMetadataCarriesTheAgentID(t *testing.T) {
+	data := t.TempDir()
+	svc, err := newAgentService(t.TempDir(), &codexRuntime{}, data, "renamed", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.id = "a1b2c3"
+	if md := svc.activity().serviceMetadata(); md[caller.AgentIDMetadataKey] != "a1b2c3" {
+		t.Fatalf("metadata %v, want the agent's ID", md)
+	}
+	for _, id := range []string{"", "-x", "a/b", strings.Repeat("i", 129)} {
+		if md := (agentActivity{ID: id}).serviceMetadata(); md[caller.AgentIDMetadataKey] != "" {
+			t.Fatalf("ID %q: metadata %v", id, md)
+		}
+	}
+}
+
+// The node writes an agent's status and metadata only while it serves the
+// agent: one a reload replaced writes nothing over the agent offered under
+// its name now, which carries another ID.
+func TestReportActivitySkipsReplacedAgents(t *testing.T) {
+	data := t.TempDir()
+	served, replaced := newTestAgentService(t, data, "helper", "new-id"), newTestAgentService(t, data, "helper", "old-id")
+	h := &agentHost{running: []*runningAgent{{hostedAgent: &hostedAgent{svc: served}}}}
+	var mu sync.Mutex
+	var ids []string
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go reportActivity(ctx, func() []*agentService { return []*agentService{replaced, served} }, h.whileServed, func(string, *api.ServiceStatus) {}, func(_ string, md map[string]string) {
+		mu.Lock()
+		ids = append(ids, md[caller.AgentIDMetadataKey])
+		mu.Unlock()
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		got := slices.Clone(ids)
+		mu.Unlock()
+		if len(got) > 0 {
+			if !slices.Equal(got, []string{"new-id"}) {
+				t.Fatalf("published %v", got)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("nothing published")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if h.whileServed(replaced, func() { t.Fatal("wrote for a replaced agent") }) {
+		t.Fatal("a replaced agent counts as served")
+	}
+}
+
+func newTestAgentService(t *testing.T, data string, name caller.AgentName, id string) *agentService {
+	t.Helper()
+	svc, err := newAgentService(t.TempDir(), &codexRuntime{}, data, name, name.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.id = id
+	return svc
 }

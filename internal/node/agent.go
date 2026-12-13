@@ -399,6 +399,9 @@ type agentService struct {
 	// skills names the skills the agent's card listed when the node last
 	// looked (refreshSkills), for its service metadata.
 	skills []string
+	// id is the agent's ID in the network (agentConfig.UID), which a
+	// rename keeps, for its service metadata; "" for none.
+	id string
 }
 
 type agentRun struct {
@@ -1211,6 +1214,9 @@ type agentActivity struct {
 	// Skills names the skills the agent loads, as the node last looked
 	// (refreshSkills). Only the service metadata carries them.
 	Skills []string `json:"-"`
+	// ID is the node's ID for the agent, which a rename keeps. Only the
+	// service metadata carries it.
+	ID string `json:"-"`
 }
 
 const (
@@ -1255,7 +1261,7 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1302,12 +1308,15 @@ func (a agentActivity) serviceStatus() *api.ServiceStatus {
 var activityEvery = time.Second
 
 // serviceMetadata is the agent's service metadata, which callers see when
-// they discover it and the owner's console with its catalog: its runtime,
-// its model, its drain and its skills. A runtime or model that is not a
-// valid one is left out, and the skills list as many names as the room the
-// rest leaves allows.
+// they discover it and the owner's console with its catalog: its ID, its
+// runtime, its model, its drain and its skills. An ID, runtime or model
+// that is not a valid one is left out, and the skills list as many names
+// as the room the rest leaves allows.
 func (a agentActivity) serviceMetadata() map[string]string {
 	md := map[string]string{}
+	if caller.ValidAgentID(a.ID) {
+		md[caller.AgentIDMetadataKey] = a.ID
+	}
 	if caller.ValidRuntime(a.Runtime) {
 		md[caller.RuntimeMetadataKey] = a.Runtime
 	}
@@ -1375,8 +1384,11 @@ func refreshSkillsEvery(ctx context.Context, agents []*agentService) {
 }
 
 // reportActivity hands each agent's activity to setStatus, and its
-// metadata to setMetadata when it changes, until ctx ends.
-func reportActivity(ctx context.Context, agents func() []*agentService, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
+// metadata to setMetadata when it changes, until ctx ends. It writes for
+// an agent only through whileServed, which writes only while the node
+// still serves that agent: an agent a reload replaced never writes over
+// the one now offered under its name, whose metadata names another agent.
+func reportActivity(ctx context.Context, agents func() []*agentService, whileServed func(s *agentService, write func()) bool, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
 	ticker := time.NewTicker(activityEvery)
 	defer ticker.Stop()
 	reported := map[*agentService]map[string]string{}
@@ -1389,12 +1401,15 @@ func reportActivity(ctx context.Context, agents func() []*agentService, setStatu
 		}
 		for _, s := range now {
 			a := s.activity()
-			setStatus(s.name.String(), a.serviceStatus())
 			md := a.serviceMetadata()
-			if last, ok := reported[s]; !ok || !maps.Equal(last, md) {
-				setMetadata(s.name.String(), md)
-				reported[s] = md
-			}
+			last, ok := reported[s]
+			whileServed(s, func() {
+				setStatus(s.name.String(), a.serviceStatus())
+				if !ok || !maps.Equal(last, md) {
+					setMetadata(s.name.String(), md)
+					reported[s] = md
+				}
+			})
 		}
 		select {
 		case <-ctx.Done():

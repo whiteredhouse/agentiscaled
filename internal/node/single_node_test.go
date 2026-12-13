@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // Re-running up must not silently remove the hosted agent or reset node flags.
@@ -26,7 +28,7 @@ func TestUpPreservesHostedAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(agentProfileDir(dir, "helper"), "auth.json"), "{}")
-	want := settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "debug", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Command: command, Name: "helper", Description: "Helps", OwnConfig: true, IgnoreDirSkills: true, Env: []string{"CODEX_HOME=/saved/config"}}}, PeerID: pid, NetworkID: "saved-network", MeshURL: mesh.srv.URL}
+	want := settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "debug", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Command: command, Name: "helper", UID: "a1", Description: "Helps", OwnConfig: true, IgnoreDirSkills: true, Env: []string{"CODEX_HOME=/saved/config"}}}, PeerID: pid, NetworkID: "saved-network", MeshURL: mesh.srv.URL}
 	writeSettings(t, dir, want)
 	want.Clients, want.Foreground = "none", true // the choices this up is given
 	var out bytes.Buffer
@@ -42,6 +44,23 @@ func TestUpPreservesHostedAgent(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("up changed settings:\ngot %+v\nwant %+v", got, want)
 		}
+	}
+	// An agent saved before agent IDs gets one, and keeps the rest.
+	want.Agents[0].UID = ""
+	writeSettings(t, dir, want)
+	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caller.ValidAgentID(got.Agents[0].UID) {
+		t.Fatalf("no agent ID: %+v", got.Agents)
+	}
+	got.Path, got.Agents[0].UID = "", ""
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("up changed settings:\ngot %+v\nwant %+v", got, want)
 	}
 }
 
@@ -128,7 +147,7 @@ func TestUpPreservesDefaultOwnerConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(os.Getenv("HOME"), ".codex", "auth.json"), "{}")
-	original := settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Command: command, Name: "helper"}}, PeerID: pid, MeshURL: mesh.srv.URL}
+	original := settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Command: command, Name: "helper", UID: "a1"}}, PeerID: pid, MeshURL: mesh.srv.URL}
 	writeSettings(t, dir, original)
 	t.Setenv("CODEX_HOME", filepath.Join(t.TempDir(), "different-owner"))
 	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, io.Discard); err != nil {
