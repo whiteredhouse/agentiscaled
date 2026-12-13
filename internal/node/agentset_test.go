@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // agentSetNode is a joined node with a fake codex, for the agent set tests,
@@ -1010,5 +1012,138 @@ func TestGrokACP(t *testing.T) {
 	}
 	if s, _ = loadSettings(def); s.Agents[1].Command != command {
 		t.Fatalf("codex agent after the refused -acp: %+v", s.Agents[1])
+	}
+}
+
+// An agent's ID in the network is its own: `agent set` and a rename keep
+// it, while -replace and an agent added again after a removal get a new
+// one, though they take the same state key back.
+func TestAgentUIDIsNeverReused(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	work := t.TempDir()
+	add := func(extra ...string) agentConfig {
+		t.Helper()
+		args := append([]string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", work, "-command", command}, extra...)
+		if err := RunAgent(ctx, args, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return savedAgent(t, def)
+	}
+	seen := map[string]bool{}
+	fresh := func(a agentConfig, what string) {
+		t.Helper()
+		if !caller.ValidAgentID(a.UID) || len(a.UID) != 32 || seen[a.UID] {
+			t.Fatalf("%s: uid %q, seen %v", what, a.UID, seen)
+		}
+		if a.ID != "helper" {
+			t.Fatalf("%s: state key %q", what, a.ID)
+		}
+		seen[a.UID] = true
+	}
+	first := add()
+	fresh(first, "add")
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-description", "Helps."}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if a := savedAgent(t, def); a.UID != first.UID {
+		t.Fatalf("set changed the uid: %q, was %q", a.UID, first.UID)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-name", "renamed"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if a := savedAgent(t, def); a.UID != first.UID || a.Name != "renamed" {
+		t.Fatalf("rename: %+v, uid was %q", a, first.UID)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "renamed", "-name", "helper"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fresh(add("-replace"), "add -replace")
+	if err := RunAgent(ctx, []string{"remove", "-data-dir", def, "helper"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fresh(add(), "add after remove")
+
+	// An agent saved before UIDs gets one with its next change.
+	s, _ := loadSettings(def)
+	s.Agents[0].UID = ""
+	if err := saveSettings(def, s); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-description", "Helps more."}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fresh(savedAgent(t, def), "set of an agent without a uid")
+}
+
+func savedAgent(t *testing.T, def string) agentConfig {
+	t.Helper()
+	s, err := loadSettings(def)
+	if err != nil || len(s.Agents) != 1 {
+		t.Fatalf("saved agents: %+v, %v", s.Agents, err)
+	}
+	return s.Agents[0]
+}
+
+// A node updated past agent IDs gives each saved agent without one a new
+// one when it starts, and saves it, so the IDs stay the same from then on;
+// an agent that has one keeps it. While a command holds the settings lock,
+// it changes nothing.
+func TestSaveAgentUIDsAtStart(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, settings{Agents: []agentConfig{{Name: "old", Runtime: "codex", Dir: dir}, {Name: "new", Runtime: "codex", Dir: dir, UID: "kept"}}})
+	s, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockSettings(context.Background(), dir, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := saveAgentUIDs(dir, s); err != nil || got.Agents[0].UID != "" {
+		t.Fatalf("locked: %v %+v", err, got.Agents)
+	}
+	unlock()
+	got, err := saveAgentUIDs(dir, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caller.ValidAgentID(got.Agents[0].UID) || got.Agents[1].UID != "kept" || !reflect.DeepEqual(saved.Agents, got.Agents) {
+		t.Fatalf("served %+v, saved %+v", got.Agents, saved.Agents)
+	}
+	again, err := saveAgentUIDs(dir, saved)
+	if err != nil || !reflect.DeepEqual(again.Agents, got.Agents) {
+		t.Fatalf("second start: %v %+v", err, again.Agents)
+	}
+}
+
+// A change the command applies by saving the settings and restarting the
+// node, as against a node from before reloads, gives every agent saved
+// before IDs one: the restarted node starts while the command holds the
+// settings lock, so it gives none itself.
+func TestSaveAndRestartGivesAgentUIDs(t *testing.T) {
+	dir := t.TempDir()
+	s := settings{Foreground: true, Agents: []agentConfig{{Name: "edited", Runtime: "codex", Dir: dir}, {Name: "other", Runtime: "codex", Dir: dir}}}
+	writeSettings(t, dir, s)
+	s, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents := slices.Clone(s.Agents)
+	agents[0].Description = "changed"
+	agents[0].UID = newAgentUID()
+	if _, err := saveAndRestart(context.Background(), agentEdit{dataDir: dir, saved: s, agents: agents}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Agents[0].UID != agents[0].UID || !caller.ValidAgentID(saved.Agents[1].UID) || saved.Agents[0].Description != "changed" {
+		t.Fatalf("saved %+v", saved.Agents)
 	}
 }
