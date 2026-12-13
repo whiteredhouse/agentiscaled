@@ -965,14 +965,19 @@ lasts minutes; the node renews it while the agent runs, and a long turn's token
 follows the renewed one. From the agent's first credential on, its service
 metadata says `agentiscale.identity=agent`, so the rules name the agent. It keeps
 saying so while a renewal fails, so that the rules do not move back and forth.
-An agent never borrows its node's credential while it has none of its own: at
-start and while a renewal fails, its calls to other agents wait and are refused
-with a message to try again in a minute, and a running turn picks up the new
-credential as soon as the node gets it. One agent's refused trade does not hold
-up the node's other agents. Where the network makes no such credentials, or the
-mesh's rules give them no access (as on a mesh of your own with no projects),
-agents call with the node's credential, as before, and the node asks again every
-15 minutes.
+
+Whether agents call as themselves is the network's to say, for all its agents at
+once: the control service says so while the network has projects. Then an agent
+never borrows its node's credential while it has none of its own: at start and
+while a renewal fails, its calls to other agents wait and are refused with a
+message to try again in a minute, and a running turn picks up the new credential
+as soon as the node gets it. One agent's refused trade holds back that agent
+alone. When the network starts saying so, running turns drop the tokens they
+made from the node's credential at once. While the network has no projects, or
+on a mesh of your own without a control service, agents call with the node's
+credential, as before, and the node asks again every 15 minutes. An agent you
+serve with `agentiscaled -agent`, without `up`, keeps its ID in the network in
+its state directory in the data directory.
 
 A task an agent sends belongs to the agent's task, over all its turns, not to the
 node: only that task can follow, answer or cancel it, not the node's owner or the

@@ -48,6 +48,8 @@ type fakeAgentControl struct {
 	// agents the control service does not see offered yet.
 	status     int
 	notOffered map[string]bool
+	// mode is the network's mode the answer states; empty is "agent".
+	mode string
 	ttl        time.Duration
 	// now is the control service's clock.
 	now func() time.Time
@@ -109,10 +111,14 @@ func (c *fakeAgentControl) agentTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	c.asked = append(c.asked, req.AgentIDs)
-	status, notOffered, exp := c.status, maps.Clone(c.notOffered), c.now().Add(c.ttl)
+	status, notOffered, exp, mode := c.status, maps.Clone(c.notOffered), c.now().Add(c.ttl), c.mode
 	c.mu.Unlock()
 	if status != 0 {
 		w.WriteHeader(status)
+		return
+	}
+	if mode == "node" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"mode": "node", "tokens": []any{}})
 		return
 	}
 	type issued struct {
@@ -120,11 +126,12 @@ func (c *fakeAgentControl) agentTokens(w http.ResponseWriter, r *http.Request) {
 		Token   string `json:"token"`
 	}
 	out := struct {
+		Mode       string    `json:"mode"`
 		Audience   string    `json:"audience"`
 		ExpiresAt  time.Time `json:"expires_at"`
 		Tokens     []issued  `json:"tokens"`
 		NotOffered []string  `json:"not_offered,omitempty"`
-	}{Audience: c.audience, ExpiresAt: exp, Tokens: []issued{}}
+	}{Mode: "agent", Audience: c.audience, ExpiresAt: exp, Tokens: []issued{}}
 	for _, id := range req.AgentIDs {
 		if notOffered[id] {
 			out.NotOffered = append(out.NotOffered, id)
@@ -206,7 +213,7 @@ func TestAgentIdentity(t *testing.T) {
 		t.Fatalf("requests %v", got)
 	}
 	for _, id := range agents {
-		c, ok := i.credential(id)
+		c, ok := i.credential(id, *clock)
 		if !ok || c.token != "cred:agent:"+i.peer+"/"+id {
 			t.Fatalf("credential of %s: %+v %v", id, c, ok)
 		}
@@ -244,9 +251,13 @@ func TestAgentIdentity(t *testing.T) {
 
 	// A credential about to end makes no turn's token, but the agent
 	// still says it calls as itself: the rules that name it stay.
-	*clock = clock.Add(15*time.Minute - 30*time.Second)
-	if _, ok := i.credential("a-agent"); ok {
-		t.Fatal("a credential with 30 seconds left makes tokens")
+	*clock = clock.Add(15*time.Minute - 45*time.Second)
+	if _, ok := i.credential("a-agent", clock.Add(agentCredentialMinLife)); ok {
+		t.Fatal("a credential with 45 seconds left makes a turn's tokens")
+	}
+	// It still covers the cancels of an ending task, which take less.
+	if _, ok := i.credential("a-agent", clock.Add(sentCancelTimeout)); !ok {
+		t.Fatal("a credential with 45 seconds left cancels no tasks")
 	}
 	if !i.holds("a-agent") {
 		t.Fatal("the agent stopped saying it calls as itself while its credential is renewed")
@@ -300,25 +311,36 @@ func TestAgentIdentityWaits(t *testing.T) {
 		t.Fatalf("%d requests while failing; want 2 (the second waits twice as long)", got)
 	}
 	*clock = clock.Add(5 * time.Minute)
-	if _, ok := i.credential("a-agent"); ok || !i.holds("a-agent") || !i.holds("b-agent") {
+	if _, ok := i.credential("a-agent", *clock); ok || !i.holds("a-agent") || !i.holds("b-agent") {
 		t.Fatal("a failing renewal changed what the agents say")
 	}
 	*clock = clock.Add(-5 * time.Minute)
 	control.set(func(c *fakeAgentControl) { c.status = 0 })
 	*clock = clock.Add(agentIdentityEvery)
 	i.renew(ctx)
-	if c, _ := i.credential("a-agent"); !c.expires.After(clock.Add(10 * time.Minute)) {
+	if c, _ := i.credential("a-agent", *clock); !c.expires.After(clock.Add(10 * time.Minute)) {
 		t.Fatalf("not renewed after failures: %+v", c)
 	}
-	// A network that stops making agent credentials: the agents say so
-	// at once and call with the node's credential.
-	*clock = clock.Add(11 * time.Minute)
-	control.set(func(c *fakeAgentControl) { c.status = http.StatusNotImplemented })
-	i.renew(ctx)
-	if _, ok := i.credential("a-agent"); ok || i.holds("a-agent") || i.holds("b-agent") {
-		t.Fatal("the agents still call as themselves on a network that makes no agent credentials")
+	// A network whose agents call with the node's credential, as the
+	// control service says for the whole network: the agents say so at
+	// once and call with the node's credential.
+	for _, off := range []func(c *fakeAgentControl){
+		func(c *fakeAgentControl) { c.mode = "node" },
+		func(c *fakeAgentControl) { c.status = http.StatusNotImplemented },
+	} {
+		*clock = clock.Add(agentIdentityOffWait)
+		control.set(func(c *fakeAgentControl) { c.status, c.mode = 0, "" })
+		i.renew(ctx)
+		if !i.holds("a-agent") || i.usesNode() {
+			t.Fatal("the agents did not call as themselves again")
+		}
+		*clock = clock.Add(11 * time.Minute)
+		control.set(off)
+		i.renew(ctx)
+		if _, ok := i.credential("a-agent", *clock); ok || i.holds("a-agent") || i.holds("b-agent") || !i.usesNode() {
+			t.Fatal("the agents still call as themselves on a network that says they call with the node's credential")
+		}
 	}
-	control.set(func(c *fakeAgentControl) { c.status = 0 })
 }
 
 // An agent whose exchange fails waits on its own; the others get theirs.
@@ -334,8 +356,10 @@ func TestAgentIdentityOneFailingAgent(t *testing.T) {
 		t.Fatal("agents call with the node's credential before the network answered")
 	}
 	i.renew(ctx)
+	// Nor after one agent's exchange fails, which holds back that agent
+	// alone: it waits for a credential of its own.
 	if !i.holds("a-agent") || !i.holds("c-agent") || i.holds("bad-agent") || i.usesNode() {
-		t.Fatal("one agent's failed exchange held up the others")
+		t.Fatal("one agent's failed exchange held up the others or moved them to the node's credential")
 	}
 	// It is asked for again after its own wait, alone.
 	*clock = clock.Add(agentIdentityEvery)
@@ -421,35 +445,47 @@ func TestTurnTokenFollowsAgentCredential(t *testing.T) {
 	}
 }
 
-// On a network that makes no agent credentials, turns call with the node's
-// credential, in tokens that end early, so that a turn takes its agent's
-// credential once the network makes one.
-func TestTurnTokenFromTheNodeUntilAgentsHaveTheirs(t *testing.T) {
-	saved := []time.Duration{turnTokenRenew, agentCredentialMinLife, agentIdentityEvery, agentIdentityOffWait}
-	turnTokenRenew, agentCredentialMinLife, agentIdentityEvery, agentIdentityOffWait = 200*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond
-	t.Cleanup(func() {
-		turnTokenRenew, agentCredentialMinLife, agentIdentityEvery, agentIdentityOffWait = saved[0], saved[1], saved[2], saved[3]
-	})
+// On a network whose agents call with the node's credential, turns call
+// with tokens made from it that last the turn. Once the network's agents
+// call as themselves, those tokens go at once (revoked), and the turn
+// waits for its agent's credential.
+func TestTurnDropsNodeTokenWhenAgentsCallAsThemselves(t *testing.T) {
+	saved := []time.Duration{turnTokenRenew, agentCredentialMinLife, agentIdentityEvery}
+	turnTokenRenew, agentCredentialMinLife, agentIdentityEvery = 200*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { turnTokenRenew, agentCredentialMinLife, agentIdentityEvery = saved[0], saved[1], saved[2] })
 	ctx := t.Context()
-	n, minted, _ := fakeMintingNetwork(t)
-	identity := &agentIdentity{creds: map[string]agentCredential{}, now: time.Now, off: true}
+	n, minted, revoked := fakeMintingNetwork(t)
+	identity := &agentIdentity{creds: map[string]agentCredential{}, now: time.Now, off: true, agentsOn: make(chan struct{})}
 	n.identity = identity
 	_, release, err := n.grant(ctx, "caller", "a1", "t-1", time.Minute, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	turn := n.byTask["t-1"].current()
-	token, ends := turn.currentToken()
-	if !strings.HasPrefix(token, "token--") || time.Until(ends) > agentIdentityOffWait {
-		t.Fatalf("token %q ends in %v", token, time.Until(ends))
+	node, ends := turn.currentToken()
+	if !strings.HasPrefix(node, "token--") || time.Until(ends) < 50*time.Second {
+		t.Fatalf("token %q ends in %v", node, time.Until(ends))
 	}
 	identity.mu.Lock()
 	identity.off = false
+	close(identity.agentsOn)
+	identity.agentsOn = make(chan struct{})
+	identity.mu.Unlock()
+	waitFor(t, func() bool { return slices.Contains(revoked(), node) })
+	if token, _ := turn.currentToken(); token != "" {
+		t.Fatalf("the turn kept token %q from the node's credential", token)
+	}
+	identity.mu.Lock()
 	identity.creds["a1"] = agentCredential{token: "cred-1", expires: time.Now().Add(time.Minute)}
 	identity.mu.Unlock()
 	waitFor(t, func() bool { tok, _ := turn.currentToken(); return strings.HasPrefix(tok, "token-cred-1-") })
-	if f := minted(); f[len(f)-1].Get("subject_token") != "cred-1" {
+	if f := minted(); len(f) != 2 || f[1].Get("subject_token") != "cred-1" {
 		t.Fatalf("minted %v", f)
+	}
+	// An agent without an ID gets no token of the node's on such a
+	// network: its turn runs without the network.
+	if _, _, err := n.grant(ctx, "caller", "", "t-3", time.Minute, 1); !errors.Is(err, errNoAgentID) {
+		t.Fatalf("an agent without an ID: %v", err)
 	}
 	// A node without agent identity makes tokens for the whole turn.
 	n.identity = nil
@@ -659,9 +695,9 @@ func TestAgentCallsAsItselfAcrossNodes(t *testing.T) {
 		t.Fatalf("set the mesh policy: HTTP %d", resp.StatusCode)
 	}
 	// An agent the mesh's rules bind to no role gets a credential that
-	// reaches nothing: the node takes it as a network without agent
-	// credentials, so its agents keep the node's.
-	if _, err := exchangeAgentToken(ctx, nodeA, control.sign("agent:"+peerA+"/loner-1", time.Now().Add(10*time.Minute))); !errors.Is(err, errAgentIdentityOff) {
+	// reaches nothing: the node keeps none for it, so it waits and tries
+	// again alone, and its node's other agents go on as themselves.
+	if _, err := exchangeAgentToken(ctx, nodeA, control.sign("agent:"+peerA+"/loner-1", time.Now().Add(10*time.Minute))); err == nil || errors.Is(err, errAgentIdentityOff) {
 		t.Fatalf("an agent bound to no role: %v", err)
 	}
 	network := &taskNetwork{node: nodeclient.SocketClient(socketA)}
@@ -676,11 +712,11 @@ func TestAgentCallsAsItselfAcrossNodes(t *testing.T) {
 
 	mint := func(id, claim string) string {
 		t.Helper()
-		token, _, err := network.mintFor(ctx, id, claim, time.Now().Add(5*time.Minute), time.Time{})
+		token, err := network.mintFor(ctx, id, claim, time.Now().Add(5*time.Minute), time.Now())
 		if err != nil {
 			t.Fatal(err)
 		}
-		return token
+		return token.token
 	}
 	card := func(token string) int {
 		t.Helper()
@@ -708,7 +744,7 @@ func TestAgentCallsAsItselfAcrossNodes(t *testing.T) {
 	if code := card(nodeToken); code == http.StatusOK {
 		t.Fatal("the node's credential reached the helper")
 	}
-	if _, _, err := network.mintFor(ctx, "other", "agentiscale-task/1/other", time.Now().Add(time.Minute), time.Time{}); !errors.Is(err, errNoAgentCredential) {
+	if _, err := network.mintFor(ctx, "other", "agentiscale-task/1/other", time.Now().Add(time.Minute), time.Now()); !errors.Is(err, errNoAgentCredential) {
 		t.Fatalf("an agent without a credential of its own: %v", err)
 	}
 	target := caller.Target{PeerID: peerB, Service: "helper"}
@@ -726,5 +762,28 @@ func TestAgentCallsAsItselfAcrossNodes(t *testing.T) {
 	later := &caller.Client{Mesh: meshTokenClient(ctx, socketA, mint("caller-1", "agentiscale-task/1/parent")), BaseURL: "http://agentiscaled"}
 	if _, got, err := later.GetTool(ctx, nil, caller.GetInput{TaskInput: caller.TaskInput{Target: target, TaskID: sent.TaskID}}); err != nil || got.Terminal != "completed" {
 		t.Fatalf("a later token of the task: %+v %v", got, err)
+	}
+}
+
+// The agent a node run with -agent serves keeps one ID in the network over
+// restarts, kept in its state directory.
+func TestKeptAgentUID(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	uid, err := keptAgentUID(dir, "codex")
+	if err != nil || !caller.ValidAgentID(uid) {
+		t.Fatalf("uid %q: %v", uid, err)
+	}
+	if again, err := keptAgentUID(dir, "codex"); err != nil || again != uid {
+		t.Fatalf("after a restart: %q %v; want %q", again, err, uid)
+	}
+	if other, _ := keptAgentUID(dir, "claude"); other == uid {
+		t.Fatal("two agents share an ID")
+	}
+	if err := os.WriteFile(filepath.Join(agentStateDir(dir, "codex"), "uid"), []byte("../x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := keptAgentUID(dir, "codex"); err == nil {
+		t.Fatal("a broken ID file was taken")
 	}
 }

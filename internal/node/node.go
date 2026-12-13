@@ -274,6 +274,32 @@ func (a agentConfig) stateKey() string {
 	return a.effectiveName()
 }
 
+// keptAgentUID is the ID in the network of the agent a node run in the
+// foreground without `up` serves (agentFlags), which has no settings to
+// keep one in: kept in the agent's state directory, made at its first run,
+// so that the agent keeps its ID, and its credentials and projects with it,
+// over restarts.
+func keptAgentUID(dataDir, key string) (string, error) {
+	dir := agentStateDir(dataDir, key)
+	path := filepath.Join(dir, "uid")
+	if b, err := os.ReadFile(path); err == nil {
+		if uid := strings.TrimSpace(string(b)); caller.ValidAgentID(uid) {
+			return uid, nil
+		}
+		return "", fmt.Errorf("%s holds no agent ID; remove it for a new one", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	uid := newAgentUID()
+	if err := os.WriteFile(path, []byte(uid+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("keep the agent's ID in the network: %w", err)
+	}
+	return uid, nil
+}
+
 // newAgentUID is a new agent's ID in the network (agentConfig.UID): 128
 // random bits in hex.
 func newAgentUID() string {
@@ -572,6 +598,18 @@ func run(ctx context.Context, c config) error {
 
 	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
 		return err
+	}
+	if !c.agentsFromSettings {
+		for i, a := range c.agents {
+			if a.UID != "" {
+				continue
+			}
+			uid, err := keptAgentUID(c.dataDir, a.stateKey())
+			if err != nil {
+				return fmt.Errorf("agent %s: %w", caller.ShownAgentName(a.effectiveName()), err)
+			}
+			c.agents[i].UID = uid
+		}
 	}
 	if h, err := loadHalt(c.dataDir); err != nil {
 		return err
@@ -1121,7 +1159,7 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 	defer cancel()
 	resp, err := node.ExchangeSubjectJWT(ctx, token, api.TokenTypeJWT, nil, false)
 	if errors.Is(err, meshnode.ErrControlPlaneNotFound) {
-		return agentCredential{}, fmt.Errorf("%w: the mesh makes no agent credentials", errAgentIdentityOff)
+		return agentCredential{}, errors.New("the mesh has no token exchange")
 	}
 	if err != nil {
 		return agentCredential{}, err
@@ -1129,16 +1167,15 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 	if len(resp.GetBiscuitToken()) == 0 || !resp.GetExpireTime().IsValid() {
 		return agentCredential{}, errors.New("the mesh answered without a credential")
 	}
-	// A mesh whose rules bind the agent to no role, such as a dedicated
-	// mesh that keeps its own policy because the network has no projects,
-	// makes a credential that reaches nothing: the agents keep the node's,
-	// and the network's rules go on naming the node.
+	// A credential of no role reaches nothing, as when the mesh has not
+	// taken the network's latest rules yet: the agent waits and tries
+	// again, alone (agentIdentity.renew).
 	claims, err := node.VerifyLocalBiscuit(resp.GetBiscuitToken())
 	if err != nil {
 		return agentCredential{}, fmt.Errorf("the mesh's agent credential: %w", err)
 	}
 	if len(claims.Roles) == 0 {
-		return agentCredential{}, fmt.Errorf("%w: the mesh's rules give agents' own credentials no access", errAgentIdentityOff)
+		return agentCredential{}, errors.New("the mesh's rules give the agent's credential no access yet")
 	}
 	return agentCredential{token: base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), expires: resp.GetExpireTime().AsTime()}, nil
 }
