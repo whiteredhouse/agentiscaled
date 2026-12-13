@@ -181,6 +181,9 @@ func testIdentity(t *testing.T, control *fakeAgentControl, agents *[]string) (i 
 			return agentCredential{}, err
 		}
 		sub, _ := claims.GetSubject()
+		if strings.Contains(sub, "/bad-") {
+			return agentCredential{}, errors.New("the mesh refused this agent")
+		}
 		exp, _ := claims.GetExpirationTime()
 		return agentCredential{token: "cred:" + sub, expires: exp.Time}, nil
 	})
@@ -318,6 +321,34 @@ func TestAgentIdentityWaits(t *testing.T) {
 	control.set(func(c *fakeAgentControl) { c.status = 0 })
 }
 
+// An agent whose exchange fails waits on its own; the others get theirs.
+func TestAgentIdentityOneFailingAgent(t *testing.T) {
+	t.Parallel()
+	control := newFakeAgentControl(t, "https://mesh.test")
+	agents := []string{"a-agent", "bad-agent", "c-agent"}
+	i, clock := testIdentity(t, control, &agents)
+	ctx := t.Context()
+	// Before the network answers, no agent calls with the node's
+	// credential.
+	if i.usesNode() {
+		t.Fatal("agents call with the node's credential before the network answered")
+	}
+	i.renew(ctx)
+	if !i.holds("a-agent") || !i.holds("c-agent") || i.holds("bad-agent") || i.usesNode() {
+		t.Fatal("one agent's failed exchange held up the others")
+	}
+	// It is asked for again after its own wait, alone.
+	*clock = clock.Add(agentIdentityEvery)
+	i.renew(ctx)
+	if got := control.requests(); len(got) != 2 || !slices.Equal(got[1], []string{"bad-agent"}) {
+		t.Fatalf("requests %v", got)
+	}
+	i.renew(ctx)
+	if got := control.requests(); len(got) != 2 {
+		t.Fatalf("asked again before the agent's wait: %v", got)
+	}
+}
+
 func TestAgentIdentityOff(t *testing.T) {
 	t.Parallel()
 	priv, _, _ := crypto.GenerateEd25519Key(rand.Reader)
@@ -334,75 +365,142 @@ func TestAgentIdentityOff(t *testing.T) {
 }
 
 // A turn's token is made from its agent's own credential, renewed before
-// it ends from the agent's renewed credential, and made from the node's
-// once there is none newer. Every token made for the turn is revoked when
-// it ends.
+// it ends from the agent's renewed credential. Without one, the turn's
+// calls wait for it, also when the turn begins, and never go out with the
+// node's credential. Every token made for the turn is revoked when it ends.
 func TestTurnTokenFollowsAgentCredential(t *testing.T) {
 	saved := []time.Duration{turnTokenRenew, agentCredentialMinLife, agentIdentityEvery}
 	turnTokenRenew, agentCredentialMinLife, agentIdentityEvery = 500*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
 	t.Cleanup(func() { turnTokenRenew, agentCredentialMinLife, agentIdentityEvery = saved[0], saved[1], saved[2] })
 
 	ctx := t.Context()
-	n, err := serveTaskNetwork(ctx, "/nonexistent/node.sock", "/nonexistent/agent.sock", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var mu sync.Mutex
-	var minted []url.Values
-	var revoked []string
-	n.node = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		_ = r.ParseForm()
-		mu.Lock()
-		defer mu.Unlock()
-		switch r.URL.Path {
-		case "/oauth/token":
-			minted = append(minted, r.PostForm)
-			body, _ := json.Marshal(map[string]string{"access_token": "token-" + r.PostForm.Get("subject_token") + "-" + strings.Repeat("x", len(minted))})
-			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}}, nil
-		case "/oauth/revoke":
-			revoked = append(revoked, r.PostForm.Get("token"))
-			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
-		}
-		return nil, errors.New("unexpected " + r.URL.Path)
-	})}
+	n, minted, revoked := fakeMintingNetwork(t)
 	identity := &agentIdentity{creds: map[string]agentCredential{}, now: time.Now}
 	set := func(token string, life time.Duration) {
 		identity.mu.Lock()
 		identity.creds["a1"] = agentCredential{token: token, expires: time.Now().Add(life)}
 		identity.mu.Unlock()
 	}
-	set("cred-1", time.Second)
 	n.identity = identity
 
+	// No credential yet: the turn opens with no token.
 	_, release, err := n.grant(ctx, "caller", "a1", "t-1", 10*time.Second, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	turn := n.byTask["t-1"].current()
-	token, ends := turn.currentToken()
-	if token != "token-cred-1-x" || time.Until(ends) > time.Second {
-		t.Fatalf("first token %q ends in %v", token, time.Until(ends))
+	if token, _ := turn.currentToken(); token != "" || len(minted()) != 0 {
+		t.Fatalf("a turn without its agent's credential got token %q (%d minted)", token, len(minted()))
 	}
-	mu.Lock()
-	if f := minted[0]; f.Get("subject_token") != "cred-1" || f.Get("seal") != "true" || !strings.Contains(f.Get("options"), "agentiscale-task/1/t-1") {
+	if _, err := (grantToken{}).RoundTrip(httptest.NewRequestWithContext(context.WithValue(ctx, grantTurnKey{}, turn), "GET", "http://agentiscaled/", nil)); err == nil {
+		t.Fatal("a call went out without a token")
+	}
+	// The credential comes: the turn's calls carry a token made from it.
+	set("cred-1", time.Second)
+	waitFor(t, func() bool { tok, _ := turn.currentToken(); return strings.HasPrefix(tok, "token-cred-1-") })
+	if f := minted()[0]; f.Get("subject_token") != "cred-1" || f.Get("seal") != "true" || !strings.Contains(f.Get("options"), "agentiscale-task/1/t-1") {
 		t.Fatalf("minted from %v", f)
 	}
-	mu.Unlock()
 	// The agent's credential is renewed: the turn's token follows.
 	set("cred-2", 2*time.Second)
 	waitFor(t, func() bool { tok, _ := turn.currentToken(); return strings.HasPrefix(tok, "token-cred-2-") })
-	// No credential newer than the token: the node's makes the next one,
-	// which lasts as long as the turn.
-	waitFor(t, func() bool { tok, _ := turn.currentToken(); return strings.HasPrefix(tok, "token--") })
-	if _, ends := turn.currentToken(); !ends.Equal(turn.expires) {
-		t.Fatalf("the node's token ends at %v, the turn at %v", ends, turn.expires)
+	// No credential newer than the token: the token ends and nothing
+	// takes its place, until the agent's next credential.
+	waitFor(t, func() bool { _, ends := turn.currentToken(); return time.Now().After(ends) })
+	for _, f := range minted() {
+		if f.Get("subject_token") == "" {
+			t.Fatal("a token was made from the node's credential")
+		}
 	}
+	set("cred-3", 3*time.Second)
+	waitFor(t, func() bool { tok, _ := turn.currentToken(); return strings.HasPrefix(tok, "token-cred-3-") })
 	release()
-	mu.Lock()
-	defer mu.Unlock()
-	if len(revoked) != len(minted) || len(minted) != 3 {
-		t.Fatalf("minted %d tokens, revoked %v", len(minted), revoked)
+	n.renewing.wait(ctx)
+	if got, want := len(revoked()), len(minted()); got != want || want != 3 {
+		t.Fatalf("minted %d tokens, revoked %d", want, got)
 	}
+}
+
+// On a network that makes no agent credentials, turns call with the node's
+// credential, in tokens that end early, so that a turn takes its agent's
+// credential once the network makes one.
+func TestTurnTokenFromTheNodeUntilAgentsHaveTheirs(t *testing.T) {
+	saved := []time.Duration{turnTokenRenew, agentCredentialMinLife, agentIdentityEvery, agentIdentityOffWait}
+	turnTokenRenew, agentCredentialMinLife, agentIdentityEvery, agentIdentityOffWait = 200*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() {
+		turnTokenRenew, agentCredentialMinLife, agentIdentityEvery, agentIdentityOffWait = saved[0], saved[1], saved[2], saved[3]
+	})
+	ctx := t.Context()
+	n, minted, _ := fakeMintingNetwork(t)
+	identity := &agentIdentity{creds: map[string]agentCredential{}, now: time.Now, off: true}
+	n.identity = identity
+	_, release, err := n.grant(ctx, "caller", "a1", "t-1", time.Minute, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn := n.byTask["t-1"].current()
+	token, ends := turn.currentToken()
+	if !strings.HasPrefix(token, "token--") || time.Until(ends) > agentIdentityOffWait {
+		t.Fatalf("token %q ends in %v", token, time.Until(ends))
+	}
+	identity.mu.Lock()
+	identity.off = false
+	identity.creds["a1"] = agentCredential{token: "cred-1", expires: time.Now().Add(time.Minute)}
+	identity.mu.Unlock()
+	waitFor(t, func() bool { tok, _ := turn.currentToken(); return strings.HasPrefix(tok, "token-cred-1-") })
+	if f := minted(); f[len(f)-1].Get("subject_token") != "cred-1" {
+		t.Fatalf("minted %v", f)
+	}
+	// A node without agent identity makes tokens for the whole turn.
+	n.identity = nil
+	_, release2, err := n.grant(ctx, "caller", "a1", "t-2", time.Minute, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ends := n.byTask["t-2"].current().currentToken(); time.Until(ends) < 50*time.Second {
+		t.Fatalf("a node without agent identity made a token that ends in %v", time.Until(ends))
+	}
+	release2()
+	release()
+	n.renewing.wait(ctx)
+}
+
+// fakeMintingNetwork is a task network whose node makes tokens named after
+// the credential they are made from ("token-<subject>-x..."), and records
+// what it made and revoked.
+func fakeMintingNetwork(t *testing.T) (n *taskNetwork, minted func() []url.Values, revoked func() []string) {
+	t.Helper()
+	n, err := serveTaskNetwork(t.Context(), "/nonexistent/node.sock", "/nonexistent/agent.sock", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var made []url.Values
+	var gone []string
+	n.node = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_ = r.ParseForm()
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/oauth/token":
+			made = append(made, r.PostForm)
+			body, _ := json.Marshal(map[string]string{"access_token": "token-" + r.PostForm.Get("subject_token") + "-" + strings.Repeat("x", len(made))})
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body)), Header: http.Header{}}, nil
+		case "/oauth/revoke":
+			gone = append(gone, r.PostForm.Get("token"))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(nil)), Header: http.Header{}}, nil
+		}
+		return nil, errors.New("unexpected " + r.URL.Path)
+	})}
+	return n, func() []url.Values {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(made)
+		}, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(gone)
+		}
 }
 
 // The service metadata says an agent calls as itself only while it does.
@@ -536,6 +634,36 @@ func TestAgentCallsAsItselfAcrossNodes(t *testing.T) {
 	}
 	defer sidecar.Shutdown(context.Background())
 	peerA := nodeA.Host.ID().String()
+	// The helper is caller-1's alone. The mesh copies an agent's roles into
+	// its credential when it makes it, so the rule comes first.
+	policy, err = protojson.Marshal(&api.PolicyConfig{
+		Roles: []*api.PolicyRole{
+			{Name: api.RoleRouter, AllowedServices: []string{"*"}, AllowedTargets: []string{"*"}},
+			{Name: api.RoleNode, AllowedServices: []string{"system://*"}, AllowedPublish: []string{"*"}, AllowedTargets: []string{"*"}},
+			{Name: "project", AllowedServices: []string{"a2a://helper"}, AllowedTargets: []string{"*"}},
+		},
+		Bindings: []*api.PolicyBinding{{Role: "project", Members: []string{"user:agent:" + peerA + "/caller-1"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, mesh.PublicURL()+"/policies", bytes.NewReader(policy))
+	req.Header.Set("Authorization", "Bearer "+mesh.AdminToken())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set the mesh policy: HTTP %d", resp.StatusCode)
+	}
+	// An agent the mesh's rules bind to no role gets a credential that
+	// reaches nothing: the node takes it as a network without agent
+	// credentials, so its agents keep the node's.
+	if _, err := exchangeAgentToken(ctx, nodeA, control.sign("agent:"+peerA+"/loner-1", time.Now().Add(10*time.Minute))); !errors.Is(err, errAgentIdentityOff) {
+		t.Fatalf("an agent bound to no role: %v", err)
+	}
 	network := &taskNetwork{node: nodeclient.SocketClient(socketA)}
 	network.identity = newAgentIdentity(control.url, control.network, priv, peerA, func() []string { return []string{"caller-1"} },
 		func(ctx context.Context, token string) (agentCredential, error) {
@@ -571,10 +699,17 @@ func TestAgentCallsAsItselfAcrossNodes(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	// The node's own credential, and so an agent without one of its own,
-	// may not call the helper.
-	if code := card(mint("other", "agentiscale-task/1/other")); code == http.StatusOK {
+	// The node's own credential may not call the helper, and an agent
+	// without a credential of its own gets no token at all.
+	nodeToken, err := network.mint(ctx, "agentiscale-task/1/other", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := card(nodeToken); code == http.StatusOK {
 		t.Fatal("the node's credential reached the helper")
+	}
+	if _, _, err := network.mintFor(ctx, "other", "agentiscale-task/1/other", time.Now().Add(time.Minute), time.Time{}); !errors.Is(err, errNoAgentCredential) {
+		t.Fatalf("an agent without a credential of its own: %v", err)
 	}
 	target := caller.Target{PeerID: peerB, Service: "helper"}
 	as := &caller.Client{Mesh: meshTokenClient(ctx, socketA, asAgent), BaseURL: "http://agentiscaled", Local: meshTokenClient(ctx, filepath.Join(dirA, localAgentSocketName), asAgent)}

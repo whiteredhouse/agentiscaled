@@ -28,17 +28,21 @@ import (
 // the agent: an agent in a project reaches its project's agents, and
 // another agent of the same node does not.
 //
-// A control service or mesh that does not make them leaves every agent on
-// its node's credential, as does any failure: the node's credential reaches
-// no agent that the agent's own does not, since rules that name the agent
-// bind it only once the node says it calls as itself (agentIdentity.holds).
+// A control service or mesh that does not make them, or a mesh whose rules
+// give an agent's credential no access, leaves every agent on its node's
+// credential, and the network's rules name the node. Otherwise an agent
+// calls only with its own: while it has none, as when the node has just
+// started or a renewal fails, its turns wait for one rather than call with
+// the node's credential, which the network's rules may let reach agents
+// that the agent's own may not, such as those of a project the owner made
+// this node a caller of. Rules name an agent once the node says it calls as
+// itself (agentIdentity.holds).
 //
 // Once an agent has had a credential, the node goes on saying it calls as
 // itself, also while a renewal fails, until the network says it makes no
 // agent credentials or the agent goes: the network's rules follow what the
 // node says, and would otherwise move the agent's access back and forth
-// with each failure. Meanwhile the agent calls with the node's credential,
-// which reaches the agents in no project.
+// with each failure.
 
 // agentTokensPath is the control service's route for agent tokens.
 const agentTokensPath = "/v1/agent-tokens"
@@ -75,6 +79,10 @@ type agentCredential struct {
 // agent credentials for this network.
 var errAgentIdentityOff = errors.New("this network issues no agent credentials")
 
+// errNoAgentCredential says that the agent has no credential of its own now
+// on a network that makes them: its turns wait for one.
+var errNoAgentCredential = errors.New("the agent's own credential is not ready; its network calls wait for it")
+
 // agentIdentity keeps a credential for each agent the node serves.
 type agentIdentity struct {
 	control, network string
@@ -96,7 +104,25 @@ type agentIdentity struct {
 	// wait is when the node may ask again, after failures or a refusal.
 	wait     time.Time
 	failures int
-	off      bool
+	// agentWait and agentFailures hold back an agent whose own exchange
+	// failed, so that it holds up no other agent.
+	agentWait     map[string]time.Time
+	agentFailures map[string]int
+	// off says the network makes no agent credentials, so the agents call
+	// with the node's credential. Until the network has answered, it is
+	// false: no agent calls with the node's credential before then.
+	off bool
+}
+
+// usesNode says the agents call with the node's credential: on a node
+// without agent identity, or on a network that makes no agent credentials.
+func (i *agentIdentity) usesNode() bool {
+	if i == nil {
+		return true
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.off
 }
 
 // newAgentIdentity is nil, and so off, without a control service or a
@@ -109,6 +135,7 @@ func newAgentIdentity(control, network string, priv crypto.PrivKey, peer string,
 		control: strings.TrimSuffix(control, "/"), network: network, priv: priv, peer: peer,
 		agents: agents, exchange: exchange, client: httpClient, now: time.Now,
 		creds: map[string]agentCredential{}, own: map[string]bool{},
+		agentWait: map[string]time.Time{}, agentFailures: map[string]int{},
 	}
 }
 
@@ -172,8 +199,17 @@ func (i *agentIdentity) renew(ctx context.Context) {
 			delete(i.own, id)
 		}
 	}
+	for id := range i.agentWait {
+		if !slices.Contains(served, id) {
+			delete(i.agentWait, id)
+			delete(i.agentFailures, id)
+		}
+	}
 	var due []string
 	for _, id := range served {
+		if now.Before(i.agentWait[id]) {
+			continue
+		}
 		if c, ok := i.creds[id]; !ok || !now.Add(agentCredentialRenew).Before(c.expires) {
 			due = append(due, id)
 		}
@@ -190,14 +226,26 @@ func (i *agentIdentity) renew(ctx context.Context) {
 	if err == nil {
 		for _, t := range tokens {
 			c, xerr := i.exchange(ctx, t.Token)
-			if xerr != nil {
-				err = fmt.Errorf("exchange agent %s's token at the mesh: %w", t.AgentID, xerr)
+			if errors.Is(xerr, errAgentIdentityOff) {
+				// The mesh's answer holds for every agent.
+				err = xerr
 				break
 			}
 			i.mu.Lock()
+			if xerr != nil {
+				// This agent alone waits; the others go on.
+				i.agentFailures[t.AgentID]++
+				wait := min(agentIdentityEvery<<min(i.agentFailures[t.AgentID]-1, 8), agentIdentityMaxWait)
+				i.agentWait[t.AgentID] = now.Add(wait)
+				i.mu.Unlock()
+				log.Printf("agent %s: exchange its token at the mesh: %v; next try in %s", t.AgentID, xerr, wait)
+				continue
+			}
 			had := i.own[t.AgentID]
 			i.creds[t.AgentID] = c
 			i.own[t.AgentID] = true
+			delete(i.agentWait, t.AgentID)
+			delete(i.agentFailures, t.AgentID)
 			i.mu.Unlock()
 			got++
 			if !had {

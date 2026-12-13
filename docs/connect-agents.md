@@ -964,10 +964,15 @@ another agent of the same node does not get what they give it. The credential
 lasts minutes; the node renews it while the agent runs, and a long turn's token
 follows the renewed one. From the agent's first credential on, its service
 metadata says `agentiscale.identity=agent`, so the rules name the agent. It keeps
-saying so while a renewal fails, so that the rules do not move back and forth;
-the agent then calls with the node's credential, which reaches only agents in no
-project, until it gets a new one. Without such credentials, as on a mesh of your
-own, the agent calls with the node's credential, as before.
+saying so while a renewal fails, so that the rules do not move back and forth.
+An agent never borrows its node's credential while it has none of its own: at
+start and while a renewal fails, its calls to other agents wait and are refused
+with a message to try again in a minute, and a running turn picks up the new
+credential as soon as the node gets it. One agent's refused trade does not hold
+up the node's other agents. Where the network makes no such credentials, or the
+mesh's rules give them no access (as on a mesh of your own with no projects),
+agents call with the node's credential, as before, and the node asks again every
+15 minutes.
 
 A task an agent sends belongs to the agent's task, over all its turns, not to the
 node: only that task can follow, answer or cancel it, not the node's owner or the

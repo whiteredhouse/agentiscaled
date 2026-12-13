@@ -1114,8 +1114,8 @@ func parseAddrs(addrs []string) []multiaddr.Multiaddr {
 }
 
 // exchangeAgentToken trades an agent token from the control service for the
-// agent's own credential at the node's mesh. A mesh without the exchange
-// makes no agent credentials.
+// agent's own credential at the node's mesh. A mesh without the exchange,
+// or whose rules give the credential no role, makes no agent credentials.
 func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token string) (agentCredential, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -1128,6 +1128,17 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 	}
 	if len(resp.GetBiscuitToken()) == 0 || !resp.GetExpireTime().IsValid() {
 		return agentCredential{}, errors.New("the mesh answered without a credential")
+	}
+	// A mesh whose rules bind the agent to no role, such as a dedicated
+	// mesh that keeps its own policy because the network has no projects,
+	// makes a credential that reaches nothing: the agents keep the node's,
+	// and the network's rules go on naming the node.
+	claims, err := node.VerifyLocalBiscuit(resp.GetBiscuitToken())
+	if err != nil {
+		return agentCredential{}, fmt.Errorf("the mesh's agent credential: %w", err)
+	}
+	if len(claims.Roles) == 0 {
+		return agentCredential{}, fmt.Errorf("%w: the mesh's rules give agents' own credentials no access", errAgentIdentityOff)
 	}
 	return agentCredential{token: base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), expires: resp.GetExpireTime().AsTime()}, nil
 }

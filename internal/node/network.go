@@ -118,6 +118,8 @@ type taskNetwork struct {
 	// cancelling are the cancels of tasks that ended tasks sent
 	// (cancelSent).
 	cancelling workCount
+	// renewing are the turns' token renewals (renewTurn).
+	renewing workCount
 	// admitted, if set, learns of each request ServeHTTP lets through to
 	// a grant; tests use it.
 	admitted func()
@@ -484,13 +486,23 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, id stri
 	n.sentBy(task).named(claim, id)
 	expires := time.Now().Add(ttl)
 	token, tokenExpires, err := n.mintFor(ctx, id, claim, expires, time.Time{})
-	if err != nil {
+	switch {
+	case errors.Is(err, errNoAgentCredential):
+		// The turn opens without a token: its calls wait until the
+		// agent's credential comes (renewTurn), never going out with the
+		// node's.
+		log.Printf("agent %s: this turn of task %s calls other agents once its own credential is ready", agent, task)
+		token, tokenExpires = "", time.Time{}
+	case err != nil:
 		return access, func() {}, fmt.Errorf("mint the task's network token: %w", err)
 	}
 	endTurn, turn := g.beginTurn(ctx, token, tokenExpires, expires)
-	minted := &mintedTokens{tokens: []string{token}}
+	minted := &mintedTokens{}
+	if token != "" {
+		minted.tokens = []string{token}
+	}
 	if tokenExpires.Before(expires) {
-		go n.renewTurn(turn, id, claim, minted)
+		n.renewing.Go(func() { n.renewTurn(turn, id, claim, minted) })
 	}
 	release = func() {
 		endTurn()
@@ -534,12 +546,15 @@ func (m *mintedTokens) end() []string {
 // turnTokenRenew is how long before its token ends a turn gets a new one.
 var turnTokenRenew = 2 * time.Minute
 
-// renewTurn gives turn, whose token ends before the turn does, a new token
-// before each ends, from the agent's renewed credential, until the turn
-// ends. Without a newer one the turn goes on with the node's credential.
-// A token in use is not revoked when its successor comes: calls in flight
-// keep it until it ends or the turn does.
+// renewTurn gives turn, whose token ends before the turn does (or which has
+// none yet), a new token before each ends, until the turn ends: from the
+// agent's renewed credential, or, on a network that makes none, from the
+// node's, which ends early too so that the turn takes the agent's as soon
+// as there is one. Without either, the turn's calls wait. A token in use is
+// not revoked when its successor comes: calls in flight keep it until it
+// ends or the turn does.
 func (n *taskNetwork) renewTurn(turn *grantTurn, id, claim string, minted *mintedTokens) {
+	waiting := false
 	for {
 		_, tokenExpires := turn.currentToken()
 		if !tokenExpires.Before(turn.expires) {
@@ -557,7 +572,10 @@ func (n *taskNetwork) renewTurn(turn *grantTurn, id, claim string, minted *minte
 			if turn.life.Err() != nil {
 				return
 			}
-			log.Printf("renew the network token of task %s: %v", claim, err)
+			if !waiting {
+				log.Printf("renew the network token of task %s: %v", claim, err)
+			}
+			waiting = true
 			select {
 			case <-turn.life.Done():
 				return
@@ -571,29 +589,38 @@ func (n *taskNetwork) renewTurn(turn *grantTurn, id, claim string, minted *minte
 			cancel()
 			return
 		}
+		waiting = false
 		turn.swap(token, expires)
 	}
 }
 
-// mintFor mints a token for claim until expires from the agent's own
-// credential, when the node holds one that ends after after, and from the
-// node's credential otherwise. It returns when the token ends: with the
-// agent's credential, if that ends first.
+// mintFor mints a token for claim until expires. On a node or network
+// without agent credentials it is made from the node's credential; there
+// it ends within agentIdentityOffWait on a node that may get them later, so
+// a turn moves to the agent's as soon as the network makes one. Otherwise
+// it is made only from the agent's own credential, one that ends after
+// after, and without one mintFor fails with errNoAgentCredential. It
+// returns when the token ends: with the credential it is made from, if
+// that ends first.
 func (n *taskNetwork) mintFor(ctx context.Context, id, claim string, expires, after time.Time) (string, time.Time, error) {
-	cred, own := n.identity.credential(id)
-	if own && cred.expires.After(after) {
+	if n.identity.usesNode() {
 		ends := expires
-		if cred.expires.Before(ends) {
-			ends = cred.expires
+		if recheck := time.Now().Add(agentIdentityOffWait); n.identity != nil && recheck.Before(ends) {
+			ends = recheck
 		}
-		token, err := n.mintFrom(ctx, claim, ends, cred.token)
-		if err == nil {
-			return token, ends, nil
-		}
-		log.Printf("agent %s: its own credential made no token, so the node's makes it: %v", id, err)
+		token, err := n.mint(ctx, claim, ends)
+		return token, ends, err
 	}
-	token, err := n.mint(ctx, claim, expires)
-	return token, expires, err
+	cred, own := n.identity.credential(id)
+	if !own || !cred.expires.After(after) {
+		return "", time.Time{}, errNoAgentCredential
+	}
+	ends := expires
+	if cred.expires.Before(ends) {
+		ends = cred.expires
+	}
+	token, err := n.mintFrom(ctx, claim, ends, cred.token)
+	return token, ends, err
 }
 
 // grantFor is task's grant, made on its first turn.
@@ -1075,7 +1102,7 @@ func (t grantToken) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	token, tokenExpires := turn.currentToken()
 	if !time.Now().Before(tokenExpires) {
-		return nil, errors.New("the turn's network token has ended; a new one is on its way")
+		return nil, errors.New("your task has no network token right now: your agent's own credential is being renewed; try again in a minute")
 	}
 	return meshToken{t.next, token, turn.life}.RoundTrip(r)
 }
