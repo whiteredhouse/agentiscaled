@@ -26,6 +26,7 @@ import (
 	"github.com/google/agentmesh/api"
 	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/google/uuid"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"google.golang.org/protobuf/proto"
@@ -646,5 +647,43 @@ func TestResetKeepsEverythingButTheIdentity(t *testing.T) {
 	task := h.await(t, h.send(t, "", "What changed?", nil).ID, a2a.TaskStateCompleted)
 	if got := caller.DescribeTask(task).Result; !strings.Contains(got, "Done after reset") {
 		t.Errorf("task answer %q", got)
+	}
+}
+
+// connectedProbe is a node still connected to its mesh.
+type connectedProbe struct{}
+
+func (connectedProbe) IsConnected() bool                       { return true }
+func (connectedProbe) SyncControlPlane(context.Context) error  { return nil }
+func (connectedProbe) RefreshEnrollment(context.Context) error { return nil }
+
+// On recheck the watch asks the control service at once, also while the
+// node is still connected, and halts the node only on its final answer.
+func TestWatchNetworkRecheck(t *testing.T) {
+	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	control := newStandInControl(t, http.StatusOK, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recheck := make(chan struct{}, 1)
+	halted := watchNetwork(ctx, connectedProbe{}, diagnosis{dataDir: t.TempDir(), control: control.srv.URL, network: uuid.NewString(), priv: priv}, recheck)
+
+	recheck <- struct{}{}
+	select {
+	case h := <-halted:
+		t.Fatalf("halted a member: %+v", h)
+	case <-time.After(300 * time.Millisecond):
+	}
+	control.set(http.StatusGone, "node_removed")
+	recheck <- struct{}{}
+	select {
+	case h := <-halted:
+		if h.Reason != haltRemoved {
+			t.Fatalf("halt %+v", h)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no halt after the control service said the node was removed")
 	}
 }

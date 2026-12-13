@@ -522,6 +522,8 @@ func TestTriggerLeaseLost(t *testing.T) {
 	defer func(d time.Duration) { inboxExtendEvery = d }(inboxExtendEvery)
 	inboxExtendEvery = 20 * time.Millisecond
 	h := newTriggerHarness(t)
+	gone := make(chan struct{}, 1)
+	h.t.gone = func() { gone <- struct{}{} }
 	h.runner.block = true
 	h.runner.started = make(chan struct{})
 	ev := prEvent(5, nil)
@@ -591,10 +593,13 @@ func TestTriggerInboxLoop(t *testing.T) {
 	}
 }
 
-// Once the network no longer admits the node, the tasks it runs for its
-// events stop with the loop, and nothing is posted or acknowledged.
+// Once the network no longer admits the node, the loop stops handling its
+// events, nothing is posted or acknowledged, and the node is told, so its
+// watch halts it and its agents' tasks with it.
 func TestTriggerInboxStopsTasksWhenGone(t *testing.T) {
 	h := newTriggerHarness(t)
+	gone := make(chan struct{}, 1)
+	h.t.gone = func() { gone <- struct{}{} }
 	h.runner.block = true
 	h.runner.started = make(chan struct{})
 	h.inbox.mu.Lock()
@@ -614,6 +619,11 @@ func TestTriggerInboxStopsTasksWhenGone(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the loop waited for a task after the network stopped admitting the node")
+	}
+	select {
+	case <-gone:
+	default:
+		t.Fatal("the node was not told, so its watch can't halt it")
 	}
 	if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
 		t.Fatalf("reviews %d acked %v", len(h.gh.reviews), h.inbox.ackedLeases())

@@ -330,6 +330,12 @@ type triggerInbox struct {
 	agents func() []triggerAgent
 	runner taskRunner
 	github githubAPI
+	// gone, when set, tells the node the control service refused the
+	// inbox as from a node its network no longer admits: the node's watch
+	// checks at once and halts the node, which stops its agents' tasks,
+	// as cancelling the inbox's own work can't (the tasks run in the
+	// agents, and the node's credential no longer reaches them to cancel).
+	gone func()
 
 	mu sync.Mutex
 	// held are the leases the node holds.
@@ -400,6 +406,9 @@ func (t *triggerInbox) run(ctx context.Context) {
 			// none it holds is its to finish.
 			log.Printf("triggers: %v; taking no more events and stopping those it handles", err)
 			stopHandling()
+			if t.gone != nil {
+				t.gone()
+			}
 			return
 		case err != nil:
 			giveBack(n)
@@ -712,5 +721,7 @@ func (r callerRunner) cancel(ctx context.Context, target caller.Target, id strin
 	}
 	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer stop()
-	_, _ = r.client.Cancel(ctx, target, id)
+	if _, err := r.client.Cancel(ctx, target, id); err != nil {
+		log.Printf("triggers: cancel task %s of %s: %v", id, target.Service, err)
+	}
 }

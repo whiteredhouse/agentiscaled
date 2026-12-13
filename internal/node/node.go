@@ -674,6 +674,10 @@ func run(ctx context.Context, c config) error {
 	// stopAgents stops the hosted agents, and lets the tasks they sent be
 	// cancelled while the node can still reach them.
 	stopAgents := func() {}
+	// recheck asks the network watch to ask the control service now: the
+	// trigger inbox was refused as from a node the network no longer
+	// admits, and a halt stops every agent, their tasks with them.
+	recheck := make(chan struct{}, 1)
 	if len(agents) > 0 {
 		// The agents' tasks reach the network's other agents through the
 		// node's API and the local agent API, both started below.
@@ -749,6 +753,12 @@ func run(ctx context.Context, c config) error {
 		// service's inbox.
 		if c.control != "" && diag.network != "" {
 			inbox := &triggerInbox{
+				gone: func() {
+					select {
+					case recheck <- struct{}{}:
+					default:
+					}
+				},
 				inbox:  inboxClient{control: c.control, network: diag.network, priv: priv, http: inboxHTTPClient},
 				agents: host.triggerAgents,
 				runner: callerRunner{client: &caller.Client{
@@ -766,7 +776,7 @@ func run(ctx context.Context, c config) error {
 	var halted *nodeHalt
 	select {
 	case <-ctx.Done():
-	case h := <-watchNetwork(nodeCtx, node, diag):
+	case h := <-watchNetwork(nodeCtx, node, diag, recheck):
 		halted = &h
 	}
 	stopNode()
