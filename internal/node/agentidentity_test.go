@@ -374,6 +374,29 @@ func TestAgentIdentityNotOfferedWaitAlone(t *testing.T) {
 	}
 }
 
+// Agents without a credential come first, so short credentials, which are
+// due again at once, don't keep the agents after them out of a request.
+func TestAgentIdentityShortCredentialsWaitTheirTurn(t *testing.T) {
+	t.Parallel()
+	control := newFakeAgentControl(t, "https://mesh.test")
+	control.set(func(c *fakeAgentControl) { c.ttl = 2 * time.Minute })
+	var agents []string
+	for k := range maxAgentTokenRequest + 1 {
+		agents = append(agents, fmt.Sprintf("agent-%03d", k))
+	}
+	i, _ := testIdentity(t, control, &agents)
+	ctx := t.Context()
+	i.renew(ctx)
+	last := agents[maxAgentTokenRequest]
+	if i.holds(last) {
+		t.Fatal("more agents than one request names")
+	}
+	i.renew(ctx)
+	if got := control.requests(); !i.holds(last) || got[1][0] != last {
+		t.Fatalf("the agent without a credential waited behind short ones: %v", got[1][:2])
+	}
+}
+
 // A control service that says the network makes no agent tokens, as its
 // first clear answer, puts the agents on the node's credential for the run:
 // the node asks no more. A bare 404 or 501, as from a lost route or a
@@ -430,6 +453,21 @@ func TestCancelWaitsForAgentCredential(t *testing.T) {
 	<-done
 	if f := minted(); len(f) != 1 || f[0].Get("subject_token") != "cred-1" {
 		t.Fatalf("minted %v", f)
+	}
+	// A node that stops stops waiting: no credential comes then.
+	life, stop := context.WithCancel(t.Context())
+	n.life = life
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		n.cancelTasks("agentiscale-task/1/t-2", "a2", []sentTask{{target: caller.Target{PeerID: "p", Service: "helper"}, messageID: "m-2"}})
+	}()
+	time.Sleep(100 * time.Millisecond)
+	stop()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the cancels kept waiting for a credential after the node stopped")
 	}
 }
 

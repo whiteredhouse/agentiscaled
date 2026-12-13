@@ -245,7 +245,26 @@ func (i *agentIdentity) renew(ctx context.Context) {
 	if len(due) == 0 || waiting {
 		return
 	}
-	slices.Sort(due)
+	// Agents without a credential first, then those whose credential
+	// ends soonest: an agent that has one never keeps one without out of a
+	// full request, also when every credential is short, as near the
+	// node's access deadline.
+	i.mu.Lock()
+	slices.SortFunc(due, func(a, b string) int {
+		ca, oka := i.creds[a]
+		cb, okb := i.creds[b]
+		switch {
+		case oka != okb:
+			if !oka {
+				return -1
+			}
+			return 1
+		case oka && !ca.expires.Equal(cb.expires):
+			return ca.expires.Compare(cb.expires)
+		}
+		return strings.Compare(a, b)
+	})
+	i.mu.Unlock()
 	due = due[:min(len(due), maxAgentTokenRequest)]
 	tokens, notOffered, err := i.ask(ctx, due)
 	if err == nil {

@@ -118,6 +118,9 @@ type taskNetwork struct {
 	// cancelling are the cancels of tasks that ended tasks sent
 	// (cancelSent).
 	cancelling workCount
+	// life ends when the node stops, as does the renewal of its agents'
+	// credentials (agentIdentity.run).
+	life context.Context
 	// renewing are the turns' token renewals (renewTurn).
 	renewing workCount
 	// admitted, if set, learns of each request ServeHTTP lets through to
@@ -420,6 +423,7 @@ func serveTaskNetwork(ctx context.Context, socket, agentSocket string, discover 
 		return nil, err
 	}
 	n := &taskNetwork{
+		life:   ctx,
 		socket: socket, agentSocket: agentSocket, discover: discover,
 		url:     "http://" + ln.Addr().String() + "/mcp",
 		node:    nodeclient.SocketClient(socket),
@@ -527,6 +531,14 @@ func (n *taskNetwork) grant(ctx context.Context, agent caller.AgentName, id stri
 		}
 	}
 	return access, release, nil
+}
+
+// stopping is closed when the node stops.
+func (n *taskNetwork) stopping() <-chan struct{} {
+	if n.life == nil {
+		return nil
+	}
+	return n.life.Done()
 }
 
 // mintedTokens are the tokens made for one turn, all revoked when it ends.
@@ -750,7 +762,14 @@ func (n *taskNetwork) cancelTasks(claim, id string, sends []sentTask) {
 		if !waited {
 			log.Printf("the %d tasks that ended task %s sent are cancelled once its agent has a credential again", len(sends), claim)
 		}
-		time.Sleep(agentIdentityEvery)
+		select {
+		case <-n.stopping():
+			// The node stops, and with it the renewal of credentials:
+			// none will come.
+			log.Printf("the %d tasks that ended task %s sent are not cancelled: the node stops before its agent has a credential again", len(sends), claim)
+			return
+		case <-time.After(agentIdentityEvery):
+		}
 	}
 	defer cancel()
 	token := minted.token
