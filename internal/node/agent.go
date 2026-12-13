@@ -741,7 +741,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		release := func() {}
 		if s.network != nil && depth < maxDelegationDepth {
 			left := s.deadline - run.clock.active
-			access, revoke, err := s.network.grant(runCtx, s.name, execCtx.TaskID, left, depth+1)
+			access, revoke, err := s.network.grant(runCtx, s.name, s.id, execCtx.TaskID, left, depth+1)
 			if err != nil {
 				log.Printf("agent %s: this turn of task %s runs without the network: %v", s.name, execCtx.TaskID, err)
 			}
@@ -1301,8 +1301,8 @@ func (a agentActivity) serviceStatus() *api.ServiceStatus {
 var activityEvery = time.Second
 
 // serviceMetadata is the agent's service metadata, which callers see when
-// they discover it and the owner's console with its catalog: its ID, its
-// runtime, its model, its drain and its skills. An ID, runtime or model
+// they discover it and the owner's console with its catalog: its ID and
+// whether it calls as itself, its runtime, its model, its drain and its skills. An ID, runtime or model
 // that is not a valid one is left out, and the skills list as many names
 // as the room the rest leaves allows.
 func (a agentActivity) serviceMetadata() map[string]string {

@@ -228,7 +228,7 @@ func holdingFront(t *testing.T, target string, hold *atomic.Pointer[heldAnswer])
 func TestSentTasksAfterTheirTaskEnded(t *testing.T) {
 	t.Parallel()
 	s := newSentTasks()
-	s.named("agentiscale-task/1/parent")
+	s.named("agentiscale-task/1/parent", "")
 	helper := caller.Target{Service: "helper"}
 	_, record, _, err := s.Reserve(helper)
 	if err != nil {
