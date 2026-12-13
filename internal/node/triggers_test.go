@@ -591,6 +591,35 @@ func TestTriggerInboxLoop(t *testing.T) {
 	}
 }
 
+// Once the network no longer admits the node, the tasks it runs for its
+// events stop with the loop, and nothing is posted or acknowledged.
+func TestTriggerInboxStopsTasksWhenGone(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.runner.block = true
+	h.runner.started = make(chan struct{})
+	h.inbox.mu.Lock()
+	h.inbox.events = []inboxEvent{prEvent(1, nil)}
+	h.inbox.mu.Unlock()
+	stopped := make(chan struct{})
+	go func() { h.t.run(context.Background()); close(stopped) }()
+	select {
+	case <-h.runner.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no task started")
+	}
+	h.inbox.mu.Lock()
+	h.inbox.pullStatus = http.StatusGone
+	h.inbox.mu.Unlock()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop waited for a task after the network stopped admitting the node")
+	}
+	if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
+		t.Fatalf("reviews %d acked %v", len(h.gh.reviews), h.inbox.ackedLeases())
+	}
+}
+
 // The node pulls whenever a worker is free, for as many events as are: a
 // long task holds up only its own worker, and an event for another agent
 // runs meanwhile.

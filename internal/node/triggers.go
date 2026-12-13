@@ -356,6 +356,10 @@ func (t *triggerInbox) run(ctx context.Context) {
 	extending, stopExtending := context.WithCancel(ctx)
 	defer stopExtending()
 	go t.extendEvery(extending)
+	// Events are handled in handling, which ends, cancelling every task,
+	// once the network no longer admits the node.
+	handling, stopHandling := context.WithCancel(ctx)
+	defer stopHandling()
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	// free holds a token per worker that is free.
@@ -392,8 +396,10 @@ func (t *triggerInbox) run(ctx context.Context) {
 		case ctx.Err() != nil:
 			return
 		case errors.As(err, &refused) && refused.gone():
-			// The node's own watch halts it; no event is for it now.
-			log.Printf("triggers: %v; taking no more events", err)
+			// The node's own watch halts it; no event is for it now, and
+			// none it holds is its to finish.
+			log.Printf("triggers: %v; taking no more events and stopping those it handles", err)
+			stopHandling()
 			return
 		case err != nil:
 			giveBack(n)
@@ -407,7 +413,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 		backoff = time.Second
 		contexts := make([]context.Context, len(events))
 		for i, ev := range events {
-			contexts[i] = t.hold(ctx, ev)
+			contexts[i] = t.hold(handling, ev)
 		}
 		for i, ev := range events {
 			if i >= n {
