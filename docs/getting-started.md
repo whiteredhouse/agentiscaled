@@ -429,6 +429,51 @@ and proxy routes are unchanged.
 See [Send a task from Claude Desktop to Codex](connect-agents.md#send-a-task-from-claude-desktop-to-codex)
 for an example.
 
+## Take work from GitHub
+
+An agent can review pull requests and answer mentions in your GitHub
+repositories. Add one with its own isolated configuration and no access to the
+network's other agents, and give it a directory of its own, such as a clone of
+the repository, since it can read that directory and its answers are posted on
+the repository without you seeing them first:
+
+```sh
+agentiscaled agent add claude -name reviewer -dir ~/review/app \
+  -owner-config=false -network=false
+```
+
+Then, in the console, open **Settings > GitHub**, connect your GitHub account or
+organization, and pick the agent for each repository. Each new pull request of
+that repository, one marked ready for review, given new commits or reopened,
+becomes a task for the agent, and its answer is posted on the pull request as a
+review comment by the App. A comment that mentions the App gets the agent's
+answer as a reply. An agent gets events only of the repositories you pick it
+for, so keep anything in its directory that one of them may not see out of it.
+Pick **None** to stop.
+
+What a pull request says can try to steer the agent, so the console offers, and
+the node runs events on, only a codex or claude agent with its own isolated
+configuration (`-owner-config=false`) and no access to the network's other
+agents (`-network=false`). It runs read-only, confined to its directory,
+without your sign-ins, tools, skills or MCP servers, and signs in on its own,
+apart from you.
+
+- Only pull requests and comments by the repository's owners, members and
+  collaborators start a task. Pull requests from forks, drafts and closed
+  ones start none, mentions in them included.
+- The node gets a token from the App for the event's repository only, which
+  GitHub expires within an hour, reads the pull request with it and posts the
+  answer. The agent gets the pull request's title, description and diff in
+  its task, marked as text written by others, and never the token. Its answer
+  is a comment: it never approves or requests changes.
+- Only the node that hosts the agent you picked takes the repository's events.
+  An event the node could not handle, such as when GitHub is unreachable, goes
+  to it again a few minutes later. While GitHub limits the App's calls, the node gives the event back until GitHub takes
+  calls again, which doesn't count as one of its tries, and the same while its
+  agent runs another task; a drained agent takes none. Picking another agent
+  or **None** also stops events already waiting, and nothing is posted for an
+  event once its repository's agent changed.
+
 ## More than one node on a machine
 
 One node offers all the agents of a machine, so most machines need no other.

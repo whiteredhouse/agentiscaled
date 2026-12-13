@@ -20,6 +20,26 @@ var agentIDWord = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 // up to 128 letters, digits and ._- starting with a letter or digit.
 func ValidAgentID(id string) bool { return agentIDWord.MatchString(id) }
 
+// TriggerMetadataKey is the message metadata key under which a node's
+// trigger task says where it comes from: the source and repository, such
+// as github:owner/name. The agent starts such a task only when its node
+// lets it take trigger events, so the task never reaches an agent that
+// may not, whatever answers to the name it was sent to.
+const TriggerMetadataKey = "agentiscale.trigger"
+
+// TriggerAgentMetadataKey is the message metadata key under which a
+// node's trigger task names the agent it is for, by its ID in the network:
+// an agent that answers to the name but has another ID refuses it.
+const TriggerAgentMetadataKey = "agentiscale.trigger_agent"
+
+// TriggersMetadataKey is the service metadata key under which a node lists
+// the trigger sources whose events it lets an agent take, separated by
+// commas, so the owner's console offers the agent for them.
+const TriggersMetadataKey = "agentiscale.triggers"
+
+// TriggerSourceGitHub is the Agentiscale GitHub App, the one trigger source.
+const TriggerSourceGitHub = "github"
+
 // RuntimeMetadataKey is the service metadata key under which a node says
 // what runs one of its agents (codex, claude, acp). The node writes it for
 // itself, so it informs what callers and the owner's console show; nothing

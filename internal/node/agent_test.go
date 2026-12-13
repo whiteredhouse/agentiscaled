@@ -853,3 +853,29 @@ func TestAgentNameRule(t *testing.T) {
 		}
 	}
 }
+
+// A task that says it comes from a trigger starts only on an agent its
+// node lets take trigger events, and only when it names that agent's ID:
+// the agent itself checks, so no task reaches an agent that took the name
+// of the one it was sent to.
+func TestTriggerTasksNeedTheAgentToTakeThem(t *testing.T) {
+	t.Parallel()
+	h := newAgentHarness(t, testSender)
+	h.svc.id = "uid-1"
+	trigger := func(id any) map[string]any {
+		return map[string]any{caller.TriggerMetadataKey: "github:acme/app", caller.TriggerAgentMetadataKey: id}
+	}
+	task := h.send(t, "", "review", trigger("uid-1"))
+	if refused := h.await(t, task.ID, a2a.TaskStateRejected); !strings.Contains(statusText(refused), "takes no trigger events") {
+		t.Fatalf("%q", statusText(refused))
+	}
+	h.svc.takesTriggers = true
+	for _, id := range []any{"uid-2", "", nil, 7} {
+		task := h.send(t, "", "review", trigger(id))
+		h.await(t, task.ID, a2a.TaskStateRejected)
+	}
+	task = h.send(t, "", "review", trigger("uid-1"))
+	<-h.fix.prompts
+	h.fix.release <- "No findings"
+	h.await(t, task.ID, a2a.TaskStateCompleted)
+}

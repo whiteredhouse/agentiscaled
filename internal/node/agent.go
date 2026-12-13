@@ -402,6 +402,10 @@ type agentService struct {
 	// id is the agent's ID in the network (agentConfig.UID), which a
 	// rename keeps, for its service metadata; "" for none.
 	id string
+	// takesTriggers says the node lets the agent take trigger events
+	// (takesTriggers): it starts a task that says it comes from a trigger
+	// (caller.TriggerMetadataKey) only then.
+	takesTriggers bool
 }
 
 type agentRun struct {
@@ -485,6 +489,25 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 		return nil, err
 	}
 	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
+}
+
+// takesTriggerOf reports whether the agent may start a task whose message
+// has metadata md: one that says it comes from a trigger only when the
+// agent takes trigger events and is the agent the task names by its ID,
+// not another that took its name in a reload.
+func (s *agentService) takesTriggerOf(md map[string]any) bool {
+	if _, ok := md[caller.TriggerMetadataKey]; !ok {
+		return true
+	}
+	id, _ := md[caller.TriggerAgentMetadataKey].(string)
+	return s.takesTriggers && s.id != "" && id == s.id
+}
+
+// busy reports whether the agent runs a task, so it refuses a new one.
+func (s *agentService) busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current != nil
 }
 
 // drain is the owner's drain of the agent, or nil while it takes new tasks.
@@ -1140,6 +1163,8 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		return nil, prior, why, meta
 	case strings.TrimSpace(request) == "":
 		return nil, prior, "refused: the request has no text", nil
+	case prior == nil && !s.takesTriggerOf(execCtx.Message.Metadata):
+		return nil, prior, "refused: " + s.name.String() + " takes no trigger events, or is not the agent the task names", nil
 	}
 	if first, ok := s.delivered.first(sender, execCtx.Message.ID); ok {
 		return nil, prior, fmt.Sprintf("refused: message %s was already delivered as task %s", execCtx.Message.ID, first), map[string]any{metaDuplicateOf: string(first)}
@@ -1210,6 +1235,9 @@ type agentActivity struct {
 	// ID is the node's ID for the agent, which a rename keeps. Only the
 	// service metadata carries it.
 	ID string `json:"-"`
+	// Triggers says the agent takes trigger events. Only the service
+	// metadata carries it, for the owner's console to offer the agent.
+	Triggers bool `json:"-"`
 }
 
 const (
@@ -1254,7 +1282,7 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.takesTriggers}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1312,6 +1340,9 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	}
 	if caller.ValidRuntime(a.Runtime) {
 		md[caller.RuntimeMetadataKey] = a.Runtime
+	}
+	if a.Triggers {
+		md[caller.TriggersMetadataKey] = caller.TriggerSourceGitHub
 	}
 	// "" says the agent runs its runtime's default model, so the key is
 	// there even then: only a node too old to say leaves it out, and so

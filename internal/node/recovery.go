@@ -244,9 +244,9 @@ var (
 	watchCheckEvery = 5 * time.Minute
 )
 
-// watchNetwork asks why while the node is cut off from its network, and
-// sends a halt once the answer is final.
-func watchNetwork(ctx context.Context, node networkProbe, d diagnosis) <-chan nodeHalt {
+// watchNetwork asks why while the node is cut off from its network, or at
+// once on recheck, and sends a halt once the answer is final.
+func watchNetwork(ctx context.Context, node networkProbe, d diagnosis, recheck <-chan struct{}) <-chan nodeHalt {
 	halted := make(chan nodeHalt, 1)
 	go func() {
 		var cutOffSince, lastCheck time.Time
@@ -256,6 +256,16 @@ func watchNetwork(ctx context.Context, node networkProbe, d diagnosis) <-chan no
 			select {
 			case <-ctx.Done():
 				return
+			case <-recheck:
+				// Another of the node's calls to the control service was
+				// refused as from a node the network no longer admits: the
+				// control service's own answer decides at once, whether or
+				// not the node is still connected.
+				if h := d.check(ctx, nil); h != nil {
+					halted <- *h
+					return
+				}
+				continue
 			case <-ticker.C:
 			}
 			if node.IsConnected() {
