@@ -472,6 +472,24 @@ func TestTriggerAnswersComment(t *testing.T) {
 	}
 }
 
+// A comment that starts "@App review" gets a review of the pull request
+// as it is now, posted on its head commit, whatever push started the last.
+func TestTriggerReviewsOnRequest(t *testing.T) {
+	h := newTriggerHarness(t)
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99, "command": "review"})
+	ev := inboxEvent{ID: 3, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.runner.tasks) != 1 || !strings.Contains(h.runner.tasks[0], "Review pull request #7") || !strings.Contains(h.runner.tasks[0], "asked for in a comment") || strings.Contains(h.runner.tasks[0], "what does this change?") {
+		t.Fatalf("tasks %v", h.runner.tasks)
+	}
+	if len(h.gh.reviews) != 1 || len(h.gh.comments) != 0 || h.gh.reviews[0]["commit_id"] != "abc123" || h.gh.reviews[0]["event"] != "COMMENT" {
+		t.Fatalf("reviews %v comments %v", h.gh.reviews, h.gh.comments)
+	}
+	if len(h.inbox.ackedLeases()) != 1 {
+		t.Fatal("not acknowledged")
+	}
+}
+
 // Pull requests from authors the repository doesn't trust, from forks, and
 // drafts start no task; the event is acknowledged without a token.
 func TestTriggerSkipsUntrustedEvents(t *testing.T) {
