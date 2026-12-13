@@ -12,13 +12,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 const testNetwork = "11111111-2222-3333-4444-555555555555"
@@ -38,6 +41,7 @@ type fakeInbox struct {
 	// lost are leases extend no longer renews.
 	lost         map[inboxLease]bool
 	tokenStatus  int
+	tokenLimited int
 	pullStatus   int
 	extendStatus int
 	tokens       int
@@ -131,6 +135,12 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.tokens++
+		if f.tokenLimited > 0 {
+			f.tokenLimited--
+			w.Header().Set("Retry-After", "1")
+			writeTestJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "GitHub rate limit"})
+			return
+		}
 		if f.tokenStatus != 0 {
 			writeTestJSON(w, f.tokenStatus, map[string]string{"error": "no token"})
 			return
@@ -174,6 +184,9 @@ type fakeGitHub struct {
 
 	mu         sync.Mutex
 	postStatus int
+	// limited posts are refused as rate limited, with limit's headers.
+	limited int
+	limit   http.Header
 	// pr is the pull request's JSON, as GitHub gives it.
 	pr       map[string]any
 	reviews  []map[string]string
@@ -228,6 +241,18 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
 			defer f.mu.Unlock()
+			if f.limited > 0 {
+				f.limited--
+				status := http.StatusTooManyRequests
+				if f.limit.Get("X-RateLimit-Remaining") == "0" {
+					status = http.StatusForbidden
+				}
+				for k, v := range f.limit {
+					w.Header()[k] = v
+				}
+				writeTestJSON(w, status, map[string]string{"message": "API rate limit exceeded"})
+				return
+			}
 			if f.postStatus != 0 {
 				w.WriteHeader(f.postStatus)
 				return
@@ -418,7 +443,7 @@ func TestTriggerFailures(t *testing.T) {
 		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0},
 		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0},
 		{"GitHub failing", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, false, 0},
-		{"GitHub forbids for now", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, false, 0},
+		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0},
 	} {
 		h := newTriggerHarness(t)
 		c.setup(h)
@@ -595,7 +620,7 @@ func TestTriggerRechecksAgentAtDispatch(t *testing.T) {
 func TestTriggerAgentsLeaveOutDrained(t *testing.T) {
 	dir := t.TempDir()
 	agent := func(name string) *runningAgent {
-		c := agentConfig{Name: name, Triggers: []string{triggerGitHub}}
+		c := agentConfig{Name: name, Runtime: "codex", OwnConfig: true, NoNetwork: true, Triggers: []string{triggerGitHub}}
 		return &runningAgent{hostedAgent: &hostedAgent{agentConfig: c, svc: &agentService{drainFile: drainPath(dir, c.stateKey())}}, saved: c}
 	}
 	busy, drained := agent("busy"), agent("drained")
@@ -713,5 +738,144 @@ func TestTriggerPromptCutsDiff(t *testing.T) {
 	}
 	if got := cut(strings.Repeat("é", 10), 5); !strings.HasSuffix(got, "[cut]") || strings.ToValidUTF8(got, "?") != got {
 		t.Fatalf("cut %q", got)
+	}
+}
+
+// Only an agent that runs a trigger's task read-only, confined to its own
+// directory, with none of the owner's configuration and no other agent to
+// call, takes triggers: the node refuses settings that say otherwise.
+func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
+	safe := agentConfig{Name: "reviewer", Runtime: "claude", OwnConfig: true, NoNetwork: true, Triggers: []string{triggerGitHub}}
+	if err := triggersError(safe); err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(a *agentConfig){
+		"owner's configuration": func(a *agentConfig) { a.OwnConfig = false },
+		"network":               func(a *agentConfig) { a.NoNetwork = false },
+		"other runtime":         func(a *agentConfig) { a.Runtime = "opencode" },
+		"over ACP":              func(a *agentConfig) { a.ACP = true },
+	} {
+		a := safe
+		change(&a)
+		if err := triggersError(a); err == nil {
+			t.Fatalf("%s: taken", name)
+		}
+		if err := agentsTogether([]agentConfig{a}, t.TempDir()); err == nil || !strings.Contains(err.Error(), "-triggers") {
+			t.Fatalf("%s: %v", name, err)
+		}
+		a.Triggers = nil
+		if err := triggersError(a); err != nil {
+			t.Fatalf("%s without triggers: %v", name, err)
+		}
+	}
+	// A node never hands a trigger to such an agent, whatever its settings
+	// say.
+	dir := t.TempDir()
+	unsafe := safe
+	unsafe.OwnConfig = false
+	h := &agentHost{running: []*runningAgent{{hostedAgent: &hostedAgent{agentConfig: unsafe, svc: &agentService{drainFile: drainPath(dir, "reviewer")}}, saved: unsafe}}}
+	if got := h.triggerAgents(); len(got) != 0 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+// fakeTaskClient plays the node's API for callerRunner: Send starts a
+// task, and Watch ends as its context does, before it reads the task.
+type fakeTaskClient struct {
+	mu        sync.Mutex
+	cancelled []string
+}
+
+func (c *fakeTaskClient) Send(context.Context, caller.Target, string, string) (caller.Task, error) {
+	return caller.Task{TaskID: "task-1", State: "working"}, nil
+}
+
+func (c *fakeTaskClient) Watch(ctx context.Context, _ caller.Target, _ a2a.TaskID, _ time.Duration, _ func(string)) (caller.Task, error) {
+	<-ctx.Done()
+	return caller.Task{}, ctx.Err()
+}
+
+func (c *fakeTaskClient) Cancel(_ context.Context, _ caller.Target, id string) (caller.Task, error) {
+	c.mu.Lock()
+	c.cancelled = append(c.cancelled, id)
+	c.mu.Unlock()
+	return caller.Task{TaskID: id, State: "cancelled", Terminal: "cancelled"}, nil
+}
+
+// A lease that ends before the node first reads its task cancels the task
+// Send started, by its ID.
+func TestCallerRunnerCancelsTheSentTask(t *testing.T) {
+	c := &fakeTaskClient{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, done, err := (callerRunner{client: c}).runTask(ctx, "reviewer", "review"); err == nil || done {
+		t.Fatalf("done %v err %v", done, err)
+	}
+	if !slices.Equal(c.cancelled, []string{"task-1"}) {
+		t.Fatalf("cancelled %v", c.cancelled)
+	}
+}
+
+// An event that names no agent goes to one that runs no task, when one
+// does; an event that names one waits for it.
+func TestTriggerPicksAFreeAgent(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.t.agents = func() []triggerAgent {
+		return []triggerAgent{{ID: "a", Name: "a", Sources: []string{triggerGitHub}, Busy: true}, {ID: "b", Name: "b", Sources: []string{triggerGitHub}}}
+	}
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	if !slices.Equal(h.runner.agents, []string{"b"}) {
+		t.Fatalf("ran with %v", h.runner.agents)
+	}
+	if got, ok := h.t.freeAgentFor(inboxEvent{Source: triggerGitHub, Agent: "a"}); !ok || got.ID != "a" {
+		t.Fatalf("named event: %v %v", got, ok)
+	}
+}
+
+// While GitHub limits the App, the node waits as long as GitHub says,
+// holding the lease, and tries again within the same attempt: for the
+// control service's token, and for its own calls, by Retry-After or until
+// a spent limit resets.
+func TestTriggerWaitsOutRateLimits(t *testing.T) {
+	for name, setup := range map[string]func(h *triggerHarness){
+		"token":       func(h *triggerHarness) { h.inbox.tokenLimited = 1 },
+		"retry after": func(h *triggerHarness) { h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"1"}} },
+		"spent limit": func(h *triggerHarness) {
+			h.gh.limited = 1
+			h.gh.limit = http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {strconv.FormatInt(time.Now().Unix(), 10)}}
+		},
+	} {
+		h := newTriggerHarness(t)
+		setup(h)
+		start := time.Now()
+		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+		if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 1 || time.Since(start) < 900*time.Millisecond {
+			t.Fatalf("%s: reviews %d acked %v after %s", name, len(h.gh.reviews), h.inbox.ackedLeases(), time.Since(start))
+		}
+	}
+}
+
+func TestGitHubRetryAfter(t *testing.T) {
+	date := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		status  int
+		headers map[string]string
+		message string
+		want    time.Duration
+	}{
+		{http.StatusTooManyRequests, map[string]string{"Retry-After": "30"}, "", 30 * time.Second},
+		{http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": strconv.FormatInt(date.Add(10*time.Minute).Unix(), 10), "Date": date.Format(http.TimeFormat)}, "", 10*time.Minute + time.Second},
+		{http.StatusForbidden, nil, "You have exceeded a secondary rate limit.", time.Minute},
+		{http.StatusTooManyRequests, nil, "", time.Minute},
+		{http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "12"}, "Resource not accessible by integration", 0},
+		{http.StatusNotFound, map[string]string{"Retry-After": "30"}, "", 0},
+	} {
+		resp := &http.Response{StatusCode: c.status, Header: http.Header{}}
+		for k, v := range c.headers {
+			resp.Header.Set(k, v)
+		}
+		if got := githubRetryAfter(resp, c.message); got != c.want {
+			t.Fatalf("%d %v %q: %s, want %s", c.status, c.headers, c.message, got, c.want)
+		}
 	}
 }

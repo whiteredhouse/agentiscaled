@@ -436,6 +436,9 @@ func agentsTogether(agents []agentConfig, dataDir string) error {
 		if keys[a.stateKey()] {
 			return fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
 		}
+		if err := triggersError(a); err != nil {
+			return fmt.Errorf("agent %s: -triggers: %w", caller.ShownAgentName(name), err)
+		}
 		keys[a.stateKey()] = true
 		if a.UID == "" {
 			continue

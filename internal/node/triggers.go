@@ -116,7 +116,29 @@ func validTriggers(flag, list string) ([]string, error) {
 }
 
 // triggersFlagUsage is -triggers' usage in agent add and agent set.
-const triggersFlagUsage = "Trigger sources whose events start tasks for the agent, comma-separated: github takes pull requests and @mentions from the repositories your network linked to the Agentiscale GitHub App, and posts the agent's answer as a review comment"
+const triggersFlagUsage = "Trigger sources whose events start tasks for the agent, comma-separated: github takes pull requests and @mentions from the repositories your network linked to the Agentiscale GitHub App, and posts the agent's answer as a review comment. Only a codex or claude agent with -owner-config=false and -network=false takes them"
+
+// triggersError says why agent a may not take the trigger sources it is
+// set to, nil when it may. A trigger's task is written by people outside
+// the node and its answer is posted unattended, so the agent runs it
+// read-only and confined to its own directory, with none of the owner's
+// tools, MCP servers or sign-ins, and calls no other agent: the isolated
+// configuration of codex and claude (-owner-config=false), the only
+// runtimes whose isolated configuration is read-only, without the network
+// (-network=false).
+func triggersError(a agentConfig) error {
+	switch {
+	case len(a.Triggers) == 0:
+		return nil
+	case a.Runtime != "codex" && a.Runtime != "claude" || a.ACP:
+		return errors.New("only a codex or claude agent, not run over ACP, takes triggers: theirs is the only isolated configuration that is read-only")
+	case a.policy().OwnerConfig:
+		return errors.New("an agent that takes triggers runs with an isolated read-only configuration, not your own: set -owner-config=false")
+	case !a.NoNetwork:
+		return errors.New("an agent that takes triggers calls no other agent: set -network=false")
+	}
+	return nil
+}
 
 // --- The control service's inbox ---
 
@@ -524,7 +546,7 @@ func (t *triggerInbox) keepLease(ctx context.Context, l inboxLease, d time.Durat
 func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, text string) (string, string, bool, error) {
 	giveUp := time.Now().Add(triggerBusyWait)
 	for {
-		agent, ok := agentFor(ev, t.agents())
+		agent, ok := t.freeAgentFor(ev)
 		if !ok {
 			return "", "", false, errors.New("no agent here takes the event now")
 		}
@@ -543,6 +565,24 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, text string)
 			return agent.Name, "", false, ctx.Err()
 		}
 	}
+}
+
+// freeAgentFor picks ev's agent from the agents as the node hosts them
+// now: the one ev names, or for an event that names none, one that takes
+// its source and runs no task, else the first that takes it.
+func (t *triggerInbox) freeAgentFor(ev inboxEvent) (triggerAgent, bool) {
+	agents := t.agents()
+	if ev.Agent == "" {
+		t.mu.Lock()
+		i := slices.IndexFunc(agents, func(a triggerAgent) bool {
+			return slices.Contains(a.Sources, ev.Source) && !a.Busy && !t.running[a.ID]
+		})
+		t.mu.Unlock()
+		if i >= 0 {
+			return agents[i], true
+		}
+	}
+	return agentFor(ev, agents)
 }
 
 // take marks the agent with ID id as running a trigger task, unless it
@@ -585,7 +625,7 @@ func (h *agentHost) triggerAgents() []triggerAgent {
 	defer h.mu.RUnlock()
 	var out []triggerAgent
 	for _, r := range h.running {
-		if len(r.saved.Triggers) == 0 || r.svc.drain() != nil {
+		if len(r.saved.Triggers) == 0 || triggersError(r.saved) != nil || r.svc.drain() != nil {
 			continue
 		}
 		out = append(out, triggerAgent{ID: r.saved.stateKey(), Name: r.Name, Sources: slices.Clone(r.saved.Triggers), Busy: r.svc.busy()})
@@ -596,7 +636,14 @@ func (h *agentHost) triggerAgents() []triggerAgent {
 // callerRunner runs an event's task as the node's owner would with
 // `agentiscaled task send`, through the node's own API, so it counts and
 // shows like any other task of the agent.
-type callerRunner struct{ client *caller.Client }
+type callerRunner struct{ client taskClient }
+
+// taskClient is what callerRunner needs of caller.Client.
+type taskClient interface {
+	Send(ctx context.Context, target caller.Target, text, taskID string) (caller.Task, error)
+	Watch(ctx context.Context, target caller.Target, id a2a.TaskID, wait time.Duration, notify func(string)) (caller.Task, error)
+	Cancel(ctx context.Context, target caller.Target, id string) (caller.Task, error)
+}
 
 func (r callerRunner) runTask(ctx context.Context, agent, text string) (string, bool, error) {
 	name, err := caller.ParseAgentName(agent)
@@ -604,22 +651,25 @@ func (r callerRunner) runTask(ctx context.Context, agent, text string) (string, 
 		return "", false, err
 	}
 	target := caller.Target{Service: name}
-	task, err := r.client.Send(ctx, target, text, "")
+	sent, err := r.client.Send(ctx, target, text, "")
 	if err != nil {
 		return "", false, err
 	}
-	task, err = r.client.Watch(ctx, target, a2a.TaskID(task.TaskID), triggerTaskWait, nil)
+	// Watch can end before it reads the task, with none: the task is
+	// cancelled by the ID Send gave.
+	id := sent.TaskID
+	task, err := r.client.Watch(ctx, target, a2a.TaskID(id), triggerTaskWait, nil)
 	switch {
 	case err == nil && task.State == caller.StateName(a2a.TaskStateRejected):
 		return "", false, fmt.Errorf("%w: %s", errTaskRefused, task.Message)
 	case err == nil && task.State == caller.StateName(a2a.TaskStateInputRequired):
 		// A question no one is there to answer: the task ends without one.
-		r.cancel(ctx, target, task.TaskID)
+		r.cancel(ctx, target, id)
 		return "", false, nil
 	case err != nil || task.Terminal == "":
 		// The lease was lost, the node is stopping, or the task outran its
 		// wait: it would answer no one.
-		r.cancel(ctx, target, task.TaskID)
+		r.cancel(ctx, target, id)
 		if err == nil {
 			err = errors.New("the task did not end in time")
 		}

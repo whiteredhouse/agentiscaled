@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -75,7 +76,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, why)
 		return
 	}
-	tok, err := t.inbox.token(ctx, ev.lease())
+	tok, err := t.token(ctx, ev)
 	if err != nil {
 		var refused *inboxError
 		if errors.As(err, &refused) && refused.Status == http.StatusConflict {
@@ -88,7 +89,11 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		log.Printf("triggers: %s: no token: %v; the event is taken again later", ev.Subject, err)
 		return
 	}
-	pr, err := t.github.pull(ctx, tok, data.Number)
+	var pr pullRequest
+	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
+		pr, err = t.github.pull(ctx, tok, data.Number)
+		return err
+	})
 	if err != nil {
 		t.githubFailed(ctx, ev, "read", err)
 		return
@@ -107,7 +112,11 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	if ev.Attempt > 1 {
 		// An earlier attempt may have posted and lost its acknowledgement.
-		posted, err := t.github.posted(ctx, tok, ev, data)
+		var posted bool
+		err := t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
+			posted, err = t.github.posted(ctx, tok, ev, data)
+			return err
+		})
 		if err != nil {
 			t.githubFailed(ctx, ev, "read", err)
 			return
@@ -117,7 +126,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 			return
 		}
 	}
-	if err := t.github.read(ctx, tok, &pr, data); err != nil {
+	if err := t.githubCall(ctx, ev, &tok, func(tok githubToken) error { return t.github.read(ctx, tok, &pr, data) }); err != nil {
 		t.githubFailed(ctx, ev, "read", err)
 		return
 	}
@@ -136,25 +145,71 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.ack(ctx, ev)
 		return
 	}
-	// The post must end while the node holds the lease: after it, another
-	// node may have the event.
-	if !t.keepLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
+	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) error {
+		// The post must end while the node holds the lease: after it,
+		// another node may have the event.
+		if !t.keepLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
+			return errLeaseEnding
+		}
+		return t.github.post(ctx, tok, ev, data, pr, answer)
+	})
+	if errors.Is(err, errLeaseEnding) {
 		log.Printf("triggers: %s: the lease ends before the answer could be posted; the event is taken again later", ev.Subject)
 		return
 	}
-	// The task can take longer than its token lasts.
-	if time.Until(tok.ExpiresAt) < 5*time.Minute {
-		if tok, err = t.inbox.token(ctx, ev.lease()); err != nil {
-			log.Printf("triggers: %s: no token to post with: %v; the event is taken again later", ev.Subject, err)
-			return
-		}
-	}
-	if err := t.github.post(ctx, tok, ev, data, pr, answer); err != nil {
+	if err != nil {
 		t.githubFailed(ctx, ev, "post", err)
 		return
 	}
 	log.Printf("triggers: %s: posted agent %s's answer", ev.Subject, agent)
 	t.ack(ctx, ev)
+}
+
+// errLeaseEnding says the node would not hold an event's lease to the
+// end of a GitHub call.
+var errLeaseEnding = errors.New("the lease ends too soon")
+
+// token gets the event's token. While GitHub limits the control service's
+// calls for it, it waits as long as GitHub says (the control service's
+// Retry-After), holding the lease, rather than give the event up to an
+// attempt that would fail the same.
+func (t *triggerInbox) token(ctx context.Context, ev inboxEvent) (githubToken, error) {
+	for {
+		tok, err := t.inbox.token(ctx, ev.lease())
+		var refused *inboxError
+		if !errors.As(err, &refused) || refused.Status != http.StatusServiceUnavailable || refused.RetryAfter <= 0 {
+			return tok, err
+		}
+		log.Printf("triggers: %s: no token while GitHub limits the App; trying again in %s", ev.Subject, refused.RetryAfter)
+		if !sleepCtx(ctx, refused.RetryAfter) {
+			return githubToken{}, ctx.Err()
+		}
+	}
+}
+
+// githubCall runs call with the event's token tok. While GitHub limits
+// the token's calls, it waits as long as GitHub says, holding the lease,
+// and calls again, so a limit uses up none of the event's attempts. Before
+// each call it gets a new token when tok expires within 5 minutes.
+func (t *triggerInbox) githubCall(ctx context.Context, ev inboxEvent, tok *githubToken, call func(githubToken) error) error {
+	for {
+		if time.Until(tok.ExpiresAt) < 5*time.Minute {
+			fresh, err := t.token(ctx, ev)
+			if err != nil {
+				return err
+			}
+			*tok = fresh
+		}
+		err := call(*tok)
+		var limited *githubStatusError
+		if !errors.As(err, &limited) || limited.RetryAfter <= 0 {
+			return err
+		}
+		log.Printf("triggers: %s: GitHub limits the App's calls; trying again in %s", ev.Subject, limited.RetryAfter)
+		if !sleepCtx(ctx, limited.RetryAfter) {
+			return ctx.Err()
+		}
+	}
 }
 
 // skip acknowledges an event that starts no task, saying why.
@@ -217,15 +272,58 @@ func (g githubAPI) url(path string) string {
 	return strings.TrimSuffix(base, "/") + path
 }
 
-// githubStatusError is GitHub's refusal of a call.
-type githubStatusError struct{ Status int }
+// githubStatusError is GitHub's refusal of a call. RetryAfter is set when
+// GitHub limits the token's calls: how long to wait before calling again.
+type githubStatusError struct {
+	Status     int
+	RetryAfter time.Duration
+}
 
-func (e *githubStatusError) Error() string { return fmt.Sprintf("status %d", e.Status) }
+func (e *githubStatusError) Error() string {
+	if e.RetryAfter > 0 {
+		return fmt.Sprintf("status %d, rate limited for %s", e.Status, e.RetryAfter)
+	}
+	return fmt.Sprintf("status %d", e.Status)
+}
 
 // permanent reports whether calling again would fail the same: a 4xx
 // other than a rate limit.
 func (e *githubStatusError) permanent() bool {
-	return e.Status >= 400 && e.Status < 500 && e.Status != http.StatusTooManyRequests && e.Status != http.StatusForbidden
+	return e.Status >= 400 && e.Status < 500 && e.RetryAfter == 0
+}
+
+// githubRateLimitWait is how long GitHub asks a limited caller to wait
+// when it says no time: at least a minute.
+const githubRateLimitWait = time.Minute
+
+// githubRetryAfter is how long GitHub's answer resp, with its message,
+// says to wait before calling again, 0 when it limits nothing, as GitHub's
+// REST API documents its rate limits: Retry-After when it is there; for
+// a spent primary limit, until X-RateLimit-Reset, read against the
+// answer's Date; else, for a 429 or a 403 that says it is a secondary
+// rate limit, a minute.
+func githubRetryAfter(resp *http.Response, message string) time.Duration {
+	if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests {
+		return 0
+	}
+	if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			now := time.Now()
+			if at, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+				now = at
+			}
+			// The reset is to the second; one more is past it.
+			return max(time.Unix(reset, 0).Sub(now)+time.Second, time.Second)
+		}
+		return githubRateLimitWait
+	}
+	if resp.StatusCode == http.StatusTooManyRequests || strings.Contains(strings.ToLower(message), "secondary rate limit") {
+		return githubRateLimitWait
+	}
+	return 0
 }
 
 func (g githubAPI) do(ctx context.Context, tok githubToken, method, path, accept string, body any, limit int64) ([]byte, error) {
@@ -253,7 +351,11 @@ func (g githubAPI) do(ctx context.Context, tok githubToken, method, path, accept
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, &githubStatusError{resp.StatusCode}
+		var answer struct {
+			Message string `json:"message"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&answer)
+		return nil, &githubStatusError{Status: resp.StatusCode, RetryAfter: githubRetryAfter(resp, answer.Message)}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }
