@@ -402,6 +402,10 @@ type agentService struct {
 	// id is the agent's ID in the network (agentConfig.UID), which a
 	// rename keeps, for its service metadata; "" for none.
 	id string
+	// triggers are the sources and repositories whose events the agent
+	// takes (agentConfig.Triggers): it starts a task that says it comes
+	// from one (caller.TriggerMetadataKey) only when it names one of them.
+	triggers []string
 }
 
 type agentRun struct {
@@ -485,6 +489,19 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 		return nil, err
 	}
 	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
+}
+
+// takesTriggerOf reports whether the agent may start a task whose message
+// has metadata md: one that says it comes from a trigger only when the
+// agent takes that trigger's events.
+func (s *agentService) takesTriggerOf(md map[string]any) bool {
+	v, ok := md[caller.TriggerMetadataKey]
+	if !ok {
+		return true
+	}
+	trigger, _ := v.(string)
+	source, repo, _ := strings.Cut(trigger, ":")
+	return takesTrigger(s.triggers, source, repo)
 }
 
 // busy reports whether the agent runs a task, so it refuses a new one.
@@ -1147,6 +1164,8 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		return nil, prior, why, meta
 	case strings.TrimSpace(request) == "":
 		return nil, prior, "refused: the request has no text", nil
+	case prior == nil && !s.takesTriggerOf(execCtx.Message.Metadata):
+		return nil, prior, "refused: " + s.name.String() + " takes no events of the trigger the task comes from", nil
 	}
 	if first, ok := s.delivered.first(sender, execCtx.Message.ID); ok {
 		return nil, prior, fmt.Sprintf("refused: message %s was already delivered as task %s", execCtx.Message.ID, first), map[string]any{metaDuplicateOf: string(first)}

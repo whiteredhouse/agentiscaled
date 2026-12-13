@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -83,20 +84,29 @@ var (
 // defaultGitHubAPI is GitHub's REST API.
 const defaultGitHubAPI = "https://api.github.com"
 
-// triggerAgent is an agent the node hosts that takes a trigger source.
+// triggerAgent is an agent the node hosts that takes trigger events.
 type triggerAgent struct {
 	// ID is the node's ID for the agent (agentConfig.stateKey), which an
 	// event may name and the inbox pull lists.
 	ID string
 	// Name is the agent's name in the network, which tasks are sent to.
-	Name    string
-	Sources []string
+	Name string
+	// Triggers are the sources and repositories the agent takes events
+	// from, as source:owner/name (agentConfig.Triggers).
+	Triggers []string
 	// Busy says the agent runs a task, so it would refuse another now.
 	Busy bool
 }
 
-// validTriggers checks the list flag gives and returns it sorted, without
-// repeats; "" is none.
+// githubRepoName is a GitHub repository's full name, owner/name.
+var githubRepoName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$`)
+
+// validTriggers checks the list flag gives, each a source and the
+// repository whose events the agent takes, as github:owner/name, and
+// returns it sorted, without repeats (GitHub names differ in case only as
+// written); "" is none. An agent can read its directory and its answers
+// are posted where the event came from, so it takes events only of the
+// repositories it is set to.
 func validTriggers(flag, list string) ([]string, error) {
 	var out []string
 	for s := range strings.SplitSeq(list, ",") {
@@ -104,10 +114,14 @@ func validTriggers(flag, list string) ([]string, error) {
 		if s == "" {
 			continue
 		}
-		if !slices.Contains(triggerSources, s) {
-			return nil, fmt.Errorf("-%s: %q is not a trigger source (%s)", flag, s, strings.Join(triggerSources, ", "))
+		source, repo, _ := strings.Cut(s, ":")
+		if !slices.Contains(triggerSources, source) {
+			return nil, fmt.Errorf("-%s: %q is not a trigger source (%s) and a repository, such as github:owner/name", flag, s, strings.Join(triggerSources, ", "))
 		}
-		if !slices.Contains(out, s) {
+		if !githubRepoName.MatchString(repo) {
+			return nil, fmt.Errorf("-%s: %q names no repository: give each one the agent takes events of, such as %s:owner/name", flag, s, source)
+		}
+		if !slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, s) }) {
 			out = append(out, s)
 		}
 	}
@@ -115,8 +129,13 @@ func validTriggers(flag, list string) ([]string, error) {
 	return out, nil
 }
 
+// takesTrigger reports whether triggers name source's repository repo.
+func takesTrigger(triggers []string, source, repo string) bool {
+	return repo != "" && slices.ContainsFunc(triggers, func(t string) bool { return strings.EqualFold(t, source+":"+repo) })
+}
+
 // triggersFlagUsage is -triggers' usage in agent add and agent set.
-const triggersFlagUsage = "Trigger sources whose events start tasks for the agent, comma-separated: github takes pull requests and @mentions from the repositories your network linked to the Agentiscale GitHub App, and posts the agent's answer as a review comment. Only a codex or claude agent with -owner-config=false and -network=false takes them"
+const triggersFlagUsage = "Repositories whose events start tasks for the agent, comma-separated, as github:owner/name: it takes pull requests and @mentions from those your network linked to the Agentiscale GitHub App, and posts its answer as a review comment. Only a codex or claude agent with -owner-config=false and -network=false takes them; it can read its directory, so give it one with nothing the repositories may not see"
 
 // triggersError says why agent a may not take the trigger sources it is
 // set to, nil when it may. A trigger's task is written by people outside
@@ -302,6 +321,21 @@ func (c inboxClient) extend(ctx context.Context, leases []inboxLease) ([]extende
 	return out.Extended, err
 }
 
+// deferLease gives the event of lease back to the control service until
+// delay from now, without spending an attempt, and reports whether it
+// still held the lease to give back.
+func (c inboxClient) deferLease(ctx context.Context, lease inboxLease, delay time.Duration) (bool, error) {
+	var out struct {
+		Deferred []inboxLease `json:"deferred"`
+	}
+	leases := []inboxLease{lease}
+	delayMs := max(delay.Milliseconds(), 1)
+	_, err := c.call(ctx, "/v1/node-inbox/defer", func(pid string, ts int64) []byte {
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-defer", c.network, pid, ts, leases), "\n%d", delayMs)
+	}, map[string]any{"leases": leases, "delay_ms": delayMs}, &out)
+	return slices.Contains(out.Deferred, lease), err
+}
+
 // githubToken is an installation token for one event.
 type githubToken struct {
 	Token      string    `json:"token"`
@@ -327,9 +361,11 @@ func (c inboxClient) token(ctx context.Context, lease inboxLease) (githubToken, 
 // taskRunner runs a task with one of the node's agents and returns its
 // answer: done is false when the task ended without one (it failed, timed
 // out, was cancelled or asked a question no one answers). A task the agent
-// refused to start returns errTaskRefused.
+// refused to start returns errTaskRefused. trigger is the source and
+// repository the task comes from (source:owner/name), which the agent
+// itself checks it takes before it starts the task (caller.TriggerMetadataKey).
 type taskRunner interface {
-	runTask(ctx context.Context, agent, text string) (answer string, done bool, err error)
+	runTask(ctx context.Context, agent, text, trigger string) (answer string, done bool, err error)
 }
 
 // errTaskRefused is an agent's refusal of a new task: it runs another, is
@@ -537,22 +573,25 @@ func (t *triggerInbox) keepLease(ctx context.Context, l inboxLease, d time.Durat
 	return t.leaseLeft(l) >= d
 }
 
-// dispatch runs ev's task once its agent is free and returns the agent's
-// name, its answer and whether it gave one. The agent is picked again
-// right before the task starts, from the agents as the node hosts them
-// then: one set to take no more triggers, or drained, gets no task. An
-// agent runs one task at a time, so the event waits while its agent runs
-// another, up to triggerBusyWait; err is set when the task did not run.
-func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, text string) (string, string, bool, error) {
+// dispatch runs ev's task, from repository repo, once its agent is free
+// and returns the agent's name, its answer and whether it gave one. The
+// agent is picked again right before the task starts, from the agents as
+// the node hosts them then: one set to take no more of the repository's
+// events, or drained, gets no task; and the agent that the task reaches by
+// its name checks again that it takes them before it starts it, so a
+// reload in between can't hand it to another. An agent runs one task at a
+// time, so the event waits while its agent runs another, up to
+// triggerBusyWait; err is set when the task did not run.
+func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text string) (string, string, bool, error) {
 	giveUp := time.Now().Add(triggerBusyWait)
 	for {
-		agent, ok := t.freeAgentFor(ev)
+		agent, ok := t.freeAgentFor(ev, repo)
 		if !ok {
 			return "", "", false, errors.New("no agent here takes the event now")
 		}
 		if !agent.Busy && t.take(agent.ID) {
 			log.Printf("triggers: %s %s: task for %s", ev.Event, ev.Subject, agent.Name)
-			answer, done, err := t.runner.runTask(ctx, agent.Name, text)
+			answer, done, err := t.runner.runTask(ctx, agent.Name, text, ev.Source+":"+repo)
 			t.free(agent.ID)
 			if !errors.Is(err, errTaskRefused) {
 				return agent.Name, answer, done, err
@@ -570,19 +609,19 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, text string)
 // freeAgentFor picks ev's agent from the agents as the node hosts them
 // now: the one ev names, or for an event that names none, one that takes
 // its source and runs no task, else the first that takes it.
-func (t *triggerInbox) freeAgentFor(ev inboxEvent) (triggerAgent, bool) {
+func (t *triggerInbox) freeAgentFor(ev inboxEvent, repo string) (triggerAgent, bool) {
 	agents := t.agents()
 	if ev.Agent == "" {
 		t.mu.Lock()
 		i := slices.IndexFunc(agents, func(a triggerAgent) bool {
-			return slices.Contains(a.Sources, ev.Source) && !a.Busy && !t.running[a.ID]
+			return takesTrigger(a.Triggers, ev.Source, repo) && !a.Busy && !t.running[a.ID]
 		})
 		t.mu.Unlock()
 		if i >= 0 {
 			return agents[i], true
 		}
 	}
-	return agentFor(ev, agents)
+	return agentFor(ev, repo, agents)
 }
 
 // take marks the agent with ID id as running a trigger task, unless it
@@ -628,7 +667,7 @@ func (h *agentHost) triggerAgents() []triggerAgent {
 		if len(r.saved.Triggers) == 0 || triggersError(r.saved) != nil || r.svc.drain() != nil {
 			continue
 		}
-		out = append(out, triggerAgent{ID: r.saved.stateKey(), Name: r.Name, Sources: slices.Clone(r.saved.Triggers), Busy: r.svc.busy()})
+		out = append(out, triggerAgent{ID: r.saved.stateKey(), Name: r.Name, Triggers: slices.Clone(r.saved.Triggers), Busy: r.svc.busy()})
 	}
 	return out
 }
@@ -640,18 +679,18 @@ type callerRunner struct{ client taskClient }
 
 // taskClient is what callerRunner needs of caller.Client.
 type taskClient interface {
-	Send(ctx context.Context, target caller.Target, text, taskID string) (caller.Task, error)
+	SendWithMetadata(ctx context.Context, target caller.Target, text string, metadata map[string]any) (caller.Task, error)
 	Watch(ctx context.Context, target caller.Target, id a2a.TaskID, wait time.Duration, notify func(string)) (caller.Task, error)
 	Cancel(ctx context.Context, target caller.Target, id string) (caller.Task, error)
 }
 
-func (r callerRunner) runTask(ctx context.Context, agent, text string) (string, bool, error) {
+func (r callerRunner) runTask(ctx context.Context, agent, text, trigger string) (string, bool, error) {
 	name, err := caller.ParseAgentName(agent)
 	if err != nil {
 		return "", false, err
 	}
 	target := caller.Target{Service: name}
-	sent, err := r.client.Send(ctx, target, text, "")
+	sent, err := r.client.SendWithMetadata(ctx, target, text, map[string]any{caller.TriggerMetadataKey: trigger})
 	if err != nil {
 		return "", false, err
 	}

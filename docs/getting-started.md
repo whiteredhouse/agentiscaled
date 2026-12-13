@@ -432,19 +432,22 @@ for an example.
 ## Take work from GitHub
 
 Once your network has linked the Agentiscale GitHub App to repositories, an
-agent can take their events. Give it a directory of its own, such as a clone of
-the repository, since it can read that directory and its answers are posted
-without you seeing them first:
+agent can take the events of those you name. Give it a directory of its own,
+such as a clone of the repository, since it can read that directory and its
+answers are posted on the repository without you seeing them first:
 
 ```sh
 agentiscaled agent add claude -name reviewer -dir ~/review/app \
-  -owner-config=false -network=false -triggers github
+  -owner-config=false -network=false -triggers github:acme/app
 ```
 
-Each new pull request, one marked ready for review, given new commits or
-reopened, becomes a task for the agent, and its answer is posted on the pull
-request as a review comment by the App. A comment that mentions the App gets
-the agent's answer as a reply. `agent set reviewer -triggers=` stops it.
+Each new pull request of `acme/app`, one marked ready for review, given new
+commits or reopened, becomes a task for the agent, and its answer is posted on
+the pull request as a review comment by the App. A comment that mentions the
+App gets the agent's answer as a reply. An agent takes events only of the
+repositories it names, comma-separated, so keep anything in its directory
+that one of them may not see out of it. `agent set reviewer -triggers=` stops
+it.
 
 What a pull request says can try to steer the agent, so only a codex or claude
 agent with its own isolated configuration (`-owner-config=false`) and no access
@@ -461,11 +464,12 @@ MCP servers, and signs in on its own, apart from you.
   its task, marked as text written by others, and never the token. Its answer
   is a comment: it never approves or requests changes.
 - The node takes events only while it hosts an agent set to take them. With
-  several such agents on your network, each event goes to one of them. An
-  event a node could not handle, such as when GitHub is unreachable, goes to a
-  node again a few minutes later. While GitHub limits the App's calls, the node
-  waits as long as GitHub asks and tries again. An event waits while its agent
-  runs another task; a drained agent takes none.
+  several agents on your network that take a repository's events, each event
+  goes to one of them. An event a node could not handle, such as when GitHub
+  is unreachable, goes to a node again a few minutes later. While GitHub
+  limits the App's calls, the node gives the event back until GitHub takes
+  calls again, which doesn't count as one of its tries. An event waits while
+  its agent runs another task; a drained agent takes none.
 
 ## More than one node on a machine
 

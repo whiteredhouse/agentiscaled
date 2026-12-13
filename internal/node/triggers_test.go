@@ -42,6 +42,9 @@ type fakeInbox struct {
 	lost         map[inboxLease]bool
 	tokenStatus  int
 	tokenLimited int
+	deferStatus  int
+	deferred     []inboxLease
+	deferDelays  []int64
 	pullStatus   int
 	extendStatus int
 	tokens       int
@@ -125,6 +128,31 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			}
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"extended": out})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/defer", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases  []inboxLease `json:"leases"`
+			DelayMs int64        `json:"delay_ms"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s := make([]string, len(req.Leases))
+		for i, l := range req.Leases {
+			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
+		}
+		if !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-defer\n%s\n%s\n%d\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), req.DelayMs)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.deferStatus != 0 {
+			writeTestJSON(w, f.deferStatus, map[string]string{"error": "not found"})
+			return
+		}
+		f.deferred = append(f.deferred, req.Leases...)
+		f.deferDelays = append(f.deferDelays, req.DelayMs)
+		writeTestJSON(w, http.StatusOK, map[string]any{"deferred": req.Leases})
 	})
 	mux.HandleFunc("POST /v1/node-inbox/token", func(w http.ResponseWriter, r *http.Request) {
 		l, ok := leases(r, "agentiscale-node-inbox-token")
@@ -280,22 +308,25 @@ func writeTestJSON(w http.ResponseWriter, status int, v any) {
 // fakeRunner answers each task, or blocks until its context ends. It
 // refuses the first refuse tasks, as a busy agent does.
 type fakeRunner struct {
-	mu      sync.Mutex
-	tasks   []string
-	agents  []string
-	answer  string
-	done    bool
-	err     error
-	block   bool
-	started chan struct{}
-	refuse  int
+	mu       sync.Mutex
+	tasks    []string
+	agents   []string
+	triggers []string
+	answer   string
+	done     bool
+	err      error
+	block    bool
+	started  chan struct{}
+	refuse   int
 	// delay is how long each task takes; at and most count the tasks
 	// running at once.
 	delay    time.Duration
 	at, most int
+	// onTask runs as each task does.
+	onTask func()
 }
 
-func (r *fakeRunner) runTask(ctx context.Context, agent, text string) (string, bool, error) {
+func (r *fakeRunner) runTask(ctx context.Context, agent, text, trigger string) (string, bool, error) {
 	r.mu.Lock()
 	if r.refuse > 0 {
 		r.refuse--
@@ -304,11 +335,15 @@ func (r *fakeRunner) runTask(ctx context.Context, agent, text string) (string, b
 	}
 	r.tasks = append(r.tasks, text)
 	r.agents = append(r.agents, agent)
-	block, started, delay := r.block, r.started, r.delay
+	r.triggers = append(r.triggers, trigger)
+	block, started, delay, onTask := r.block, r.started, r.delay, r.onTask
 	r.at++
 	r.most = max(r.most, r.at)
 	r.mu.Unlock()
 	defer func() { r.mu.Lock(); r.at--; r.mu.Unlock() }()
+	if onTask != nil {
+		onTask()
+	}
 	if started != nil {
 		close(started)
 	}
@@ -327,7 +362,7 @@ type triggerHarness struct {
 	t      *triggerInbox
 }
 
-var reviewer = []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: []string{triggerGitHub}}}
+var reviewer = []triggerAgent{{ID: "reviewer", Name: "reviewer", Triggers: []string{"github:acme/app"}}}
 
 func newTriggerHarness(t *testing.T) *triggerHarness {
 	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
@@ -505,7 +540,7 @@ func TestTriggerInboxLoop(t *testing.T) {
 	h.inbox.events = []inboxEvent{prEvent(6, nil)}
 	h.inbox.mu.Unlock()
 	mu.Lock()
-	agents = []triggerAgent{{ID: "reviewer-2", Name: "reviewer", Sources: []string{triggerGitHub}}}
+	agents = []triggerAgent{{ID: "reviewer-2", Name: "reviewer", Triggers: []string{"github:acme/app"}}}
 	mu.Unlock()
 	deadline := time.Now().Add(5 * time.Second)
 	for len(h.inbox.ackedLeases()) == 0 && time.Now().Before(deadline) {
@@ -620,7 +655,7 @@ func TestTriggerRechecksAgentAtDispatch(t *testing.T) {
 func TestTriggerAgentsLeaveOutDrained(t *testing.T) {
 	dir := t.TempDir()
 	agent := func(name string) *runningAgent {
-		c := agentConfig{Name: name, Runtime: "codex", OwnConfig: true, NoNetwork: true, Triggers: []string{triggerGitHub}}
+		c := agentConfig{Name: name, Runtime: "codex", OwnConfig: true, NoNetwork: true, Triggers: []string{"github:acme/app"}}
 		return &runningAgent{hostedAgent: &hostedAgent{agentConfig: c, svc: &agentService{drainFile: drainPath(dir, c.stateKey())}}, saved: c}
 	}
 	busy, drained := agent("busy"), agent("drained")
@@ -705,28 +740,38 @@ func TestTriggerKeepsLeaseToPost(t *testing.T) {
 }
 
 func TestAgentFor(t *testing.T) {
-	agents := []triggerAgent{{ID: "a", Name: "a", Sources: []string{"github"}}, {ID: "b", Name: "b", Sources: []string{"github"}}}
+	agents := []triggerAgent{{ID: "a", Name: "a", Triggers: []string{"github:acme/app"}}, {ID: "b", Name: "b", Triggers: []string{"github:acme/app", "github:Acme/Other"}}}
 	for _, c := range []struct {
-		agent string
-		want  string
-		ok    bool
-	}{{"", "a", true}, {"b", "b", true}, {"c", "", false}} {
-		got, ok := agentFor(inboxEvent{Source: "github", Agent: c.agent}, agents)
+		agent, repo string
+		want        string
+		ok          bool
+	}{
+		{"", "acme/app", "a", true},
+		{"b", "acme/app", "b", true},
+		{"c", "acme/app", "", false},
+		// A repository an agent isn't set to never goes to it, named or not.
+		{"", "acme/other", "b", true},
+		{"a", "acme/other", "", false},
+		{"", "evil/app", "", false},
+	} {
+		got, ok := agentFor(inboxEvent{Source: "github", Agent: c.agent}, c.repo, agents)
 		if ok != c.ok || got.Name != c.want {
-			t.Fatalf("agent %q: %v %v", c.agent, got, ok)
+			t.Fatalf("agent %q repo %q: %v %v", c.agent, c.repo, got, ok)
 		}
 	}
 }
 
 func TestValidTriggers(t *testing.T) {
-	if got, err := validTriggers("triggers", " github, github "); err != nil || !slices.Equal(got, []string{"github"}) {
+	if got, err := validTriggers("triggers", " github:acme/app, github:Acme/App ,github:acme/web.site"); err != nil || !slices.Equal(got, []string{"github:acme/app", "github:acme/web.site"}) {
 		t.Fatalf("%v %v", got, err)
 	}
 	if got, err := validTriggers("triggers", ""); err != nil || got != nil {
 		t.Fatalf("%v %v", got, err)
 	}
-	if _, err := validTriggers("triggers", "gitlab"); err == nil || !strings.Contains(err.Error(), "-triggers") {
-		t.Fatalf("%v", err)
+	for _, bad := range []string{"github", "github:", "github:acme", "github:acme/app/x", "gitlab:acme/app", "github:-acme/app"} {
+		if _, err := validTriggers("triggers", bad); err == nil || !strings.Contains(err.Error(), "-triggers") {
+			t.Fatalf("%q: %v", bad, err)
+		}
 	}
 }
 
@@ -745,7 +790,7 @@ func TestTriggerPromptCutsDiff(t *testing.T) {
 // directory, with none of the owner's configuration and no other agent to
 // call, takes triggers: the node refuses settings that say otherwise.
 func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
-	safe := agentConfig{Name: "reviewer", Runtime: "claude", OwnConfig: true, NoNetwork: true, Triggers: []string{triggerGitHub}}
+	safe := agentConfig{Name: "reviewer", Runtime: "claude", OwnConfig: true, NoNetwork: true, Triggers: []string{"github:acme/app"}}
 	if err := triggersError(safe); err != nil {
 		t.Fatal(err)
 	}
@@ -784,9 +829,13 @@ func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 type fakeTaskClient struct {
 	mu        sync.Mutex
 	cancelled []string
+	sent      []map[string]any
 }
 
-func (c *fakeTaskClient) Send(context.Context, caller.Target, string, string) (caller.Task, error) {
+func (c *fakeTaskClient) SendWithMetadata(_ context.Context, _ caller.Target, _ string, md map[string]any) (caller.Task, error) {
+	c.mu.Lock()
+	c.sent = append(c.sent, md)
+	c.mu.Unlock()
 	return caller.Task{TaskID: "task-1", State: "working"}, nil
 }
 
@@ -808,8 +857,11 @@ func TestCallerRunnerCancelsTheSentTask(t *testing.T) {
 	c := &fakeTaskClient{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, done, err := (callerRunner{client: c}).runTask(ctx, "reviewer", "review"); err == nil || done {
+	if _, done, err := (callerRunner{client: c}).runTask(ctx, "reviewer", "review", "github:acme/app"); err == nil || done {
 		t.Fatalf("done %v err %v", done, err)
+	}
+	if len(c.sent) != 1 || c.sent[0][caller.TriggerMetadataKey] != "github:acme/app" {
+		t.Fatalf("sent %v", c.sent)
 	}
 	if !slices.Equal(c.cancelled, []string{"task-1"}) {
 		t.Fatalf("cancelled %v", c.cancelled)
@@ -821,36 +873,60 @@ func TestCallerRunnerCancelsTheSentTask(t *testing.T) {
 func TestTriggerPicksAFreeAgent(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.t.agents = func() []triggerAgent {
-		return []triggerAgent{{ID: "a", Name: "a", Sources: []string{triggerGitHub}, Busy: true}, {ID: "b", Name: "b", Sources: []string{triggerGitHub}}}
+		return []triggerAgent{{ID: "a", Name: "a", Triggers: []string{"github:acme/app"}, Busy: true}, {ID: "b", Name: "b", Triggers: []string{"github:acme/app"}}}
 	}
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 	if !slices.Equal(h.runner.agents, []string{"b"}) {
 		t.Fatalf("ran with %v", h.runner.agents)
 	}
-	if got, ok := h.t.freeAgentFor(inboxEvent{Source: triggerGitHub, Agent: "a"}); !ok || got.ID != "a" {
+	if got, ok := h.t.freeAgentFor(inboxEvent{Source: triggerGitHub, Agent: "a"}, "acme/app"); !ok || got.ID != "a" {
 		t.Fatalf("named event: %v %v", got, ok)
 	}
 }
 
-// While GitHub limits the App, the node waits as long as GitHub says,
-// holding the lease, and tries again within the same attempt: for the
-// control service's token, and for its own calls, by Retry-After or until
-// a spent limit resets.
-func TestTriggerWaitsOutRateLimits(t *testing.T) {
-	for name, setup := range map[string]func(h *triggerHarness){
-		"token":       func(h *triggerHarness) { h.inbox.tokenLimited = 1 },
-		"retry after": func(h *triggerHarness) { h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"1"}} },
-		"spent limit": func(h *triggerHarness) {
+// While GitHub limits the App, the node defers the event for as long as
+// GitHub says, which spends none of its attempts, and frees its worker:
+// for the control service's token, and for its own calls, by Retry-After
+// or until a spent limit resets. A control service from before deferrals
+// leaves the event to its lease.
+func TestTriggerDefersRateLimitedEvents(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(h *triggerHarness)
+		ran   bool
+		delay int64
+	}{
+		{"token", func(h *triggerHarness) { h.inbox.tokenLimited = 1 }, false, 1000},
+		{"retry after", func(h *triggerHarness) { h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"30"}} }, true, 30000},
+		{"spent limit", func(h *triggerHarness) {
 			h.gh.limited = 1
-			h.gh.limit = http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {strconv.FormatInt(time.Now().Unix(), 10)}}
-		},
+			h.gh.limit = http.Header{"X-Ratelimit-Remaining": {"0"}, "X-Ratelimit-Reset": {strconv.FormatInt(time.Now().Add(10*time.Minute).Unix(), 10)}}
+		}, true, 0},
+		{"no deferrals", func(h *triggerHarness) {
+			h.inbox.tokenLimited, h.inbox.deferStatus = 1, http.StatusNotFound
+		}, false, -1},
 	} {
 		h := newTriggerHarness(t)
-		setup(h)
+		c.setup(h)
 		start := time.Now()
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 1 || time.Since(start) < 900*time.Millisecond {
-			t.Fatalf("%s: reviews %d acked %v after %s", name, len(h.gh.reviews), h.inbox.ackedLeases(), time.Since(start))
+		if time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("%s: the worker waited %s", c.name, time.Since(start))
+		}
+		if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 || (len(h.runner.tasks) == 1) != c.ran {
+			t.Fatalf("%s: reviews %d acked %v tasks %d", c.name, len(h.gh.reviews), h.inbox.ackedLeases(), len(h.runner.tasks))
+		}
+		switch {
+		case c.delay < 0:
+			if len(h.inbox.deferred) != 0 {
+				t.Fatalf("%s: deferred %v", c.name, h.inbox.deferred)
+			}
+		case len(h.inbox.deferred) != 1 || h.inbox.deferred[0] != (inboxLease{ID: 1, Attempt: 1}):
+			t.Fatalf("%s: deferred %v", c.name, h.inbox.deferred)
+		case c.delay > 0 && h.inbox.deferDelays[0] != c.delay:
+			t.Fatalf("%s: delay %d", c.name, h.inbox.deferDelays[0])
+		case c.delay == 0 && (h.inbox.deferDelays[0] < 9*60_000 || h.inbox.deferDelays[0] > 11*60_000):
+			t.Fatalf("%s: delay %d", c.name, h.inbox.deferDelays[0])
 		}
 	}
 }
@@ -876,6 +952,40 @@ func TestGitHubRetryAfter(t *testing.T) {
 		}
 		if got := githubRetryAfter(resp, c.message); got != c.want {
 			t.Fatalf("%d %v %q: %s, want %s", c.status, c.headers, c.message, got, c.want)
+		}
+	}
+}
+
+// The pull request is read again after the task: one that became a draft,
+// or was closed, meanwhile gets nothing posted, nor does a commit a newer
+// one replaced; a mention is still answered after a push.
+func TestTriggerRechecksPullRequestBeforePosting(t *testing.T) {
+	for name, c := range map[string]struct {
+		change  map[string]any
+		comment bool
+		posts   int
+	}{
+		"draft":                   {map[string]any{"draft": true}, false, 0},
+		"closed":                  {map[string]any{"state": "closed"}, false, 0},
+		"newer commit":            {map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}, false, 0},
+		"newer commit, a mention": {map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}, true, 1},
+		"closed, a mention":       {map[string]any{"state": "closed"}, true, 0},
+		"unchanged":               {nil, false, 1},
+	} {
+		h := newTriggerHarness(t)
+		h.runner.onTask = func() {
+			h.gh.mu.Lock()
+			maps.Copy(h.gh.pr, c.change)
+			h.gh.mu.Unlock()
+		}
+		ev := prEvent(1, nil)
+		if c.comment {
+			b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+			ev = inboxEvent{ID: 1, Source: "github", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+		}
+		h.t.handleAll(context.Background(), []inboxEvent{ev})
+		if got := len(h.gh.reviews) + len(h.gh.comments); len(h.runner.tasks) != 1 || got != c.posts || len(h.inbox.ackedLeases()) != 1 {
+			t.Fatalf("%s: tasks %d posts %d acked %v", name, len(h.runner.tasks), got, h.inbox.ackedLeases())
 		}
 	}
 }

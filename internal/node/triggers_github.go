@@ -59,17 +59,17 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// Its lease was lost while it waited its turn.
 		return
 	}
-	if _, ok := agentFor(ev, t.agents()); !ok {
-		// The control service sends only events for the node's agents or
-		// none in particular; one this node no longer takes is left to
-		// another node or to expire.
-		log.Printf("triggers: event %d: no agent here takes %s events", ev.ID, ev.Source)
-		return
-	}
 	var data githubEvent
-	if ev.Source != triggerGitHub || json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 {
+	if ev.Source != triggerGitHub || json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
 		log.Printf("triggers: event %d: not a GitHub event this node reads", ev.ID)
 		t.ack(ctx, ev)
+		return
+	}
+	if _, ok := agentFor(ev, data.Repository, t.agents()); !ok {
+		// The control service sends only events for the node's agents or
+		// none in particular; one of a repository no agent here takes is
+		// left to another node or to expire.
+		log.Printf("triggers: event %d: no agent here takes events of %s", ev.ID, data.Repository)
 		return
 	}
 	if why := data.skipReason(); why != "" {
@@ -78,6 +78,9 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	tok, err := t.token(ctx, ev)
 	if err != nil {
+		if t.deferLimited(ctx, ev, err) {
+			return
+		}
 		var refused *inboxError
 		if errors.As(err, &refused) && refused.Status == http.StatusConflict {
 			// No token to be had for it: the installation or repository is
@@ -130,7 +133,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.githubFailed(ctx, ev, "read", err)
 		return
 	}
-	agent, answer, done, err := t.dispatch(ctx, ev, pr.prompt(ev, data))
+	agent, answer, done, err := t.dispatch(ctx, ev, data.Repository, pr.prompt(ev, data))
 	switch {
 	case ctx.Err() != nil:
 		// The lease was lost or the node is stopping: nothing is posted.
@@ -143,6 +146,26 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// would most likely end the same.
 		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
 		t.ack(ctx, ev)
+		return
+	}
+	// The pull request may have changed while the task waited for its
+	// agent and ran: it is checked again as it is now before anything is
+	// posted on it, and a review is posted only on the commit it read.
+	var now pullRequest
+	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
+		now, err = t.github.pull(ctx, tok, data.Number)
+		return err
+	})
+	if err != nil {
+		t.githubFailed(ctx, ev, "read", err)
+		return
+	}
+	if why := now.skipReason(); why != "" {
+		t.skip(ctx, ev, why)
+		return
+	}
+	if data.CommentID == 0 && now.HeadSHA != pr.HeadSHA {
+		t.skip(ctx, ev, "a newer commit replaced "+pr.HeadSHA+" while the agent reviewed it")
 		return
 	}
 	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) error {
@@ -169,47 +192,56 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 // end of a GitHub call.
 var errLeaseEnding = errors.New("the lease ends too soon")
 
-// token gets the event's token. While GitHub limits the control service's
-// calls for it, it waits as long as GitHub says (the control service's
-// Retry-After), holding the lease, rather than give the event up to an
-// attempt that would fail the same.
+// token gets the event's token.
 func (t *triggerInbox) token(ctx context.Context, ev inboxEvent) (githubToken, error) {
-	for {
-		tok, err := t.inbox.token(ctx, ev.lease())
-		var refused *inboxError
-		if !errors.As(err, &refused) || refused.Status != http.StatusServiceUnavailable || refused.RetryAfter <= 0 {
-			return tok, err
-		}
-		log.Printf("triggers: %s: no token while GitHub limits the App; trying again in %s", ev.Subject, refused.RetryAfter)
-		if !sleepCtx(ctx, refused.RetryAfter) {
-			return githubToken{}, ctx.Err()
-		}
-	}
+	return t.inbox.token(ctx, ev.lease())
 }
 
-// githubCall runs call with the event's token tok. While GitHub limits
-// the token's calls, it waits as long as GitHub says, holding the lease,
-// and calls again, so a limit uses up none of the event's attempts. Before
-// each call it gets a new token when tok expires within 5 minutes.
+// githubCall runs call with the event's token tok, after getting a new
+// token when tok expires within 5 minutes.
 func (t *triggerInbox) githubCall(ctx context.Context, ev inboxEvent, tok *githubToken, call func(githubToken) error) error {
-	for {
-		if time.Until(tok.ExpiresAt) < 5*time.Minute {
-			fresh, err := t.token(ctx, ev)
-			if err != nil {
-				return err
-			}
-			*tok = fresh
-		}
-		err := call(*tok)
-		var limited *githubStatusError
-		if !errors.As(err, &limited) || limited.RetryAfter <= 0 {
+	if time.Until(tok.ExpiresAt) < 5*time.Minute {
+		fresh, err := t.token(ctx, ev)
+		if err != nil {
 			return err
 		}
-		log.Printf("triggers: %s: GitHub limits the App's calls; trying again in %s", ev.Subject, limited.RetryAfter)
-		if !sleepCtx(ctx, limited.RetryAfter) {
-			return ctx.Err()
-		}
+		*tok = fresh
 	}
+	return call(*tok)
+}
+
+// rateLimited is how long err says to wait because GitHub limits the
+// App's calls, 0 when it doesn't: GitHub's own answer, or the control
+// service's for the token (503 with Retry-After).
+func rateLimited(err error) time.Duration {
+	var limited *githubStatusError
+	if errors.As(err, &limited) {
+		return limited.RetryAfter
+	}
+	var refused *inboxError
+	if errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable {
+		return refused.RetryAfter
+	}
+	return 0
+}
+
+// deferLimited defers ev while err says GitHub limits the App's calls,
+// for as long as GitHub says, and reports whether it did: the event goes
+// back to the control service without spending an attempt, the worker is
+// free for other events, and the event is handled from the start once
+// the wait is over, the pull request read again. A control service from
+// before deferrals leaves the event to its lease.
+func (t *triggerInbox) deferLimited(ctx context.Context, ev inboxEvent, err error) bool {
+	wait := rateLimited(err)
+	if wait <= 0 {
+		return false
+	}
+	if held, derr := t.inbox.deferLease(ctx, ev.lease(), wait); derr != nil || !held {
+		log.Printf("triggers: %s: GitHub limits the App's calls for %s, and the event could not be deferred (%v); it is taken again after its lease", ev.Subject, wait, derr)
+		return true
+	}
+	log.Printf("triggers: %s: GitHub limits the App's calls; the event waits %s", ev.Subject, wait)
+	return true
 }
 
 // skip acknowledges an event that starts no task, saying why.
@@ -218,29 +250,26 @@ func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, why string) {
 	t.ack(ctx, ev)
 }
 
-// agentFor picks the agent for ev: the one it names, if the node hosts it,
-// or else the first agent that takes its source.
-func agentFor(ev inboxEvent, agents []triggerAgent) (triggerAgent, bool) {
+// agentFor picks the agent for ev, of repository repo: the one it names,
+// if the node hosts it and it takes the repository's events, or for an
+// event that names none, the first that takes them.
+func agentFor(ev inboxEvent, repo string, agents []triggerAgent) (triggerAgent, bool) {
 	for _, a := range agents {
-		if a.ID == ev.Agent && slices.Contains(a.Sources, ev.Source) {
-			return a, true
-		}
-	}
-	if ev.Agent != "" {
-		return triggerAgent{}, false
-	}
-	for _, a := range agents {
-		if slices.Contains(a.Sources, ev.Source) {
+		if (ev.Agent == "" || a.ID == ev.Agent) && takesTrigger(a.Triggers, ev.Source, repo) {
 			return a, true
 		}
 	}
 	return triggerAgent{}, false
 }
 
-// githubFailed logs a failed GitHub call and acknowledges the event when
+// githubFailed logs a failed GitHub call: it defers the event while
+// GitHub limits the App's calls (deferLimited), and acknowledges it when
 // GitHub refused it for good (the pull request or comment is gone, or the
 // App may not), so it is not taken again.
 func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what string, err error) {
+	if t.deferLimited(ctx, ev, err) {
+		return
+	}
 	var status *githubStatusError
 	if errors.As(err, &status) && status.permanent() {
 		log.Printf("triggers: %s: GitHub refused the %s: %v; dropping the event", ev.Subject, what, err)

@@ -546,6 +546,11 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	s.id = a.UID
+	// An agent that may not take triggers (triggersError) takes none, as
+	// the node refuses to start it.
+	if triggersError(*a) == nil {
+		s.triggers = slices.Clone(a.Triggers)
+	}
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description

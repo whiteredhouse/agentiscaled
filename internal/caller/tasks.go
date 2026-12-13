@@ -283,6 +283,16 @@ func (t *Client) Card(ctx context.Context, target Target) ([]byte, error) {
 }
 
 func (t *Client) Send(ctx context.Context, target Target, text, taskID string) (Task, error) {
+	return t.send(ctx, target, text, taskID, nil)
+}
+
+// SendWithMetadata sends a new task as Send does, with metadata on its
+// message for the agent to check before it starts it.
+func (t *Client) SendWithMetadata(ctx context.Context, target Target, text string, metadata map[string]any) (Task, error) {
+	return t.send(ctx, target, text, "", metadata)
+}
+
+func (t *Client) send(ctx context.Context, target Target, text, taskID string, metadata map[string]any) (Task, error) {
 	if strings.TrimSpace(text) == "" {
 		return Task{}, errors.New("text is empty")
 	}
@@ -310,6 +320,9 @@ func (t *Client) Send(ctx context.Context, target Target, text, taskID string) (
 		msg.ID = messageID
 	}
 	msg.TaskID = a2a.TaskID(taskID)
+	if len(metadata) > 0 {
+		msg.Metadata = metadata
+	}
 	// From here the message may have reached the agent: without an answer
 	// the send stays recorded by its message ID alone.
 	res, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
