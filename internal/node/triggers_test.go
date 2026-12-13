@@ -1246,3 +1246,21 @@ func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent) {
 	}
 	wg.Wait()
 }
+
+// A review's diff mark names the diff, not the base it came from, unless
+// the diff was cut: then what differs past the cut can't be seen, and the
+// base commit names it too.
+func TestDiffMark(t *testing.T) {
+	pr := func(base string, cut bool) pullRequest {
+		return pullRequest{HeadSHA: "def456", BaseSHA: base, Diff: "diff --git a/main.go b/main.go\n", DiffCut: cut}
+	}
+	if diffMark(pr("base1", false)) != diffMark(pr("base2", false)) {
+		t.Fatal("a whole diff marked by its base")
+	}
+	if diffMark(pr("base1", true)) == diffMark(pr("base2", true)) {
+		t.Fatal("cut diffs of two bases marked alike")
+	}
+	if diffMark(pr("base1", true)) == diffMark(pr("base1", false)) {
+		t.Fatal("a cut diff marked as the whole one")
+	}
+}

@@ -600,11 +600,16 @@ func eventMark(ev inboxEvent) string { return fmt.Sprintf("%s%d -->", eventMarkP
 const eventMarkPrefix = "<!-- agentiscale event "
 
 // diffMark names the diff a review is of, by a hash of the diff the agent
-// read (and whether it was cut), so a later review event finds a review of
-// the same diff, and a diff that changed with the same head, its base
-// retargeted, isn't taken for one reviewed.
+// read, so a later review event finds a review of the same diff, and a
+// diff that changed with the same head, its base retargeted, isn't taken
+// for one reviewed. A cut diff may differ past the cut, so its base commit
+// names it too.
 func diffMark(pr pullRequest) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%t\x00%s", pr.HeadSHA, pr.DiffCut, pr.Diff)))
+	base := ""
+	if pr.DiffCut {
+		base = pr.BaseSHA
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s", pr.HeadSHA, base, pr.Diff)))
 	return diffMarkPrefix + hex.EncodeToString(sum[:8]) + " -->"
 }
 
