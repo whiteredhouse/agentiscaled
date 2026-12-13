@@ -282,7 +282,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			out := []map[string]any{}
 			if r.URL.Query().Get("page") == "1" {
 				for _, p := range *from {
-					out = append(out, map[string]any{"body": p["body"], "user": map[string]string{"type": p["user_type"]}})
+					out = append(out, map[string]any{"body": p["body"], "commit_id": p["commit_id"], "user": map[string]string{"type": p["user_type"]}})
 				}
 			}
 			writeTestJSON(w, http.StatusOK, out)
@@ -699,8 +699,8 @@ func TestTriggerInboxRefillsWorkers(t *testing.T) {
 
 // A comment event says nothing of its pull request's fork or draft, so the
 // pull request GitHub gives decides: one closed, from a fork (or a fork
-// that is gone) or a draft starts no task, nor does an event whose commit
-// a newer one replaced.
+// that is gone) or a draft starts no task, nor does a push whose commit a
+// newer one replaced.
 func TestTriggerChecksPullRequestNow(t *testing.T) {
 	comment, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
 	for name, c := range map[string]struct {
@@ -711,7 +711,7 @@ func TestTriggerChecksPullRequestNow(t *testing.T) {
 		"fork gone":    {map[string]any{"head": map[string]any{"sha": "abc123", "repo": nil}}, inboxEvent{}},
 		"draft":        {map[string]any{"draft": true}, inboxEvent{}},
 		"closed":       {map[string]any{"state": "closed"}, inboxEvent{}},
-		"newer commit": {map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}, prEvent(8, nil)},
+		"newer commit": {map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}, pushEvent(8)},
 	} {
 		h := newTriggerHarness(t)
 		maps.Copy(h.gh.pr, c.pr)
@@ -723,6 +723,37 @@ func TestTriggerChecksPullRequestNow(t *testing.T) {
 		if len(h.runner.tasks) != 0 || len(h.gh.compared) != 0 || len(h.inbox.ackedLeases()) != 1 {
 			t.Fatalf("%s: tasks %d diffs %d acked %v", name, len(h.runner.tasks), len(h.gh.compared), h.inbox.ackedLeases())
 		}
+	}
+}
+
+func pushEvent(id int64) inboxEvent {
+	ev := prEvent(id, nil)
+	ev.Action = "synchronize"
+	return ev
+}
+
+// An opening review is for the pull request as it is when the node gets to
+// it, since the repository's rule may start no other: a push before it
+// moves it to the newer commit. A push's own review and the opening one
+// meeting on one commit post once.
+func TestTriggerOpeningReviewFollowsHead(t *testing.T) {
+	h := newTriggerHarness(t)
+	maps.Copy(h.gh.pr, map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}})
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["commit_id"] != "def456" || !slices.Equal(h.gh.compared, []string{"base1...def456"}) {
+		t.Fatalf("reviews %v compared %v", h.gh.reviews, h.gh.compared)
+	}
+	push := pushEvent(2)
+	push.Data = []byte(`{"repository_id":10,"repository":"acme/app","number":7,"author_association":"MEMBER","head_sha":"def456","from_fork":false,"draft":false}`)
+	h.t.handleAll(context.Background(), []inboxEvent{push})
+	if len(h.gh.reviews) != 1 || len(h.runner.tasks) != 1 || len(h.inbox.ackedLeases()) != 2 {
+		t.Fatalf("the push reviewed the commit again: reviews %d tasks %d acked %v", len(h.gh.reviews), len(h.runner.tasks), h.inbox.ackedLeases())
+	}
+	// A person who asks gets another review of it.
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99, "command": "review"})
+	h.t.handleAll(context.Background(), []inboxEvent{{ID: 3, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}})
+	if len(h.gh.reviews) != 2 {
+		t.Fatalf("a request after a review: reviews %d", len(h.gh.reviews))
 	}
 }
 
@@ -1132,19 +1163,26 @@ func TestTriggerRechecksTheDiff(t *testing.T) {
 
 // The pull request is read again after the task: one that became a draft,
 // or was closed, meanwhile gets nothing posted, nor does a commit a newer
-// one replaced; a mention is still answered after a push.
+// one replaced: a push's review is dropped, as the newer push has its own,
+// and an opening review is deferred, to review the newer commit; a mention
+// is still answered after a push.
 func TestTriggerRechecksPullRequestBeforePosting(t *testing.T) {
+	newer := map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}
 	for name, c := range map[string]struct {
-		change  map[string]any
-		comment bool
-		posts   int
+		change   map[string]any
+		comment  bool
+		action   string
+		posts    int
+		deferred int
 	}{
-		"draft":                   {map[string]any{"draft": true}, false, 0},
-		"closed":                  {map[string]any{"state": "closed"}, false, 0},
-		"newer commit":            {map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}, false, 0},
-		"newer commit, a mention": {map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}, true, 1},
-		"closed, a mention":       {map[string]any{"state": "closed"}, true, 0},
-		"unchanged":               {nil, false, 1},
+		"draft":                   {map[string]any{"draft": true}, false, "opened", 0, 0},
+		"closed":                  {map[string]any{"state": "closed"}, false, "opened", 0, 0},
+		"newer commit, a push":    {newer, false, "synchronize", 0, 0},
+		"newer commit, opened":    {newer, false, "opened", 0, 1},
+		"newer commit, ready":     {newer, false, "ready_for_review", 0, 1},
+		"newer commit, a mention": {newer, true, "", 1, 0},
+		"closed, a mention":       {map[string]any{"state": "closed"}, true, "", 0, 0},
+		"unchanged":               {nil, false, "opened", 1, 0},
 	} {
 		h := newTriggerHarness(t)
 		h.runner.onTask = func() {
@@ -1153,13 +1191,14 @@ func TestTriggerRechecksPullRequestBeforePosting(t *testing.T) {
 			h.gh.mu.Unlock()
 		}
 		ev := prEvent(1, nil)
+		ev.Action = c.action
 		if c.comment {
 			b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
 			ev = inboxEvent{ID: 1, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 		}
 		h.t.handleAll(context.Background(), []inboxEvent{ev})
-		if got := len(h.gh.reviews) + len(h.gh.comments); len(h.runner.tasks) != 1 || got != c.posts || len(h.inbox.ackedLeases()) != 1 {
-			t.Fatalf("%s: tasks %d posts %d acked %v", name, len(h.runner.tasks), got, h.inbox.ackedLeases())
+		if got := len(h.gh.reviews) + len(h.gh.comments); len(h.runner.tasks) != 1 || got != c.posts || len(h.inbox.ackedLeases()) != 1-c.deferred || len(h.inbox.deferred) != c.deferred {
+			t.Fatalf("%s: tasks %d posts %d acked %v deferred %v", name, len(h.runner.tasks), got, h.inbox.ackedLeases(), h.inbox.deferred)
 		}
 	}
 }

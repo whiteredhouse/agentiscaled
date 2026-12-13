@@ -47,9 +47,11 @@ On a pull request of a repository you picked an agent for:
 
 The answer is posted by the App: a review comment on the commit the agent
 read, or a reply for a mention. It never approves or requests changes. Nothing
-is posted on a pull request that became a draft, was closed or got new commits
-while the agent worked; if its base branch changed what the pull request
-shows, the agent reviews it again.
+is posted on a pull request that became a draft or was closed while the agent
+worked. If new commits arrive meanwhile, or the base branch changes what the
+pull request shows, the agent reviews it again as it is then, unless the push
+starts a review of its own (**After every push**). A commit the App reviewed
+already gets no second review on its own, only when someone asks.
 
 ## What the agent can access
 

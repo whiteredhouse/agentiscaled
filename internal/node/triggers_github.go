@@ -37,6 +37,15 @@ type githubEvent struct {
 // pull request, as it is when the node reads it.
 func (e githubEvent) answers() bool { return e.CommentID > 0 && e.Command != "review" }
 
+// followsHead says a review event is for the pull request whatever its
+// head is when the node gets to it: one that opened it, reopened it or
+// marked it ready, which may be the only review its repository's rule
+// starts on its own, and a request in a comment. A push event is for its
+// own commit: a newer push queues one of its own.
+func (e githubEvent) followsHead(ev inboxEvent) bool {
+	return !e.answers() && !(ev.Event == "pull_request" && ev.Action == "synchronize")
+}
+
 // trustedAssociations are the authors whose pull requests and comments
 // start a task: those who own, belong to or collaborate on the repository.
 // Anyone else's could carry instructions the agent would read.
@@ -128,11 +137,27 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, why)
 		return
 	}
-	if data.HeadSHA != "" && data.HeadSHA != pr.HeadSHA {
-		// Each push queues an event of its own, which reviews the newer
-		// commit.
+	if data.HeadSHA != "" && data.HeadSHA != pr.HeadSHA && !data.followsHead(ev) {
 		t.skip(ctx, ev, "a newer commit replaced "+data.HeadSHA)
 		return
+	}
+	if ev.Event == "pull_request" {
+		// A review that follows the head and a push's own review can meet
+		// on one commit: the first posted is enough. A person who asks
+		// gets another.
+		var reviewed bool
+		err := t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
+			reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr.HeadSHA)
+			return err
+		})
+		if err != nil {
+			t.githubFailed(ctx, ev, "read", err)
+			return
+		}
+		if reviewed {
+			t.skip(ctx, ev, "the App already reviewed "+pr.HeadSHA)
+			return
+		}
 	}
 	if ev.Attempt > 1 {
 		// An earlier attempt may have posted and lost its acknowledgement.
@@ -190,6 +215,12 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		return
 	}
 	if !data.answers() && now.HeadSHA != pr.HeadSHA {
+		if data.followsHead(ev) {
+			// No other event may review the newer commit: this one does,
+			// on its next attempt.
+			t.deferFor(ctx, ev, triggerBusyDefer, "a newer commit replaced "+pr.HeadSHA+" while the agent reviewed it; reviewing the newer one")
+			return
+		}
 		t.skip(ctx, ev, "a newer commit replaced "+pr.HeadSHA+" while the agent reviewed it")
 		return
 	}
@@ -592,6 +623,38 @@ func (g githubAPI) posted(ctx context.Context, tok githubToken, ev inboxEvent, d
 		}
 		for _, it := range items {
 			if it.User.Type == "Bot" && strings.HasSuffix(strings.TrimSpace(it.Body), mark) {
+				return true, nil
+			}
+		}
+		if len(items) < perPage {
+			return false, nil
+		}
+	}
+}
+
+// reviewed reports whether the App posted a review of the pull request on
+// commit head already: one by a bot, on that commit, that ends with an
+// event's mark.
+func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, head string) (bool, error) {
+	const perPage = 100
+	for page := 1; ; page++ {
+		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=%d&page=%d", repoPath(tok.Repository), number, perPage, page), "application/vnd.github+json", nil, 16<<20)
+		if err != nil {
+			return false, err
+		}
+		var items []struct {
+			Body     string `json:"body"`
+			CommitID string `json:"commit_id"`
+			User     struct {
+				Type string `json:"type"`
+			} `json:"user"`
+		}
+		if err := json.Unmarshal(b, &items); err != nil {
+			return false, fmt.Errorf("unreadable list: %w", err)
+		}
+		for _, it := range items {
+			body := strings.TrimSpace(it.Body)
+			if it.User.Type == "Bot" && it.CommitID == head && strings.Contains(body, eventMarkPrefix) && strings.HasSuffix(body, "-->") {
 				return true, nil
 			}
 		}
