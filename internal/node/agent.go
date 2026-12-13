@@ -1387,8 +1387,11 @@ func refreshSkillsEvery(ctx context.Context, agents []*agentService) {
 }
 
 // reportActivity hands each agent's activity to setStatus, and its
-// metadata to setMetadata when it changes, until ctx ends.
-func reportActivity(ctx context.Context, agents func() []*agentService, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
+// metadata to setMetadata when it changes, until ctx ends. It writes for
+// an agent only through whileServed, which writes only while the node
+// still serves that agent: an agent a reload replaced never writes over
+// the one now offered under its name, whose metadata names another agent.
+func reportActivity(ctx context.Context, agents func() []*agentService, whileServed func(s *agentService, write func()) bool, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
 	ticker := time.NewTicker(activityEvery)
 	defer ticker.Stop()
 	reported := map[*agentService]map[string]string{}
@@ -1401,12 +1404,15 @@ func reportActivity(ctx context.Context, agents func() []*agentService, setStatu
 		}
 		for _, s := range now {
 			a := s.activity()
-			setStatus(s.name.String(), a.serviceStatus())
 			md := a.serviceMetadata()
-			if last, ok := reported[s]; !ok || !maps.Equal(last, md) {
-				setMetadata(s.name.String(), md)
-				reported[s] = md
-			}
+			last, ok := reported[s]
+			whileServed(s, func() {
+				setStatus(s.name.String(), a.serviceStatus())
+				if !ok || !maps.Equal(last, md) {
+					setMetadata(s.name.String(), md)
+					reported[s] = md
+				}
+			})
 		}
 		select {
 		case <-ctx.Done():

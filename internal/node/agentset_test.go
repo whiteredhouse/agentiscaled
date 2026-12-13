@@ -1084,3 +1084,66 @@ func savedAgent(t *testing.T, def string) agentConfig {
 	}
 	return s.Agents[0]
 }
+
+// A node updated past agent IDs gives each saved agent without one a new
+// one when it starts, and saves it, so the IDs stay the same from then on;
+// an agent that has one keeps it. While a command holds the settings lock,
+// it changes nothing.
+func TestSaveAgentUIDsAtStart(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, settings{Agents: []agentConfig{{Name: "old", Runtime: "codex", Dir: dir}, {Name: "new", Runtime: "codex", Dir: dir, UID: "kept"}}})
+	s, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockSettings(context.Background(), dir, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := saveAgentUIDs(dir, s); err != nil || got.Agents[0].UID != "" {
+		t.Fatalf("locked: %v %+v", err, got.Agents)
+	}
+	unlock()
+	got, err := saveAgentUIDs(dir, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !caller.ValidAgentID(got.Agents[0].UID) || got.Agents[1].UID != "kept" || !reflect.DeepEqual(saved.Agents, got.Agents) {
+		t.Fatalf("served %+v, saved %+v", got.Agents, saved.Agents)
+	}
+	again, err := saveAgentUIDs(dir, saved)
+	if err != nil || !reflect.DeepEqual(again.Agents, got.Agents) {
+		t.Fatalf("second start: %v %+v", err, again.Agents)
+	}
+}
+
+// A change the command applies by saving the settings and restarting the
+// node, as against a node from before reloads, gives every agent saved
+// before IDs one: the restarted node starts while the command holds the
+// settings lock, so it gives none itself.
+func TestSaveAndRestartGivesAgentUIDs(t *testing.T) {
+	dir := t.TempDir()
+	s := settings{Foreground: true, Agents: []agentConfig{{Name: "edited", Runtime: "codex", Dir: dir}, {Name: "other", Runtime: "codex", Dir: dir}}}
+	writeSettings(t, dir, s)
+	s, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents := slices.Clone(s.Agents)
+	agents[0].Description = "changed"
+	agents[0].UID = newAgentUID()
+	if _, err := saveAndRestart(context.Background(), agentEdit{dataDir: dir, saved: s, agents: agents}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Agents[0].UID != agents[0].UID || !caller.ValidAgentID(saved.Agents[1].UID) || saved.Agents[0].Description != "changed" {
+		t.Fatalf("saved %+v", saved.Agents)
+	}
+}
