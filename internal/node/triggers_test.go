@@ -232,6 +232,9 @@ type fakeGitHub struct {
 	// diffs the diffs by base...head, the default diff for one not.
 	tips  map[string]string
 	diffs map[string]string
+	// mergeBases are the merge bases by base...head, the base for one
+	// not listed.
+	mergeBases map[string]string
 	// entered, when set, hears of each post as it starts, which then
 	// waits for release to close.
 	entered chan struct{}
@@ -256,6 +259,16 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		f.mu.Lock()
 		f.compared = append(f.compared, r.PathValue("basehead"))
 		f.mu.Unlock()
+		if r.Header.Get("Accept") == "application/vnd.github+json" && r.URL.Query().Get("page") == "2" {
+			f.mu.Lock()
+			base, ok := f.mergeBases[r.PathValue("basehead")]
+			f.mu.Unlock()
+			if !ok {
+				base, _, _ = strings.Cut(r.PathValue("basehead"), "...")
+			}
+			writeTestJSON(w, http.StatusOK, map[string]any{"merge_base_commit": map[string]string{"sha": base}, "files": []any{}})
+			return
+		}
 		if r.Header.Get("Accept") != "application/vnd.github.diff" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -1260,10 +1273,10 @@ func (t *triggerInbox) handleAll(ctx context.Context, events []inboxEvent) {
 
 // A review's diff mark names the diff, not the base it came from, unless
 // the diff was cut: then what differs past the cut can't be seen, and the
-// base commit names it too.
+// merge base names it too.
 func TestDiffMark(t *testing.T) {
 	pr := func(base string, cut bool) pullRequest {
-		return pullRequest{HeadSHA: "def456", BaseSHA: base, Diff: "diff --git a/main.go b/main.go\n", DiffCut: cut}
+		return pullRequest{HeadSHA: "def456", BaseSHA: base, MergeBase: base, Diff: "diff --git a/main.go b/main.go\n", DiffCut: cut}
 	}
 	if diffMark(pr("base1", false)) != diffMark(pr("base2", false)) {
 		t.Fatal("a whole diff marked by its base")
@@ -1313,21 +1326,78 @@ func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
 	}
 }
 
-// A requested review of a cut diff is posted only on the base it read:
-// a change past the cut shows in no comparison.
+// A requested review of a cut diff is posted only on the diff it read: a
+// change past the cut shows in no comparison of the diffs, but in the
+// merge base, which an unrelated commit on the base keeps.
 func TestTriggerCutDiffRechecksBase(t *testing.T) {
-	h := newTriggerHarness(t)
 	long := "diff --git a/main.go b/main.go\n+" + strings.Repeat("x", maxDiffBytes) + "\n"
-	h.gh.diffs = map[string]string{"base1...abc123": long, "base2...abc123": long}
-	h.runner.onTask = func() {
-		h.gh.mu.Lock()
-		h.gh.tips = map[string]string{"main": "base2"}
-		h.gh.mu.Unlock()
+	for name, c := range map[string]struct {
+		mergeBases map[string]string
+		posted     bool
+	}{
+		"changed past the cut":  {mergeBases: map[string]string{"base1...abc123": "base1", "base2...abc123": "base2"}},
+		"unrelated base commit": {mergeBases: map[string]string{"base1...abc123": "fork1", "base2...abc123": "fork1"}, posted: true},
+	} {
+		h := newTriggerHarness(t)
+		h.gh.diffs = map[string]string{"base1...abc123": long, "base2...abc123": long}
+		h.gh.mergeBases = c.mergeBases
+		h.runner.onTask = func() {
+			h.gh.mu.Lock()
+			h.gh.tips = map[string]string{"main": "base2"}
+			h.gh.mu.Unlock()
+		}
+		h.t.handleAll(context.Background(), []inboxEvent{reviewRequest(1)})
+		if posted := len(h.gh.reviews) == 1; posted != c.posted || len(h.inbox.deferred) == len(h.gh.reviews) {
+			t.Errorf("%s: reviews %d deferred %v", name, len(h.gh.reviews), h.inbox.deferred)
+		}
 	}
+	// The mark of a cut diff names its merge base.
+	pr := pullRequest{HeadSHA: "abc123", Diff: long, DiffCut: true}
+	pr.BaseSHA, pr.MergeBase = "base1", "fork1"
+	one := diffMark(pr)
+	pr.BaseSHA = "base2"
+	if diffMark(pr) != one {
+		t.Error("an unrelated base commit changed a cut diff's mark")
+	}
+}
+
+// reviewRequest is a comment asking the App for a review.
+func reviewRequest(id int64) inboxEvent {
 	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99, "command": "review"})
-	ev := inboxEvent{ID: 1, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
-	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if len(h.gh.reviews) != 0 || len(h.inbox.deferred) != 1 {
+	return inboxEvent{ID: id, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+}
+
+// A review that waited for another to post sees the pull request as it is
+// then: a push meanwhile sends it to the newer commit.
+func TestTriggerReviewRechecksAfterWaiting(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(h.gh.release) }) }
+	defer release()
+	ran := make(chan struct{}, 2)
+	h.runner.onTask = func() { ran <- struct{}{} }
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	}()
+	<-h.gh.entered
+	second := make(chan struct{})
+	go func() {
+		defer close(second)
+		h.t.handleAll(context.Background(), []inboxEvent{reviewRequest(2)})
+	}()
+	<-ran
+	<-ran
+	time.Sleep(50 * time.Millisecond)
+	h.gh.mu.Lock()
+	h.gh.pr["head"] = map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}
+	h.gh.mu.Unlock()
+	release()
+	<-first
+	<-second
+	if len(h.gh.reviews) != 1 || len(h.inbox.deferred) != 1 || h.inbox.deferred[0] != reviewRequest(2).lease() {
 		t.Fatalf("reviews %d deferred %v", len(h.gh.reviews), h.inbox.deferred)
 	}
 }

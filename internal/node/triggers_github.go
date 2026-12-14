@@ -185,6 +185,16 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.ack(ctx, ev)
 		return
 	}
+	if !data.answers() {
+		// Two events' reviews of one diff may end at once: one checks and
+		// posts at a time, so the second finds the first's, and sees the
+		// pull request as it is once the first posted.
+		unlock, ok := t.lockReview(ctx, fmt.Sprintf("%d#%d", data.RepositoryID, data.Number))
+		if !ok {
+			return
+		}
+		defer unlock()
+	}
 	// The pull request may have changed while the task waited for its
 	// agent and ran: it is checked again as it is now before anything is
 	// posted on it, and a review is posted only on the commit it read.
@@ -228,17 +238,8 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 			return
 		}
 	}
-	if !data.answers() {
-		// Two events' reviews of one diff may end at once: one checks and
-		// posts at a time, so the second finds the first's.
-		unlock, ok := t.lockReview(ctx, fmt.Sprintf("%d#%d", data.RepositoryID, data.Number))
-		if !ok {
-			return
-		}
-		defer unlock()
-		if t.reviewedAlready(ctx, ev, &tok, data, pr) {
-			return
-		}
+	if !data.answers() && t.reviewedAlready(ctx, ev, &tok, data, pr) {
+		return
 	}
 	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) error {
 		// The post must end while the node holds the lease: after it,
@@ -521,6 +522,9 @@ type pullRequest struct {
 	BaseRef string
 	Diff    string
 	DiffCut bool
+	// MergeBase is the commit the diff starts from, for a cut diff: with
+	// the head, it names the whole diff, which the cut one doesn't.
+	MergeBase string
 	// Comment and Commenter are the comment that mentioned the App, for a
 	// comment event.
 	Comment   string
@@ -595,6 +599,11 @@ func (g githubAPI) read(ctx context.Context, tok githubToken, pr *pullRequest, d
 	if pr.Diff, pr.DiffCut, err = g.diff(ctx, tok, pr.BaseSHA, pr.HeadSHA); err != nil {
 		return err
 	}
+	if pr.DiffCut {
+		if pr.MergeBase, err = g.mergeBase(ctx, tok, pr.BaseSHA, pr.HeadSHA); err != nil {
+			return err
+		}
+	}
 	if data.answers() {
 		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/comments/%d", repo, data.CommentID), "application/vnd.github+json", nil, 1<<20)
 		if err != nil {
@@ -623,12 +632,12 @@ const eventMarkPrefix = "<!-- agentiscale event "
 // diffMark names the diff a review is of, by a hash of the diff the agent
 // read, so a later review event finds a review of the same diff, and a
 // diff that changed with the same head, its base retargeted, isn't taken
-// for one reviewed. A cut diff may differ past the cut, so its base commit
+// for one reviewed. A cut diff may differ past the cut, so its merge base
 // names it too.
 func diffMark(pr pullRequest) string {
 	base := ""
 	if pr.DiffCut {
-		base = pr.BaseSHA
+		base = pr.MergeBase
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s", pr.HeadSHA, base, pr.Diff)))
 	return diffMarkPrefix + hex.EncodeToString(sum[:8]) + " -->"
@@ -748,6 +757,24 @@ func (g githubAPI) baseTip(ctx context.Context, tok githubToken, ref string) (st
 	return r.Object.SHA, nil
 }
 
+// mergeBase is the commit base...head's diff starts from: a page past the
+// first of the comparison, which holds no files and one commit at most.
+func (g githubAPI) mergeBase(ctx context.Context, tok githubToken, base, head string) (string, error) {
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/compare/%s...%s?per_page=1&page=2", repoPath(tok.Repository), url.PathEscape(base), url.PathEscape(head)), "application/vnd.github+json", nil, 1<<20)
+	if err != nil {
+		return "", err
+	}
+	var c struct {
+		MergeBase struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil || c.MergeBase.SHA == "" {
+		return "", errors.New("unreadable comparison")
+	}
+	return c.MergeBase.SHA, nil
+}
+
 // diff is the three-dot diff of base...head, what the pull request shows:
 // the head's changes since it left the base, which shrinks when the base
 // takes in some of them. It is cut at maxDiffBytes; GitHub serves none for
@@ -777,8 +804,11 @@ func (g githubAPI) sameDiff(ctx context.Context, tok githubToken, pr, now pullRe
 		return err == nil, err
 	}
 	if pr.DiffCut {
-		// What changed may be past the cut, where no comparison sees it.
-		return false, nil
+		// What changed may be past the cut, where no comparison of the
+		// diffs sees it; the diff is the head's against its merge base, so
+		// the same merge base is the same diff.
+		base, err := g.mergeBase(ctx, tok, tip, now.HeadSHA)
+		return err == nil && base == pr.MergeBase, err
 	}
 	diff, cut, err := g.diff(ctx, tok, tip, now.HeadSHA)
 	return diff == pr.Diff && cut == pr.DiffCut, err
