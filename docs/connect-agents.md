@@ -305,14 +305,18 @@ in Claude Code from a clone:
 claude --plugin-dir ~/src/agentiscaled
 ```
 
-The plugin's server is bare `agentiscaled mcp`, so it reaches the node in the
-`AGENTISCALE_DATA_DIR` the client passes on, or else the node in your default
-data directory. The server `up` added to the client reaches the node in the
-`-data-dir` its entry names, or the default one. If both reach the same data
-directory, remove the entry `up` added, or the client runs that server twice.
-If not, keep the entry and turn the plugin's server off in that client. Either
-way, a client with the plugin has the skill from it, so remove a copy of the
-skill installed apart.
+The plugin's server and the one `up` adds to a client both run
+`agentiscaled mcp`, and each reaches its node the same way: the `-data-dir` its
+entry names, or else the `AGENTISCALE_DATA_DIR` the client passes on, or else
+your default data directory. The plugin's entry names none. If both reach the
+same data directory, remove the entry `up` added, or the client runs that
+server twice. If not, keep the entry and turn the plugin's server off in that
+client.
+
+The plugin brings the skill too. Remove a copy installed apart only once every
+client and hosted agent that reads it has the skill another way: Codex and
+other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
+and hosted agents read them as below.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.
