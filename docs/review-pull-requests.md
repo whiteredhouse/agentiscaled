@@ -69,8 +69,14 @@ task, marked as text written by others, and never the token.
 
 ## Who starts a review
 
-- Only pull requests and comments by the repository's owners, members and
-  collaborators start a task.
+- Only people with write, maintain or admin permission on the repository
+  start a task: the pull request's author, or for a comment, the comment's
+  author. The node asks GitHub for that person's permission when it takes
+  the event, so an organization member who keeps the membership private
+  counts, and one who can only read doesn't.
+- Someone with that permission who asks in a comment vouches for the pull
+  request, even when its author couldn't have started a review.
+- Bots, such as Dependabot or another App, start none.
 - Pull requests from forks, drafts and closed ones start none, comments on
   them included.
 

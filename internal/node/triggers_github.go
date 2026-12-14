@@ -12,7 +12,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,14 +20,13 @@ import (
 // githubEvent is a GitHub event's routing fields, as the control service
 // queues them: no text a person wrote, which the node reads from GitHub.
 type githubEvent struct {
-	RepositoryID      int64  `json:"repository_id"`
-	Repository        string `json:"repository"`
-	Number            int    `json:"number"`
-	AuthorAssociation string `json:"author_association"`
-	HeadSHA           string `json:"head_sha,omitempty"`
-	FromFork          *bool  `json:"from_fork,omitempty"`
-	Draft             *bool  `json:"draft,omitempty"`
-	CommentID         int64  `json:"comment_id,omitempty"`
+	RepositoryID int64  `json:"repository_id"`
+	Repository   string `json:"repository"`
+	Number       int    `json:"number"`
+	HeadSHA      string `json:"head_sha,omitempty"`
+	FromFork     *bool  `json:"from_fork,omitempty"`
+	Draft        *bool  `json:"draft,omitempty"`
+	CommentID    int64  `json:"comment_id,omitempty"`
 	// Command is what a comment that starts with "@App review" asks for:
 	// review. Empty, the comment mentions the App and gets an answer.
 	Command string `json:"command,omitempty"`
@@ -48,17 +46,14 @@ func (e githubEvent) followsHead(ev inboxEvent) bool {
 	return !e.answers() && !(ev.Event == "pull_request" && ev.Action == "synchronize")
 }
 
-// trustedAssociations are the authors whose pull requests and comments
-// start a task: those who own, belong to or collaborate on the repository.
-// Anyone else's could carry instructions the agent would read.
-var trustedAssociations = []string{"OWNER", "MEMBER", "COLLABORATOR"}
-
-// skipReason says why an event starts no task, "" when it does: an author
-// the repository doesn't trust, a pull request from a fork or a draft.
+// skipReason says why an event starts no task, "" when it does: a pull
+// request from a fork or a draft. Who may start a task is checked with
+// GitHub (githubAPI.mayStart), not taken from the event's author
+// association, which says CONTRIBUTOR for an organization's members who
+// keep their membership private, and MEMBER for members who can only read
+// the repository.
 func (e githubEvent) skipReason() string {
 	switch {
-	case !slices.Contains(trustedAssociations, e.AuthorAssociation):
-		return "its author is not an owner, member or collaborator of the repository"
 	case e.FromFork != nil && *e.FromFork:
 		return "it comes from a fork"
 	case e.Draft != nil && *e.Draft:
@@ -141,6 +136,23 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	if data.HeadSHA != "" && data.HeadSHA != pr.HeadSHA && !data.followsHead(ev) {
 		t.skip(ctx, ev, "a newer commit replaced "+data.HeadSHA)
+		return
+	}
+	// Only someone who may push to the repository starts a task: the
+	// author of a pull request, or of a comment, whose text the agent
+	// reads; a person who asks in a comment vouches for the pull request.
+	var who string
+	var may bool
+	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
+		who, may, err = t.github.mayStart(ctx, tok, &pr, data)
+		return err
+	})
+	if err != nil {
+		t.githubFailed(ctx, ev, "read", err)
+		return
+	}
+	if !may {
+		t.skip(ctx, ev, who+" may not push to the repository")
 		return
 	}
 	if ev.Attempt > 1 {
@@ -508,8 +520,10 @@ type pullRequest struct {
 	Title      string
 	Body       string
 	Author     string
-	State      string
-	Draft      bool
+	// AuthorBot says the author is a bot, such as another App.
+	AuthorBot bool
+	State     string
+	Draft     bool
 	// FromFork says the head branch is in another repository, or in one
 	// that is gone.
 	FromFork bool
@@ -529,6 +543,8 @@ type pullRequest struct {
 	// comment event.
 	Comment   string
 	Commenter string
+	// CommenterBot says the comment's author is a bot.
+	CommenterBot bool
 }
 
 // skipReason says why the pull request starts no task, "" when it does:
@@ -563,6 +579,7 @@ func (g githubAPI) pull(ctx context.Context, tok githubToken, number int) (pullR
 		Draft bool   `json:"draft"`
 		User  struct {
 			Login string `json:"login"`
+			Type  string `json:"type"`
 		} `json:"user"`
 		Head struct {
 			SHA  string `json:"sha"`
@@ -581,7 +598,7 @@ func (g githubAPI) pull(ctx context.Context, tok githubToken, number int) (pullR
 		return pullRequest{}, errors.New("unreadable pull request: no head or base")
 	}
 	return pullRequest{
-		Repository: tok.Repository, Number: number, Title: cut(p.Title, maxGitHubText), Body: cut(p.Body, maxGitHubText), Author: p.User.Login,
+		Repository: tok.Repository, Number: number, Title: cut(p.Title, maxGitHubText), Body: cut(p.Body, maxGitHubText), Author: p.User.Login, AuthorBot: p.User.Type == "Bot",
 		State: p.State, Draft: p.Draft, FromFork: p.Head.Repo == nil || p.Head.Repo.ID != p.Base.Repo.ID, HeadSHA: p.Head.SHA, BaseSHA: p.Base.SHA, BaseRef: p.Base.Ref,
 	}, nil
 }
@@ -590,7 +607,6 @@ func (g githubAPI) pull(ctx context.Context, tok githubToken, number int) (pullR
 // commit pull read against its base branch as it is now, whatever was
 // pushed since, and, for a comment event, the comment.
 func (g githubAPI) read(ctx context.Context, tok githubToken, pr *pullRequest, data githubEvent) error {
-	repo := repoPath(tok.Repository)
 	tip, err := g.baseTip(ctx, tok, pr.BaseRef)
 	if err != nil {
 		return err
@@ -604,23 +620,69 @@ func (g githubAPI) read(ctx context.Context, tok githubToken, pr *pullRequest, d
 			return err
 		}
 	}
-	if data.answers() {
-		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/comments/%d", repo, data.CommentID), "application/vnd.github+json", nil, 1<<20)
-		if err != nil {
-			return err
-		}
-		var c struct {
-			Body string `json:"body"`
-			User struct {
-				Login string `json:"login"`
-			} `json:"user"`
-		}
-		if err := json.Unmarshal(b, &c); err != nil {
-			return fmt.Errorf("unreadable comment: %w", err)
-		}
-		pr.Comment, pr.Commenter = cut(c.Body, maxGitHubText), c.User.Login
+	if data.answers() && pr.Commenter == "" {
+		return g.comment(ctx, tok, pr, data)
 	}
 	return nil
+}
+
+// comment reads the event's comment into pr.
+func (g githubAPI) comment(ctx context.Context, tok githubToken, pr *pullRequest, data githubEvent) error {
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/comments/%d", repoPath(tok.Repository), data.CommentID), "application/vnd.github+json", nil, 1<<20)
+	if err != nil {
+		return err
+	}
+	var c struct {
+		Body string `json:"body"`
+		User struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil || c.User.Login == "" {
+		return fmt.Errorf("unreadable comment: %v", err)
+	}
+	pr.Comment, pr.Commenter, pr.CommenterBot = cut(c.Body, maxGitHubText), c.User.Login, c.User.Type == "Bot"
+	return nil
+}
+
+// mayStart says whether the event's author may start a task, and names
+// them: the comment's author for a comment event, else the pull request's.
+// A bot may not; a person may with write, maintain or admin permission on
+// the repository, as GitHub says now, whatever the event's author
+// association says.
+func (g githubAPI) mayStart(ctx context.Context, tok githubToken, pr *pullRequest, data githubEvent) (string, bool, error) {
+	login, bot := pr.Author, pr.AuthorBot
+	if data.CommentID > 0 {
+		if pr.Commenter == "" {
+			if err := g.comment(ctx, tok, pr, data); err != nil {
+				return "", false, err
+			}
+		}
+		login, bot = pr.Commenter, pr.CommenterBot
+	}
+	who := "@" + login
+	if login == "" || bot {
+		return who + " (a bot)", false, nil
+	}
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/collaborators/%s/permission", repoPath(tok.Repository), url.PathEscape(login)), "application/vnd.github+json", nil, 1<<20)
+	var status *githubStatusError
+	if errors.As(err, &status) && status.Status == http.StatusNotFound {
+		// Not a collaborator in any way, or not a user.
+		return who, false, nil
+	}
+	if err != nil {
+		return who, false, err
+	}
+	var p struct {
+		// Permission is admin, write, read or none; maintain shows as
+		// write and triage as read.
+		Permission string `json:"permission"`
+	}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return who, false, fmt.Errorf("unreadable permission: %w", err)
+	}
+	return who, p.Permission == "admin" || p.Permission == "write", nil
 }
 
 // eventMark is the hidden line that ends each answer the node posts,
