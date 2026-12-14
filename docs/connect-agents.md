@@ -308,10 +308,11 @@ claude plugin install agentiscale@whiteredhouse
 ```
 
 In the GitHub Copilot CLI, the same with `copilot plugin` in place of
-`claude plugin`. In VS Code, add `whiteredhouse/agent-plugins` to the
-`chat.plugins.marketplaces` setting and install agentiscale from the
-Extensions view (`@agentPlugins`). To try the plugin from a clone instead:
-`claude --plugin-dir ~/src/agentiscaled`.
+`claude plugin`. In VS Code, with `chat.plugins.enabled` on, run **Chat: Open
+Customizations**, select **Browse**, then **Configure Marketplaces** in the
+source menu, and add `whiteredhouse/agent-plugins`; then pick agentiscale from
+that marketplace under **Browse** and select **Install**. To try the plugin
+from a clone instead: `claude --plugin-dir ~/src/agentiscaled`.
 
 The plugin's server and the one `up` adds to a client both run
 `agentiscaled mcp`, and each reaches its node the same way: the `-data-dir` its

@@ -206,10 +206,13 @@ def update_marketplace(repo, tag, plugin_path):
         put += ["-f", f"sha={existing['sha']}"]
     else:
         previous, marketplace = None, {**MARKETPLACE, "plugins": []}
-    content = (json.dumps(with_entry(marketplace, entry), indent=2) + "\n").encode()
-    if content == previous:
+    updated = with_entry(marketplace, entry)
+    # Compare documents, not bytes, so that a retry leaves a catalog that
+    # already pins this release alone, however it is formatted.
+    if previous is not None and updated == marketplace:
         print(f"The plugin marketplace already serves {plugin['name']} {tag}")
         return
+    content = (json.dumps(updated, indent=2) + "\n").encode()
     gh(
         *put,
         "-f", f"content={base64.b64encode(content).decode('ascii')}",

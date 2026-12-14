@@ -258,10 +258,12 @@ def test_marketplace_moves_its_own_entry_forward_only(publisher):
     assert result.returncode == 0, result.stderr
     assert put_content(calls[-1]) == {**catalog, "plugins": [OTHER, entry]}
 
-    state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER, entry]}, indent=2) + "\n"
-    result, calls = run("marketplace")
-    assert result.returncode == 0, result.stderr
-    assert all("PUT" not in call for call in calls)
+    for formatted in (json.dumps({**catalog, "plugins": [OTHER, entry]}, indent=2) + "\n",
+                      json.dumps({**catalog, "plugins": [OTHER, entry]}, separators=(",", ":"))):
+        state["marketplace"] = formatted
+        result, calls = run("marketplace")
+        assert result.returncode == 0, result.stderr
+        assert all("PUT" not in call for call in calls)
 
     for served in ({**entry, "version": "1.10.0"}, {**entry, "source": {**entry["source"], "sha": "2" * 40}}):
         state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER, served]})
