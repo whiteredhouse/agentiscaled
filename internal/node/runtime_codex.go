@@ -59,7 +59,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	}
 	// A command such as ./codex names the same program for every run, which
 	// runs in the agent's directory, not this one.
-	if path, err = filepath.Abs(path); err != nil {
+	if path, err = absCommand(path); err != nil {
 		return nil, err
 	}
 	out, err := probe(env, path, "--version")
@@ -709,7 +709,7 @@ func (r *codexRuntime) executable() (path, installDir string) {
 	if r.policy.OwnerConfig {
 		return r.command, r.installDir
 	}
-	command, err := filepath.Abs(r.command)
+	command, err := absCommand(r.command)
 	if err != nil {
 		return r.command, r.installDir
 	}
@@ -721,6 +721,22 @@ func (r *codexRuntime) executable() (path, installDir string) {
 		return command, codexInstallDir(real)
 	}
 	return real, codexInstallDir(real)
+}
+
+// absCommand is path made absolute against the working directory, with
+// its elements as they are: unlike filepath.Abs, it doesn't clean the
+// path, since cleaning drops a ".." before the symlink ahead of it is
+// resolved, as /tools/current/../codex, where the kernel goes up from
+// where current points.
+func absCommand(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return wd + string(filepath.Separator) + path, nil
 }
 
 // isScript says whether the file at path starts with "#!", which the

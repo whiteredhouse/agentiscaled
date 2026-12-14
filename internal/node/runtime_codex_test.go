@@ -167,3 +167,56 @@ func TestCodexIsolatedRelativeCommandStaysAPath(t *testing.T) {
 		t.Fatalf("./codex starts %q, want %q", exe, want)
 	}
 }
+
+// A ".." after a symlink goes up from where the link points, as the kernel
+// does, both when the command is made absolute and when it is resolved:
+// cleaning the path first would name another file.
+func TestCodexCommandKeepsDotDotAfterASymlink(t *testing.T) {
+	t.Parallel()
+	native, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("no true binary to stand in for Codex")
+	}
+	b, err := os.ReadFile(native)
+	if err != nil || len(b) < 2 || string(b[:2]) == "#!" {
+		t.Skipf("%s is not a binary", native)
+	}
+	root := t.TempDir()
+	release := filepath.Join(root, "releases", "1.0")
+	if err := os.MkdirAll(filepath.Join(release, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(release, "codex"), b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tools := filepath.Join(root, "tools")
+	if err := os.MkdirAll(tools, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// /tools/current/../codex is releases/1.0/codex; cleaned, it would be
+	// /tools/codex, which doesn't exist.
+	if err := os.Symlink(filepath.Join(release, "bin"), filepath.Join(tools, "current")); err != nil {
+		t.Fatal(err)
+	}
+	command := filepath.Join(tools, "current") + string(filepath.Separator) + ".." + string(filepath.Separator) + "codex"
+	if got, err := absCommand(command); err != nil || got != command {
+		t.Fatalf("absCommand(%s) = %q, %v", command, got, err)
+	}
+	if _, err := exec.LookPath(command); err != nil {
+		t.Fatalf("the kernel's path doesn't find the command: %v", err)
+	}
+	// The node starts with it (the version probe runs it) and an isolated
+	// run starts the release it names.
+	profile := t.TempDir()
+	if err := os.WriteFile(filepath.Join(profile, "auth.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := newCodexRuntime(command, profile, agentPolicy{}, nil)
+	if err != nil {
+		t.Fatalf("start with %s: %v", command, err)
+	}
+	want, _ := filepath.EvalSymlinks(filepath.Join(release, "codex"))
+	if exe, _ := rt.(*codexRuntime).executable(); exe != want {
+		t.Fatalf("%s starts %q, want %q", command, exe, want)
+	}
+}
