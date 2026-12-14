@@ -298,12 +298,19 @@ server together, in two layouts that share `skills/`: an
 [Agent Plugins](https://agent-plugins.org) 1.0 plugin (`plugin.json` and
 `mcp.json`) for the clients that read that standard, such as Codex, Cursor and
 GitHub Copilot, and a Claude Code plugin (`.claude-plugin/plugin.json`). It
-runs the `agentiscaled` on your PATH, so install agentiscaled first. To try it
-in Claude Code from a clone:
+runs the `agentiscaled` on your PATH, so install agentiscaled first. The
+`agentiscale` marketplace serves it as of each stable release. In Claude Code:
 
 ```sh
-claude --plugin-dir ~/src/agentiscaled
+claude plugin marketplace add whiteredhouse/agentiscale-plugins
+claude plugin install agentiscale@agentiscale
 ```
+
+In the GitHub Copilot CLI, the same with `copilot plugin` in place of
+`claude plugin`. In VS Code, add `whiteredhouse/agentiscale-plugins` to the
+`chat.plugins.marketplaces` setting and install agentiscale from the
+Extensions view (`@agentPlugins`). To try the plugin from a clone instead:
+`claude --plugin-dir ~/src/agentiscaled`.
 
 The plugin's server and the one `up` adds to a client both run
 `agentiscaled mcp`, and each reaches its node the same way: the `-data-dir` its
