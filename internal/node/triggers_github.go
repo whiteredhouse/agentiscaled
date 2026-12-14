@@ -287,7 +287,7 @@ func (t *triggerInbox) reviewedAlready(ctx context.Context, ev inboxEvent, tok *
 	}
 	var reviewed bool
 	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-		reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr)
+		reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr, ev.Agent)
 		return err
 	})
 	if err != nil {
@@ -701,17 +701,19 @@ func eventMark(ev inboxEvent) string { return fmt.Sprintf("%s%d -->", eventMarkP
 
 const eventMarkPrefix = "<!-- agentiscale event "
 
-// diffMark names the diff a review is of, by a hash of the diff the agent
-// read, so a later review event finds a review of the same diff, and a
-// diff that changed with the same head, its base retargeted, isn't taken
-// for one reviewed. A cut diff may differ past the cut, so its merge base
-// names it too.
-func diffMark(pr pullRequest) string {
+// diffMark names the diff a review is of, and the agent that reviewed it,
+// by a hash of the diff the agent read and the agent's ID, so a later
+// review event for the agent finds its review of the same diff, a diff
+// that changed with the same head, its base retargeted, isn't taken for
+// one reviewed, and another agent the owner's rules also send the pull
+// request to reviews it too. A cut diff may differ past the cut, so its
+// merge base names it too.
+func diffMark(pr pullRequest, agent string) string {
 	base := ""
 	if pr.DiffCut {
 		base = pr.MergeBase
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s", pr.HeadSHA, base, pr.Diff)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s", pr.HeadSHA, base, pr.Diff, agent)))
 	return diffMarkPrefix + hex.EncodeToString(sum[:8]) + " -->"
 }
 
@@ -753,10 +755,11 @@ func (g githubAPI) posted(ctx context.Context, tok githubToken, ev inboxEvent, d
 	}
 }
 
-// reviewed reports whether the App posted a review of pr's diff already:
-// one by a bot, on its head commit, that carries the diff's mark.
-func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, pr pullRequest) (bool, error) {
-	mark := diffMark(pr)
+// reviewed reports whether the App posted agent's review of pr's diff
+// already: one by a bot, on its head commit, that carries the diff's mark
+// for agent.
+func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, pr pullRequest, agent string) (bool, error) {
+	mark := diffMark(pr, agent)
 	const perPage = 100
 	for page := 1; ; page++ {
 		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=%d&page=%d", repoPath(tok.Repository), number, perPage, page), "application/vnd.github+json", nil, 16<<20)
@@ -795,7 +798,7 @@ func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, dat
 	answer = strings.NewReplacer(eventMarkPrefix, "<!-- ", diffMarkPrefix, "<!-- ").Replace(answer)
 	body := cut(answer, maxGitHubComment-200) + "\n\n"
 	if !data.answers() {
-		body += diffMark(pr) + "\n"
+		body += diffMark(pr, ev.Agent) + "\n"
 	}
 	body += eventMark(ev)
 	if data.answers() {

@@ -1379,14 +1379,17 @@ func TestDiffMark(t *testing.T) {
 	pr := func(base string, cut bool) pullRequest {
 		return pullRequest{HeadSHA: "def456", BaseSHA: base, MergeBase: base, Diff: "diff --git a/main.go b/main.go\n", DiffCut: cut}
 	}
-	if diffMark(pr("base1", false)) != diffMark(pr("base2", false)) {
+	if diffMark(pr("base1", false), "a") != diffMark(pr("base2", false), "a") {
 		t.Fatal("a whole diff marked by its base")
 	}
-	if diffMark(pr("base1", true)) == diffMark(pr("base2", true)) {
+	if diffMark(pr("base1", true), "a") == diffMark(pr("base2", true), "a") {
 		t.Fatal("cut diffs of two bases marked alike")
 	}
-	if diffMark(pr("base1", true)) == diffMark(pr("base1", false)) {
+	if diffMark(pr("base1", true), "a") == diffMark(pr("base1", false), "a") {
 		t.Fatal("a cut diff marked as the whole one")
+	}
+	if diffMark(pr("base1", false), "a") == diffMark(pr("base1", false), "b") {
+		t.Fatal("two agents' reviews of one diff marked alike")
 	}
 }
 
@@ -1427,6 +1430,27 @@ func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
 	}
 }
 
+// The owner's rules may send a pull request to two agents: each reviews
+// its diff once, and a later event for either finds its own review.
+func TestTriggerReviewsOfOneDiffByEachAgent(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.t.agents = func() []triggerAgent { return append([]triggerAgent{{ID: "checker", Name: "checker"}}, reviewer...) }
+	checker := prEvent(2, nil)
+	checker.Agent = "checker"
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil), checker})
+	if len(h.gh.reviews) != 2 || len(h.runner.tasks) != 2 {
+		t.Fatalf("two agents: reviews %d tasks %d", len(h.gh.reviews), len(h.runner.tasks))
+	}
+	for i, agent := range []string{"reviewer", "checker"} {
+		again := prEvent(int64(3+i), nil)
+		again.Action, again.Agent = "reopened", agent
+		h.t.handleAll(context.Background(), []inboxEvent{again})
+	}
+	if len(h.gh.reviews) != 2 || len(h.runner.tasks) != 2 || len(h.inbox.ackedLeases()) != 4 {
+		t.Fatalf("reopened: reviews %d tasks %d acked %v", len(h.gh.reviews), len(h.runner.tasks), h.inbox.ackedLeases())
+	}
+}
+
 // A requested review of a cut diff is posted only on the diff it read: a
 // change past the cut shows in no comparison of the diffs, but in the
 // merge base, which an unrelated commit on the base keeps.
@@ -1455,9 +1479,9 @@ func TestTriggerCutDiffRechecksBase(t *testing.T) {
 	// The mark of a cut diff names its merge base.
 	pr := pullRequest{HeadSHA: "abc123", Diff: long, DiffCut: true}
 	pr.BaseSHA, pr.MergeBase = "base1", "fork1"
-	one := diffMark(pr)
+	one := diffMark(pr, "a")
 	pr.BaseSHA = "base2"
-	if diffMark(pr) != one {
+	if diffMark(pr, "a") != one {
 		t.Error("an unrelated base commit changed a cut diff's mark")
 	}
 }
