@@ -1,4 +1,5 @@
 """Exercise release publication with GitHub CLI calls replaced by a local fake."""
+import base64
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[2] / ".github/scripts/publish-release.py"
+PLUGIN = Path(__file__).resolve().parents[2] / "plugin.json"
 TAG = "v1.2.3"
 CASK = 'cask "agentiscaled" do\n  version "1.2.3"\nend\n'
 PACKAGES = [
@@ -39,6 +41,7 @@ def publisher(tmp_path):
             {"name": name, "digest": {"sha256": digest}} for name, digest in subjects.items()
         ]},
         "cask": CASK.replace("1.2.3", "1.2.2"),
+        "marketplace": None,
     }
     cask = tmp_path / "agentiscaled.rb"
     cask.write_text(CASK)
@@ -74,6 +77,15 @@ elif args[:2] == ["api", "repos/whiteredhouse/homebrew-tap/contents/Casks/agenti
         result = {}
     else:
         result = {"sha": "previous-blob", "content": base64.b64encode(state["cask"].encode()).decode()}
+elif args[:2] == ["api", "repos/whiteredhouse/agent-plugins/contents/.claude-plugin/marketplace.json"]:
+    if "PUT" in args:
+        result = {}
+    elif state["marketplace"] is None:
+        print(json.dumps({"message": "Not Found", "status": "404"}))
+        sys.exit(1)
+    else:
+        result = {"sha": "previous-marketplace-blob",
+                  "content": base64.b64encode(state["marketplace"].encode()).decode()}
 else:
     sys.exit(f"unexpected gh call: {args}")
 print(json.dumps(result))
@@ -83,12 +95,13 @@ print(json.dumps(result))
     log_path = tmp_path / "log.jsonl"
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", FAKE_GH_STATE=str(state_path),
                FAKE_GH_LOG=str(log_path), GITHUB_REPOSITORY="whiteredhouse/agentiscaled",
-               GITHUB_REF_NAME=TAG, GITHUB_SHA="1" * 40, HOMEBREW_TAP_TOKEN="test-tap-token")
+               GITHUB_REF_NAME=TAG, GITHUB_SHA="1" * 40, HOMEBREW_TAP_TOKEN="test-tap-token",
+               PLUGIN_MARKETPLACE_TOKEN="test-marketplace-token")
 
     def run(command):
         state_path.write_text(json.dumps(state))
         log_path.write_text("")
-        args = {"publish": [str(manifest), "bundle.json"], "tap": [str(cask)]}
+        args = {"publish": [str(manifest), "bundle.json"], "tap": [str(cask)], "marketplace": [str(PLUGIN)]}
         result = subprocess.run([sys.executable, SCRIPT, command, *args.get(command, [])],
                                 env=env, text=True, capture_output=True)
         calls = [json.loads(line) for line in log_path.read_text().splitlines()]
@@ -193,3 +206,75 @@ def test_prerelease_cannot_update_the_tap(publisher):
     result, calls = run("tap")
     assert result.returncode != 0
     assert len(calls) == 1 and all("PUT" not in call for call in calls)
+
+
+def put_content(call):
+    content = next(arg for arg in call if arg.startswith("content="))
+    return json.loads(base64.b64decode(content.removeprefix("content=")))
+
+
+OTHER = {"name": "exacly", "version": "9.9.9",
+         "source": {"source": "github", "repo": "whiteredhouse/exacly", "ref": "v9.9.9"}}
+
+
+def test_marketplace_pins_the_published_release(publisher):
+    state, run = publisher
+    result, calls = run("marketplace")
+    assert result.returncode != 0
+    assert all("PUT" not in call for call in calls)
+
+    state["releases"][0]["draft"] = False
+    result, calls = run("marketplace")
+    assert result.returncode == 0, result.stderr
+    put = calls[-1]
+    assert "PUT" in put and not any(arg.startswith("sha=") for arg in put)
+    marketplace = put_content(put)
+    assert marketplace["name"] == "whiteredhouse"
+    assert marketplace["owner"] == {"name": "whiteredhouse"}
+    [entry] = marketplace["plugins"]
+    plugin = json.loads(PLUGIN.read_text())
+    assert entry["name"] == plugin["name"] and entry["description"] == plugin["description"]
+    assert entry["version"] == "1.2.3"
+    assert entry["source"] == {"source": "github", "repo": "whiteredhouse/agentiscaled",
+                               "ref": TAG, "sha": "1" * 40}
+
+
+def test_marketplace_moves_its_own_entry_forward_only(publisher):
+    state, run = publisher
+    state["releases"][0]["draft"] = False
+    result, calls = run("marketplace")
+    entry = put_content(calls[-1])["plugins"][0]
+    catalog = {"name": "whiteredhouse", "owner": {"name": "whiteredhouse"}, "description": "Edited by hand"}
+
+    older = {**entry, "version": "1.2.2", "source": {**entry["source"], "ref": "v1.2.2"}}
+    state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER, older]})
+    result, calls = run("marketplace")
+    assert result.returncode == 0, result.stderr
+    assert "PUT" in calls[-1] and "sha=previous-marketplace-blob" in calls[-1]
+    assert put_content(calls[-1]) == {**catalog, "plugins": [OTHER, entry]}
+
+    state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER]})
+    result, calls = run("marketplace")
+    assert result.returncode == 0, result.stderr
+    assert put_content(calls[-1]) == {**catalog, "plugins": [OTHER, entry]}
+
+    for formatted in (json.dumps({**catalog, "plugins": [OTHER, entry]}, indent=2) + "\n",
+                      json.dumps({**catalog, "plugins": [OTHER, entry]}, separators=(",", ":"))):
+        state["marketplace"] = formatted
+        result, calls = run("marketplace")
+        assert result.returncode == 0, result.stderr
+        assert all("PUT" not in call for call in calls)
+
+    for served in ({**entry, "version": "1.10.0"}, {**entry, "source": {**entry["source"], "sha": "2" * 40}}):
+        state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER, served]})
+        result, calls = run("marketplace")
+        assert result.returncode != 0
+        assert all("PUT" not in call for call in calls)
+
+
+def test_prerelease_cannot_update_the_marketplace(publisher):
+    state, run = publisher
+    state["releases"][0].update(draft=False, prerelease=True)
+    result, calls = run("marketplace")
+    assert result.returncode != 0
+    assert all("PUT" not in call for call in calls)

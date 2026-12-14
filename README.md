@@ -136,6 +136,20 @@ update or the packages job fails, rerun the failed jobs in the original workflow
 staged inputs. Resolve a failed tap update before tagging the next stable
 version so each release has a corresponding tap revision.
 
+The `plugin-marketplace` job pins the agentiscale entry of the plugin
+marketplace, `.claude-plugin/marketplace.json` in
+[whiteredhouse/agent-plugins](https://github.com/whiteredhouse/agent-plugins),
+to a stable release's tag and commit when `PLUGIN_MARKETPLACE_TOKEN` is
+configured: a fine-grained token with Contents read and write on that
+repository only. It leaves the other entries alone and never moves its own back
+to an older version. Without the token the job succeeds and writes nothing, and
+its log says `PLUGIN_MARKETPLACE_TOKEN is absent`. To pin a release whose job
+skipped or failed, set the secret, then open that release's run of the Release
+workflow, choose **Re-run jobs**, and rerun only `plugin-marketplace`; it pins
+the same tag and commit. GitHub allows that for 30 days after the run. Only the
+newest stable release needs it: a later release moves the entry forward on its
+own.
+
 ## License
 
 Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
