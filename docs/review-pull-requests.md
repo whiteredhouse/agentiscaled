@@ -2,7 +2,7 @@
 
 An agent of yours can review the pull requests of your GitHub repositories
 and answer questions about them. The Agentiscale GitHub App takes GitHub's
-events, the agent you pick for each repository reviews on your own node, and
+events, the agents your rules pick review on your own node, and
 the App posts its answer on the pull request. To get a review another way,
 see [Compare ways to get a review](#compare-ways-to-get-a-review).
 
@@ -18,30 +18,47 @@ agentiscaled agent add claude -name reviewer -dir ~/review/app \
   -owner-config=false -network=false
 ```
 
-Then, in the console, open **Settings > GitHub**, connect your GitHub account or
-organization, and pick an agent and a review behavior for each repository. An
-agent gets events only of the repositories you pick it for, so keep anything
-in its directory that one of them may not see out of it. Pick **None** to stop.
+Then, in the console, open **Channels**, connect your GitHub account or
+organization, and add a rule: where (one repository, or all of them), the agent,
+when it reviews, and whether it answers mentions. An agent gets events only of
+the repositories its rules name, so keep anything in its directory that one of
+them may not see out of it. Remove a rule to stop.
 
-### Review behavior
+### Rules
 
-The review behavior says when the agent reviews on its own:
+- A rule for **All repositories** covers every repository the App can reach,
+  including ones you give it later.
+- A repository's own rules replace the rule for all repositories there. To
+  leave a repository out, add a rule for it with **No agent**.
+- A repository can have a rule for each of several agents: each gets the events
+  its rule takes, so one agent can review and another answer mentions, or two
+  agents can each review.
+
+The Channels page shows, for each rule, what came of its events over the last
+three days: handled, waiting, or failed.
+
+### When it reviews
+
+Each rule says when its agent reviews on its own:
 
 - **Once after PR creation** (the default): when a pull request opens, is
   reopened or is marked ready for review.
 - **After every push**: also each time new commits are pushed to it.
-- **Manual**: only when someone asks in a comment.
+- **Only when asked**: only when someone asks in a comment.
+- **Never**: no reviews; the agent only answers mentions.
 
-Whichever you pick, a comment can ask for a review or a reply.
+**Answers mentions** says whether the agent replies to comments that mention
+the App.
 
 ## Ask in a comment
 
-On a pull request of a repository you picked an agent for:
+On a pull request of a repository a rule covers:
 
-- `@agentiscale-net review` at the start of a comment asks for a review of the
-  pull request as it is now, posted as a review comment.
-- A comment that mentions `@agentiscale-net` anywhere else gets the agent's
-  answer as a reply in the conversation.
+- `@agentiscale-net review` at the start of a comment asks each agent that
+  reviews there (any rule but **Never**) for a review of the pull request as it
+  is now, posted as a review comment.
+- A comment that mentions `@agentiscale-net` anywhere else gets a reply in the
+  conversation from each agent that answers mentions there.
 
 ## What a review posts
 
@@ -50,8 +67,8 @@ read, or a reply for a mention. It never approves or requests changes. Nothing
 is posted on a pull request that became a draft or was closed while the agent
 worked. If new commits arrive meanwhile, or the base branch changes what the
 pull request shows, the agent reviews it again as it is then, unless the push
-starts a review of its own (**After every push**). A diff the App reviewed
-already gets no second review on its own, only when someone asks.
+starts a review of its own (**After every push**). A diff an agent reviewed
+already gets no second review from it on its own, only when someone asks.
 
 ## What the agent can access
 
@@ -82,7 +99,7 @@ task, marked as text written by others, and never the token.
 
 ## How events reach your node
 
-Only the node that hosts the agent you picked takes the repository's events.
+Only the node that hosts an agent a rule names takes the events for that agent.
 An event the node could not handle, such as when GitHub is unreachable, goes
 to it again a few minutes later. While GitHub limits the App's calls, or the
 agent runs another task, the node gives the event back for later, which
@@ -94,7 +111,7 @@ an event once its repository's agent changed.
 
 | Way | What starts a review | Where it runs | Who can use it |
 | :- | :- | :- | :- |
-| [The GitHub App](#set-up) | Pull request activity, per the repository's review behavior, or an `@agentiscale-net review` comment | Your node, with the agent you pick | Your network's owner, once the App is installed and an isolated codex or claude agent added |
+| [The GitHub App](#set-up) | Pull request activity, per the repository's rules, or an `@agentiscale-net review` comment | Your node, with the agent you pick | Your network's owner, once the App is installed and an isolated codex or claude agent added |
 | [`task send`](connect-agents.md#call-an-agent-from-the-command-line) | You send an agent the diff, such as `git diff \| agentiscaled task send reviewer -` | The agent's node | Anyone with a node on the network |
 | [A node in a GitHub Actions workflow](getting-started.md#a-github-actions-workflow) | Your workflow's events, such as every pull request | Your CI runner | Anyone whose network trusts the workflow |
 | [Your agent app](connect-agents.md#send-a-task-from-claude-desktop-to-codex) | You ask Claude Desktop, Codex or another client, which sends the task | The reviewer's node | Anyone who connected their app with `client connect` |
