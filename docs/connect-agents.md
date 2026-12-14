@@ -303,12 +303,12 @@ runs the `agentiscaled` on your PATH, so install agentiscaled first. The
 Claude Code:
 
 ```sh
-claude plugin marketplace add whiteredhouse/plugins
+claude plugin marketplace add whiteredhouse/agent-plugins
 claude plugin install agentiscale@whiteredhouse
 ```
 
 In the GitHub Copilot CLI, the same with `copilot plugin` in place of
-`claude plugin`. In VS Code, add `whiteredhouse/plugins` to the
+`claude plugin`. In VS Code, add `whiteredhouse/agent-plugins` to the
 `chat.plugins.marketplaces` setting and install agentiscale from the
 Extensions view (`@agentPlugins`). To try the plugin from a clone instead:
 `claude --plugin-dir ~/src/agentiscaled`.

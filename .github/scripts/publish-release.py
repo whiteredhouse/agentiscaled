@@ -14,7 +14,7 @@ TAP_FILE = "repos/whiteredhouse/homebrew-tap/contents/Casks/agentiscaled.rb"
 # whiteredhouse's plugin marketplace, which Claude Code and GitHub Copilot
 # read. Each product's release keeps its own entry pinned to its newest
 # stable release and leaves the other entries alone.
-MARKETPLACE_FILE = "repos/whiteredhouse/plugins/contents/.claude-plugin/marketplace.json"
+MARKETPLACE_FILE = "repos/whiteredhouse/agent-plugins/contents/.claude-plugin/marketplace.json"
 MARKETPLACE = {
     "name": "whiteredhouse",
     "description": "Plugins for whiteredhouse's products, such as agentiscale.",

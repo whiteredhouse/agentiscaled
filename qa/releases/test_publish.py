@@ -77,7 +77,7 @@ elif args[:2] == ["api", "repos/whiteredhouse/homebrew-tap/contents/Casks/agenti
         result = {}
     else:
         result = {"sha": "previous-blob", "content": base64.b64encode(state["cask"].encode()).decode()}
-elif args[:2] == ["api", "repos/whiteredhouse/plugins/contents/.claude-plugin/marketplace.json"]:
+elif args[:2] == ["api", "repos/whiteredhouse/agent-plugins/contents/.claude-plugin/marketplace.json"]:
     if "PUT" in args:
         result = {}
     elif state["marketplace"] is None:
