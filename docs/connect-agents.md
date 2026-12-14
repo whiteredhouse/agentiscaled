@@ -311,8 +311,17 @@ In the GitHub Copilot CLI, the same with `copilot plugin` in place of
 `claude plugin`. In VS Code, with `chat.plugins.enabled` on, run **Chat: Open
 Customizations**, select **Browse**, then **Configure Marketplaces** in the
 source menu, and add `whiteredhouse/agent-plugins`; then pick agentiscale from
-that marketplace under **Browse** and select **Install**. To try the plugin
-from a clone instead: `claude --plugin-dir ~/src/agentiscaled`.
+that marketplace under **Browse** and select **Install**. Where **Browse** is
+missing, such as when your organization turns off preview features, add the
+marketplace to the `chat.plugins.marketplaces` setting instead:
+
+```json
+"chat.plugins.marketplaces": ["whiteredhouse/agent-plugins"]
+```
+
+and install agentiscale from **Plugins** > **Browse Marketplace** in the same
+Customizations view. To try the plugin from a clone instead:
+`claude --plugin-dir ~/src/agentiscaled`.
 
 The plugin's server and the one `up` adds to a client both run
 `agentiscaled mcp`, and each reaches its node the same way: the `-data-dir` its
