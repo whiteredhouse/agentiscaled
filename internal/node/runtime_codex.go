@@ -382,6 +382,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	// A new task starts a session (codex exec); the caller's answer to the
 	// agent's question resumes it (codex exec resume), which takes the same
 	// options except -C, -s and --color.
+	exe, installDir := r.executable()
 	args := []string{"exec"}
 	if req.Session != "" {
 		if err := uuid.Validate(req.Session); err != nil {
@@ -420,7 +421,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	args = append(args, "-c", `shell_environment_policy.inherit="core"`)
 	if !r.policy.OwnerConfig {
 		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
-			"-c", "permissions.agentiscale-read-only="+r.permissions())
+			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir))
 	}
 	if d := r.def; d != nil {
 		args = append(args, "-c", "developer_instructions="+tomlString(d.Instructions))
@@ -459,7 +460,10 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		args = append(args, req.Session)
 	}
 	args = append(args, "-")
-	cmd := exec.CommandContext(ctx, r.command, args...)
+	cmd := exec.CommandContext(ctx, exe, args...)
+	// The name the owner's command has, for a launcher that picks the
+	// program by it, such as a version manager's shim.
+	cmd.Args[0] = r.command
 	cmd.Dir = dir
 	if r.policy.OwnerConfig {
 		// The owner's Codex as they run it, whose MCP servers may need
@@ -682,13 +686,32 @@ func disabledSkills(paths []string) string {
 	return "[" + strings.Join(entries, ", ") + "]"
 }
 
+// executable is the program a run starts and the install directory its
+// isolated run may read. With the owner's configuration it is the command
+// as found. Isolated, it is the command's real path, resolved again for
+// each run: Codex starts itself again inside its sandbox by the path it
+// was started with (to load AGENTS.md, for one), and a symlink on the way,
+// such as ~/.local/bin/codex to a standalone install's current release,
+// lies outside what the sandbox may read. Resolving each run follows an
+// update that moves the link to a new release.
+func (r *codexRuntime) executable() (path, installDir string) {
+	if r.policy.OwnerConfig {
+		return r.command, r.installDir
+	}
+	real, err := filepath.EvalSymlinks(r.command)
+	if err != nil {
+		return r.command, r.installDir
+	}
+	return real, codexInstallDir(real)
+}
+
 // permissions is the run's permission profile, a TOML inline table. It
 // extends Codex's read-only profile, which writes nothing, and takes away
-// reads outside the agent's directory.
-func (r *codexRuntime) permissions() string {
+// reads outside the agent's directory and installDir, Codex's install.
+func (r *codexRuntime) permissions(installDir string) string {
 	fs := `":root"="deny", ":minimal"="read", ":workspace_roots"="read"`
-	if r.installDir != "" {
-		fs += ", " + tomlString(r.installDir) + `="read"`
+	if installDir != "" {
+		fs += ", " + tomlString(installDir) + `="read"`
 	}
 	// The agent's sign-in stays out of reach even if a granted directory
 	// contains it; the node also refuses an agent directory that overlaps
