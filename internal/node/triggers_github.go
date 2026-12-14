@@ -545,6 +545,9 @@ type pullRequest struct {
 	Commenter string
 	// CommenterBot says the comment's author is a bot.
 	CommenterBot bool
+	// commentRead says the comment was read: Commenter is empty when
+	// GitHub names no author.
+	commentRead bool
 }
 
 // skipReason says why the pull request starts no task, "" when it does:
@@ -620,7 +623,7 @@ func (g githubAPI) read(ctx context.Context, tok githubToken, pr *pullRequest, d
 			return err
 		}
 	}
-	if data.answers() && pr.Commenter == "" {
+	if data.answers() && !pr.commentRead {
 		return g.comment(ctx, tok, pr, data)
 	}
 	return nil
@@ -639,10 +642,13 @@ func (g githubAPI) comment(ctx context.Context, tok githubToken, pr *pullRequest
 			Type  string `json:"type"`
 		} `json:"user"`
 	}
-	if err := json.Unmarshal(b, &c); err != nil || c.User.Login == "" {
-		return fmt.Errorf("unreadable comment: %v", err)
+	// GitHub may give no user (null), as for a deleted account: then
+	// Commenter stays empty and the comment starts no task (mayStart).
+	if err := json.Unmarshal(b, &c); err != nil {
+		return fmt.Errorf("unreadable comment: %w", err)
 	}
 	pr.Comment, pr.Commenter, pr.CommenterBot = cut(c.Body, maxGitHubText), c.User.Login, c.User.Type == "Bot"
+	pr.commentRead = true
 	return nil
 }
 
@@ -654,17 +660,21 @@ func (g githubAPI) comment(ctx context.Context, tok githubToken, pr *pullRequest
 func (g githubAPI) mayStart(ctx context.Context, tok githubToken, pr *pullRequest, data githubEvent) (string, bool, error) {
 	login, bot := pr.Author, pr.AuthorBot
 	if data.CommentID > 0 {
-		if pr.Commenter == "" {
+		if !pr.commentRead {
 			if err := g.comment(ctx, tok, pr, data); err != nil {
 				return "", false, err
 			}
 		}
 		login, bot = pr.Commenter, pr.CommenterBot
 	}
-	who := "@" + login
-	if login == "" || bot {
-		return who + " (a bot)", false, nil
+	switch {
+	case login == "":
+		// No user, as for a deleted account: nobody to ask about.
+		return "an author GitHub doesn't name", false, nil
+	case bot:
+		return "@" + login + " (a bot)", false, nil
 	}
+	who := "@" + login
 	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/collaborators/%s/permission", repoPath(tok.Repository), url.PathEscape(login)), "application/vnd.github+json", nil, 1<<20)
 	var status *githubStatusError
 	if errors.As(err, &status) && status.Status == http.StatusNotFound {

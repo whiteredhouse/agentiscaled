@@ -587,6 +587,11 @@ func TestTriggerAsksGitHubWhoMayStart(t *testing.T) {
 		{"mention by a bot", comment(""), func(f *fakeGitHub) {
 			f.comment["user"] = map[string]string{"login": "renovate[bot]", "type": "Bot"}
 		}, "", false},
+		// GitHub's schema lets a comment's user be null, as for a deleted
+		// account: nobody to ask about, so no task, and no retries.
+		{"comment with no author", comment(""), func(f *fakeGitHub) { f.comment["user"] = nil }, "", false},
+		{"review asked with no author", comment("review"), func(f *fakeGitHub) { f.comment["user"] = nil }, "", false},
+		{"pull request with no author", prEvent(5, nil), func(f *fakeGitHub) { f.pr["user"] = nil }, "", false},
 	} {
 		h := newTriggerHarness(t)
 		if c.setup != nil {
