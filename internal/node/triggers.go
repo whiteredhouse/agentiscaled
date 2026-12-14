@@ -733,6 +733,7 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 		return "", false, fmt.Errorf("%w: %s", errTaskRefused, task.Message)
 	case err == nil && task.State == caller.StateName(a2a.TaskStateInputRequired):
 		// A question no one is there to answer: the task ends without one.
+		log.Printf("triggers: task %s of %s asked a question no one can answer: %s", id, agent, cut(task.Message, 500))
 		r.cancel(ctx, target, id)
 		return "", false, nil
 	case err != nil || task.Terminal == "":
@@ -743,6 +744,11 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 			err = errors.New("the task did not end in time")
 		}
 		return "", false, err
+	}
+	if task.Terminal != "completed" {
+		// Why it ended without an answer, such as a runtime that isn't
+		// signed in, which the event's log line alone doesn't say.
+		log.Printf("triggers: task %s of %s ended %s: %s", id, agent, task.Terminal, cut(task.Message, 500))
 	}
 	return task.Result, task.Terminal == "completed", nil
 }
