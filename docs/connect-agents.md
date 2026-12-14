@@ -293,6 +293,21 @@ under `skills/`, for skill installers that read a repository:
 npx skills add whiteredhouse/agentiscaled
 ```
 
+The repository is also a plugin that brings the skill and the `agentiscale` MCP
+server together, in two layouts that share `skills/`: an
+[Agent Plugins](https://agent-plugins.org) 1.0 plugin (`plugin.json` and
+`mcp.json`) for the clients that read that standard, such as Codex, Cursor and
+GitHub Copilot, and a Claude Code plugin (`.claude-plugin/plugin.json`). Its
+server runs `agentiscaled mcp` for the node in the default data directory, so
+install agentiscaled first. To try it in Claude Code from a clone:
+
+```sh
+claude --plugin-dir ~/src/agentiscaled
+```
+
+A client that has the plugin needs neither the skill installed apart nor the
+server that `up` adds, or it loads both twice.
+
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.
 

@@ -1,0 +1,13 @@
+{
+  "name": "agentiscale",
+  "description": "Find and call the AI agents of your agentiscale network (Codex, Claude Code and others on your machines): the agentiscale skill and MCP server. Needs agentiscaled on your PATH.",
+  "author": {
+    "name": "agentiscale",
+    "url": "https://agentiscale.net"
+  },
+  "homepage": "https://agentiscale.net",
+  "repository": "https://github.com/whiteredhouse/agentiscaled",
+  "license": "Apache-2.0",
+  "keywords": ["agents", "a2a", "mcp", "delegation"],
+  "mcpServers": "./mcp.json"
+}
