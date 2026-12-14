@@ -6,7 +6,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // codexThreadStarted is the event that starts a Codex turn's JSON stream
@@ -218,5 +220,29 @@ func TestCodexCommandKeepsDotDotAfterASymlink(t *testing.T) {
 	want, _ := filepath.EvalSymlinks(filepath.Join(release, "codex"))
 	if exe, _ := rt.(*codexRuntime).executable(); exe != want {
 		t.Fatalf("%s starts %q, want %q", command, exe, want)
+	}
+}
+
+// A launcher that points at a named pipe doesn't hold the run: the shebang
+// check returns at once, with no writer on the other end.
+func TestCodexScriptCheckSkipsANamedPipe(t *testing.T) {
+	t.Parallel()
+	fifo := filepath.Join(t.TempDir(), "codex")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("mkfifo: %v", err)
+	}
+	done := make(chan bool, 1)
+	go func() { done <- isScript(fifo) }()
+	select {
+	case script := <-done:
+		if script {
+			t.Error("a named pipe counted as a script")
+		}
+	case <-time.After(5 * time.Second):
+		// Unblock the open so the goroutine ends with the test.
+		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			f.Close()
+		}
+		t.Fatal("the shebang check blocked on a named pipe")
 	}
 }

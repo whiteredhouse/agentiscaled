@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -741,12 +742,18 @@ func absCommand(path string) (string, error) {
 
 // isScript says whether the file at path starts with "#!", which the
 // kernel runs with the interpreter it names.
+// It opens the file without blocking and reads only a regular file, so
+// that a launcher retargeted to a named pipe or device can't hold the run
+// before its context-aware process starts.
 func isScript(path string) bool {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
 	b := make([]byte, 2)
 	n, _ := io.ReadFull(f, b)
 	return n == 2 && string(b) == "#!"
