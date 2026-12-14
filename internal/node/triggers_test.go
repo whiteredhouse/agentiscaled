@@ -232,6 +232,10 @@ type fakeGitHub struct {
 	// diffs the diffs by base...head, the default diff for one not.
 	tips  map[string]string
 	diffs map[string]string
+	// entered, when set, hears of each post as it starts, which then
+	// waits for release to close.
+	entered chan struct{}
+	release chan struct{}
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -293,6 +297,13 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		return func(w http.ResponseWriter, r *http.Request) {
 			var body map[string]string
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.mu.Lock()
+			entered, release := f.entered, f.release
+			f.mu.Unlock()
+			if entered != nil {
+				entered <- struct{}{}
+				<-release
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			if f.limited > 0 {
@@ -1262,5 +1273,61 @@ func TestDiffMark(t *testing.T) {
 	}
 	if diffMark(pr("base1", true)) == diffMark(pr("base1", false)) {
 		t.Fatal("a cut diff marked as the whole one")
+	}
+}
+
+// Two events' reviews of one diff that end at once post one review: the
+// second checks for the first's only once it is posted, though their
+// agent, free again, ran the second's task meanwhile.
+func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(h.gh.release) }) }
+	defer release()
+	ran := make(chan struct{}, 2)
+	h.runner.onTask = func() { ran <- struct{}{} }
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	}()
+	<-h.gh.entered
+	second := make(chan struct{})
+	go func() {
+		defer close(second)
+		h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
+	}()
+	<-ran
+	<-ran
+	select {
+	case <-h.gh.entered:
+		t.Error("the second review posted while the first was posting")
+	case <-time.After(200 * time.Millisecond):
+	}
+	release()
+	<-first
+	<-second
+	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
+		t.Fatalf("reviews %d acked %v", len(h.gh.reviews), h.inbox.ackedLeases())
+	}
+}
+
+// A requested review of a cut diff is posted only on the base it read:
+// a change past the cut shows in no comparison.
+func TestTriggerCutDiffRechecksBase(t *testing.T) {
+	h := newTriggerHarness(t)
+	long := "diff --git a/main.go b/main.go\n+" + strings.Repeat("x", maxDiffBytes) + "\n"
+	h.gh.diffs = map[string]string{"base1...abc123": long, "base2...abc123": long}
+	h.runner.onTask = func() {
+		h.gh.mu.Lock()
+		h.gh.tips = map[string]string{"main": "base2"}
+		h.gh.mu.Unlock()
+	}
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99, "command": "review"})
+	ev := inboxEvent{ID: 1, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.gh.reviews) != 0 || len(h.inbox.deferred) != 1 {
+		t.Fatalf("reviews %d deferred %v", len(h.gh.reviews), h.inbox.deferred)
 	}
 }

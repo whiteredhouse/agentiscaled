@@ -163,24 +163,8 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.githubFailed(ctx, ev, "read", err)
 		return
 	}
-	if ev.Event == "pull_request" {
-		// A review that follows the head and a push's own review can meet
-		// on one diff: the first posted is enough. A diff that changed
-		// with the same head, its base retargeted, gets a review of its
-		// own, and a person who asks gets another.
-		var reviewed bool
-		err := t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
-			reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr)
-			return err
-		})
-		if err != nil {
-			t.githubFailed(ctx, ev, "read", err)
-			return
-		}
-		if reviewed {
-			t.skip(ctx, ev, "the App already reviewed this diff of "+pr.HeadSHA)
-			return
-		}
+	if t.reviewedAlready(ctx, ev, &tok, data, pr) {
+		return
 	}
 	agent, answer, done, err := t.dispatch(ctx, ev, data.Repository, pr.prompt(ev, data))
 	switch {
@@ -244,6 +228,18 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 			return
 		}
 	}
+	if !data.answers() {
+		// Two events' reviews of one diff may end at once: one checks and
+		// posts at a time, so the second finds the first's.
+		unlock, ok := t.lockReview(ctx, fmt.Sprintf("%d#%d", data.RepositoryID, data.Number))
+		if !ok {
+			return
+		}
+		defer unlock()
+		if t.reviewedAlready(ctx, ev, &tok, data, pr) {
+			return
+		}
+	}
 	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) error {
 		// The post must end while the node holds the lease: after it,
 		// another node may have the event. The control service confirms
@@ -264,6 +260,31 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	log.Printf("triggers: %s: posted agent %s's answer", ev.Subject, agent)
 	t.ack(ctx, ev)
+}
+
+// reviewedAlready reports whether ev is a review the pull request has: a
+// review that follows the head and a push's own review can meet on one
+// diff, and the first posted is enough. A diff that changed with the same
+// head, its base retargeted, gets a review of its own, and a person who
+// asks gets another. When it reports true, or the check fails, the event
+// was handled.
+func (t *triggerInbox) reviewedAlready(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, pr pullRequest) bool {
+	if ev.Event != "pull_request" {
+		return false
+	}
+	var reviewed bool
+	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+		reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr)
+		return err
+	})
+	if err != nil {
+		t.githubFailed(ctx, ev, "read", err)
+		return true
+	}
+	if reviewed {
+		t.skip(ctx, ev, "the App already reviewed this diff of "+pr.HeadSHA)
+	}
+	return reviewed
 }
 
 // errLeaseEnding says the node would not hold an event's lease to the
@@ -754,6 +775,10 @@ func (g githubAPI) sameDiff(ctx context.Context, tok githubToken, pr, now pullRe
 	tip, err := g.baseTip(ctx, tok, now.BaseRef)
 	if err != nil || tip == pr.BaseSHA {
 		return err == nil, err
+	}
+	if pr.DiffCut {
+		// What changed may be past the cut, where no comparison sees it.
+		return false, nil
 	}
 	diff, cut, err := g.diff(ctx, tok, tip, now.HeadSHA)
 	return diff == pr.Diff && cut == pr.DiffCut, err

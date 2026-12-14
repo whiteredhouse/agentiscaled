@@ -343,6 +343,39 @@ type triggerInbox struct {
 	// running are the agents a trigger task runs with, by ID: an agent
 	// runs one task at a time.
 	running map[string]bool
+	// reviewing are the pull requests a review is checked and posted on
+	// now, by repository ID and number, each closed once it ends.
+	reviewing map[string]chan struct{}
+}
+
+// lockReview waits until no other review of the pull request is checked
+// or posted, then holds that: its agent runs the next task meanwhile, so
+// two reviews of one diff may end at once. False if ctx ends first.
+func (t *triggerInbox) lockReview(ctx context.Context, key string) (unlock func(), ok bool) {
+	for {
+		t.mu.Lock()
+		if t.reviewing == nil {
+			t.reviewing = map[string]chan struct{}{}
+		}
+		busy, held := t.reviewing[key]
+		if !held {
+			done := make(chan struct{})
+			t.reviewing[key] = done
+			t.mu.Unlock()
+			return func() {
+				t.mu.Lock()
+				delete(t.reviewing, key)
+				t.mu.Unlock()
+				close(done)
+			}, true
+		}
+		t.mu.Unlock()
+		select {
+		case <-busy:
+		case <-ctx.Done():
+			return nil, false
+		}
+	}
 }
 
 // heldLease is a lease the node holds: until is its end on the node's
