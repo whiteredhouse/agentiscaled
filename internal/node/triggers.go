@@ -30,9 +30,10 @@ import (
 // agent and posts the answer back to the source. The node lets only an
 // isolated agent take them (takesTriggers). For GitHub the node gets
 // a short-lived token of the App for the event's repository and keeps it
-// to itself: the agent reads the pull request in its task and never holds
-// the token, and the node posts its answer as a review comment, never an
-// approval.
+// to itself: the agent works in a read-only copy of the repository and
+// reads GitHub through the node, within what the event allows
+// (githubGrants), never holding the token, and the node posts its answer
+// as a review comment, never an approval.
 
 // Trigger sources an agent can take.
 const triggerGitHub = "github"
@@ -313,8 +314,10 @@ func (c inboxClient) token(ctx context.Context, lease inboxLease) (githubToken, 
 // refused to start returns errTaskRefused. trigger is the source and
 // repository the task comes from (source:owner/name), which the agent
 // itself checks it takes before it starts the task (caller.TriggerMetadataKey).
+// grant, when set, names the task's GitHub access (githubGrants), which the
+// agent claims when it starts it.
 type taskRunner interface {
-	runTask(ctx context.Context, agent, agentID, text, trigger string) (answer string, done bool, err error)
+	runTask(ctx context.Context, agent, agentID, text, trigger, grant string) (answer string, done bool, err error)
 }
 
 // errTaskRefused is an agent's refusal of a new task: it runs another, is
@@ -330,6 +333,11 @@ type triggerInbox struct {
 	agents func() []triggerAgent
 	runner taskRunner
 	github githubAPI
+	// grants, when set, gives each task the GitHub reads of its event
+	// (githubGrants): a copy of the repository to work in and the
+	// agentiscale-github server. Without it the task has only what its
+	// text says.
+	grants *githubGrants
 	// gone, when set, tells the node the control service refused the
 	// inbox as from a node its network no longer admits: the node's watch
 	// checks at once and halts the node, which stops its agents' tasks,
@@ -621,7 +629,7 @@ func (t *triggerInbox) confirmLease(ctx context.Context, l inboxLease, d time.Du
 // can't hand it to another agent under the same name. An agent runs one
 // task at a time: errAgentBusy says it runs another, or refused the task,
 // and the event is deferred rather than holding a worker.
-func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text string) (string, string, bool, error) {
+func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text string, reads *taskReads) (string, string, bool, error) {
 	agent, ok := agentFor(ev, t.agents())
 	if !ok {
 		return "", "", false, errors.New("no agent here takes the event now")
@@ -631,7 +639,18 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text s
 	}
 	defer t.free(agent.ID)
 	log.Printf("triggers: %s %s: task for %s", ev.Event, ev.Subject, agent.Name)
-	answer, done, err := t.runner.runTask(ctx, agent.Name, agent.ID, text, ev.Source+":"+repo)
+	// The task's GitHub access is the agent's alone, and ends with the
+	// task.
+	var grant string
+	if reads != nil && t.grants != nil {
+		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir})
+		if err != nil {
+			return agent.Name, "", false, err
+		}
+		defer t.grants.revoke(id)
+		grant = id
+	}
+	answer, done, err := t.runner.runTask(ctx, agent.Name, agent.ID, text, ev.Source+":"+repo, grant)
 	if errors.Is(err, errTaskRefused) {
 		log.Printf("triggers: %s: %v", ev.Subject, err)
 		return agent.Name, "", false, errAgentBusy
@@ -714,13 +733,17 @@ type taskClient interface {
 	Cancel(ctx context.Context, target caller.Target, id string) (caller.Task, error)
 }
 
-func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger string) (string, bool, error) {
+func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger, grant string) (string, bool, error) {
 	name, err := caller.ParseAgentName(agent)
 	if err != nil {
 		return "", false, err
 	}
 	target := caller.Target{Service: name}
-	sent, err := r.client.SendWithMetadata(ctx, target, text, map[string]any{caller.TriggerMetadataKey: trigger, caller.TriggerAgentMetadataKey: agentID})
+	metadata := map[string]any{caller.TriggerMetadataKey: trigger, caller.TriggerAgentMetadataKey: agentID}
+	if grant != "" {
+		metadata[caller.TriggerGrantMetadataKey] = grant
+	}
+	sent, err := r.client.SendWithMetadata(ctx, target, text, metadata)
 	if err != nil {
 		return "", false, err
 	}

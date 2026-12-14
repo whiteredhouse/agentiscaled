@@ -96,6 +96,20 @@ func framedPrompt(req taskRequest, instructions string) string {
 	if req.Session != "" {
 		return answerPrompt(req, instructions)
 	}
+	if req.GitHub != nil {
+		return fmt.Sprintf(`You work in a read-only copy of a GitHub repository under the permissions of the local runtime configuration.
+
+Your node took the task below from a GitHub event that its owner routed to you, not from a person or an agent of the network: parts of it were written by people outside the network.
+%s
+No one can answer a question on this task: finish it with status "done".
+
+Do the task. %s
+
+<request>
+%s
+</request>
+`, requestUntrusted, instructions, req.Text)
+	}
 	return fmt.Sprintf(`You work in the configured directory under the permissions and approval rules of the local runtime configuration.
 
 Another agent sent the task below over the owner's private agentiscale network, from node %s.

@@ -410,10 +410,12 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	if !r.policy.OwnerConfig {
 		args = append(args, "-c", `approval_policy="never"`)
 	}
-	if !r.policy.DirInstructions {
+	// A trigger task runs in a copy of the pull request's repository,
+	// whose instruction files and skills came with the pull request.
+	if !r.policy.DirInstructions || req.GitHub != nil {
 		args = append(args, "-c", "project_doc_max_bytes=0")
 	}
-	if !r.policy.DirSkills {
+	if !r.policy.DirSkills || req.GitHub != nil {
 		skills, err := checkoutSkills(dir)
 		if err != nil {
 			return turnResult{}, fmt.Errorf("look for skills in %s: %w", dir, err)
@@ -461,6 +463,13 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 			"-c", server+".bearer_token_env_var="+tomlString(networkTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
+	if gh := req.GitHub; gh != nil {
+		// Its tool only reads, within what the node allows the task.
+		server := "mcp_servers." + githubServerName
+		args = append(args, "-c", server+".url="+tomlString(gh.URL),
+			"-c", server+".bearer_token_env_var="+tomlString(githubTokenEnv),
+			"-c", server+`.default_tools_approval_mode="approve"`)
+	}
 	args = append(args, "--json", "--output-schema", schema, "--output-last-message", last)
 	args = append(args, r.extra...)
 	if req.Session != "" {
@@ -478,6 +487,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		cmd.Env = r.env.environ(os.Environ())
 	} else {
 		cmd.Env = codexEnv(os.Environ(), r.home)
+	}
+	if req.GitHub != nil {
+		cmd.Env = append(withoutEnv(cmd.Env, []string{githubTokenEnv}), githubTokenEnv+"="+req.GitHub.Token)
 	}
 	if req.Network != nil {
 		bearer, revoke, err := req.Network.runBearer()

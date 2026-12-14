@@ -9,20 +9,24 @@ see [Compare ways to get a review](#compare-ways-to-get-a-review).
 ## Set up
 
 Add an agent with its own isolated configuration and no access to the
-network's other agents, and give it a directory of its own, such as a clone of
-the repository, since it can read that directory and its answers are posted on
-the repository without you seeing them first:
+network's other agents. Its answers are posted on the repository without you
+seeing them first. Each task runs in a copy of the pull request's repository
+that the node makes for it, so the agent's own directory can be an empty one:
 
 ```sh
-agentiscaled agent add claude -name reviewer -dir ~/review/app \
+agentiscaled agent add claude -name reviewer -dir ~/review/empty \
   -owner-config=false -network=false
 ```
+
+To give the agent a role for every review, such as what to look for and how to
+write findings, give it a definition (`-definition`, a Claude Code or Codex agent
+file): its instructions join the system prompt of each task. The `CLAUDE.md` and
+`AGENTS.md` of its own directory don't apply to reviews, since tasks don't run there.
 
 Then, in the console, open **Channels**, connect your GitHub account or
 organization, and add a rule: where (one repository, or all of them), the agent,
 when it reviews, and whether it answers mentions. An agent gets events only of
-the repositories its rules name, so keep anything in its directory that one of
-them may not see out of it. Remove a rule to stop.
+the repositories its rules name. Remove a rule to stop.
 
 ### Rules
 
@@ -75,14 +79,34 @@ already gets no second review from it on its own, only when someone asks.
 What a pull request says can try to steer the agent, so the console offers,
 and the node runs events on, only a codex or claude agent with its own isolated
 configuration (`-owner-config=false`) and no access to the network's other
-agents (`-network=false`). It runs read-only, confined to its directory,
-without your sign-ins, tools, skills or MCP servers, and signs in on its own,
-apart from you.
+agents (`-network=false`). It runs read-only, without your sign-ins, tools,
+skills or MCP servers, and signs in on its own, apart from you.
 
 The node gets a token from the App for the event's repository only, which
-GitHub expires within an hour, reads the pull request with it and posts the
-answer. The agent gets the pull request's title, description and diff in its
-task, marked as text written by others, and never the token.
+GitHub expires within an hour, and keeps it: the agent never holds it. For each
+task the node:
+
+- copies the repository at the pull request's head commit into a new directory
+  and runs the task there, read-only and confined to it, so the agent can read
+  the code around the change. The copy holds only files and directories, no
+  links, and is removed when the task ends. A repository over 200 MB compressed,
+  1 GB or 100,000 files is not copied: the task gets an empty directory and
+  reads files through GitHub instead. The copy's own `CLAUDE.md`, `AGENTS.md` and
+  skills came with the pull request, so the task loads none of them.
+- gives the agent an MCP server, `agentiscale-github`, whose one tool,
+  `github_get`, reads GitHub with the node's token: the pull request, its files,
+  commits, review comments, reviews and conversation, the issues it or the
+  comment links, and the repository's files, commits and comparisons. It
+  refuses every other pull request and issue, every other repository and
+  anything but reading. Its bearer works only for that task, and ends with it.
+- puts the pull request's title, description and diff in the task, marked as
+  text written by others, and the repository's own instructions, read from the
+  pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`
+  and `AGENTS.md`. When the base branch is not protected, anyone who can push
+  to it could have written them, so the task says to follow their checks but
+  not to leave out findings, or make them less important, because of them.
+
+The node posts the answer, as before.
 
 ## Who starts a review
 

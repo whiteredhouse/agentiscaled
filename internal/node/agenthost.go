@@ -36,6 +36,8 @@ type agentHost struct {
 	dataDir  string
 	registry serviceRegistry
 	network  *taskNetwork
+	// github serves trigger tasks' GitHub reads to the agents.
+	github *githubGrants
 	// started runs for each agent once it is served: its skills, the
 	// check for another node offering its name, the log line.
 	started func(ctx context.Context, a *hostedAgent)
@@ -101,6 +103,7 @@ func (h *agentHost) serve(a *hostedAgent, saved agentConfig, register bool) (*ru
 	if !a.NoNetwork {
 		a.svc.network = h.network
 	}
+	a.svc.github = h.github
 	target, done, err := serveAgent(ctx, a.svc, a.Name)
 	if err != nil {
 		cancel()

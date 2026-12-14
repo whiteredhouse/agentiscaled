@@ -740,7 +740,12 @@ func run(ctx context.Context, c config) error {
 		}, func(ctx context.Context, token string) (agentCredential, error) {
 			return exchangeAgentToken(ctx, node, token)
 		})
-		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
+		// Trigger tasks read GitHub through the node, with its access.
+		github, err := serveGitHubGrants(nodeCtx)
+		if err != nil {
+			return fmt.Errorf("start the agents' GitHub reads API: %w", err)
+		}
+		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, github: github, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
 		host.started = func(ctx context.Context, a *hostedAgent) {
 			// Each agent's skills are read on their own, first right
 			// away, so that a slow directory never holds up the node or
@@ -820,6 +825,7 @@ func run(ctx context.Context, c config) error {
 					Local:   nodeclient.SocketClient(filepath.Join(c.dataDir, localAgentSocketName)),
 				}},
 				github: githubAPI{http: githubHTTPClient},
+				grants: host.github,
 			}
 			go inbox.run(nodeCtx)
 		}
