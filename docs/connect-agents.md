@@ -305,14 +305,14 @@ in Claude Code from a clone:
 claude --plugin-dir ~/src/agentiscaled
 ```
 
-The plugin's server is bare `agentiscaled mcp`: it serves the node in
-`AGENTISCALE_DATA_DIR` when the client passes that variable on, and otherwise
-the node in your default data directory. With a node in the default data
-directory, a client that has the plugin needs neither the skill installed apart
-nor the `agentiscale` server that `up` adds, or it loads both twice. With a node
-started with `-data-dir`, keep the entry `up` wrote for it, which names that
-directory, and turn the plugin's server off in that client, or go without the
-plugin: it would serve another node or none.
+The plugin's server is bare `agentiscaled mcp`, so it reaches the node in the
+`AGENTISCALE_DATA_DIR` the client passes on, or else the node in your default
+data directory. The server `up` added to the client reaches the node in the
+`-data-dir` its entry names, or the default one. If both reach the same data
+directory, remove the entry `up` added, or the client runs that server twice.
+If not, keep the entry and turn the plugin's server off in that client. Either
+way, a client with the plugin has the skill from it, so remove a copy of the
+skill installed apart.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.
