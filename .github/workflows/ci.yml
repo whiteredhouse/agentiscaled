@@ -83,7 +83,7 @@ jobs:
           # key.
           claude=$(.github/claude/install.sh "$RUNNER_TEMP/claude-test")
           echo "AGENTISCALE_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: Prepare real ACP agent tests
