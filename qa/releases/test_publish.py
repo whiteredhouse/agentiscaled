@@ -77,7 +77,7 @@ elif args[:2] == ["api", "repos/whiteredhouse/homebrew-tap/contents/Casks/agenti
         result = {}
     else:
         result = {"sha": "previous-blob", "content": base64.b64encode(state["cask"].encode()).decode()}
-elif args[:2] == ["api", "repos/whiteredhouse/agentiscale-plugins/contents/.claude-plugin/marketplace.json"]:
+elif args[:2] == ["api", "repos/whiteredhouse/plugins/contents/.claude-plugin/marketplace.json"]:
     if "PUT" in args:
         result = {}
     elif state["marketplace"] is None:
@@ -213,6 +213,10 @@ def put_content(call):
     return json.loads(base64.b64decode(content.removeprefix("content=")))
 
 
+OTHER = {"name": "exacly", "version": "9.9.9",
+         "source": {"source": "github", "repo": "whiteredhouse/exacly", "ref": "v9.9.9"}}
+
+
 def test_marketplace_pins_the_published_release(publisher):
     state, run = publisher
     result, calls = run("marketplace")
@@ -225,8 +229,8 @@ def test_marketplace_pins_the_published_release(publisher):
     put = calls[-1]
     assert "PUT" in put and not any(arg.startswith("sha=") for arg in put)
     marketplace = put_content(put)
-    assert marketplace["name"] == "agentiscale"
-    assert marketplace["owner"] == {"name": "agentiscale"}
+    assert marketplace["name"] == "whiteredhouse"
+    assert marketplace["owner"] == {"name": "whiteredhouse"}
     [entry] = marketplace["plugins"]
     plugin = json.loads(PLUGIN.read_text())
     assert entry["name"] == plugin["name"] and entry["description"] == plugin["description"]
@@ -235,30 +239,35 @@ def test_marketplace_pins_the_published_release(publisher):
                                "ref": TAG, "sha": "1" * 40}
 
 
-def test_marketplace_moves_forward_only(publisher):
+def test_marketplace_moves_its_own_entry_forward_only(publisher):
     state, run = publisher
     state["releases"][0]["draft"] = False
     result, calls = run("marketplace")
-    served = put_content(calls[-1])
+    entry = put_content(calls[-1])["plugins"][0]
+    catalog = {"name": "whiteredhouse", "owner": {"name": "whiteredhouse"}, "description": "Edited by hand"}
 
-    older = json.loads(json.dumps(served))
-    older["plugins"][0]["version"] = "1.2.2"
-    state["marketplace"] = json.dumps(older)
+    older = {**entry, "version": "1.2.2", "source": {**entry["source"], "ref": "v1.2.2"}}
+    state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER, older]})
     result, calls = run("marketplace")
     assert result.returncode == 0, result.stderr
     assert "PUT" in calls[-1] and "sha=previous-marketplace-blob" in calls[-1]
+    assert put_content(calls[-1]) == {**catalog, "plugins": [OTHER, entry]}
 
-    state["marketplace"] = json.dumps(served, indent=2) + "\n"
+    state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER]})
+    result, calls = run("marketplace")
+    assert result.returncode == 0, result.stderr
+    assert put_content(calls[-1]) == {**catalog, "plugins": [OTHER, entry]}
+
+    state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER, entry]}, indent=2) + "\n"
     result, calls = run("marketplace")
     assert result.returncode == 0, result.stderr
     assert all("PUT" not in call for call in calls)
 
-    newer = json.loads(json.dumps(served))
-    newer["plugins"][0]["version"] = "1.10.0"
-    state["marketplace"] = json.dumps(newer)
-    result, calls = run("marketplace")
-    assert result.returncode != 0
-    assert all("PUT" not in call for call in calls)
+    for served in ({**entry, "version": "1.10.0"}, {**entry, "source": {**entry["source"], "sha": "2" * 40}}):
+        state["marketplace"] = json.dumps({**catalog, "plugins": [OTHER, served]})
+        result, calls = run("marketplace")
+        assert result.returncode != 0
+        assert all("PUT" not in call for call in calls)
 
 
 def test_prerelease_cannot_update_the_marketplace(publisher):

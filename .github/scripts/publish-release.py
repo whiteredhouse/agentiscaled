@@ -11,12 +11,14 @@ import sys
 
 
 TAP_FILE = "repos/whiteredhouse/homebrew-tap/contents/Casks/agentiscaled.rb"
-# The plugin marketplace that Claude Code and GitHub Copilot read: one entry
-# for the agentiscale plugin, pinned to the newest stable release's tag.
-MARKETPLACE_FILE = "repos/whiteredhouse/agentiscale-plugins/contents/.claude-plugin/marketplace.json"
+# whiteredhouse's plugin marketplace, which Claude Code and GitHub Copilot
+# read. Each product's release keeps its own entry pinned to its newest
+# stable release and leaves the other entries alone.
+MARKETPLACE_FILE = "repos/whiteredhouse/plugins/contents/.claude-plugin/marketplace.json"
 MARKETPLACE = {
-    "name": "agentiscale",
-    "description": "Plugins for agentiscale, the private network of your machines' AI agents.",
+    "name": "whiteredhouse",
+    "description": "Plugins for whiteredhouse's products, such as agentiscale.",
+    "owner": {"name": "whiteredhouse"},
 }
 
 
@@ -142,8 +144,8 @@ def tag_version(tag):
     return tuple(map(int, match.groups()))
 
 
-def marketplace_for(repo, tag, commit, plugin):
-    """The marketplace.json that serves plugin, as released at tag."""
+def marketplace_entry(repo, tag, commit, plugin):
+    """The marketplace entry that serves plugin, as released at tag."""
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError(f"Expected the full commit SHA of {tag}, got {commit}")
     entry = {"name": plugin["name"], "version": tag.removeprefix("v")}
@@ -152,7 +154,18 @@ def marketplace_for(repo, tag, commit, plugin):
             entry[field] = plugin[field]
     # The tag says which release; the commit keeps a moved tag from changing it.
     entry["source"] = {"source": "github", "repo": repo, "ref": tag, "sha": commit}
-    return {**MARKETPLACE, "owner": {"name": plugin["author"]["name"]}, "plugins": [entry]}
+    return entry
+
+
+def with_entry(marketplace, entry):
+    """marketplace with entry in place of the plugin of its name, or added."""
+    plugins = list(marketplace.get("plugins", []))
+    names = [p.get("name") for p in plugins]
+    if entry["name"] in names:
+        plugins[names.index(entry["name"])] = entry
+    else:
+        plugins.append(entry)
+    return {**marketplace, "plugins": plugins}
 
 
 def gh_file(path, token):
@@ -178,31 +191,34 @@ def update_marketplace(repo, tag, plugin_path):
     stable_release(repo, tag)
     version = tag_version(tag)
     plugin = json.loads(plugin_path.read_text())
-    marketplace = marketplace_for(repo, tag, os.environ["GITHUB_SHA"], plugin)
-    content = (json.dumps(marketplace, indent=2) + "\n").encode()
+    entry = marketplace_entry(repo, tag, os.environ["GITHUB_SHA"], plugin)
 
     existing = gh_file(MARKETPLACE_FILE, token)
     put = ["api", MARKETPLACE_FILE, "--method", "PUT"]
     if existing:
         previous = base64.b64decode(existing["content"])
-        if previous == content:
-            print(f"The plugin marketplace already serves {tag}")
-            return
-        served = [p.get("version", "") for p in json.loads(previous).get("plugins", [])
-                  if p.get("name") == plugin["name"]]
-        if served and tag_version("v" + served[0]) >= version:
-            raise ValueError(f"The plugin marketplace already has {tag} or a newer version with different content")
+        marketplace = json.loads(previous)
+        served = [p for p in marketplace.get("plugins", []) if p.get("name") == plugin["name"]]
+        if served and served[0] != entry and tag_version("v" + served[0].get("version", "")) >= version:
+            raise ValueError(f"The plugin marketplace already has {plugin['name']} {tag} "
+                             "or a newer version with a different entry")
         # The blob SHA prevents a concurrent update from being silently overwritten.
         put += ["-f", f"sha={existing['sha']}"]
+    else:
+        previous, marketplace = None, {**MARKETPLACE, "plugins": []}
+    content = (json.dumps(with_entry(marketplace, entry), indent=2) + "\n").encode()
+    if content == previous:
+        print(f"The plugin marketplace already serves {plugin['name']} {tag}")
+        return
     gh(
         *put,
         "-f", f"content={base64.b64encode(content).decode('ascii')}",
-        "-f", f"message=agentiscale plugin version {tag}",
+        "-f", f"message={plugin['name']} plugin version {tag}",
         "-f", "committer[name]=agentiscale release",
         "-f", "committer[email]=noreply@agentiscale.net",
         token=token,
     )
-    print(f"Updated the plugin marketplace to {tag}")
+    print(f"Updated {plugin['name']} in the plugin marketplace to {tag}")
 
 
 def main():
