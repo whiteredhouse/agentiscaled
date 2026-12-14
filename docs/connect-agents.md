@@ -297,16 +297,22 @@ The repository is also a plugin that brings the skill and the `agentiscale` MCP
 server together, in two layouts that share `skills/`: an
 [Agent Plugins](https://agent-plugins.org) 1.0 plugin (`plugin.json` and
 `mcp.json`) for the clients that read that standard, such as Codex, Cursor and
-GitHub Copilot, and a Claude Code plugin (`.claude-plugin/plugin.json`). Its
-server runs `agentiscaled mcp` for the node in the default data directory, so
-install agentiscaled first. To try it in Claude Code from a clone:
+GitHub Copilot, and a Claude Code plugin (`.claude-plugin/plugin.json`). It
+runs the `agentiscaled` on your PATH, so install agentiscaled first. To try it
+in Claude Code from a clone:
 
 ```sh
 claude --plugin-dir ~/src/agentiscaled
 ```
 
-A client that has the plugin needs neither the skill installed apart nor the
-server that `up` adds, or it loads both twice.
+The plugin's server is bare `agentiscaled mcp`: it serves the node in
+`AGENTISCALE_DATA_DIR` when the client passes that variable on, and otherwise
+the node in your default data directory. With a node in the default data
+directory, a client that has the plugin needs neither the skill installed apart
+nor the `agentiscale` server that `up` adds, or it loads both twice. With a node
+started with `-data-dir`, keep the entry `up` wrote for it, which names that
+directory, and turn the plugin's server off in that client, or go without the
+plugin: it would serve another node or none.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.
