@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,28 +31,37 @@ done`,
 	}, out)
 }
 
-// An isolated Codex starts by its real path, resolved for each run, and
-// may read the install that path is in: Codex starts itself again inside
-// its sandbox by the path it was started with, which through a symlink
-// such as ~/.local/bin/codex lies outside what the sandbox may read. An
-// update that moves the standalone install's current link is followed at
-// the next run. With the owner's configuration, Codex starts as found.
+// An isolated Codex binary starts by its real path, resolved for each
+// run, and may read the install that path is in: Codex starts itself again
+// inside its sandbox by the path it was started with, which through a
+// symlink such as ~/.local/bin/codex lies outside what the sandbox may
+// read. An update that moves the standalone install's current link is
+// followed at the next run. A relative command names the same program
+// from any directory. With the owner's configuration, Codex starts as
+// found.
 func TestCodexIsolatedRunsItsRealPath(t *testing.T) {
 	t.Parallel()
+	native, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("no true binary to stand in for Codex")
+	}
+	nativeBytes, err := os.ReadFile(native)
+	if err != nil || len(nativeBytes) < 2 || string(nativeBytes[:2]) == "#!" {
+		t.Skipf("%s is not a binary", native)
+	}
 	root := t.TempDir()
-	releases := filepath.Join(root, ".codex", "packages", "standalone", "releases")
-	release := func(v string) (bin, rec string) {
-		bin = filepath.Join(releases, v, "bin")
+	standalone := filepath.Join(root, ".codex", "packages", "standalone")
+	for _, v := range []string{"1.0", "2.0"} {
+		bin := filepath.Join(standalone, "releases", v, "bin")
 		if err := os.MkdirAll(bin, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		_, rec = fakeCodex(t, bin, fakeOutput{Out: codexThreadStarted, Final: "done"})
-		return bin, rec
+		if err := os.WriteFile(filepath.Join(bin, "codex"), nativeBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_, rec1 := release("1.0")
-	_, rec2 := release("2.0")
-	current := filepath.Join(root, ".codex", "packages", "standalone", "current")
-	if err := os.Symlink(filepath.Join(releases, "1.0"), current); err != nil {
+	current := filepath.Join(standalone, "current")
+	if err := os.Symlink(filepath.Join(standalone, "releases", "1.0"), current); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(root, ".local", "bin", "codex")
@@ -61,50 +71,99 @@ func TestCodexIsolatedRunsItsRealPath(t *testing.T) {
 	if err := os.Symlink(filepath.Join(current, "bin", "codex"), link); err != nil {
 		t.Fatal(err)
 	}
-	work := filepath.Join(root, "work")
-	if err := os.MkdirAll(work, 0o755); err != nil {
-		t.Fatal(err)
-	}
 	real := func(p string) string { r, _ := filepath.EvalSymlinks(p); return r }
-	run := func(rt *codexRuntime) {
-		t.Helper()
-		if _, err := rt.Run(context.Background(), work, taskRequest{Sender: testSender, Text: "Review"}); err != nil {
-			t.Fatal(err)
+	release := func(v string) (exe, install string) {
+		return real(filepath.Join(standalone, "releases", v, "bin", "codex")), real(filepath.Join(standalone, "releases", v))
+	}
+	cwd, _ := os.Getwd()
+	relative, err := filepath.Rel(cwd, link)
+	if err != nil || !strings.Contains(relative, string(filepath.Separator)) {
+		t.Skipf("no relative path to %s from %s", link, cwd)
+	}
+	for _, command := range []string{link, relative} {
+		rt := &codexRuntime{command: command, installDir: codexInstallDir(link)}
+		exe, install := rt.executable()
+		if wantExe, wantInstall := release("1.0"); exe != wantExe || install != wantInstall {
+			t.Fatalf("%s: isolated codex starts %q and reads %q, want %q and %q", command, exe, install, wantExe, wantInstall)
 		}
-	}
-	read := func(path string) string {
-		b, _ := os.ReadFile(path)
-		return strings.TrimSpace(string(b))
-	}
-	rt := &codexRuntime{command: link, installDir: codexInstallDir(link), home: filepath.Join(root, "agent-codex")}
-	run(rt)
-	if got, want := read(rec1+".exe"), real(filepath.Join(releases, "1.0", "bin", "codex")); got != want {
-		t.Fatalf("isolated codex started by %q, want %q", got, want)
-	}
-	if args := read(rec1 + ".args"); !strings.Contains(args, tomlString(real(filepath.Join(releases, "1.0")))+`="read"`) {
-		t.Fatalf("isolated codex may not read its install: %s", args)
+		if rt.command != command {
+			t.Fatalf("executable changed the command to %q", rt.command)
+		}
 	}
 
 	// Codex updates itself: current moves to the new release.
 	if err := os.Remove(current); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(releases, "2.0"), current); err != nil {
+	if err := os.Symlink(filepath.Join(standalone, "releases", "2.0"), current); err != nil {
 		t.Fatal(err)
 	}
-	run(rt)
-	if got, want := read(rec2+".exe"), real(filepath.Join(releases, "2.0", "bin", "codex")); got != want {
-		t.Fatalf("after the update, isolated codex started by %q, want %q", got, want)
-	}
-	if args := read(rec2 + ".args"); !strings.Contains(args, tomlString(real(filepath.Join(releases, "2.0")))+`="read"`) || strings.Contains(args, filepath.Join(releases, "1.0")) {
-		t.Fatalf("after the update, isolated codex reads %s", args)
+	rt := &codexRuntime{command: link, installDir: codexInstallDir(link)}
+	if exe, install := rt.executable(); exe != real(filepath.Join(standalone, "releases", "2.0", "bin", "codex")) || install != real(filepath.Join(standalone, "releases", "2.0")) {
+		t.Fatalf("after the update, isolated codex starts %q and reads %q", exe, install)
 	}
 
 	// With the owner's configuration, as found.
-	os.Remove(rec2 + ".exe")
-	owner := &codexRuntime{command: link, installDir: codexInstallDir(link), home: filepath.Join(root, "owner-codex"), policy: agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}}
-	run(owner)
-	if got := read(rec2 + ".exe"); got != link {
-		t.Fatalf("owner's codex started by %q, want %q", got, link)
+	owner := &codexRuntime{command: link, installDir: "kept", policy: agentPolicy{OwnerConfig: true}}
+	if exe, install := owner.executable(); exe != link || install != "kept" {
+		t.Fatalf("owner's codex starts %q and reads %q", exe, install)
+	}
+}
+
+// A script reached through a symlink starts by the link, the name a
+// launcher may pick its program by, since the kernel gives the interpreter
+// the path it was started by; its run may still read the script's install.
+func TestCodexIsolatedScriptStartsByItsLink(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	bin := filepath.Join(root, "lib", "node_modules", "@openai", "codex", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script, rec := fakeCodex(t, bin, fakeOutput{Out: codexThreadStarted, Final: "done"})
+	link := filepath.Join(root, "bin", "codex")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(script, link); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rt := &codexRuntime{command: link, installDir: codexInstallDir(link), home: filepath.Join(root, "agent-codex")}
+	if _, err := rt.Run(context.Background(), work, taskRequest{Sender: testSender, Text: "Review"}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(rec + ".exe")
+	if got := strings.TrimSpace(string(b)); got != link {
+		t.Fatalf("isolated codex script started by %q, want %q", got, link)
+	}
+	install, _ := filepath.EvalSymlinks(filepath.Join(root, "lib", "node_modules"))
+	if args, _ := os.ReadFile(rec + ".args"); !strings.Contains(string(args), tomlString(install)+`="read"`) {
+		t.Fatalf("isolated codex script may not read its install: %s", args)
+	}
+}
+
+// A command in the node's directory, such as ./codex, stays a path: a bare
+// name would make the run search PATH for another program.
+func TestCodexIsolatedRelativeCommandStaysAPath(t *testing.T) {
+	native, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip("no true binary to stand in for Codex")
+	}
+	b, err := os.ReadFile(native)
+	if err != nil || len(b) < 2 || string(b[:2]) == "#!" {
+		t.Skipf("%s is not a binary", native)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "codex"), b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	want, _ := filepath.EvalSymlinks(filepath.Join(dir, "codex"))
+	if exe, _ := (&codexRuntime{command: "./codex"}).executable(); exe != want {
+		t.Fatalf("./codex starts %q, want %q", exe, want)
 	}
 }

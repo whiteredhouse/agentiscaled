@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -55,6 +56,11 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	path, err := exec.LookPath(command)
 	if err != nil {
 		return nil, fmt.Errorf("the Codex CLI %q was not found: %w", command, err)
+	}
+	// A command such as ./codex names the same program for every run, which
+	// runs in the agent's directory, not this one.
+	if path, err = filepath.Abs(path); err != nil {
+		return nil, err
 	}
 	out, err := probe(env, path, "--version")
 	if err != nil {
@@ -694,15 +700,40 @@ func disabledSkills(paths []string) string {
 // such as ~/.local/bin/codex to a standalone install's current release,
 // lies outside what the sandbox may read. Resolving each run follows an
 // update that moves the link to a new release.
+//
+// A script is still started by the command: the kernel gives its
+// interpreter the path it was started by, whatever argv[0] says, and a
+// launcher script may pick what to run by that name. A script launcher
+// (npm's codex.js) starts the native binary by that binary's own path.
 func (r *codexRuntime) executable() (path, installDir string) {
 	if r.policy.OwnerConfig {
 		return r.command, r.installDir
 	}
-	real, err := filepath.EvalSymlinks(r.command)
+	command, err := filepath.Abs(r.command)
 	if err != nil {
 		return r.command, r.installDir
 	}
+	real, err := filepath.EvalSymlinks(command)
+	if err != nil {
+		return command, r.installDir
+	}
+	if isScript(real) {
+		return command, codexInstallDir(real)
+	}
 	return real, codexInstallDir(real)
+}
+
+// isScript says whether the file at path starts with "#!", which the
+// kernel runs with the interpreter it names.
+func isScript(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	b := make([]byte, 2)
+	n, _ := io.ReadFull(f, b)
+	return n == 2 && string(b) == "#!"
 }
 
 // permissions is the run's permission profile, a TOML inline table. It
