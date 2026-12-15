@@ -59,6 +59,8 @@ type fakeInbox struct {
 	recordedRuns  []inboxRun
 	outcomes      map[int64]string
 	postedIDs     map[int64]string
+	// postedComments are the inline comments each post kept, by event.
+	postedComments map[int64]int
 	// ended are the runs that posted nothing, as "state:reason", in order.
 	ended []string
 	// postStatus, when set, refuses post records with it.
@@ -66,7 +68,7 @@ type fakeInbox struct {
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
-	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}}
+	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}, postedComments: map[int64]int{}}
 	mux := http.NewServeMux()
 	leases := func(r *http.Request, kind string) ([]inboxLease, bool) {
 		var req struct {
@@ -225,9 +227,10 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			signedFields
 			Leases  []inboxLease `json:"leases"`
 			Outcome struct {
-				State  string `json:"state"`
-				ID     string `json:"id"`
-				Reason string `json:"reason"`
+				State    string `json:"state"`
+				ID       string `json:"id"`
+				Reason   string `json:"reason"`
+				Comments int    `json:"comments"`
 			} `json:"outcome"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -236,7 +239,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
 		}
 		o := req.Outcome
-		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason)) {
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason, o.Comments)) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
@@ -259,7 +262,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			return
 		}
 		if was, done := f.outcomes[l.ID]; !done || was == "unknown" && o.State == "posted" {
-			f.outcomes[l.ID], f.postedIDs[l.ID] = o.State, o.ID
+			f.outcomes[l.ID], f.postedIDs[l.ID], f.postedComments[l.ID] = o.State, o.ID, o.Comments
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"state": f.outcomes[l.ID]})
 	})

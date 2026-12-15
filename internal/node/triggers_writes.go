@@ -189,9 +189,9 @@ func parseDiffLines(diff string, cut bool) diffLines {
 		case strings.HasPrefix(line, "diff --git "):
 			f, inHunk, oldPath = nil, false, ""
 		case !inHunk && strings.HasPrefix(line, "--- "):
-			oldPath = strings.TrimPrefix(strings.TrimPrefix(line, "--- "), "a/")
+			oldPath = strings.TrimPrefix(diffPath(strings.TrimPrefix(line, "--- ")), "a/")
 		case !inHunk && strings.HasPrefix(line, "+++ "):
-			p := strings.TrimPrefix(line, "+++ ")
+			p := diffPath(strings.TrimPrefix(line, "+++ "))
 			if p == "/dev/null" {
 				// A deleted file goes by its old name.
 				p = oldPath
@@ -221,6 +221,21 @@ func parseDiffLines(diff string, cut bool) diffLines {
 		}
 	}
 	return d
+}
+
+// diffPath reads a file name as a patch header gives it: git quotes one
+// with unusual characters, such as "a/caf\303\251.go", in C style, which
+// Go's own quoting reads, and ends a plain one with a space in it with a
+// tab, which a plain name never holds.
+func diffPath(s string) string {
+	if strings.HasPrefix(s, `"`) {
+		if p, err := strconv.Unquote(s); err == nil {
+			return p
+		}
+		return s
+	}
+	p, _, _ := strings.Cut(s, "\t")
+	return p
 }
 
 // hunkStarts reads a hunk header's first lines, old and new: "@@ -3,7

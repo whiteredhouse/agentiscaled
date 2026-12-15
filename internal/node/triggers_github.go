@@ -226,9 +226,11 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 // whatever was pushed since: the next push's own event reviews that.
 //
 // What becomes of the event:
-//   - posted, or GitHub may have taken the post (its whole request was
-//     written, and no answer or GitHub's own failure came back): acknowledged;
-//   - GitHub surely refused it: the record says so, and the event is
+//   - posted, or GitHub may have taken the post (the post got a
+//     connection, and no answer or GitHub's own failure came back):
+//     acknowledged;
+//   - GitHub surely refused it (it answered so, or no connection was
+//     made): the record says so, and the event is
 //     deferred, so a later attempt runs the task again, or acknowledged
 //     when GitHub refuses it for good;
 //   - the lease is lost, or the record could not be made: nothing posted,
@@ -255,17 +257,21 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		log.Printf("triggers: %s: the node no longer holds the event; %s is not posted", ev.Subject, what)
 		return
 	}
-	// sent says the whole request was written to GitHub: a failure before
-	// that, such as a refused connection, surely posted nothing.
-	var sent atomic.Bool
-	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
-		if i.Err == nil {
-			sent.Store(true)
-		}
+	// connected says the post got a connection to GitHub. Only a failure
+	// before that, such as a refused connection or a failed TLS handshake,
+	// surely sent nothing: once connected, GitHub may have the whole
+	// request even when the transport hasn't said it wrote it yet, as with
+	// HTTP/2, which hands the request to a connection that writes it
+	// later.
+	var connected atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		connected.Store(true)
 	}})
 	var id int64
+	comments := len(w.Comments)
 	post := func(w githubWrite) error {
-		sent.Store(false)
+		connected.Store(false)
+		comments = len(w.Comments)
 		return t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
 			id, err = t.github.post(traced, tok, ev, data, pr, w)
 			return err
@@ -281,21 +287,24 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		err = post(w.inBody())
 	}
 	status = nil
+	answered := errors.As(err, &status)
 	switch {
 	case err == nil:
 		log.Printf("triggers: %s: posted %s", ev.Subject, what)
+		// What was posted: GitHub's ID for it, and the inline comments it
+		// kept, none when they went in the body.
+		o := inboxOutcome{State: runUnknown, Comments: comments}
 		if id > 0 {
-			t.finish(ctx, ev, runPosted, id, "")
-		} else {
-			t.finish(ctx, ev, runUnknown, 0, "")
+			o.State, o.ID = runPosted, strconv.FormatInt(id, 10)
 		}
+		t.finish(ctx, ev, o)
 		t.ack(ctx, ev)
-	case sent.Load() && (!errors.As(err, &status) || status.Status >= 500):
+	case answered && status.Status >= 500 || !answered && connected.Load():
 		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
-		t.finish(ctx, ev, runUnknown, 0, "")
+		t.finish(ctx, ev, inboxOutcome{State: runUnknown, Comments: comments})
 		t.ack(ctx, ev)
 	default:
-		t.finish(ctx, ev, runRefused, 0, "")
+		t.finish(ctx, ev, inboxOutcome{State: runRefused})
 		t.unpost(ctx, ev, what, err)
 	}
 }
@@ -305,13 +314,9 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 // was skipped or failed (reason). A failure is only logged: a run left
 // posting counts as posted for the event, a deferral ends a run anyway,
 // and one left running ends lost or completed.
-func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, state string, id int64, reason string) {
-	posted := ""
-	if id > 0 {
-		posted = strconv.FormatInt(id, 10)
-	}
-	if err := t.inbox.finish(ctx, ev.lease(), state, posted, reason); err != nil && ctx.Err() == nil {
-		log.Printf("triggers: %s: the control service did not take how the run ended (%s): %v", ev.Subject, state, err)
+func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, o inboxOutcome) {
+	if err := t.inbox.finish(ctx, ev.lease(), o); err != nil && ctx.Err() == nil {
+		log.Printf("triggers: %s: the control service did not take how the run ended (%s): %v", ev.Subject, o.State, err)
 	}
 }
 
@@ -430,14 +435,14 @@ func (t *triggerInbox) deferFor(ctx context.Context, ev inboxEvent, wait time.Du
 // skip acknowledges an event that starts no task, saying why.
 func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, code, why string) {
 	log.Printf("triggers: %s %s: no task: %s", ev.Event, ev.Subject, why)
-	t.finish(ctx, ev, runSkipped, 0, code)
+	t.finish(ctx, ev, inboxOutcome{State: runSkipped, Reason: code})
 	t.ack(ctx, ev)
 }
 
 // fail ends ev's run failed, with code, whatever becomes of the event:
 // acknowledged, or left to be taken again.
 func (t *triggerInbox) fail(ctx context.Context, ev inboxEvent, code string) {
-	t.finish(ctx, ev, runFailed, 0, code)
+	t.finish(ctx, ev, inboxOutcome{State: runFailed, Reason: code})
 }
 
 // agentFor picks the agent ev names, if the node hosts it and it takes

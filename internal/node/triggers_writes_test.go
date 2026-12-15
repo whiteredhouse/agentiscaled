@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"regexp"
 	"slices"
 	"strings"
@@ -298,6 +299,13 @@ func TestRefusedInlineCommentsGoInTheBody(t *testing.T) {
 		!strings.Contains(r["body"], "**main.go:2**\n\nUnchecked error.") || !strings.Contains(r["body"], "**main.go:1-2** (base)\n\nWas fine.") || !reviewMark.MatchString(r["body"]) {
 		t.Fatalf("review %v", r)
 	}
+	// The run says what was posted: no inline comments, though the
+	// review was recorded with two.
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	if h.inbox.recordedRuns[0].Comments != 2 || h.inbox.outcomes[1] != runPosted || h.inbox.postedComments[1] != 0 {
+		t.Fatalf("recorded %+v outcome %q comments %d", h.inbox.recordedRuns, h.inbox.outcomes[1], h.inbox.postedComments[1])
+	}
 }
 
 // failPost fails every post before anything is sent, as a refused
@@ -309,6 +317,24 @@ func (f failPost) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, errors.New("dial tcp: connection refused")
 	}
 	return f.next.RoundTrip(r)
+}
+
+// takenUnseen has each post reach GitHub whole while the transport, as
+// HTTP/2 may, hasn't said it wrote the request when it fails: the post got
+// its connection, then timed out.
+type takenUnseen struct{ next http.RoundTripper }
+
+func (f takenUnseen) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != http.MethodPost {
+		return f.next.RoundTrip(r)
+	}
+	if trace := httptrace.ContextClientTrace(r.Context()); trace != nil && trace.GotConn != nil {
+		trace.GotConn(httptrace.GotConnInfo{})
+	}
+	if resp, err := f.next.RoundTrip(r.Clone(context.Background())); err == nil {
+		resp.Body.Close()
+	}
+	return nil, errors.New("http2: timeout awaiting response headers")
 }
 
 // What becomes of an event after its post: one GitHub surely didn't take
@@ -332,6 +358,7 @@ func TestEventAfterItsPost(t *testing.T) {
 			h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"7"}}
 		}, 0, 1, false, runRefused, true},
 		{"connection dropped after the request", func(h *triggerHarness) { h.gh.dropAfterPost = true }, 1, 0, true, runUnknown, false},
+		{"taken before the transport said it wrote it", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: takenUnseen{http.DefaultTransport}} }, 1, 0, true, runUnknown, false},
 		{"GitHub failed", func(h *triggerHarness) { h.gh.failAfterPost = 1 }, 1, 0, true, runUnknown, false},
 		{"refused for good", func(h *triggerHarness) { h.gh.postStatusOnce = http.StatusNotFound }, 1, 0, true, runRefused, true},
 		{"posted", func(h *triggerHarness) {}, 1, 0, true, runPosted, false},
@@ -366,7 +393,7 @@ func TestEventAfterItsPost(t *testing.T) {
 		want := []string{"skipped:posted_earlier"}
 		if c.laterPosts {
 			want = nil
-		} else if c.name == "GitHub failed" || c.name == "posted" {
+		} else if c.name == "GitHub failed" || c.name == "posted" || c.name == "taken before the transport said it wrote it" {
 			want = []string{"skipped:reviewed"}
 		}
 		if got := h.inbox.endedRuns(); !slices.Equal(got, want) {
@@ -431,6 +458,12 @@ func TestDiffLines(t *testing.T) {
 	diff := "diff --git a/a.go b/a.go\nindex 1..2 100644\n--- a/a.go\n+++ b/a.go\n@@ -10,3 +10,4 @@ func a() {\n ctx\n-old\n+new1\n+new2\n ctx2\n@@ -40 +41 @@\n-x\n+y\n\\ No newline at end of file\n" +
 		"diff --git a/old.go b/new.go\nsimilarity index 90%\nrename from old.go\nrename to new.go\n--- a/old.go\n+++ b/new.go\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n" +
 		"diff --git a/gone.go b/gone.go\ndeleted file mode 100644\n--- a/gone.go\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n" +
+		// Names as git writes them: quoted in C style, or with a space and
+		// then a tab.
+		"diff --git \"a/caf\\303\\251.go\" \"b/caf\\303\\251.go\"\n--- \"a/caf\\303\\251.go\"\n+++ \"b/caf\\303\\251.go\"\n@@ -1 +1 @@\n-a\n+b\n" +
+		"diff --git \"a/tab\\\"q.go\" \"b/tab\\\"q.go\"\n--- \"a/tab\\\"q.go\"\n+++ \"b/tab\\\"q.go\"\n@@ -1 +1 @@\n-a\n+b\n" +
+		"diff --git a/with space.go b/with space.go\n--- a/with space.go\t\n+++ b/with space.go\t\n@@ -1 +1 @@\n-a\n+b\n" +
+		"diff --git \"a/d\\303\\251.go\" \"b/d\\303\\251.go\"\ndeleted file mode 100644\n--- \"a/d\\303\\251.go\"\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n" +
 		"diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
 	d := parseDiffLines(diff, false)
 	on := func(path string, line int, side string) bool {
@@ -448,6 +481,8 @@ func TestDiffLines(t *testing.T) {
 		{"new.go", 1, "", true}, {"new.go", 2, "", true}, {"new.go", 2, "LEFT", true}, {"old.go", 1, "LEFT", false},
 		{"gone.go", 2, "LEFT", true}, {"gone.go", 1, "", false},
 		{"img.png", 1, "", false}, {"other.go", 1, "", false},
+		{"café.go", 1, "", true}, {`tab"q.go`, 1, "", true}, {"with space.go", 1, "", true}, {"dé.go", 1, "LEFT", true},
+		{`"b/caf\303\251.go"`, 1, "", false}, {"with space.go\t", 1, "", false},
 	} {
 		if got := on(c.path, c.line, c.side); got != c.want {
 			t.Errorf("%s:%d %s: %v, want %v", c.path, c.line, c.side, got, c.want)

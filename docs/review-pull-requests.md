@@ -122,15 +122,15 @@ task the node:
   the text): afterwards the node says how the post went, with GitHub's ID for
   it. A later try at the event, on any node, then posts nothing, whatever
   became of that post, so nothing is posted twice. If GitHub surely refused
-  the post (it never reached GitHub, or GitHub limits the App's calls), the
-  node records the refusal and gives the event back, and the event runs again
-  later. If GitHub
-  refuses a review's inline comments, as when the diff changed under them, the
-  review is posted again with them in its summary. A post whose whole request
-  reached GitHub and then failed in a way that doesn't say whether GitHub took
-  it (a server error, or the connection lost before an answer) counts as
-  posted, at the cost of a review lost on the rare post GitHub failed and
-  didn't take; `@agentiscale-net review` asks for it again.
+  the post (no connection to GitHub was made, or GitHub limits the App's
+  calls), the node records the refusal and gives the event back, and the
+  event runs again later. If GitHub refuses a review's inline comments, as
+  when the diff changed under them, the review is posted again with them in
+  its summary, and the run counts no inline comments. A post that reached a
+  connection to GitHub and then failed in a way that doesn't say whether
+  GitHub took it (a server error, a timeout, or the connection lost before an
+  answer) counts as posted, at the cost of a review lost on the rare post
+  GitHub didn't take; `@agentiscale-net review` asks for it again.
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`
