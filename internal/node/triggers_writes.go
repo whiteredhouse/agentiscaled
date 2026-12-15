@@ -1,24 +1,21 @@
 package node
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 )
 
-// A trigger task's agent posts its event's answer itself, through the
+// A trigger task's agent gives its event's answer through the
 // agentiscale-github server: a review with inline comments for a review
-// event (post_review), a reply for a mention (reply). The agent says only
-// what to post. The node posts it with the App's token, on the event's
-// pull request, as a COMMENT on the head commit the task read, after the
-// same checks as its own post of an agent's final answer
-// (triggerInbox.publish), which is the one way anything is posted for an
-// event. An event gets one answer: once the agent posted, nothing more is
-// posted for it, and the node posts the agent's final answer only when the
-// agent posted nothing.
+// event (post_review), a reply for a mention (reply). The node checks the
+// answer when the agent gives it, keeps it, and posts it once the task has
+// ended (triggerInbox.publish), the one way anything is posted for an
+// event: nothing is posted while the task runs, so no post races the task
+// or another of the event's posts. An agent that gave no answer this way
+// has its final answer posted instead.
 
 // Limits on what an agent posts.
 var (
@@ -28,65 +25,52 @@ var (
 	// together, or a reply.
 	maxAnswerBytes = 64 << 10
 	// maxAnswerBody bounds the body alone: GitHub's limit, with room for
-	// the node's marks.
+	// the node's mark.
 	maxAnswerBody = maxGitHubComment - 200
 	// maxCommentLine bounds a line number.
 	maxCommentLine = 10_000_000
 )
 
-// taskWrites is a trigger task's one answer to post. Writes run one at a
-// time, each to its end under the event's context, not the tool call's:
-// a runtime that drops the call, or stops, doesn't cut a post short. The
-// first post that settles the event, by posting or by deciding it
-// otherwise (triggerInbox.settle), ends the writes: only a post GitHub
-// refused for its content leaves them open, for the agent to fix it. Once
-// the task ends, close waits for a write in flight and refuses any after,
-// so the node knows what the agent's posts decided before it decides on
-// its own post.
+// taskWrites is a trigger task's answer, as its agent gave it: the latest
+// one it gave replaces any earlier. Once the task ends, close takes it and
+// refuses any after.
 type taskWrites struct {
 	// review says the event gets a review (post_review), else a reply.
 	review bool
 	number int
 	head   string
-	ctx    context.Context
-	// publish checks the pull request and posts w (triggerInbox.publish).
-	publish func(ctx context.Context, w githubWrite) postOutcome
+	// lines are the diff's lines an inline comment may be on.
+	lines diffLines
 
-	mu sync.Mutex
-	// last is the outcome of the post that settled the event, when
-	// settled says one did.
-	last    postOutcome
-	settled bool
-	closed  bool
+	mu     sync.Mutex
+	write  *githubWrite
+	closed bool
 }
 
-// newTaskWrites gives ev's task its answer to post, on pr as the task read
-// it.
-func (t *triggerInbox) newTaskWrites(ctx context.Context, ev inboxEvent, tok githubToken, data githubEvent, pr pullRequest) *taskWrites {
-	w := &taskWrites{review: !data.answers(), number: data.Number, head: pr.HeadSHA, ctx: ctx}
-	w.publish = func(ctx context.Context, write githubWrite) postOutcome {
-		// Called under w.mu: tok is the writes' own.
-		return t.publish(ctx, ev, &tok, data, pr, write)
-	}
-	return w
+// newTaskWrites gives ev's task its answer, on pr as the task read it.
+func newTaskWrites(data githubEvent, pr pullRequest) *taskWrites {
+	return &taskWrites{review: !data.answers(), number: data.Number, head: pr.HeadSHA, lines: parseDiffLines(pr.Diff, pr.DiffCut)}
 }
 
-// close ends the task's writes, once a write in flight ended, and gives
-// the outcome of the post that settled the event, if one did.
-func (w *taskWrites) close() (postOutcome, bool) {
+// close ends the task's writes and gives the answer the agent gave, if it
+// gave one.
+func (w *taskWrites) close() (githubWrite, bool) {
 	if w == nil {
-		return postOutcome{}, false
+		return githubWrite{}, false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
-	return w.last, w.settled
+	if w.write == nil {
+		return githubWrite{}, false
+	}
+	return *w.write, true
 }
 
 // closeWrites ends the task's writes (taskWrites.close).
-func (r *taskReads) closeWrites() (postOutcome, bool) {
+func (r *taskReads) closeWrites() (githubWrite, bool) {
 	if r == nil {
-		return postOutcome{}, false
+		return githubWrite{}, false
 	}
 	return r.writes.close()
 }
@@ -98,60 +82,36 @@ func (w *taskWrites) what() string {
 	return "reply"
 }
 
-// post posts write as the event's answer, and says what became of it, for
-// the agent: an error says it was not posted, or may not have been, why,
-// and whether to post again or end the task.
+// post keeps write as the event's answer, once it checks out, and says
+// so, for the agent: an error says it was not kept, and why.
 func (w *taskWrites) post(write githubWrite) (string, error) {
 	if err := w.check(write); err != nil {
 		return "", err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	switch {
-	case w.closed:
-		return "", errors.New("refused: the task has ended")
-	case w.settled && w.last.posted:
-		return "", fmt.Errorf("refused: you posted this event's %s already, and an event gets one; end the task", w.what())
-	case w.settled:
-		return "", fmt.Errorf("refused: your earlier post settled this event, and nothing more is posted for it; end the task")
+	if w.closed {
+		return "", fmt.Errorf("refused: the task has ended")
 	}
-	o := w.publish(w.ctx, write)
-	if !o.fixable() {
-		w.last, w.settled = o, true
+	again := w.write != nil
+	write.Comments = append([]reviewComment(nil), write.Comments...)
+	w.write = &write
+	where := fmt.Sprintf("in pull request #%d's conversation", w.number)
+	if w.review {
+		where = fmt.Sprintf("on pull request #%d, as a comment on commit %s", w.number, w.head)
 	}
-	var status *githubStatusError
-	errors.As(o.err, &status)
-	switch {
-	case o.posted:
-		return fmt.Sprintf("Posted your %s on pull request #%d. You are done: end the task. Your final answer is not posted.", w.what(), w.number), nil
-	case o.skip != "":
-		return "", fmt.Errorf("not posted, and nothing will be for this event: %s; end the task", o.skip)
-	case o.later != "":
-		return "", fmt.Errorf("not posted: %s; the node runs the task again later, so end this one", o.later)
-	case o.unknown():
-		// Before any "not posted": the post may have landed.
-		return "", fmt.Errorf("GitHub failed (%v), and may or may not have taken the %s; it counts as posted and is not posted again, so end the task", o.err, w.what())
-	case errors.Is(o.err, errLeaseEnding) || w.ctx.Err() != nil:
-		return "", errors.New("not posted: the node no longer holds the event; end the task")
-	case o.fixable():
-		return "", fmt.Errorf("not posted: GitHub refused the %s (%d: %s); fix it and post again: GitHub refuses, for one, an inline comment on a line outside the diff", w.what(), status.Status, status.Message)
-	case status != nil && status.RetryAfter > 0:
-		return "", errors.New("not posted: GitHub limits the App's calls now; end the task, and the node tries again later")
-	case o.step != "post":
-		return "", fmt.Errorf("not posted: the node could not check the pull request on GitHub (%v); end the task, and the node tries again later", o.err)
-	case status == nil:
-		// The post never reached GitHub, such as a refused connection or
-		// no token to be had.
-		return "", fmt.Errorf("not posted: the node could not reach GitHub (%v); end the task, and the node tries again later", o.err)
+	note := ""
+	if again {
+		note = " It replaces the one you gave before."
 	}
-	return "", fmt.Errorf("not posted: GitHub refused the %s (%v); end the task", w.what(), o.err)
+	return fmt.Sprintf("Your %[1]s is ready: the node posts it %[2]s once your task ends.%[3]s If you call this again, the new %[1]s replaces it. Otherwise end the task: your final answer is not posted.", w.what(), where, note), nil
 }
 
 // check refuses an answer past the limits, or one GitHub would refuse for
-// its form, before anything is posted.
+// its form, such as an inline comment on a line outside the diff.
 func (w *taskWrites) check(write githubWrite) error {
 	refuse := func(format string, a ...any) error {
-		return fmt.Errorf("refused, nothing posted: "+format, a...)
+		return fmt.Errorf("refused, fix it and call again: "+format, a...)
 	}
 	if strings.TrimSpace(write.Body) == "" {
 		return refuse("the body is empty")
@@ -180,6 +140,9 @@ func (w *taskWrites) check(write githubWrite) error {
 		case strings.TrimSpace(c.Body) == "":
 			return refuse("inline comment %d: the body is empty", n)
 		}
+		if why := w.lines.outside(c); why != "" {
+			return refuse("inline comment %d: %s; put a comment on a line the diff doesn't show in the body", n, why)
+		}
 	}
 	if total > maxAnswerBytes {
 		return refuse("the %s has %d bytes in all, and may have %d", w.what(), total, maxAnswerBytes)
@@ -198,6 +161,126 @@ func plainFilePath(p string) bool {
 	return path.Clean(p) == p && p != "." && p != ".." && !strings.HasPrefix(p, "../")
 }
 
+// diffLines are the lines a diff shows, by file: GitHub takes an inline
+// comment only on one of them, on the base's version (LEFT: removed and
+// unchanged lines) or the head's (RIGHT: added and unchanged lines).
+type diffLines struct {
+	files map[string]*fileLines
+	// cut says the diff was cut, after its last file or within it: a file
+	// it doesn't show in full, or at all, isn't checked.
+	cut  bool
+	last string
+}
+
+type fileLines struct {
+	left, right map[int]bool
+}
+
+// parseDiffLines reads the lines a unified diff shows, as GitHub's
+// compare serves it.
+func parseDiffLines(diff string, cut bool) diffLines {
+	d := diffLines{files: map[string]*fileLines{}, cut: cut}
+	var f *fileLines
+	var oldPath string
+	oldLine, newLine := 0, 0
+	inHunk := false
+	for line := range strings.SplitSeq(diff, "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			f, inHunk, oldPath = nil, false, ""
+		case !inHunk && strings.HasPrefix(line, "--- "):
+			oldPath = strings.TrimPrefix(strings.TrimPrefix(line, "--- "), "a/")
+		case !inHunk && strings.HasPrefix(line, "+++ "):
+			p := strings.TrimPrefix(line, "+++ ")
+			if p == "/dev/null" {
+				// A deleted file goes by its old name.
+				p = oldPath
+			} else {
+				p = strings.TrimPrefix(p, "b/")
+			}
+			f = &fileLines{left: map[int]bool{}, right: map[int]bool{}}
+			d.files[p], d.last = f, p
+		case strings.HasPrefix(line, "@@ "):
+			old, new, ok := hunkStarts(line)
+			if f == nil || !ok {
+				inHunk = false
+				continue
+			}
+			oldLine, newLine, inHunk = old, new, true
+		case !inHunk || f == nil:
+		case strings.HasPrefix(line, "+"):
+			f.right[newLine] = true
+			newLine++
+		case strings.HasPrefix(line, "-"):
+			f.left[oldLine] = true
+			oldLine++
+		case strings.HasPrefix(line, " "):
+			f.left[oldLine], f.right[newLine] = true, true
+			oldLine++
+			newLine++
+		}
+	}
+	return d
+}
+
+// hunkStarts reads a hunk header's first lines, old and new: "@@ -3,7
+// +3,8 @@".
+func hunkStarts(header string) (old, new int, ok bool) {
+	fields := strings.Fields(header)
+	if len(fields) < 3 || !strings.HasPrefix(fields[1], "-") || !strings.HasPrefix(fields[2], "+") {
+		return 0, 0, false
+	}
+	start := func(s string) (int, bool) {
+		s, _, _ = strings.Cut(s[1:], ",")
+		n, err := strconv.Atoi(s)
+		return n, err == nil
+	}
+	o, ok1 := start(fields[1])
+	n, ok2 := start(fields[2])
+	return o, n, ok1 && ok2
+}
+
+// outside says why c is not on lines the diff shows, "" when it is or
+// the diff, cut, doesn't say.
+func (d diffLines) outside(c reviewComment) string {
+	f := d.files[c.Path]
+	if f == nil {
+		if d.cut {
+			return ""
+		}
+		return c.Path + " is not in the pull request's diff"
+	}
+	if d.cut && c.Path == d.last {
+		return ""
+	}
+	on := func(side string, line int) bool {
+		if side == "LEFT" {
+			return f.left[line]
+		}
+		return f.right[line]
+	}
+	if !on(c.Side, c.Line) {
+		return fmt.Sprintf("line %d of %s (side %s) is not a line of the diff", c.Line, c.Path, sideName(c.Side))
+	}
+	if c.StartLine > 0 {
+		side := c.StartSide
+		if side == "" {
+			side = c.Side
+		}
+		if !on(side, c.StartLine) {
+			return fmt.Sprintf("start_line %d of %s (side %s) is not a line of the diff", c.StartLine, c.Path, sideName(side))
+		}
+	}
+	return ""
+}
+
+func sideName(s string) string {
+	if s == "" {
+		return "RIGHT"
+	}
+	return s
+}
+
 type postReviewIn struct {
 	Body     string          `json:"body" jsonschema:"the review's summary, in Markdown: findings first, most important first"`
 	Comments []reviewComment `json:"comments,omitempty" jsonschema:"inline comments, each on lines of the pull request's diff, at most 30"`
@@ -208,11 +291,11 @@ type replyIn struct {
 }
 
 func githubPostReviewDescription(w *taskWrites) string {
-	return fmt.Sprintf(`Post your review of pull request #%[1]d: a summary body and inline comments on lines of its diff. It posts once, as a comment on the head commit %[2]s that you read: never an approval or a request for changes. Put everything in this one call; once it is posted, end the task: your final answer is not posted.
-An inline comment's path is a file the pull request changes, and line a line of the diff in that file: on the head's version (side RIGHT, the default), or for a removed line on the base's (side LEFT). For several lines, start_line is the first and line the last.
-At most %[3]d inline comments and %[4]d KB in all. An error says nothing was posted, and whether to fix the review and post again or end the task.`, w.number, w.head, maxReviewComments, maxAnswerBytes>>10)
+	return fmt.Sprintf(`Give your review of pull request #%[1]d: a summary body and inline comments on lines of its diff. The node checks it now and posts it once your task ends, as a comment on the head commit %[2]s that you read: never an approval or a request for changes. Calling it again replaces the review you gave; your final answer is not posted once you gave one.
+An inline comment's path is a file the pull request changes, and line a line the diff shows in that file: on the head's version (side RIGHT, the default: added or unchanged lines), or on the base's (side LEFT: removed or unchanged lines). For several lines, start_line is the first and line the last.
+At most %[3]d inline comments and %[4]d KB in all. An error says what to fix.`, w.number, w.head, maxReviewComments, maxAnswerBytes>>10)
 }
 
 func githubReplyDescription(w *taskWrites) string {
-	return fmt.Sprintf(`Post your answer to the comment that mentioned you, as a reply in pull request #%[1]d's conversation. It posts once: put everything in this one call; once it is posted, end the task: your final answer is not posted. At most %[2]d KB. An error says nothing was posted, and whether to fix the reply and post again or end the task.`, w.number, maxAnswerBytes>>10)
+	return fmt.Sprintf(`Give your answer to the comment that mentioned you. The node posts it once your task ends, as a reply in pull request #%[1]d's conversation. Calling it again replaces the answer you gave; your final answer is not posted once you gave one. At most %[2]d KB. An error says what to fix.`, w.number, maxAnswerBytes>>10)
 }

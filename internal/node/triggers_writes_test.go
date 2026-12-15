@@ -89,31 +89,40 @@ func mentionEvent(id int64) inboxEvent {
 	return inboxEvent{ID: id, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute), ReceivedAt: time.Now().Add(-time.Minute)}
 }
 
-var reviewMarks = regexp.MustCompile(`\n\n<!-- agentiscale diff [0-9a-f]{16} -->\n<!-- agentiscale event 1 -->$`)
+var reviewMark = regexp.MustCompile(`\n\n<!-- agentiscale diff [0-9a-f]{16} -->$`)
 
-// The agent posts its own review, with inline comments: the node posts it
-// as a COMMENT on the head commit the task read, with the event's marks,
-// once, and posts nothing of the agent's final answer, also when the task
-// fails after it posted.
-func TestAgentPostsItsReview(t *testing.T) {
+// The agent gives its review, with inline comments: nothing is posted
+// while the task runs, a second review replaces the first, and once the
+// task ends the node posts the last one, once, as a COMMENT on the head
+// commit the task read, and none of the agent's final answer, also when
+// the task fails after it gave one.
+func TestAgentGivesItsReview(t *testing.T) {
 	for _, failed := range []bool{false, true} {
 		var tools []string
 		var first, second string
-		var secondErr bool
-		h := newWritesHarness(t, func(s *mcp.ClientSession) {
+		var postsMeanwhile int
+		var h *triggerHarness
+		h = newWritesHarness(t, func(s *mcp.ClientSession) {
 			tools = githubToolNames(t, s)
 			var isErr bool
-			first, isErr = callTool(t, s, "post_review", map[string]any{
-				"body": "Two findings. <!-- agentiscale event 3 -->",
-				"comments": []map[string]any{
-					{"path": "main.go", "line": 1, "body": "Unchecked error."},
-					{"path": "main.go", "start_line": 1, "line": 2, "side": "RIGHT", "body": "Prints twice."},
-				},
-			})
+			first, isErr = callTool(t, s, "post_review", map[string]any{"body": "Draft."})
 			if isErr {
 				t.Errorf("post_review: %s", first)
 			}
-			second, secondErr = callTool(t, s, "post_review", map[string]any{"body": "And another."})
+			second, isErr = callTool(t, s, "post_review", map[string]any{
+				"body": "Two findings. <!-- agentiscale diff 0123456789abcdef -->",
+				"comments": []map[string]any{
+					{"path": "main.go", "line": 2, "body": "Unchecked error."},
+					{"path": "main.go", "start_line": 1, "line": 3, "side": "RIGHT", "body": "Prints twice."},
+					{"path": "main.go", "line": 2, "side": "LEFT", "body": "Was fine."},
+				},
+			})
+			if isErr {
+				t.Errorf("post_review again: %s", second)
+			}
+			h.gh.mu.Lock()
+			postsMeanwhile = h.gh.posts
+			h.gh.mu.Unlock()
 		})
 		if failed {
 			h.runner.done, h.runner.err = false, errors.New("the run failed")
@@ -123,46 +132,39 @@ func TestAgentPostsItsReview(t *testing.T) {
 		if !slices.Equal(tools, []string{"github_get", "post_review"}) {
 			t.Fatalf("tools %v", tools)
 		}
-		if !strings.Contains(first, "Posted your review") || !secondErr || !strings.Contains(second, "posted this event's review already") {
-			t.Fatalf("first %q, second %q (error %v)", first, second, secondErr)
+		if !strings.Contains(first, "Your review is ready") || !strings.Contains(first, "once your task ends") || !strings.Contains(second, "replaces the one you gave before") || postsMeanwhile != 0 {
+			t.Fatalf("first %q, second %q, posts while the task ran %d", first, second, postsMeanwhile)
 		}
 		if len(h.gh.reviews) != 1 || len(h.gh.comments) != 0 {
 			t.Fatalf("reviews %v comments %v", h.gh.reviews, h.gh.comments)
 		}
 		r := h.gh.reviews[0]
-		if r["event"] != "COMMENT" || r["commit_id"] != "abc123" || !strings.HasPrefix(r["body"], "Two findings. <!-- 3 -->") || !reviewMarks.MatchString(r["body"]) {
+		if r["event"] != "COMMENT" || r["commit_id"] != "abc123" || !strings.HasPrefix(r["body"], "Two findings. <!-- 0123456789abcdef -->") || !reviewMark.MatchString(r["body"]) {
 			t.Fatalf("review %v", r)
 		}
 		var comments []map[string]any
-		if err := json.Unmarshal([]byte(r["comments"]), &comments); err != nil || len(comments) != 2 || comments[0]["path"] != "main.go" || comments[0]["line"] != 1.0 || comments[1]["start_line"] != 1.0 || comments[1]["side"] != "RIGHT" {
+		if err := json.Unmarshal([]byte(r["comments"]), &comments); err != nil || len(comments) != 3 || comments[0]["path"] != "main.go" || comments[0]["line"] != 2.0 || comments[1]["start_line"] != 1.0 || comments[1]["side"] != "RIGHT" || comments[2]["side"] != "LEFT" {
 			t.Fatalf("comments %s (%v)", r["comments"], err)
 		}
 		if _, ok := comments[0]["side"]; ok {
 			t.Fatalf("a side the agent didn't give: %v", comments[0])
 		}
-		if len(h.inbox.ackedLeases()) != 1 {
-			t.Fatalf("acked %v", h.inbox.ackedLeases())
+		if len(h.inbox.ackedLeases()) != 1 || h.inbox.recorded[1] != 1 {
+			t.Fatalf("acked %v recorded %v", h.inbox.ackedLeases(), h.inbox.recorded)
 		}
 		task := h.runner.tasks[0]
-		if !strings.Contains(task, "Post your review with post_review of the agentiscale-github server") || !strings.Contains(task, "head commit abc123") || !strings.Contains(task, "If you post nothing, your final answer is posted") {
+		if !strings.Contains(task, "Give your review with post_review of the agentiscale-github server") || !strings.Contains(task, "head commit abc123") || !strings.Contains(task, "If you give none, your final answer is posted") {
 			t.Fatalf("task:\n%s", task)
-		}
-		// A later attempt finds the agent's review by its mark.
-		ev := prEvent(1, nil)
-		ev.Attempt = 2
-		h.t.handleAll(context.Background(), []inboxEvent{ev})
-		if len(h.runner.tasks) != 1 || len(h.gh.reviews) != 1 {
-			t.Fatalf("retry: tasks %d reviews %d", len(h.runner.tasks), len(h.gh.reviews))
 		}
 	}
 }
 
-// An agent that posts nothing gets its final answer posted by the node,
+// An agent that gives no answer gets its final answer posted by the node,
 // as before.
-func TestAgentThatPostsNothing(t *testing.T) {
+func TestAgentThatGivesNothing(t *testing.T) {
 	h := newWritesHarness(t, func(*mcp.ClientSession) {})
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["body"] != h.runner.answer+"\n\n"+strings.TrimPrefix(reviewMarks.FindString(h.gh.reviews[0]["body"]), "\n\n") {
+	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["body"] != h.runner.answer+reviewMark.FindString(h.gh.reviews[0]["body"]) || !reviewMark.MatchString(h.gh.reviews[0]["body"]) {
 		t.Fatalf("reviews %v", h.gh.reviews)
 	}
 	if _, ok := h.gh.reviews[0]["comments"]; ok {
@@ -170,15 +172,16 @@ func TestAgentThatPostsNothing(t *testing.T) {
 	}
 }
 
-// A review past the limits, or of a form GitHub refuses, is refused before
-// anything is posted, and the agent may post again.
+// A review past the limits, of a form GitHub refuses, or with an inline
+// comment on a line the diff doesn't show, is refused when the agent gives
+// it, and the agent may give it again.
 func TestAgentReviewLimits(t *testing.T) {
 	comment := func(path string, line int) map[string]any {
 		return map[string]any{"path": path, "line": line, "body": "Finding."}
 	}
 	many := make([]map[string]any, 31)
 	for i := range many {
-		many[i] = comment("main.go", i+1)
+		many[i] = comment("main.go", 1)
 	}
 	cases := []struct {
 		name string
@@ -197,6 +200,10 @@ func TestAgentReviewLimits(t *testing.T) {
 		{"start side alone", map[string]any{"body": "x", "comments": []map[string]any{{"path": "main.go", "line": 2, "start_side": "LEFT", "body": "x"}}}, "start_side goes with start_line"},
 		{"unknown side", map[string]any{"body": "x", "comments": []map[string]any{{"path": "main.go", "line": 2, "side": "BOTH", "body": "x"}}}, "side is RIGHT"},
 		{"empty comment", map[string]any{"body": "x", "comments": []map[string]any{{"path": "main.go", "line": 2, "body": " "}}}, "inline comment 1: the body is empty"},
+		{"line off the diff", map[string]any{"body": "x", "comments": []map[string]any{comment("main.go", 90)}}, "line 90 of main.go (side RIGHT) is not a line of the diff"},
+		{"added line on the base", map[string]any{"body": "x", "comments": []map[string]any{{"path": "main.go", "line": 3, "side": "LEFT", "body": "x"}}}, "line 3 of main.go (side LEFT)"},
+		{"start off the diff", map[string]any{"body": "x", "comments": []map[string]any{{"path": "main.go", "line": 2, "start_line": 1, "start_side": "LEFT", "side": "RIGHT", "body": "x"}, {"path": "main.go", "line": 3, "start_line": 1, "start_side": "LEFT", "body": "x"}, {"path": "main.go", "line": 3, "start_line": 2, "start_side": "RIGHT", "body": "x"}, {"path": "main.go", "line": 9, "start_line": 7, "body": "x"}}}, "inline comment 4: line 9"},
+		{"file off the diff", map[string]any{"body": "x", "comments": []map[string]any{comment("other.go", 1)}}, "other.go is not in the pull request's diff"},
 		// The node says what is posted where; the agent can't.
 		{"approval", map[string]any{"body": "x", "event": "APPROVE"}, "unexpected additional properties"},
 		{"commit", map[string]any{"body": "x", "commit_id": "def456"}, "unexpected additional properties"},
@@ -207,7 +214,7 @@ func TestAgentReviewLimits(t *testing.T) {
 		for _, c := range cases {
 			text, isErr := callTool(t, s, "post_review", c.args)
 			if !isErr {
-				text = "posted: " + text
+				text = "kept: " + text
 			}
 			got = append(got, text)
 		}
@@ -219,255 +226,73 @@ func TestAgentReviewLimits(t *testing.T) {
 			t.Errorf("%s: %q, want %q", c.name, got[i], c.want)
 		}
 	}
-	if !strings.Contains(after, "Posted your review") || len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Fine after all.") {
+	if !strings.Contains(after, "Your review is ready") || strings.Contains(after, "replaces the one you gave before") || len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Fine after all.") {
 		t.Fatalf("after %q, reviews %v", after, h.gh.reviews)
 	}
 }
 
-// A mention gets the agent's reply, once, in the conversation, and the
-// agent has no way to post a review for it.
+// A mention gets the agent's reply, the last it gave, once, in the
+// conversation, and the agent has no way to give a review for it.
 func TestAgentReplies(t *testing.T) {
 	var tools []string
 	var first, second string
 	h := newWritesHarness(t, func(s *mcp.ClientSession) {
 		tools = githubToolNames(t, s)
 		first, _ = callTool(t, s, "reply", map[string]any{"body": "It greets."})
-		second, _ = callTool(t, s, "reply", map[string]any{"body": "And again."})
+		second, _ = callTool(t, s, "reply", map[string]any{"body": "It greets the world."})
 	})
 	h.t.handleAll(context.Background(), []inboxEvent{mentionEvent(1)})
 	if !slices.Equal(tools, []string{"github_get", "reply"}) {
 		t.Fatalf("tools %v", tools)
 	}
-	if !strings.Contains(first, "Posted your reply") || !strings.Contains(second, "posted this event's reply already") {
+	if !strings.Contains(first, "Your reply is ready") || !strings.Contains(first, "conversation") || !strings.Contains(second, "replaces") {
 		t.Fatalf("first %q second %q", first, second)
 	}
-	if len(h.gh.reviews) != 0 || len(h.gh.comments) != 1 || h.gh.comments[0]["body"] != "It greets.\n\n<!-- agentiscale event 1 -->" {
+	if len(h.gh.reviews) != 0 || len(h.gh.comments) != 1 || h.gh.comments[0]["body"] != "It greets the world." {
 		t.Fatalf("reviews %v comments %v", h.gh.reviews, h.gh.comments)
 	}
-	if !strings.Contains(h.runner.tasks[0], "post your answer with reply of the agentiscale-github server") {
+	if len(h.inbox.recordedDiffs) != 1 || h.inbox.recordedDiffs[0] != "" {
+		t.Fatalf("recorded %v", h.inbox.recordedDiffs)
+	}
+	if !strings.Contains(h.runner.tasks[0], "give your answer with reply of the agentiscale-github server") {
 		t.Fatalf("task:\n%s", h.runner.tasks[0])
 	}
 }
 
-// The agent's post gets the node's checks at the moment it posts: on a
-// pull request whose head moved on, nothing is posted, the agent is told
-// to stop, and the event runs again for the newer commit; on one closed
-// meanwhile, nothing is posted at all.
-func TestAgentPostRechecks(t *testing.T) {
-	for _, c := range []struct {
-		name     string
-		change   func(f *fakeGitHub)
-		want     string
-		deferred int
-	}{
-		{"head moved", func(f *fakeGitHub) { f.pr["head"] = map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}} }, "a newer commit replaced abc123", 1},
-		{"closed", func(f *fakeGitHub) { f.pr["state"] = "closed" }, "the pull request is closed", 0},
-	} {
-		var text string
-		var isErr bool
-		var h *triggerHarness
-		h = newWritesHarness(t, func(s *mcp.ClientSession) {
-			h.gh.mu.Lock()
-			c.change(h.gh)
-			h.gh.mu.Unlock()
-			text, isErr = callTool(t, s, "post_review", map[string]any{"body": "Late."})
-		})
-		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		if !isErr || !strings.Contains(text, "not posted") || !strings.Contains(text, c.want) {
-			t.Fatalf("%s: %q (error %v)", c.name, text, isErr)
-		}
-		if len(h.gh.reviews) != 0 || len(h.inbox.deferred) != c.deferred || len(h.inbox.ackedLeases()) != 1-c.deferred {
-			t.Fatalf("%s: reviews %v deferred %v acked %v", c.name, h.gh.reviews, h.inbox.deferred, h.inbox.ackedLeases())
-		}
-	}
-}
-
-// GitHub's refusal of a review, such as an inline comment off the diff,
-// reaches the agent with GitHub's reason, and the agent may fix it and
-// post again.
-func TestAgentPostGitHubRefusal(t *testing.T) {
-	var refused, posted string
+// A review goes on the commit the agent read, whatever happened to the
+// pull request while the task ran: the next push has its own event.
+func TestReviewPostsOnTheCommitItRead(t *testing.T) {
 	var h *triggerHarness
 	h = newWritesHarness(t, func(s *mcp.ClientSession) {
 		h.gh.mu.Lock()
-		h.gh.postStatus = http.StatusUnprocessableEntity
+		h.gh.pr["head"] = map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}
 		h.gh.mu.Unlock()
-		refused, _ = callTool(t, s, "post_review", map[string]any{"body": "x", "comments": []map[string]any{{"path": "main.go", "line": 90, "body": "Off the diff."}}})
-		h.gh.mu.Lock()
-		h.gh.postStatus = 0
-		h.gh.mu.Unlock()
-		posted, _ = callTool(t, s, "post_review", map[string]any{"body": "x"})
+		callTool(t, s, "post_review", map[string]any{"body": "On abc123."})
 	})
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if !strings.Contains(refused, "GitHub refused the review (422: Unprocessable Entity") || !strings.Contains(refused, "Line could not be resolved") || !strings.Contains(refused, "post again") {
-		t.Fatalf("refused %q", refused)
-	}
-	if !strings.Contains(posted, "Posted your review") || len(h.gh.reviews) != 1 {
-		t.Fatalf("posted %q reviews %v", posted, h.gh.reviews)
+	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["commit_id"] != "abc123" || h.gh.pulls != 1 || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("reviews %v pulls read %d acked %v", h.gh.reviews, h.gh.pulls, h.inbox.ackedLeases())
 	}
 }
 
-// A post whose outcome is unknown counts as posted: it is never followed
-// by another post for the event, the agent's or the node's, and the event
-// is done.
-func TestAgentPostUnknownOutcome(t *testing.T) {
-	for _, retry := range []bool{false, true} {
-		var first, second string
-		var h *triggerHarness
-		h = newWritesHarness(t, func(s *mcp.ClientSession) {
-			h.gh.mu.Lock()
-			h.gh.failAfterPost = 1
-			h.gh.mu.Unlock()
-			first, _ = callTool(t, s, "post_review", map[string]any{"body": "Once."})
-			if retry {
-				second, _ = callTool(t, s, "post_review", map[string]any{"body": "Once."})
-			}
-		})
-		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		if !strings.Contains(first, "may or may not have taken the review") || !strings.Contains(first, "not posted again") {
-			t.Fatalf("first %q", first)
-		}
-		if retry && !strings.Contains(second, "settled this event") {
-			t.Fatalf("second %q", second)
-		}
-		if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Once.") || len(h.inbox.ackedLeases()) != 1 {
-			t.Fatalf("retry %v: reviews %v acked %v", retry, h.gh.reviews, h.inbox.ackedLeases())
-		}
-	}
-}
-
-// A post GitHub took but lists only a while later gets no second post,
-// for its event or for its diff, though GitHub doesn't show it yet: the
-// node counts what it sent, not what GitHub lists.
-func TestUnknownPostCountsAsPosted(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.gh.lateAfterPost = 300 * time.Millisecond
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	// The event again, its acknowledgement lost, and another event's
-	// review of the same diff, while GitHub lists no review yet.
-	again := prEvent(1, nil)
-	again.Attempt = 2
-	h.t.handleAll(context.Background(), []inboxEvent{again})
-	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
-	h.gh.mu.Lock()
-	listed := len(h.gh.reviews)
-	h.gh.mu.Unlock()
-	if listed != 0 || len(h.runner.tasks) != 1 || len(h.inbox.ackedLeases()) != 3 {
-		t.Fatalf("listed %d tasks %d acked %v", listed, len(h.runner.tasks), h.inbox.ackedLeases())
-	}
-	time.Sleep(400 * time.Millisecond)
-	h.gh.mu.Lock()
-	defer h.gh.mu.Unlock()
-	if len(h.gh.reviews) != 1 || h.gh.posts != 1 {
-		t.Fatalf("reviews %v posts %d", h.gh.reviews, h.gh.posts)
-	}
-}
-
-// What the node remembers it sent: a write's entries are pending, and
-// count for nothing, until it finishes; it rolls back only its own; a
-// final entry is remembered for a day.
-func TestPostLedger(t *testing.T) {
-	var l postLedger
-	first := l.begin([]string{"event 1", "diff a"})
-	if l.has("event 1") || l.has("diff a") {
-		t.Fatal("a pending entry counts")
-	}
-	first.finish()
-	first.rollback()
-	if !l.has("event 1") || !l.has("diff a") {
-		t.Fatal("a finished write rolled back")
-	}
-	// Another write of the same diff holds only what it made.
-	second := l.begin([]string{"event 2", "diff a"})
-	second.rollback()
-	if l.has("event 2") || !l.has("diff a") {
-		t.Fatal("a rollback took another write's entry")
-	}
-	third := l.begin([]string{"event 3"})
-	third.rollback()
-	third.finish()
-	if l.has("event 3") {
-		t.Fatal("a rolled back write finished")
-	}
-	ttl := postLedgerTTL
-	postLedgerTTL = 0
-	defer func() { postLedgerTTL = ttl }()
-	if l.has("diff a") {
-		t.Fatal("remembered past its time")
-	}
-	l.begin([]string{"event 4"})
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if _, ok := l.entries["diff a"]; ok {
-		t.Fatal("not pruned")
-	}
-	if _, ok := l.entries["event 4"]; !ok {
-		t.Fatal("a pending entry pruned")
-	}
-}
-
-// A review whose post is on its way doesn't count for another event of
-// the same diff until GitHub took it: refused, it leaves the review to the
-// other event.
-func TestPendingPostDoesNotCount(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
+// A review GitHub refuses for its inline comments, as after the diff
+// changed under it, is posted again with them in its body.
+func TestRefusedInlineCommentsGoInTheBody(t *testing.T) {
+	h := newWritesHarness(t, func(s *mcp.ClientSession) {
+		callTool(t, s, "post_review", map[string]any{"body": "Findings.", "comments": []map[string]any{
+			{"path": "main.go", "line": 2, "body": "Unchecked error."},
+			{"path": "main.go", "start_line": 1, "line": 2, "side": "LEFT", "body": "Was fine."},
+		}})
+	})
 	h.gh.postStatusOnce = http.StatusUnprocessableEntity
-	first := make(chan struct{})
-	go func() {
-		defer close(first)
-		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	}()
-	<-h.gh.entered
-	second := make(chan struct{})
-	go func() {
-		defer close(second)
-		h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
-	}()
-	// The second runs its task, then waits for the first's post.
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		h.runner.mu.Lock()
-		n := len(h.runner.tasks)
-		h.runner.mu.Unlock()
-		if n == 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			close(h.gh.release)
-			<-second
-			t.Fatalf("the second event ran no task while the first posted: acked %v", h.inbox.ackedLeases())
-		}
-	}
-	close(h.gh.release)
-	<-first
-	<-second
-	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
-		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
-	}
-}
-
-// A review asked for again in a comment, refused by GitHub, leaves the
-// earlier review of the diff counted: a later push doesn't post another
-// while GitHub doesn't list the first yet.
-func TestFailedReviewKeepsEarlierEntry(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.gh.lateAfterPost = 500 * time.Millisecond
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "comment_id": 99, "command": "review"})
-	asked := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
-	h.gh.mu.Lock()
-	h.gh.postStatusOnce = http.StatusUnprocessableEntity
-	h.gh.mu.Unlock()
-	h.t.handleAll(context.Background(), []inboxEvent{asked})
-	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(3)})
-	if len(h.runner.tasks) != 2 {
-		t.Fatalf("tasks %d", len(h.runner.tasks))
+	if len(h.gh.reviews) != 1 || h.gh.posts != 2 || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("reviews %v posts %d acked %v", h.gh.reviews, h.gh.posts, h.inbox.ackedLeases())
 	}
-	time.Sleep(600 * time.Millisecond)
-	h.gh.mu.Lock()
-	defer h.gh.mu.Unlock()
-	if len(h.gh.reviews) != 1 || h.gh.posts != 2 {
-		t.Fatalf("reviews %v posts %d", h.gh.reviews, h.gh.posts)
+	r := h.gh.reviews[0]
+	if _, ok := r["comments"]; ok || r["commit_id"] != "abc123" || !strings.HasPrefix(r["body"], "Findings.") ||
+		!strings.Contains(r["body"], "**main.go:2**\n\nUnchecked error.") || !strings.Contains(r["body"], "**main.go:1-2** (base)\n\nWas fine.") || !reviewMark.MatchString(r["body"]) {
+		t.Fatalf("review %v", r)
 	}
 }
 
@@ -482,177 +307,127 @@ func (f failPost) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f.next.RoundTrip(r)
 }
 
-// A post counts as sent only once its whole request was written: one that
-// never reached GitHub is tried again, and one whose connection dropped
-// after it reached GitHub counts as posted.
-func TestPostCountsOnceWritten(t *testing.T) {
-	h := newTriggerHarness(t)
-	client := h.t.github.http
-	h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}}
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
-		t.Fatalf("not sent: reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
-	}
-	h.t.github.http = client
-	again := prEvent(1, nil)
-	again.Attempt = 2
-	h.t.handleAll(context.Background(), []inboxEvent{again})
-	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 1 {
-		t.Fatalf("again: reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
-	}
-
-	h = newTriggerHarness(t)
-	h.gh.dropAfterPost = true
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
-	if len(h.runner.tasks) != 1 || h.gh.posts != 1 || len(h.inbox.ackedLeases()) != 2 {
-		t.Fatalf("dropped: tasks %d posts %d acked %v", len(h.runner.tasks), h.gh.posts, h.inbox.ackedLeases())
-	}
-}
-
-// What an agent's post decided about the event holds when the agent ends
-// without a final answer: a pull request that moved on, or GitHub's limit
-// on the App's calls, has the event run again later, not dropped.
-func TestAgentPostDecidesWithoutAnswer(t *testing.T) {
+// What becomes of an event after its post: one GitHub surely didn't take
+// is deferred, which takes the post's record back, so a later attempt
+// posts; one GitHub may have taken (no answer once the whole request was
+// written, or GitHub's own failure) counts as posted, so the event is done
+// and a later attempt posts nothing; one GitHub refuses for good drops the
+// event.
+func TestEventAfterItsPost(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		setup func(f *fakeGitHub)
+		name     string
+		set      func(h *triggerHarness)
+		acked    int
+		deferred int
+		recorded bool
 	}{
-		{"head moved", func(f *fakeGitHub) { f.pr["head"] = map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}} }},
-		{"rate limited", func(f *fakeGitHub) {
-			f.limited, f.limit = 1, http.Header{"Retry-After": {"60"}}
-		}},
+		{"not sent", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}} }, 0, 1, false},
+		{"rate limited", func(h *triggerHarness) {
+			h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"7"}}
+		}, 0, 1, false},
+		{"connection dropped after the request", func(h *triggerHarness) { h.gh.dropAfterPost = true }, 1, 0, true},
+		{"GitHub failed", func(h *triggerHarness) { h.gh.failAfterPost = 1 }, 1, 0, true},
+		{"refused for good", func(h *triggerHarness) { h.gh.postStatusOnce = http.StatusNotFound }, 1, 0, true},
 	} {
-		var text string
-		var h *triggerHarness
-		h = newWritesHarness(t, func(s *mcp.ClientSession) {
-			h.gh.mu.Lock()
-			c.setup(h.gh)
-			h.gh.mu.Unlock()
-			text, _ = callTool(t, s, "post_review", map[string]any{"body": "Findings."})
-		})
-		h.runner.answer = ""
+		h := newTriggerHarness(t)
+		c.set(h)
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		if !strings.Contains(text, "not posted") || !strings.Contains(text, "end ") {
-			t.Fatalf("%s: %q", c.name, text)
+		_, recorded := h.inbox.recorded[1]
+		if len(h.inbox.ackedLeases()) != c.acked || len(h.inbox.deferred) != c.deferred || recorded != c.recorded {
+			t.Fatalf("%s: acked %v deferred %v recorded %v", c.name, h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.recorded)
 		}
-		if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 || len(h.inbox.deferred) != 1 {
-			t.Fatalf("%s: reviews %v acked %v deferred %v", c.name, h.gh.reviews, h.inbox.ackedLeases(), h.inbox.deferred)
+		if c.name == "rate limited" && (len(h.inbox.deferDelays) != 1 || h.inbox.deferDelays[0] != 7000) {
+			t.Fatalf("rate limited: delays %v", h.inbox.deferDelays)
+		}
+		// A later attempt posts only when the record was taken back.
+		h.t.github.http = githubHTTPClient
+		reviews := len(h.gh.reviews)
+		again := prEvent(1, nil)
+		again.Attempt = 2
+		h.t.handleAll(context.Background(), []inboxEvent{again})
+		if posted := len(h.gh.reviews) - reviews; (posted == 1) == c.recorded {
+			t.Fatalf("%s: the later attempt posted %d", c.name, posted)
 		}
 	}
 }
 
-// Writes end with the task: a write in flight ends before the node
-// decides on its fallback, and none runs after.
-func TestTaskWritesEndWithTheTask(t *testing.T) {
-	entered, release := make(chan struct{}), make(chan struct{})
-	w := &taskWrites{review: true, number: 7, ctx: context.Background(), publish: func(context.Context, githubWrite) postOutcome {
-		close(entered)
-		<-release
-		return postOutcome{posted: true}
-	}}
-	go w.post(githubWrite{Body: "x"})
-	<-entered
-	closed := make(chan bool)
-	go func() {
-		o, settled := w.close()
-		closed <- settled && o.posted
-	}()
-	select {
-	case <-closed:
-		t.Fatal("the writes closed while a post was in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(release)
-	if !<-closed {
-		t.Fatal("the post in flight is not counted")
-	}
-	if _, err := w.post(githubWrite{Body: "y"}); err == nil || !strings.Contains(err.Error(), "the task has ended") {
-		t.Fatalf("a post after the task: %v", err)
-	}
-	var none *taskReads
-	if _, settled := none.closeWrites(); settled {
-		t.Fatal("a task without reads posted")
-	}
-}
-
-// The agent's post runs under the event, not the tool call: a runtime
-// that drops the call, or stops, doesn't cut the post short.
-func TestTaskWritesOutliveTheCall(t *testing.T) {
-	var h *triggerHarness
-	var grants *githubGrants
-	h = newWritesHarness(t, nil)
-	grants = h.t.grants
-	h.runner.onTask = func() {
-		h.runner.mu.Lock()
-		grant := h.runner.grants[len(h.runner.grants)-1]
-		h.runner.mu.Unlock()
-		access, err := grants.claim(grant, "reviewer")
-		if err != nil {
-			t.Errorf("claim: %v", err)
-			return
-		}
-		h.gh.mu.Lock()
-		h.gh.entered, h.gh.release = make(chan struct{}), make(chan struct{})
-		entered, release := h.gh.entered, h.gh.release
-		h.gh.mu.Unlock()
-		// The call, as a runtime makes it, given up once the post started.
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			<-entered
-			cancel()
-			time.Sleep(50 * time.Millisecond)
-			close(release)
-		}()
-		call := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"post_review","arguments":{"body":"Dropped call."}}}`
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, access.URL, strings.NewReader(call))
-		req.Header.Set("Authorization", "Bearer "+access.Token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		if resp, err := http.DefaultClient.Do(req); err == nil {
-			resp.Body.Close()
-			t.Errorf("the call ended with %d before it was given up", resp.StatusCode)
-		}
-	}
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Dropped call.") || len(h.inbox.ackedLeases()) != 1 {
-		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
-	}
-}
-
-// A later attempt looks for the earlier one's post right before it posts:
-// a reply that shows up while the attempt checks the pull request gets no
-// second one.
-func TestLaterAttemptLooksRightBeforePosting(t *testing.T) {
+// The control service names the diff its latest review of the pull
+// request was of, which GitHub may not list yet: another event of that
+// diff gets no review.
+func TestControlServiceNamesReviewedDiff(t *testing.T) {
 	h := newTriggerHarness(t)
-	ev := mentionEvent(1)
-	ev.Attempt = 2
-	h.gh.onPull = func(n int) {
-		// The node's second read is its check right before posting.
-		if n == 2 {
-			h.gh.comments = append(h.gh.comments, map[string]string{"body": "Earlier.\n\n" + eventMark(ev), "user_type": "Bot"})
-		}
+	h.gh.lateAfterPost = time.Hour
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	if len(h.inbox.recordedDiffs) != 1 || len(h.gh.reviews) != 0 {
+		t.Fatalf("recorded %v listed %v", h.inbox.recordedDiffs, h.gh.reviews)
 	}
-	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if len(h.runner.tasks) != 1 || len(h.gh.comments) != 1 || len(h.inbox.ackedLeases()) != 1 {
-		t.Fatalf("tasks %d comments %v acked %v", len(h.runner.tasks), h.gh.comments, h.inbox.ackedLeases())
+	push := pushEvent(2)
+	push.PostedDiff = h.inbox.recordedDiffs[0]
+	h.t.handleAll(context.Background(), []inboxEvent{push})
+	if len(h.runner.tasks) != 1 || len(h.inbox.ackedLeases()) != 2 {
+		t.Fatalf("tasks %d acked %v", len(h.runner.tasks), h.inbox.ackedLeases())
+	}
+	// Another diff's name changes nothing.
+	push = pushEvent(3)
+	push.PostedDiff = "0123456789abcdef"
+	h.t.handleAll(context.Background(), []inboxEvent{push})
+	if len(h.runner.tasks) != 2 {
+		t.Fatalf("tasks %d", len(h.runner.tasks))
 	}
 }
 
-// An agent's post that never reached GitHub says so, and leaves the event
-// to be tried again.
-func TestAgentPostNotSent(t *testing.T) {
-	var text string
-	var h *triggerHarness
-	h = newWritesHarness(t, func(s *mcp.ClientSession) {
-		text, _ = callTool(t, s, "post_review", map[string]any{"body": "Findings."})
-	})
-	h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}}
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if !strings.Contains(text, "not posted: the node could not reach GitHub") {
-		t.Fatalf("text %q", text)
+// The agent gives nothing once its task ended.
+func TestTaskWritesEndWithTheTask(t *testing.T) {
+	w := newTaskWrites(githubEvent{Number: 7}, pullRequest{HeadSHA: "abc123", Diff: "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1 +1 @@\n-a\n+b\n"})
+	if _, err := w.post(githubWrite{Body: "Kept."}); err != nil {
+		t.Fatal(err)
 	}
-	if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
-		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
+	got, ok := w.close()
+	if !ok || got.Body != "Kept." {
+		t.Fatalf("close: %v %v", got, ok)
+	}
+	if _, err := w.post(githubWrite{Body: "Late."}); err == nil || !strings.Contains(err.Error(), "the task has ended") {
+		t.Fatalf("after the task: %v", err)
+	}
+	if got, ok := w.close(); !ok || got.Body != "Kept." {
+		t.Fatalf("close again: %v %v", got, ok)
+	}
+	if _, ok := (*taskWrites)(nil).close(); ok {
+		t.Fatal("no writes gave an answer")
+	}
+}
+
+// The lines a diff shows, as GitHub takes inline comments on them: by
+// file, renamed and deleted files included, on each side; a cut diff
+// leaves its last file and those it doesn't show unchecked.
+func TestDiffLines(t *testing.T) {
+	diff := "diff --git a/a.go b/a.go\nindex 1..2 100644\n--- a/a.go\n+++ b/a.go\n@@ -10,3 +10,4 @@ func a() {\n ctx\n-old\n+new1\n+new2\n ctx2\n@@ -40 +41 @@\n-x\n+y\n\\ No newline at end of file\n" +
+		"diff --git a/old.go b/new.go\nsimilarity index 90%\nrename from old.go\nrename to new.go\n--- a/old.go\n+++ b/new.go\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n" +
+		"diff --git a/gone.go b/gone.go\ndeleted file mode 100644\n--- a/gone.go\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n" +
+		"diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
+	d := parseDiffLines(diff, false)
+	on := func(path string, line int, side string) bool {
+		return d.outside(reviewComment{Path: path, Line: line, Side: side}) == ""
+	}
+	for _, c := range []struct {
+		path string
+		line int
+		side string
+		want bool
+	}{
+		{"a.go", 10, "", true}, {"a.go", 10, "LEFT", true}, {"a.go", 11, "LEFT", true}, {"a.go", 11, "", true}, {"a.go", 12, "", true},
+		{"a.go", 13, "", true}, {"a.go", 12, "LEFT", true}, {"a.go", 13, "LEFT", false}, {"a.go", 14, "", false}, {"a.go", 9, "", false},
+		{"a.go", 40, "LEFT", true}, {"a.go", 41, "", true}, {"a.go", 42, "", false},
+		{"new.go", 1, "", true}, {"new.go", 2, "", true}, {"new.go", 2, "LEFT", true}, {"old.go", 1, "LEFT", false},
+		{"gone.go", 2, "LEFT", true}, {"gone.go", 1, "", false},
+		{"img.png", 1, "", false}, {"other.go", 1, "", false},
+	} {
+		if got := on(c.path, c.line, c.side); got != c.want {
+			t.Errorf("%s:%d %s: %v, want %v", c.path, c.line, c.side, got, c.want)
+		}
+	}
+	cut := parseDiffLines(diff, true)
+	if cut.outside(reviewComment{Path: "img.png", Line: 5}) != "" || cut.outside(reviewComment{Path: "later.go", Line: 5}) != "" || cut.outside(reviewComment{Path: "a.go", Line: 90}) == "" {
+		t.Fatal("a cut diff")
 	}
 }

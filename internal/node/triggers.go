@@ -141,6 +141,12 @@ type inboxEvent struct {
 	// LeasedUntil is when the lease ends, on the node's clock once pull
 	// returns it.
 	LeasedUntil time.Time `json:"leased_until"`
+	// Posted says an earlier lease of the event recorded the post of its
+	// answer (inboxClient.post): nothing more is posted for it.
+	Posted bool `json:"posted,omitempty"`
+	// PostedDiff names the diff of the latest review posted for the
+	// event's pull request and agent (diffKey), "" if none is known.
+	PostedDiff string `json:"posted_diff,omitempty"`
 }
 
 func (e inboxEvent) lease() inboxLease { return inboxLease{ID: e.ID, Attempt: e.Attempt} }
@@ -286,6 +292,31 @@ func (c inboxClient) deferLease(ctx context.Context, lease inboxLease, delay tim
 	return slices.Contains(out.Deferred, lease), err
 }
 
+// The states of a post's record (inboxClient.post).
+const (
+	// postRecorded: the lease holds the record; the node posts.
+	postRecorded = "posting"
+	// postEarlier: an earlier lease of the event recorded a post; the
+	// node posts nothing.
+	postEarlier = "posted"
+)
+
+// post records, with lease, that the node posts its event's answer now,
+// about diff (diffKey, "" for a reply), right before it posts, and
+// returns the record's state: postRecorded, also again for the lease
+// that recorded it; postEarlier; or another state when the node no longer
+// holds the lease.
+func (c inboxClient) post(ctx context.Context, lease inboxLease, diff string) (string, error) {
+	var out struct {
+		State string `json:"state"`
+	}
+	leases := []inboxLease{lease}
+	_, err := c.call(ctx, "/v1/node-inbox/post", func(pid string, ts int64) []byte {
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases), "\n%s", diff)
+	}, map[string]any{"leases": leases, "diff": diff}, &out)
+	return out.State, err
+}
+
 // githubToken is an installation token for one event.
 type githubToken struct {
 	Token      string    `json:"token"`
@@ -351,41 +382,6 @@ type triggerInbox struct {
 	// running are the agents a trigger task runs with, by ID: an agent
 	// runs one task at a time.
 	running map[string]bool
-	// reviewing are the pull requests a review is checked and posted on
-	// now, by repository ID and number, each closed once it ends.
-	reviewing map[string]chan struct{}
-	// ledger is the posts the node sent (postLedger).
-	ledger postLedger
-}
-
-// lockReview waits until no other review of the pull request is checked
-// or posted, then holds that: its agent runs the next task meanwhile, so
-// two reviews of one diff may end at once. False if ctx ends first.
-func (t *triggerInbox) lockReview(ctx context.Context, key string) (unlock func(), ok bool) {
-	for {
-		t.mu.Lock()
-		if t.reviewing == nil {
-			t.reviewing = map[string]chan struct{}{}
-		}
-		busy, held := t.reviewing[key]
-		if !held {
-			done := make(chan struct{})
-			t.reviewing[key] = done
-			t.mu.Unlock()
-			return func() {
-				t.mu.Lock()
-				delete(t.reviewing, key)
-				t.mu.Unlock()
-				close(done)
-			}, true
-		}
-		t.mu.Unlock()
-		select {
-		case <-busy:
-		case <-ctx.Done():
-			return nil, false
-		}
-	}
 }
 
 // heldLease is a lease the node holds: until is its end on the node's
@@ -551,17 +547,6 @@ func (t *triggerInbox) release(l inboxLease) {
 	t.mu.Unlock()
 }
 
-// leaseLeft is how long the node still holds l, less leaseMargin.
-func (t *triggerInbox) leaseLeft(l inboxLease) time.Duration {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	h, ok := t.held[l]
-	if !ok {
-		return 0
-	}
-	return time.Until(h.until) - leaseMargin
-}
-
 // extendHeld extends the leases the node holds, moving each one's end to
 // the one the control service confirms, and cancels the handling of each
 // that no longer extends: another node may have it by now. When the
@@ -611,15 +596,6 @@ func (t *triggerInbox) extendHeld(ctx context.Context) bool {
 		delete(t.held, l)
 	}
 	return true
-}
-
-// confirmLease extends the leases the node holds now and reports whether
-// the control service confirms l for at least d more. An event the
-// control service took back meanwhile, as when the owner changed its
-// repository's rule, no longer extends, so nothing is posted for it; nor
-// while the control service can't be asked.
-func (t *triggerInbox) confirmLease(ctx context.Context, l inboxLease, d time.Duration) bool {
-	return t.extendHeld(ctx) && t.leaseLeft(l) >= d
 }
 
 // dispatch runs ev's task, from repository repo, and returns the agent's

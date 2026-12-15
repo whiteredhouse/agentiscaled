@@ -66,16 +66,18 @@ On a pull request of a repository a rule covers:
 
 ## What a review posts
 
-The agent posts its own answer, through the node, which posts it as the App: a
-review on the commit the agent read, with a summary and up to 30 inline comments
-on lines of the diff, or a reply for a mention. It never approves or requests
-changes, and an event gets one answer. An agent that posts nothing gets its
-final answer posted instead, as a review without inline comments or as the
-reply. Nothing is posted on a pull request that became a draft or was closed
-while the agent worked. If new commits arrive meanwhile, or the base branch changes what the
-pull request shows, the agent reviews it again as it is then, unless the push
-starts a review of its own (**After every push**). A diff an agent reviewed
-already gets no second review from it on its own, only when someone asks.
+The agent gives its answer through the node, which posts it as the App once
+the task ends: a review on the commit the agent read, with a summary and up to
+30 inline comments on lines of the diff, or a reply for a mention. It never
+approves or requests changes, and an event gets one answer. An agent that
+gives none gets its final answer posted instead, as a review without inline
+comments or as the reply.
+
+A pull request's events for one agent run one at a time, oldest first, so two
+reviews of one pull request never run at once. A review is posted on the
+commit the agent read, whatever was pushed meanwhile: with **After every
+push**, the newer commit gets its own review. A diff an agent reviewed already
+gets no second review from it on its own, only when someone asks.
 
 ## What the agent can access
 
@@ -104,31 +106,28 @@ task the node:
     reviews and conversation, the issues it or the comment links, and the
     repository's files, commits and comparisons. It refuses every other pull
     request and issue, and every other repository.
-  - `post_review`, for a review, posts a summary and inline comments, each on a
-    file and line of the diff. The agent says only what to post: the node
+  - `post_review`, for a review, gives a summary and inline comments, each on
+    a file and line of the diff. The agent says only what to post: the node
     posts it as a comment, never an approval or a request for changes, on the
     commit the agent read. It refuses more than 30 inline comments or 64 KB in
-    all, and GitHub's own refusal, such as a comment on a line outside the
-    diff, reaches the agent, which can fix the review and post it again.
-  - `reply`, for a mention, posts a reply in the conversation, up to 64 KB.
+    all, and an inline comment on a line the diff doesn't show, saying why, so
+    the agent can fix the review and give it again.
+  - `reply`, for a mention, gives a reply for the conversation, up to 64 KB.
 
-  Either posts once per event. Right before posting, the node makes the same
-  checks as for its own post: it still holds the event, the pull request is
-  open, its head is the commit the agent read and its diff hasn't changed, and
-  the agent hasn't reviewed that diff already. What the agent's post decides
-  holds for the event, also when the agent then ends without an answer: a
-  pull request that moved on, or GitHub limiting the App, has the event run
-  again later. GitHub lists a post only some time after it takes it,
-  and takes no key to tell a repeated post apart, so the node keeps its own
-  record of the posts it sent, from right before each is sent. A post whose
-  whole request reached GitHub and then failed in a way that doesn't say
-  whether GitHub took it (a server error, or the connection lost before an
-  answer) counts as posted; one that never reached GitHub, or that GitHub
-  refused, doesn't, and the event is tried again. Once a post counts, the
-  event gets nothing more, nor does the diff from that agent, even before
-  GitHub lists it. Nothing is posted twice,
-  at the cost of a review lost on the rare post GitHub failed and didn't take;
-  `@agentiscale-net review` asks for it again.
+  Nothing is posted while the task runs: the node keeps the last answer the
+  agent gave and posts it once the task ends, also when the task then fails.
+  Right before posting, the node records the post with the control service,
+  which grants it only while the node holds the event. A later try at the
+  event, on any node, then posts nothing, whatever became of that post, so
+  nothing is posted twice. If GitHub surely refused the post (it never reached
+  GitHub, or GitHub limits the App's calls), the node gives the event back and
+  takes the record back with it, and the event runs again later. If GitHub
+  refuses a review's inline comments, as when the diff changed under them, the
+  review is posted again with them in its summary. A post whose whole request
+  reached GitHub and then failed in a way that doesn't say whether GitHub took
+  it (a server error, or the connection lost before an answer) counts as
+  posted, at the cost of a review lost on the rare post GitHub failed and
+  didn't take; `@agentiscale-net review` asks for it again.
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`
