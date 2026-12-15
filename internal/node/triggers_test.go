@@ -496,10 +496,6 @@ func newTriggerHarness(t *testing.T) *triggerHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A post whose outcome is unknown is looked for after a short wait.
-	wait := postSettleWait
-	postSettleWait = 100 * time.Millisecond
-	t.Cleanup(func() { postSettleWait = wait })
 	h := &triggerHarness{inbox: newFakeInbox(t, priv.GetPublic()), gh: newFakeGitHub(t), runner: &fakeRunner{answer: "Looks fine; main.go:1 prints.", done: true}}
 	h.t = &triggerInbox{
 		inbox:  inboxClient{control: h.inbox.srv.URL, network: testNetwork, priv: priv, http: http.DefaultClient},
@@ -704,7 +700,18 @@ func TestTriggerFailures(t *testing.T) {
 		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0},
 		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0},
 		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0},
-		{"GitHub failing", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, false, 0},
+		// GitHub may have taken a post it failed on: it counts as posted.
+		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0},
+		{"GitHub failing before the post", func(h *triggerHarness) {
+			fake := h.gh.srv.Config.Handler
+			h.gh.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/repos/acme/app/pulls/7" && h.gh.pulls >= 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				fake.ServeHTTP(w, r)
+			})
+		}, false, 0},
 		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0},
 	} {
 		h := newTriggerHarness(t)
@@ -1074,7 +1081,9 @@ func TestTriggerPostsOnce(t *testing.T) {
 	if len(h.runner.tasks) != 1 || len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
 		t.Fatalf("tasks %d reviews %d acked %v", len(h.runner.tasks), len(h.gh.reviews), h.inbox.ackedLeases())
 	}
-	// Someone else's comment with the mark doesn't count.
+	// For a node that doesn't remember sending it, someone else's comment
+	// with the mark doesn't count.
+	h.t.ledger = postLedger{}
 	h.gh.reviews[0]["user_type"] = "User"
 	ev.Attempt = 3
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
@@ -1448,9 +1457,9 @@ func TestDiffMark(t *testing.T) {
 	}
 }
 
-// Two events' reviews of one diff that end at once post one review: the
-// second checks for the first's only once it is posted, though their
-// agent, free again, ran the second's task meanwhile.
+// Two events' reviews of one diff post one review: the second, coming
+// while the first posts, finds the first's sent, though GitHub doesn't
+// list it yet.
 func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
@@ -1465,21 +1474,15 @@ func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 	}()
 	<-h.gh.entered
-	second := make(chan struct{})
-	go func() {
-		defer close(second)
-		h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
-	}()
 	<-ran
-	<-ran
-	select {
-	case <-h.gh.entered:
-		t.Error("the second review posted while the first was posting")
-	case <-time.After(200 * time.Millisecond):
+	// The first is posting: the second finds its review sent, and skips
+	// without a task.
+	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
+	if got := h.inbox.ackedLeases(); len(got) != 1 || got[0].ID != 2 || len(ran) != 0 {
+		t.Fatalf("while the first posts: acked %v, tasks run %d", got, len(ran))
 	}
 	release()
 	<-first
-	<-second
 	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
 		t.Fatalf("reviews %d acked %v", len(h.gh.reviews), h.inbox.ackedLeases())
 	}

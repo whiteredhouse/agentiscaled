@@ -157,21 +157,13 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, who+" may not push to the repository")
 		return
 	}
-	if ev.Attempt > 1 {
-		// An earlier attempt may have posted and lost its acknowledgement.
-		var posted bool
-		err := t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
-			posted, err = t.github.posted(ctx, tok, ev, data)
-			return err
-		})
-		if err != nil {
-			t.githubFailed(ctx, ev, "read", err)
-			return
-		}
-		if posted {
-			t.skip(ctx, ev, "an earlier attempt posted the answer")
-			return
-		}
+	// An earlier attempt may have posted and lost its acknowledgement.
+	if posted, err := t.postedFor(ctx, ev, &tok, data); err != nil {
+		t.githubFailed(ctx, ev, "read", err)
+		return
+	} else if posted {
+		t.skip(ctx, ev, "an earlier attempt posted the answer")
+		return
 	}
 	if err := t.githubCall(ctx, ev, &tok, func(tok githubToken) error { return t.github.read(ctx, tok, &pr, data) }); err != nil {
 		t.githubFailed(ctx, ev, "read", err)
@@ -223,17 +215,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	t.settle(ctx, ev, "agent "+agent+"'s answer", t.publish(ctx, ev, &tok, data, pr, githubWrite{Body: answer, fallback: true}))
 }
 
-// postSettleWait is how long the node waits, after a post whose outcome
-// is unknown, before it looks for the post: past the 10 seconds GitHub
-// takes at most on a REST call, after which it ends it, and some time
-// for the post to show in the pull request's lists.
-var postSettleWait = 30 * time.Second
-
 // settle handles ev as a post of its answer, what, decided (publish): the
 // one place an event's fate after a post is decided, whether the agent or
-// the node posted. A post whose outcome stayed unknown, publish having
-// waited and not found it, leaves the event to its next attempt, and
-// nothing more is posted for it in this one.
+// the node posted. A post whose outcome is unknown counts as posted
+// (postLedger): the event is done, and nothing more is posted for it.
 func (t *triggerInbox) settle(ctx context.Context, ev inboxEvent, what string, o postOutcome) {
 	switch {
 	case o.posted:
@@ -247,9 +232,8 @@ func (t *triggerInbox) settle(ctx context.Context, ev inboxEvent, what string, o
 	case errors.Is(o.err, errLeaseEnding):
 		log.Printf("triggers: %s: the lease ends before %s could be posted; the event is taken again later", ev.Subject, what)
 	case o.unknown():
-		// publish waited and found no post: its next attempt looks for it
-		// again before it posts.
-		log.Printf("triggers: %s: %s is not on the pull request after %s (%v); the event is taken again later", ev.Subject, what, postSettleWait, o.err)
+		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, o.err)
+		t.ack(ctx, ev)
 	case o.err != nil:
 		t.githubFailed(ctx, ev, o.step, o.err)
 	}
@@ -265,17 +249,13 @@ type postOutcome struct {
 	later  string
 	step   string
 	err    error
+	// unsure says GitHub may or may not have taken the post (unknown).
+	unsure bool
 }
 
-// unknown says the post failed in a way that doesn't tell whether GitHub
-// took it: no answer, or GitHub's own failure.
-func (o postOutcome) unknown() bool {
-	if o.step != "post" || o.err == nil || errors.Is(o.err, errLeaseEnding) {
-		return false
-	}
-	var status *githubStatusError
-	return !errors.As(o.err, &status) || status.Status >= 500
-}
+// unknown says the post was sent and failed in a way that doesn't tell
+// whether GitHub took it: no answer, or GitHub's own failure.
+func (o postOutcome) unknown() bool { return o.unsure }
 
 // fixable says the post was refused for its content, which the agent can
 // change and post again: GitHub took nothing, and the event's fate is
@@ -343,11 +323,7 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 			return postOutcome{later: "its diff against " + now.BaseRef + " changed while the agent reviewed it"}
 		}
 		if ev.Event == "pull_request" {
-			var reviewed bool
-			err = t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-				reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr, ev.Agent)
-				return err
-			})
+			reviewed, err := t.reviewedBy(ctx, ev, tok, data, pr)
 			if err != nil {
 				return read(err)
 			}
@@ -356,14 +332,14 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 			}
 		}
 	}
-	if ev.Attempt > 1 {
-		// An earlier attempt's post, which it lost the answer to, may show
-		// up only now: looked for last, right before the post, it is
-		// posted, whatever the checks above found.
-		if found, err := t.foundPost(ctx, ev, tok, data); err != nil || found {
-			return postOutcome{posted: found, step: "read", err: err}
-		}
+	// An earlier attempt's post, which it lost the answer to, may show up
+	// only now: looked for last, right before the post, it is posted,
+	// whatever the checks above found.
+	if found, err := t.postedFor(ctx, ev, tok, data); err != nil || found {
+		return postOutcome{posted: found, step: "read", err: err}
 	}
+	keys := postKeys(ev, data, pr)
+	sent := false
 	err = t.githubCall(ctx, ev, tok, func(tok githubToken) error {
 		// The post must end while the node holds the lease: after it,
 		// another node may have the event. The control service confirms
@@ -372,37 +348,22 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		if !t.confirmLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
 			return errLeaseEnding
 		}
+		// Recorded before it is sent: from here on the post counts as
+		// sent, until GitHub surely refuses it.
+		t.ledger.mark(keys)
+		sent = true
 		return t.github.post(ctx, tok, ev, data, pr, w)
 	})
 	if err == nil {
 		return postOutcome{posted: true}
 	}
-	o := postOutcome{step: "post", err: err}
-	if !o.unknown() {
-		return o
-	}
-	// GitHub may or may not have taken the post. Until that is known,
-	// nothing else is posted for the pull request: the review lock, still
-	// held, keeps the next review of it waiting, and the caller posts
-	// nothing more for the event (settle). The node waits until GitHub has
-	// surely ended the post, then looks for it.
-	log.Printf("triggers: %s: GitHub may or may not have taken the post (%v); looking for it in %s", ev.Subject, err, postSettleWait)
-	if !sleepCtx(ctx, postSettleWait) {
-		return o
-	}
-	if found, ferr := t.foundPost(ctx, ev, tok, data); ferr == nil && found {
-		return postOutcome{posted: true}
+	var status *githubStatusError
+	o := postOutcome{step: "post", err: err, unsure: sent && (!errors.As(err, &status) || status.Status >= 500)}
+	if !o.unsure {
+		// GitHub took nothing, or nothing was sent.
+		t.ledger.strike(keys)
 	}
 	return o
-}
-
-// foundPost looks for ev's answer on the pull request (githubAPI.posted).
-func (t *triggerInbox) foundPost(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent) (found bool, err error) {
-	err = t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-		found, err = t.github.posted(ctx, tok, ev, data)
-		return err
-	})
-	return found, err
 }
 
 // reviewedAlready reports whether ev is a review the pull request has: a
@@ -415,11 +376,7 @@ func (t *triggerInbox) reviewedAlready(ctx context.Context, ev inboxEvent, tok *
 	if ev.Event != "pull_request" {
 		return false
 	}
-	var reviewed bool
-	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-		reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr, ev.Agent)
-		return err
-	})
+	reviewed, err := t.reviewedBy(ctx, ev, tok, data, pr)
 	if err != nil {
 		t.githubFailed(ctx, ev, "read", err)
 		return true

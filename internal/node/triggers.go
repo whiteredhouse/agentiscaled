@@ -354,6 +354,8 @@ type triggerInbox struct {
 	// reviewing are the pull requests a review is checked and posted on
 	// now, by repository ID and number, each closed once it ends.
 	reviewing map[string]chan struct{}
+	// ledger is the posts the node sent (postLedger).
+	ledger postLedger
 }
 
 // lockReview waits until no other review of the pull request is checked

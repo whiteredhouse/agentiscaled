@@ -307,9 +307,9 @@ func TestAgentPostGitHubRefusal(t *testing.T) {
 	}
 }
 
-// A post whose outcome is unknown, GitHub having taken it but its answer
-// lost, is never followed by another post in the attempt, the agent's or
-// the node's: the node waits, then finds it, and the event is done.
+// A post whose outcome is unknown counts as posted: it is never followed
+// by another post for the event, the agent's or the node's, and the event
+// is done.
 func TestAgentPostUnknownOutcome(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		var first, second string
@@ -324,11 +324,10 @@ func TestAgentPostUnknownOutcome(t *testing.T) {
 			}
 		})
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		// The node found it before it answered the agent.
-		if !strings.Contains(first, "Posted your review") {
+		if !strings.Contains(first, "may or may not have taken the review") || !strings.Contains(first, "not posted again") {
 			t.Fatalf("first %q", first)
 		}
-		if retry && !strings.Contains(second, "posted this event's review already") {
+		if retry && !strings.Contains(second, "settled this event") {
 			t.Fatalf("second %q", second)
 		}
 		if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Once.") || len(h.inbox.ackedLeases()) != 1 {
@@ -337,44 +336,56 @@ func TestAgentPostUnknownOutcome(t *testing.T) {
 	}
 }
 
-// A post GitHub took but shows only a while later gets no second post,
-// though the node's first look would miss it: the node posts nothing
-// more in the attempt, looks once GitHub has surely ended the post, and
-// a later attempt looks again right before it posts.
-func TestAgentPostShowsLate(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		late time.Duration
-		acks int
-	}{
-		{"shows before the node looks", 20 * time.Millisecond, 1},
-		{"shows only after", 300 * time.Millisecond, 0},
-	} {
-		var h *triggerHarness
-		h = newWritesHarness(t, func(s *mcp.ClientSession) {
-			h.gh.mu.Lock()
-			h.gh.lateAfterPost = c.late
-			h.gh.mu.Unlock()
-			callTool(t, s, "post_review", map[string]any{"body": "Once."})
-		})
-		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		time.Sleep(c.late)
-		h.gh.mu.Lock()
-		reviews := len(h.gh.reviews)
-		h.gh.mu.Unlock()
-		if reviews != 1 || len(h.inbox.ackedLeases()) != c.acks {
-			t.Fatalf("%s: reviews %v acked %v", c.name, h.gh.reviews, h.inbox.ackedLeases())
-		}
-		if c.acks == 1 {
-			continue
-		}
-		// The next attempt finds it, before or after its task.
-		ev := prEvent(1, nil)
-		ev.Attempt = 2
-		h.t.handleAll(context.Background(), []inboxEvent{ev})
-		if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 1 {
-			t.Fatalf("%s: retry: reviews %v acked %v", c.name, h.gh.reviews, h.inbox.ackedLeases())
-		}
+// A post GitHub took but lists only a while later gets no second post,
+// for its event or for its diff, though GitHub doesn't show it yet: the
+// node counts what it sent, not what GitHub lists.
+func TestUnknownPostCountsAsPosted(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.lateAfterPost = 300 * time.Millisecond
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	// The event again, its acknowledgement lost, and another event's
+	// review of the same diff, while GitHub lists no review yet.
+	again := prEvent(1, nil)
+	again.Attempt = 2
+	h.t.handleAll(context.Background(), []inboxEvent{again})
+	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
+	h.gh.mu.Lock()
+	listed := len(h.gh.reviews)
+	h.gh.mu.Unlock()
+	if listed != 0 || len(h.runner.tasks) != 1 || len(h.inbox.ackedLeases()) != 3 {
+		t.Fatalf("listed %d tasks %d acked %v", listed, len(h.runner.tasks), h.inbox.ackedLeases())
+	}
+	time.Sleep(400 * time.Millisecond)
+	h.gh.mu.Lock()
+	defer h.gh.mu.Unlock()
+	if len(h.gh.reviews) != 1 || h.gh.posts != 1 {
+		t.Fatalf("reviews %v posts %d", h.gh.reviews, h.gh.posts)
+	}
+}
+
+// What the node remembers it sent: until GitHub surely refuses it, and
+// for a day.
+func TestPostLedger(t *testing.T) {
+	var l postLedger
+	l.mark([]string{"event 1", "diff a"})
+	if !l.has("event 1") || !l.has("diff a") || l.has("event 2") {
+		t.Fatal("marks")
+	}
+	l.strike([]string{"event 1"})
+	if l.has("event 1") || !l.has("diff a") {
+		t.Fatal("strike")
+	}
+	ttl := postLedgerTTL
+	postLedgerTTL = 0
+	defer func() { postLedgerTTL = ttl }()
+	if l.has("diff a") {
+		t.Fatal("remembered past its time")
+	}
+	l.mark([]string{"event 3"})
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, ok := l.sent["diff a"]; ok {
+		t.Fatal("not pruned")
 	}
 }
 
@@ -485,36 +496,6 @@ func TestTaskWritesOutliveTheCall(t *testing.T) {
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 	if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Dropped call.") || len(h.inbox.ackedLeases()) != 1 {
 		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
-	}
-}
-
-// While a review's post is unknown, the next review of the pull request
-// waits: one that shows on GitHub only after its post failed keeps
-// another event's review of the same diff from posting a second one.
-func TestUnknownPostHoldsTheReviewLock(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.gh.lateAfterPost = 50 * time.Millisecond
-	first := prEvent(1, nil)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.t.handleAll(context.Background(), []inboxEvent{first})
-	}()
-	// The second event comes once the first's post failed, its agent free.
-	for {
-		h.gh.mu.Lock()
-		posted := h.gh.posts > 0
-		h.gh.mu.Unlock()
-		if posted {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	second := pushEvent(2)
-	h.t.handleAll(context.Background(), []inboxEvent{second})
-	<-done
-	if len(h.runner.tasks) != 2 || len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
-		t.Fatalf("tasks %d reviews %v acked %v", len(h.runner.tasks), h.gh.reviews, h.inbox.ackedLeases())
 	}
 }
 

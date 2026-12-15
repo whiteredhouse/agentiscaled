@@ -118,11 +118,14 @@ task the node:
   the agent hasn't reviewed that diff already. What the agent's post decides
   holds for the event, also when the agent then ends without an answer: a
   pull request that moved on, or GitHub limiting the App, has the event run
-  again later. After a post GitHub may or may not have taken, nothing more is
-  posted for the event, and no other review of the pull request, until it is
-  known: the node waits until GitHub has surely ended the post and looks for
-  it, and a later attempt looks again right before it posts, so nothing is
-  posted twice.
+  again later. GitHub lists a post only some time after it takes it,
+  and takes no key to tell a repeated post apart, so the node keeps its own
+  record of the posts it sent, from right before each is sent. A post that
+  failed in a way that doesn't say whether GitHub took it (a server error or a
+  lost connection) counts as posted: the event gets nothing more, nor does the
+  diff from that agent, even before GitHub lists it. Nothing is posted twice,
+  at the cost of a review lost on the rare post GitHub failed and didn't take;
+  `@agentiscale-net review` asks for it again.
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`
