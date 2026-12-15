@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -610,61 +609,47 @@ func TestTriggerReadsNeedTheirOwnDirectory(t *testing.T) {
 	}
 }
 
-// A repository with more skills than Codex can turn off is not copied for
-// a Codex agent: the task gets an empty directory and reads files through
-// GitHub, and Codex refuses to start in a directory like it rather than
-// load its skills. A Claude agent keeps the copy.
+// A repository with more skills than a run can turn off is not copied: the
+// task gets an empty directory and reads files through GitHub, and Codex
+// refuses to start in a directory like it rather than load its skills.
 func TestTriggerCopyWithTooManySkills(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := newTriggerHarness(t)
+	grants, err := serveGitHubGrants(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.t.grants = grants
 	var entries []tarEntry
 	for i := range 2000 {
 		entries = append(entries, tarEntry{name: fmt.Sprintf("acme-app-abc123/.agents/skills/s%d/SKILL.md", i), body: "x", typ: tar.TypeReg})
 	}
 	archive := testTarball(t, entries)
-	// review runs the event's task for an agent on runtime, and returns
-	// the task and how many skills its directory held.
-	review := func(runtime string) (string, int) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		h := newTriggerHarness(t)
-		grants, err := serveGitHubGrants(ctx)
+	fake := h.gh.srv.Config.Handler
+	h.gh.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/acme/app/tarball/abc123" {
+			w.Write(archive)
+			return
+		}
+		fake.ServeHTTP(w, r)
+	})
+	h.runner.onTask = func() {
+		h.runner.mu.Lock()
+		grant := h.runner.grants[len(h.runner.grants)-1]
+		h.runner.mu.Unlock()
+		access, err := grants.claim(grant, "reviewer")
 		if err != nil {
-			t.Fatal(err)
+			t.Errorf("claim: %v", err)
+			return
 		}
-		h.t.grants = grants
-		h.t.agents = func() []triggerAgent { return []triggerAgent{{ID: "reviewer", Name: "reviewer", Runtime: runtime}} }
-		fake := h.gh.srv.Config.Handler
-		h.gh.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/repos/acme/app/tarball/abc123" {
-				w.Write(archive)
-				return
-			}
-			fake.ServeHTTP(w, r)
-		})
-		skills := -1
-		h.runner.onTask = func() {
-			h.runner.mu.Lock()
-			grant := h.runner.grants[len(h.runner.grants)-1]
-			h.runner.mu.Unlock()
-			access, err := grants.claim(grant, "reviewer")
-			if err != nil {
-				t.Errorf("claim: %v", err)
-				return
-			}
-			found, _ := os.ReadDir(filepath.Join(access.Dir, ".agents", "skills"))
-			skills = len(found)
+		if entries, err := os.ReadDir(access.Dir); err != nil || len(entries) != 0 {
+			t.Errorf("the task's directory holds %d entries (%v)", len(entries), err)
 		}
-		h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
-		if len(h.runner.tasks) != 1 {
-			t.Fatalf("%s: %d tasks", runtime, len(h.runner.tasks))
-		}
-		return h.runner.tasks[0], skills
 	}
-	if task, skills := review("codex"); skills != 0 || !strings.Contains(task, "could not be copied") {
-		t.Fatalf("codex: %d skills in the directory, task:\n%s", skills, task)
-	}
-	// Claude turns the copy's skills off with one flag: it keeps the copy.
-	if task, skills := review("claude"); skills != 2000 || !strings.Contains(task, "read-only copy of acme/app") {
-		t.Fatalf("claude: %d skills in the directory, task:\n%s", skills, task)
+	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
+	if task := h.runner.tasks[0]; !strings.Contains(task, "could not be copied") {
+		t.Fatalf("task:\n%s", task)
 	}
 
 	dir := t.TempDir()
@@ -680,30 +665,5 @@ func TestTriggerCopyWithTooManySkills(t *testing.T) {
 	}
 	if _, err := os.Stat(record + ".args"); err == nil {
 		t.Fatal("codex started")
-	}
-}
-
-// A copy made for one runtime isn't given to an agent whose runtime
-// changed since: the event waits for an attempt that makes it again.
-func TestTriggerCopyFollowsTheAgentsRuntime(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h := newTriggerHarness(t)
-	grants, err := serveGitHubGrants(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.t.grants = grants
-	var calls atomic.Int32
-	h.t.agents = func() []triggerAgent {
-		runtime := "claude"
-		if calls.Add(1) > 1 {
-			runtime = "codex"
-		}
-		return []triggerAgent{{ID: "reviewer", Name: "reviewer", Runtime: runtime}}
-	}
-	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
-	if len(h.runner.tasks) != 0 || len(h.inbox.deferred) != 1 || len(h.gh.reviews) != 0 {
-		t.Fatalf("tasks %d deferred %v reviews %v", len(h.runner.tasks), h.inbox.deferred, h.gh.reviews)
 	}
 }

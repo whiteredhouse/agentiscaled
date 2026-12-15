@@ -91,9 +91,6 @@ type triggerAgent struct {
 	Name string
 	// Busy says the agent runs a task, so it would refuse another now.
 	Busy bool
-	// Runtime is the agent's runtime (codex or claude), which decides
-	// what its task's copy of a repository may hold.
-	Runtime string
 }
 
 // takesTriggers reports whether the node lets agent a take trigger events,
@@ -645,12 +642,6 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text s
 	// The task's GitHub access is the agent's alone, and ends with the
 	// task.
 	var grant string
-	// The copy was made for the runtime the agent had when the event was
-	// taken; one that changed since waits for an attempt that makes it
-	// again.
-	if reads != nil && reads.runtime != agent.Runtime {
-		return agent.Name, "", false, errAgentBusy
-	}
 	if reads != nil && t.grants != nil {
 		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir})
 		if err != nil {
@@ -725,7 +716,7 @@ func (h *agentHost) triggerAgents() []triggerAgent {
 		if !takesTriggers(r.saved) || r.svc.drain() != nil {
 			continue
 		}
-		out = append(out, triggerAgent{ID: r.saved.UID, Name: r.Name, Busy: r.svc.busy(), Runtime: r.saved.Runtime})
+		out = append(out, triggerAgent{ID: r.saved.UID, Name: r.Name, Busy: r.svc.busy()})
 	}
 	return out
 }
