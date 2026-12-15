@@ -89,12 +89,11 @@ task the node:
 - copies the repository at the pull request's head commit into a new directory
   and runs the task there, read-only and confined to it, so the agent can read
   the code around the change. The copy holds only files and directories, no
-  links, keeps each skill's `SKILL.md` as `SKILL.md.inert` so that nothing
-  loads it (a name that already ends in `.inert` gets one more, so no two
-  files meet), and is removed when the task ends. A task that can't get a
-  directory of its own doesn't run, and the event is taken again later. A repository over 200 MB compressed,
-  1 GB or 100,000 files is not copied: the task gets an empty directory and
-  reads files through GitHub instead. The copy's own `CLAUDE.md`, `AGENTS.md` and
+  links, and is removed when the task ends. A task that can't get a directory
+  of its own doesn't run, and the event is taken again later. A repository over
+  200 MB compressed, 1 GB or 100,000 files, or with too many skills for the task
+  to turn off, is not copied: the task gets an empty directory and reads files
+  through GitHub instead. The copy's own `CLAUDE.md`, `AGENTS.md` and
   skills came with the pull request, so the task loads none of them.
 - gives the agent an MCP server, `agentiscale-github`, whose one tool,
   `github_get`, reads GitHub with the node's token: the pull request, its files,

@@ -1001,6 +1001,14 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		return err
 	})
 	if err == nil {
+		// The runtime turns off each of the copy's skills by name on its
+		// command line (Codex), which holds only so much.
+		if skills, serr := checkoutSkills(r.dir); serr != nil || len(disabledSkills(skills)) > maxSkillsArg {
+			os.RemoveAll(r.dir)
+			err = fmt.Errorf("too many skills to turn off (%d)", len(skills))
+		}
+	}
+	if err == nil {
 		r.copied = true
 	} else {
 		log.Printf("triggers: %s: the repository is not copied for the task: %v", ev.Subject, err)
@@ -1030,7 +1038,7 @@ func (r *taskReads) close() {
 // repository's own instructions.
 func (r *taskReads) describe(b *strings.Builder, pr pullRequest) {
 	if r.copied {
-		fmt.Fprintf(b, "Your working directory is a read-only copy of %s at the pull request's head commit %s: read the code around the change there. Skills (SKILL.md files) are in it as SKILL.md.inert, so that nothing loads them, and every name the repository has that ends in .inert has one more .inert added (one too long for that is left out: read it with github_get).", pr.Repository, pr.HeadSHA)
+		fmt.Fprintf(b, "Your working directory is a read-only copy of %s at the pull request's head commit %s: read the code around the change there.", pr.Repository, pr.HeadSHA)
 	} else {
 		b.WriteString("The repository could not be copied for you: read its files with github_get (contents/<path>).")
 	}

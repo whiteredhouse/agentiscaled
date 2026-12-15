@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -118,15 +119,6 @@ func TestExtractTarball(t *testing.T) {
 		{name: "acme-app-abc123/src/", typ: tar.TypeDir},
 		{name: "acme-app-abc123/src/a.go", body: "package src\n", typ: tar.TypeReg},
 		{name: "acme-app-abc123/.agents/skills/deploy/SKILL.md", body: "---\nname: deploy\n---\n", typ: tar.TypeReg},
-		{name: "acme-app-abc123/src/skill.md", body: "x", typ: tar.TypeReg},
-		{name: "acme-app-abc123/.agents/skills/deploy/SKILL.md.inert", body: "tracked", typ: tar.TypeReg},
-		{name: "acme-app-abc123/docs/SKILL.md/", typ: tar.TypeDir},
-		{name: "acme-app-abc123/docs/notes.INERT/", typ: tar.TypeDir},
-		{name: "acme-app-abc123/docs/notes.INERT/a", body: "y", typ: tar.TypeReg},
-		// Too long to rename: left out, with what it holds.
-		{name: "acme-app-abc123/docs/" + strings.Repeat("n", 250) + ".inert", body: "z", typ: tar.TypeReg},
-		{name: "acme-app-abc123/" + strings.Repeat("d", 250) + ".inert/", typ: tar.TypeDir},
-		{name: "acme-app-abc123/" + strings.Repeat("d", 250) + ".inert/b", body: "z", typ: tar.TypeReg},
 		{name: "acme-app-abc123/link", link: outside, typ: tar.TypeSymlink},
 		{name: "acme-app-abc123/hard", link: "/etc/passwd", typ: tar.TypeLink},
 		{name: "acme-app-abc123/../../escape", body: "x", typ: tar.TypeReg},
@@ -146,14 +138,10 @@ func TestExtractTarball(t *testing.T) {
 		return nil
 	})
 	// Skills are kept under another name: no runtime finds one to load.
-	// A name that already ends in .inert gets another, so a renamed skill
-	// never meets a file the repository holds.
-	want := []string{".", ".agents", ".agents/skills", ".agents/skills/deploy", ".agents/skills/deploy/SKILL.md.inert", ".agents/skills/deploy/SKILL.md.inert.inert", "docs", "docs/SKILL.md", "docs/notes.INERT.inert", "docs/notes.INERT.inert/a", "main.go", "src", "src/a.go", "src/skill.md.inert"}
+	// The copy holds the repository's files as they are, skills too.
+	want := []string{".", ".agents", ".agents/skills", ".agents/skills/deploy", ".agents/skills/deploy/SKILL.md", "main.go", "src", "src/a.go"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("copy holds %v, want %v", got, want)
-	}
-	if b, _ := os.ReadFile(filepath.Join(dest, ".agents/skills/deploy/SKILL.md.inert.inert")); string(b) != "tracked" {
-		t.Fatalf("the tracked .inert file holds %q", b)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dest, "src", "a.go")); string(b) != "package src\n" {
 		t.Fatalf("a.go %q", b)
@@ -618,5 +606,64 @@ func TestTriggerReadsNeedTheirOwnDirectory(t *testing.T) {
 	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
 	if len(h.runner.tasks) != 0 || len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
 		t.Fatalf("tasks %d reviews %v acked %v", len(h.runner.tasks), h.gh.reviews, h.inbox.ackedLeases())
+	}
+}
+
+// A repository with more skills than a run can turn off is not copied: the
+// task gets an empty directory and reads files through GitHub, and Codex
+// refuses to start in a directory like it rather than load its skills.
+func TestTriggerCopyWithTooManySkills(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := newTriggerHarness(t)
+	grants, err := serveGitHubGrants(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.t.grants = grants
+	var entries []tarEntry
+	for i := range 2000 {
+		entries = append(entries, tarEntry{name: fmt.Sprintf("acme-app-abc123/.agents/skills/s%d/SKILL.md", i), body: "x", typ: tar.TypeReg})
+	}
+	archive := testTarball(t, entries)
+	fake := h.gh.srv.Config.Handler
+	h.gh.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/acme/app/tarball/abc123" {
+			w.Write(archive)
+			return
+		}
+		fake.ServeHTTP(w, r)
+	})
+	h.runner.onTask = func() {
+		h.runner.mu.Lock()
+		grant := h.runner.grants[len(h.runner.grants)-1]
+		h.runner.mu.Unlock()
+		access, err := grants.claim(grant, "reviewer")
+		if err != nil {
+			t.Errorf("claim: %v", err)
+			return
+		}
+		if entries, err := os.ReadDir(access.Dir); err != nil || len(entries) != 0 {
+			t.Errorf("the task's directory holds %d entries (%v)", len(entries), err)
+		}
+	}
+	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
+	if task := h.runner.tasks[0]; !strings.Contains(task, "could not be copied") {
+		t.Fatalf("task:\n%s", task)
+	}
+
+	dir := t.TempDir()
+	if err := extractTarball(bytes.NewReader(archive), dir); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	command, record := fakeCodex(t, bin, fakeOutput{Out: codexThreadStarted, Final: "done"})
+	rt := &codexRuntime{command: command, home: filepath.Join(bin, "home"), policy: agentPolicy{DirInstructions: true, DirSkills: true}}
+	access := &githubAccess{URL: "http://127.0.0.1:1234/mcp", Token: "gh-bearer", Dir: dir}
+	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", GitHub: access}); err == nil || !strings.Contains(err.Error(), "too many skills") {
+		t.Fatalf("codex in a directory with too many skills: %v", err)
+	}
+	if _, err := os.Stat(record + ".args"); err == nil {
+		t.Fatal("codex started")
 	}
 }

@@ -421,11 +421,17 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 			return turnResult{}, fmt.Errorf("look for skills in %s: %w", dir, err)
 		}
 		// No skill list in the instructions, and the checkout's own skills
-		// cannot be loaded, even when the request names one.
+		// cannot be loaded, even when the request names one. One argument
+		// holds only so much, and a run that can't turn them all off
+		// doesn't start.
+		disabled := disabledSkills(skills)
+		if len(disabled) > maxSkillsArg {
+			return turnResult{}, fmt.Errorf("%s has too many skills to turn off (%d)", dir, len(skills))
+		}
 		args = append(args,
 			"-c", "skills.include_instructions=false",
 			"-c", "skills.bundled.enabled=false",
-			"-c", "skills.config="+disabledSkills(skills))
+			"-c", "skills.config="+disabled)
 	}
 	args = append(args, "-c", `shell_environment_policy.inherit="core"`)
 	if !r.policy.OwnerConfig {
@@ -697,6 +703,10 @@ func checkoutSkills(dir string) ([]string, error) {
 }
 
 // disabledSkills is the skills.config value that turns off each skill file.
+// maxSkillsArg bounds the skills.config argument, well under Linux's
+// limit on one argument (MAX_ARG_STRLEN, 128 KiB).
+const maxSkillsArg = 100 << 10
+
 func disabledSkills(paths []string) string {
 	entries := make([]string, len(paths))
 	for i, p := range paths {
