@@ -77,9 +77,10 @@ A pull request's events for one agent run one at a time, oldest first, so two
 reviews of one pull request never run at once. A review is posted on the
 commit the agent read, whatever was pushed meanwhile: with **After every
 push**, the newer commit gets its own review. A diff an agent reviewed already
-gets no second review from it on its own, only when someone asks, also when
-the same lines are pushed again on another commit, such as after a rebase
-that changed nothing.
+gets no second review from it on its own, only when someone asks. That holds
+on a new commit too, as long as the pull request still adds and removes the
+same lines, as after an empty commit, a clean merge of the base branch or a
+clean rebase.
 
 ### Later reviews build on earlier ones
 
@@ -96,12 +97,14 @@ ID, never the text), and the node reads the rest from GitHub. The agent gets:
   rebase or force push that dropped it, the agent reviews the whole diff
   again, with its earlier review in mind.
 
-The agent focuses on what changed, says which earlier findings still stand
-without repeating them, and answers the replies. With `post_review`'s
-`resolve`, it names its open threads whose issue the changes fixed: once the
-node has posted the review, it resolves those threads as the App. It resolves
-only the agent's own threads, never another agent's or a person's, and only
-when the review was posted. A review whose run the control service no longer
+A review that starts on its own focuses on what changed; one asked for with
+`@agentiscale-net review` covers the whole pull request again. Either way the
+agent says which earlier findings still stand without repeating them, and
+answers the replies. With `post_review`'s `resolve`, it names its open
+threads whose issue the changes fixed: once the node has posted the review,
+it resolves those threads as the App. It resolves only the agent's own
+threads, never another agent's or a person's, and only when the review was
+posted. A review whose run the control service no longer
 keeps (runs are kept 30 days) isn't built on.
 
 ## What the agent can access

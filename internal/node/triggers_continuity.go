@@ -467,9 +467,11 @@ func (t *triggerInbox) resolveThreads(ctx context.Context, ev inboxEvent, tok *g
 // describe tells the agent what its review builds on; the earlier review's
 // text goes between the markers, with the rest of what GitHub says
 // (describeData).
-func (c *continuity) describe(b *strings.Builder, pr pullRequest, posts bool) {
+func (c *continuity) describe(b *strings.Builder, pr pullRequest, data githubEvent, posts bool) {
 	fmt.Fprintf(b, "You reviewed this pull request before: your latest review is on commit %s. Build on it rather than starting over.", c.Commit)
 	switch {
+	case data.Command == "review":
+		b.WriteString(" A person asked for this review: review the whole pull request again, not only what changed since.")
 	case c.Commit == pr.HeadSHA:
 		b.WriteString(" No commit was pushed since: look at it again, as you were asked, without repeating what your earlier review said unless it still matters.")
 	case c.Rewritten:

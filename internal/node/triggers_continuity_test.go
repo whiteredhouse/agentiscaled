@@ -202,3 +202,38 @@ func TestRefusedReviewResolvesNothing(t *testing.T) {
 		t.Fatalf("resolved %v", h.gh.resolved)
 	}
 }
+
+// A clean rebase or a merge of the base moves a diff's hunks and changes
+// its blob IDs and context, but adds and removes the same lines: it keeps
+// the diff's key. Another added line doesn't.
+func TestDiffKeyNamesChangedLines(t *testing.T) {
+	before := "diff --git a/main.go b/main.go\nindex 1111111..2222222 100644\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,3 @@\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
+	rebased := "diff --git a/main.go b/main.go\nindex 3333333..4444444 100644\n--- a/main.go\n+++ b/main.go\n@@ -10,2 +10,3 @@ import \"fmt\"\n package other\n+fmt.Println(\"hi\")\n func run() {}\n"
+	other := strings.Replace(rebased, `"hi"`, `"hello"`, 1)
+	key := func(d string) string { return diffKey(pullRequest{HeadSHA: d[:8], Diff: d}, "a") }
+	if key(before) != key(rebased) {
+		t.Error("a clean rebase changed the key")
+	}
+	if key(before) == key(other) {
+		t.Error("another added line kept the key")
+	}
+}
+
+// A person who asks for a review gets the whole pull request reviewed
+// again, still with the earlier review and its threads.
+func TestRequestedReviewCoversTheWholePullRequest(t *testing.T) {
+	h := newTriggerHarness(t)
+	earlierGitHub(h)
+	ev := reviewRequest(1)
+	ev.Reviews = []earlierReview{{Commit: "old111", Diff: "0123456789abcdef", ID: "41"}}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	task := h.runner.tasks[0]
+	for _, want := range []string{"review the whole pull request again", "T1, main.go:2"} {
+		if !strings.Contains(task, want) {
+			t.Fatalf("task lacks %q:\n%s", want, task)
+		}
+	}
+	if strings.Contains(task, "Focus on the changes since") {
+		t.Fatalf("a requested review limited to the changes since:\n%s", task)
+	}
+}
