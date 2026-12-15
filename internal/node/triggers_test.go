@@ -50,16 +50,21 @@ type fakeInbox struct {
 	pullStatus   int
 	extendStatus int
 	tokens       int
-	// recorded are the posts recorded, by event, with the attempt that
-	// recorded each; recordedDiffs the diffs they named, in order.
+	// recorded are the reviews recorded, by event, with the attempt that
+	// recorded each; recordedDiffs the diffs they named, and
+	// recordedRuns the reviews, in order; outcomes how their posts went,
+	// by event.
 	recorded      map[int64]int
 	recordedDiffs []string
+	recordedRuns  []inboxRun
+	outcomes      map[int64]string
+	postedIDs     map[int64]int64
 	// postStatus, when set, refuses post records with it.
 	postStatus int
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
-	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}}
+	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]int64{}}
 	mux := http.NewServeMux()
 	leases := func(r *http.Request, kind string) ([]inboxLease, bool) {
 		var req struct {
@@ -176,14 +181,19 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		var req struct {
 			signedFields
 			Leases []inboxLease `json:"leases"`
-			Diff   string       `json:"diff"`
+			Run    inboxRun     `json:"run"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		s := make([]string, len(req.Leases))
 		for i, l := range req.Leases {
 			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
 		}
-		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-post\n%s\n%s\n%d\n%s\n%s", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), req.Diff)) {
+		rv := req.Run
+		if (rv.Kind == "review") != (rv.Commit != "") || (rv.Kind != "review" && rv.Kind != "reply") {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad review"})
+			return
+		}
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-post\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), rv.Kind, rv.Commit, rv.Diff, rv.Comments)) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
@@ -196,15 +206,52 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		l := req.Leases[0]
 		state := "posting"
 		switch at, ok := f.recorded[l.ID]; {
-		case ok && at != l.Attempt:
+		case ok && at != l.Attempt && f.outcomes[l.ID] != "refused":
 			state = "posted"
 		case f.lost[l]:
 			state = "lost"
-		case !ok:
+		case !ok || at != l.Attempt:
 			f.recorded[l.ID] = l.Attempt
-			f.recordedDiffs = append(f.recordedDiffs, req.Diff)
+			delete(f.outcomes, l.ID)
+			f.recordedDiffs = append(f.recordedDiffs, rv.Diff)
+			f.recordedRuns = append(f.recordedRuns, rv)
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"state": state})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/posted", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases  []inboxLease `json:"leases"`
+			Outcome struct {
+				State string `json:"state"`
+				ID    int64  `json:"id"`
+			} `json:"outcome"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s := make([]string, len(req.Leases))
+		for i, l := range req.Leases {
+			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
+		}
+		o := req.Outcome
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-posted\n%s\n%s\n%d\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		if (o.State == "posted") != (o.ID > 0) {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad outcome"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		l := req.Leases[0]
+		if f.recorded[l.ID] != l.Attempt {
+			writeTestJSON(w, http.StatusNotFound, map[string]string{"error": "no review recorded with this lease"})
+			return
+		}
+		if _, done := f.outcomes[l.ID]; !done {
+			f.outcomes[l.ID], f.postedIDs[l.ID] = o.State, o.ID
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"state": f.outcomes[l.ID]})
 	})
 	mux.HandleFunc("POST /v1/node-inbox/token", func(w http.ResponseWriter, r *http.Request) {
 		l, ok := leases(r, "agentiscale-node-inbox-token")

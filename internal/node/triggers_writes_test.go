@@ -135,6 +135,10 @@ func TestAgentGivesItsReview(t *testing.T) {
 		if !strings.Contains(first, "Your review is ready") || !strings.Contains(first, "once your task ends") || !strings.Contains(second, "replaces the one you gave before") || postsMeanwhile != 0 {
 			t.Fatalf("first %q, second %q, posts while the task ran %d", first, second, postsMeanwhile)
 		}
+		if len(h.inbox.recordedRuns) != 1 || h.inbox.recordedRuns[0].Kind != "review" || h.inbox.recordedRuns[0].Commit == "" ||
+			h.inbox.recordedRuns[0].Diff == "" || h.inbox.recordedRuns[0].Comments != 3 || h.inbox.outcomes[1] != runPosted || h.inbox.postedIDs[1] != 1 {
+			t.Fatalf("recorded %+v outcomes %v ids %v", h.inbox.recordedRuns, h.inbox.outcomes, h.inbox.postedIDs)
+		}
 		if len(h.gh.reviews) != 1 || len(h.gh.comments) != 0 {
 			t.Fatalf("reviews %v comments %v", h.gh.reviews, h.gh.comments)
 		}
@@ -308,26 +312,29 @@ func (f failPost) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // What becomes of an event after its post: one GitHub surely didn't take
-// is deferred, which takes the post's record back, so a later attempt
-// posts; one GitHub may have taken (no answer once the whole request was
-// written, or GitHub's own failure) counts as posted, so the event is done
-// and a later attempt posts nothing; one GitHub refuses for good drops the
-// event.
+// is recorded as refused and deferred, so a later attempt posts; one
+// GitHub may have taken (no answer once the whole request was written, or
+// GitHub's own failure) is recorded as unknown and counts as posted, so
+// the event is done and a later attempt posts nothing; one GitHub refuses
+// for good is recorded as refused and drops the event.
 func TestEventAfterItsPost(t *testing.T) {
 	for _, c := range []struct {
-		name     string
-		set      func(h *triggerHarness)
-		acked    int
-		deferred int
-		recorded bool
+		name       string
+		set        func(h *triggerHarness)
+		acked      int
+		deferred   int
+		recorded   bool
+		outcome    string
+		laterPosts bool
 	}{
-		{"not sent", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}} }, 0, 1, false},
+		{"not sent", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}} }, 0, 1, false, runRefused, true},
 		{"rate limited", func(h *triggerHarness) {
 			h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"7"}}
-		}, 0, 1, false},
-		{"connection dropped after the request", func(h *triggerHarness) { h.gh.dropAfterPost = true }, 1, 0, true},
-		{"GitHub failed", func(h *triggerHarness) { h.gh.failAfterPost = 1 }, 1, 0, true},
-		{"refused for good", func(h *triggerHarness) { h.gh.postStatusOnce = http.StatusNotFound }, 1, 0, true},
+		}, 0, 1, false, runRefused, true},
+		{"connection dropped after the request", func(h *triggerHarness) { h.gh.dropAfterPost = true }, 1, 0, true, runUnknown, false},
+		{"GitHub failed", func(h *triggerHarness) { h.gh.failAfterPost = 1 }, 1, 0, true, runUnknown, false},
+		{"refused for good", func(h *triggerHarness) { h.gh.postStatusOnce = http.StatusNotFound }, 1, 0, true, runRefused, true},
+		{"posted", func(h *triggerHarness) {}, 1, 0, true, runPosted, false},
 	} {
 		h := newTriggerHarness(t)
 		c.set(h)
@@ -335,6 +342,12 @@ func TestEventAfterItsPost(t *testing.T) {
 		_, recorded := h.inbox.recorded[1]
 		if len(h.inbox.ackedLeases()) != c.acked || len(h.inbox.deferred) != c.deferred || recorded != c.recorded {
 			t.Fatalf("%s: acked %v deferred %v recorded %v", c.name, h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.recorded)
+		}
+		h.inbox.mu.Lock()
+		outcome, id := h.inbox.outcomes[1], h.inbox.postedIDs[1]
+		h.inbox.mu.Unlock()
+		if outcome != c.outcome || (id != 0) != (c.outcome == runPosted) {
+			t.Fatalf("%s: outcome %q id %d", c.name, outcome, id)
 		}
 		if c.name == "rate limited" && (len(h.inbox.deferDelays) != 1 || h.inbox.deferDelays[0] != 7000) {
 			t.Fatalf("rate limited: delays %v", h.inbox.deferDelays)
@@ -345,7 +358,7 @@ func TestEventAfterItsPost(t *testing.T) {
 		again := prEvent(1, nil)
 		again.Attempt = 2
 		h.t.handleAll(context.Background(), []inboxEvent{again})
-		if posted := len(h.gh.reviews) - reviews; (posted == 1) == c.recorded {
+		if posted := len(h.gh.reviews) - reviews; (posted == 1) != c.laterPosts {
 			t.Fatalf("%s: the later attempt posted %d", c.name, posted)
 		}
 	}

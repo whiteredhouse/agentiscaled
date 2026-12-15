@@ -292,29 +292,65 @@ func (c inboxClient) deferLease(ctx context.Context, lease inboxLease, delay tim
 	return slices.Contains(out.Deferred, lease), err
 }
 
-// The states of a post's record (inboxClient.post).
+// The states of a run's record (inboxClient.post).
 const (
 	// postRecorded: the lease holds the record; the node posts.
 	postRecorded = "posting"
-	// postEarlier: an earlier lease of the event recorded a post; the
-	// node posts nothing.
+	// postEarlier: an earlier lease of the event recorded a run GitHub
+	// did not surely refuse; the node posts nothing.
 	postEarlier = "posted"
 )
 
-// post records, with lease, that the node posts its event's answer now,
-// about diff (diffKey, "" for a reply), right before it posts, and
-// returns the record's state: postRecorded, also again for the lease
-// that recorded it; postEarlier; or another state when the node no longer
-// holds the lease.
-func (c inboxClient) post(ctx context.Context, lease inboxLease, diff string) (string, error) {
+// How a recorded run's post went at GitHub (inboxClient.posted).
+const (
+	runPosted  = "posted"
+	runUnknown = "unknown"
+	runRefused = "refused"
+)
+
+// inboxRun is what the control service keeps of the output the node
+// posts at GitHub for an event (a trigger run): a review of a commit,
+// with a short hash of the diff it read (diffKey) and its inline comment
+// count, or a reply. Never its text.
+type inboxRun struct {
+	Kind     string `json:"kind"`
+	Commit   string `json:"commit,omitempty"`
+	Diff     string `json:"diff,omitempty"`
+	Comments int    `json:"comments,omitempty"`
+}
+
+// post records, with lease, the run whose output the node posts now,
+// right before it posts, and returns the record's state: postRecorded,
+// also again for the lease that recorded it; postEarlier; or another
+// state when the node no longer holds the lease.
+func (c inboxClient) post(ctx context.Context, lease inboxLease, r inboxRun) (string, error) {
 	var out struct {
 		State string `json:"state"`
 	}
 	leases := []inboxLease{lease}
 	_, err := c.call(ctx, "/v1/node-inbox/post", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases), "\n%s", diff)
-	}, map[string]any{"leases": leases, "diff": diff}, &out)
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases),
+			"\n%s\n%s\n%s\n%d", r.Kind, r.Commit, r.Diff, r.Comments)
+	}, map[string]any{"leases": leases, "run": r}, &out)
 	return out.State, err
+}
+
+// posted says how the post of the run the node recorded with lease went:
+// runPosted with GitHub's ID for it, runUnknown, or runRefused.
+// The lease need not be live.
+func (c inboxClient) posted(ctx context.Context, lease inboxLease, state string, id int64) error {
+	leases := []inboxLease{lease}
+	outcome := map[string]any{"state": state}
+	if id > 0 {
+		outcome["id"] = id
+	}
+	var out struct {
+		State string `json:"state"`
+	}
+	_, err := c.call(ctx, "/v1/node-inbox/posted", func(pid string, ts int64) []byte {
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-posted", c.network, pid, ts, leases), "\n%s\n%d", state, id)
+	}, map[string]any{"leases": leases, "outcome": outcome}, &out)
+	return err
 }
 
 // githubToken is an installation token for one event.

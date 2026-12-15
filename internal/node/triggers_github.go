@@ -221,20 +221,21 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 // What becomes of the event:
 //   - posted, or GitHub may have taken the post (its whole request was
 //     written, and no answer or GitHub's own failure came back): acknowledged;
-//   - GitHub surely refused it: deferred, which takes the record back, or
-//     acknowledged when GitHub refuses it for good;
+//   - GitHub surely refused it: the record says so, and the event is
+//     deferred, so a later attempt runs the task again, or acknowledged
+//     when GitHub refuses it for good;
 //   - the lease is lost, or the record could not be made: nothing posted,
 //     and the event is taken again after its lease.
 func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, pr pullRequest, what string, w githubWrite) {
-	diff := ""
+	review := inboxRun{Kind: "reply"}
 	if !data.answers() {
-		diff = diffKey(pr, ev.Agent)
+		review = inboxRun{Kind: "review", Commit: pr.HeadSHA, Diff: diffKey(pr, ev.Agent), Comments: len(w.Comments)}
 	}
-	state, err := t.inbox.post(ctx, ev.lease(), diff)
+	state, err := t.inbox.post(ctx, ev.lease(), review)
 	if err != nil {
 		// A lost answer: the lease may ask again, and does on its next
 		// lease, which finds the record its own no longer.
-		state, err = t.inbox.post(ctx, ev.lease(), diff)
+		state, err = t.inbox.post(ctx, ev.lease(), review)
 	}
 	switch {
 	case err != nil:
@@ -255,9 +256,13 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 			sent.Store(true)
 		}
 	}})
+	var id int64
 	post := func(w githubWrite) error {
 		sent.Store(false)
-		return t.githubCall(ctx, ev, tok, func(tok githubToken) error { return t.github.post(traced, tok, ev, data, pr, w) })
+		return t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+			id, err = t.github.post(traced, tok, ev, data, pr, w)
+			return err
+		})
 	}
 	err = post(w)
 	var status *githubStatusError
@@ -272,12 +277,29 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 	switch {
 	case err == nil:
 		log.Printf("triggers: %s: posted %s", ev.Subject, what)
+		if id > 0 {
+			t.posted(ctx, ev, runPosted, id)
+		} else {
+			t.posted(ctx, ev, runUnknown, 0)
+		}
 		t.ack(ctx, ev)
 	case sent.Load() && (!errors.As(err, &status) || status.Status >= 500):
 		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
+		t.posted(ctx, ev, runUnknown, 0)
 		t.ack(ctx, ev)
 	default:
+		t.posted(ctx, ev, runRefused, 0)
 		t.unpost(ctx, ev, what, err)
+	}
+}
+
+// posted tells the control service how the post of ev's recorded run
+// went at GitHub, for the network's history of its runs. A failure is only
+// logged: a review left posting counts as posted for the event, and a
+// deferral refuses it anyway.
+func (t *triggerInbox) posted(ctx context.Context, ev inboxEvent, state string, id int64) {
+	if err := t.inbox.posted(ctx, ev.lease(), state, id); err != nil && ctx.Err() == nil {
+		log.Printf("triggers: %s: the control service did not take how the post went (%s): %v", ev.Subject, state, err)
 	}
 }
 
@@ -832,19 +854,19 @@ func unmarkAnswer(s string) string {
 	return strings.ReplaceAll(s, diffMarkPrefix, "<!-- ")
 }
 
-// post posts the event's answer w: a review comment on the commit the
+// post posts the event's answer w, returning GitHub's ID for it: a review comment on the commit the
 // task read, never an approval, also for a comment that asked for a
 // review, ending with its diff's mark; or, for a comment that mentioned
 // the App, a comment in the pull request's conversation.
-func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent, pr pullRequest, w githubWrite) error {
+func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent, pr pullRequest, w githubWrite) (int64, error) {
 	repo := repoPath(tok.Repository)
 	answer := unmarkAnswer(w.Body)
 	if w.fallback {
 		answer = cut(answer, maxGitHubComment-200)
 	}
 	if data.answers() {
-		_, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": answer}, 1<<20)
-		return err
+		b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": answer}, 1<<20)
+		return postedID(b), err
 	}
 	review := map[string]any{"body": answer + "\n\n" + diffMark(pr, ev.Agent), "event": "COMMENT", "commit_id": pr.HeadSHA}
 	if len(w.Comments) > 0 {
@@ -855,8 +877,20 @@ func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, dat
 		}
 		review["comments"] = comments
 	}
-	_, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, data.Number), "application/vnd.github+json", review, 1<<20)
-	return err
+	b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, data.Number), "application/vnd.github+json", review, 1<<20)
+	return postedID(b), err
+}
+
+// postedID is GitHub's ID for what a post created, 0 if its answer names
+// none.
+func postedID(b []byte) int64 {
+	var r struct {
+		ID int64 `json:"id"`
+	}
+	if json.Unmarshal(b, &r) != nil || r.ID < 0 {
+		return 0
+	}
+	return r.ID
 }
 
 // baseTip is the commit a pull request's base branch ref points at now.

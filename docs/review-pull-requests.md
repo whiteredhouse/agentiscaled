@@ -117,11 +117,14 @@ task the node:
   Nothing is posted while the task runs: the node keeps the last answer the
   agent gave and posts it once the task ends, also when the task then fails.
   Right before posting, the node records the post with the control service,
-  which grants it only while the node holds the event. A later try at the
-  event, on any node, then posts nothing, whatever became of that post, so
-  nothing is posted twice. If GitHub surely refused the post (it never reached
-  GitHub, or GitHub limits the App's calls), the node gives the event back and
-  takes the record back with it, and the event runs again later. If GitHub
+  which grants it only while the node holds the event, and keeps it as
+  metadata (a review or a reply, the commit, the inline comment count; never
+  the text): afterwards the node says how the post went, with GitHub's ID for
+  it. A later try at the event, on any node, then posts nothing, whatever
+  became of that post, so nothing is posted twice. If GitHub surely refused
+  the post (it never reached GitHub, or GitHub limits the App's calls), the
+  node records the refusal and gives the event back, and the event runs again
+  later. If GitHub
   refuses a review's inline comments, as when the diff changed under them, the
   review is posted again with them in its summary. A post whose whole request
   reached GitHub and then failed in a way that doesn't say whether GitHub took
