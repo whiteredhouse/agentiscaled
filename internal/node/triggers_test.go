@@ -59,6 +59,8 @@ type fakeInbox struct {
 	recordedRuns  []inboxRun
 	outcomes      map[int64]string
 	postedIDs     map[int64]int64
+	// ended are the runs that posted nothing, as "state:reason", in order.
+	ended []string
 	// postStatus, when set, refuses post records with it.
 	postStatus int
 }
@@ -218,13 +220,14 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"state": state})
 	})
-	mux.HandleFunc("POST /v1/node-inbox/posted", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/node-inbox/finish", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			signedFields
 			Leases  []inboxLease `json:"leases"`
 			Outcome struct {
-				State string `json:"state"`
-				ID    int64  `json:"id"`
+				State  string `json:"state"`
+				ID     int64  `json:"id"`
+				Reason string `json:"reason"`
 			} `json:"outcome"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -233,22 +236,29 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
 		}
 		o := req.Outcome
-		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-posted\n%s\n%s\n%d\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID)) {
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%d\n%s", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason)) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
-		if (o.State == "posted") != (o.ID > 0) {
+		ended := o.State == "skipped" || o.State == "failed"
+		if (o.State == "posted") != (o.ID > 0) || ended != (o.Reason != "") ||
+			!ended && o.State != "posted" && o.State != "unknown" && o.State != "refused" {
 			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad outcome"})
 			return
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		l := req.Leases[0]
-		if f.recorded[l.ID] != l.Attempt {
-			writeTestJSON(w, http.StatusNotFound, map[string]string{"error": "no review recorded with this lease"})
+		if ended {
+			f.ended = append(f.ended, o.State+":"+o.Reason)
+			writeTestJSON(w, http.StatusOK, map[string]any{"state": o.State})
 			return
 		}
-		if _, done := f.outcomes[l.ID]; !done {
+		if f.recorded[l.ID] != l.Attempt {
+			writeTestJSON(w, http.StatusNotFound, map[string]string{"error": "no run of this node with this lease"})
+			return
+		}
+		if was, done := f.outcomes[l.ID]; !done || was == "unknown" && o.State == "posted" {
 			f.outcomes[l.ID], f.postedIDs[l.ID] = o.State, o.ID
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"state": f.outcomes[l.ID]})
@@ -303,6 +313,13 @@ func (f *fakeInbox) ackedLeases() []inboxLease {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.acked)
+}
+
+// endedRuns are the runs finished without a post, as "state:reason".
+func (f *fakeInbox) endedRuns() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.ended)
 }
 
 // fakeGitHub plays the GitHub API an event's token reaches.
@@ -712,6 +729,9 @@ func TestTriggerSkipsUntrustedEvents(t *testing.T) {
 		if len(h.runner.tasks) != 0 || h.inbox.tokens != 0 || len(h.inbox.ackedLeases()) != 1 {
 			t.Fatalf("%s: tasks %d tokens %d acked %v", name, len(h.runner.tasks), h.inbox.tokens, h.inbox.ackedLeases())
 		}
+		if got := h.inbox.endedRuns(); !slices.Equal(got, []string{"skipped:" + name}) {
+			t.Fatalf("%s: runs ended %v", name, got)
+		}
 	}
 }
 
@@ -771,6 +791,9 @@ func TestTriggerAsksGitHubWhoMayStart(t *testing.T) {
 		if posts := len(h.gh.reviews) + len(h.gh.comments); c.task != (posts == 1) {
 			t.Fatalf("%s: posts %d", c.name, posts)
 		}
+		if got, want := h.inbox.endedRuns(), []string{"skipped:not_allowed"}; c.task != (len(got) == 0) || !c.task && !slices.Equal(got, want) {
+			t.Fatalf("%s: runs ended %v", c.name, got)
+		}
 	}
 	// GitHub out of reach leaves the event for later; GitHub refusing the
 	// question drops it, failing closed.
@@ -780,6 +803,13 @@ func TestTriggerAsksGitHubWhoMayStart(t *testing.T) {
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(6, nil)})
 		if len(h.runner.tasks) != 0 || (len(h.inbox.ackedLeases()) == 1) != acked {
 			t.Fatalf("permission %d: tasks %d acked %v", status, len(h.runner.tasks), h.inbox.ackedLeases())
+		}
+		want := "failed:github"
+		if acked {
+			want = "failed:github_refused"
+		}
+		if got := h.inbox.endedRuns(); !slices.Equal(got, []string{want}) {
+			t.Fatalf("permission %d: runs ended %v", status, got)
 		}
 	}
 }
@@ -803,24 +833,29 @@ func TestTriggerFailures(t *testing.T) {
 		setup func(h *triggerHarness)
 		acked bool
 		posts int
+		// ended is how the run ended when it posted nothing.
+		ended string
 	}{
-		{"no token for the event", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusConflict }, true, 0},
-		{"control service failing", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusBadGateway }, false, 0},
-		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0},
-		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0},
-		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0},
-		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0},
+		{"no token for the event", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusConflict }, true, 0, "failed:no_token"},
+		{"control service failing", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusBadGateway }, false, 0, "failed:token"},
+		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token"},
+		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task"},
+		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer"},
+		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, ""},
 		// GitHub may have taken a post it failed on: it counts as posted.
-		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0},
+		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0, ""},
 		// Nothing is posted that the control service didn't record.
-		{"control service not recording the post", func(h *triggerHarness) { h.inbox.postStatus = http.StatusBadGateway }, false, 0},
-		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0},
+		{"control service not recording the post", func(h *triggerHarness) { h.inbox.postStatus = http.StatusBadGateway }, false, 0, ""},
+		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0, ""},
 	} {
 		h := newTriggerHarness(t)
 		c.setup(h)
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(4, nil)})
 		if got := len(h.inbox.ackedLeases()) == 1; got != c.acked || len(h.gh.reviews) != c.posts {
 			t.Fatalf("%s: acked %v, want %v; reviews %d", c.name, got, c.acked, len(h.gh.reviews))
+		}
+		if got := strings.Join(h.inbox.endedRuns(), ","); got != c.ended {
+			t.Fatalf("%s: runs ended %q, want %q", c.name, got, c.ended)
 		}
 	}
 }

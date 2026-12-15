@@ -361,6 +361,17 @@ func TestEventAfterItsPost(t *testing.T) {
 		if posted := len(h.gh.reviews) - reviews; (posted == 1) != c.laterPosts {
 			t.Fatalf("%s: the later attempt posted %d", c.name, posted)
 		}
+		// A later attempt that posts nothing skips: GitHub lists the
+		// review it took, else the control service names the earlier post.
+		want := []string{"skipped:posted_earlier"}
+		if c.laterPosts {
+			want = nil
+		} else if c.name == "GitHub failed" || c.name == "posted" {
+			want = []string{"skipped:reviewed"}
+		}
+		if got := h.inbox.endedRuns(); !slices.Equal(got, want) {
+			t.Fatalf("%s: runs ended %v, want %v", c.name, got, want)
+		}
 	}
 }
 
@@ -379,6 +390,9 @@ func TestControlServiceNamesReviewedDiff(t *testing.T) {
 	h.t.handleAll(context.Background(), []inboxEvent{push})
 	if len(h.runner.tasks) != 1 || len(h.inbox.ackedLeases()) != 2 {
 		t.Fatalf("tasks %d acked %v", len(h.runner.tasks), h.inbox.ackedLeases())
+	}
+	if got := h.inbox.endedRuns(); !slices.Equal(got, []string{"skipped:reviewed"}) {
+		t.Fatalf("runs ended %v", got)
 	}
 	// Another diff's name changes nothing.
 	push = pushEvent(3)

@@ -161,6 +161,16 @@ doesn't count as one of its tries; a drained agent takes none. Picking another
 agent or **None** also stops events already waiting, and nothing is posted for
 an event once its repository's agent changed.
 
+Each time the node takes an event is a run, which the control service keeps
+for 30 days as metadata only: how it ended, and what was posted, never the
+text. The node says how each run ended: what it posted, or why it posted
+nothing, such as a fork, draft or closed pull request (`fork`, `draft`,
+`closed`), a newer commit (`superseded`), a person who may not push
+(`not_allowed`), a diff the App already reviewed (`reviewed`) or an earlier
+try already answered (`posted_earlier`), or a failure (`no_token`, `token`,
+`github`, `github_refused`, `checkout`, `task`, `no_answer`). A run given back
+for later ends as deferred, and one whose node stopped answering, as lost.
+
 ## Compare ways to get a review
 
 | Way | What starts a review | Where it runs | Who can use it |

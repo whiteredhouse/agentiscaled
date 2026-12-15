@@ -301,11 +301,14 @@ const (
 	postEarlier = "posted"
 )
 
-// How a recorded run's post went at GitHub (inboxClient.posted).
+// How a run ended (inboxClient.finish): its post, or why it posted
+// nothing.
 const (
 	runPosted  = "posted"
 	runUnknown = "unknown"
 	runRefused = "refused"
+	runSkipped = "skipped"
+	runFailed  = "failed"
 )
 
 // inboxRun is what the control service keeps of the output the node
@@ -335,20 +338,24 @@ func (c inboxClient) post(ctx context.Context, lease inboxLease, r inboxRun) (st
 	return out.State, err
 }
 
-// posted says how the post of the run the node recorded with lease went:
-// runPosted with GitHub's ID for it, runUnknown, or runRefused.
-// The lease need not be live.
-func (c inboxClient) posted(ctx context.Context, lease inboxLease, state string, id int64) error {
+// finish says how the run of lease ended: runPosted with GitHub's ID for
+// its post, runUnknown or runRefused for a post, or runSkipped or
+// runFailed with a reason code when it posted nothing. The lease need not
+// be live.
+func (c inboxClient) finish(ctx context.Context, lease inboxLease, state string, id int64, reason string) error {
 	leases := []inboxLease{lease}
 	outcome := map[string]any{"state": state}
 	if id > 0 {
 		outcome["id"] = id
 	}
+	if reason != "" {
+		outcome["reason"] = reason
+	}
 	var out struct {
 		State string `json:"state"`
 	}
-	_, err := c.call(ctx, "/v1/node-inbox/posted", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-posted", c.network, pid, ts, leases), "\n%s\n%d", state, id)
+	_, err := c.call(ctx, "/v1/node-inbox/finish", func(pid string, ts int64) []byte {
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%d\n%s", state, id, reason)
 	}, map[string]any{"leases": leases, "outcome": outcome}, &out)
 	return err
 }

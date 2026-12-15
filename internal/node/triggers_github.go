@@ -56,14 +56,14 @@ func (e githubEvent) followsHead(ev inboxEvent) bool {
 // association, which says CONTRIBUTOR for an organization's members who
 // keep their membership private, and MEMBER for members who can only read
 // the repository.
-func (e githubEvent) skipReason() string {
+func (e githubEvent) skipReason() (code, why string) {
 	switch {
 	case e.FromFork != nil && *e.FromFork:
-		return "it comes from a fork"
+		return "fork", "it comes from a fork"
 	case e.Draft != nil && *e.Draft:
-		return "it is a draft"
+		return "draft", "it is a draft"
 	}
-	return ""
+	return "", ""
 }
 
 // handle handles one event: it skips what starts no task, reads the pull
@@ -81,6 +81,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	var data githubEvent
 	if ev.Source != triggerGitHub || json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
 		log.Printf("triggers: event %d: not a GitHub event this node reads", ev.ID)
+		t.fail(ctx, ev, "unreadable")
 		t.ack(ctx, ev)
 		return
 	}
@@ -88,12 +89,13 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// The owner's rule names the agent of every event the control
 		// service queues for GitHub.
 		log.Printf("triggers: event %d: names no agent", ev.ID)
+		t.fail(ctx, ev, "no_agent")
 		t.ack(ctx, ev)
 		return
 	}
 	// What the event says is enough to drop it, whatever its agent does.
-	if why := data.skipReason(); why != "" {
-		t.skip(ctx, ev, why)
+	if code, why := data.skipReason(); code != "" {
+		t.skip(ctx, ev, code, why)
 		return
 	}
 	if _, ok := agentFor(ev, t.agents()); !ok {
@@ -117,10 +119,12 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 			// No token to be had for it: the installation or repository is
 			// gone, or the lease is, which an acknowledgement leaves alone.
 			log.Printf("triggers: %s: %v; dropping the event", ev.Subject, err)
+			t.fail(ctx, ev, "no_token")
 			t.ack(ctx, ev)
 			return
 		}
 		log.Printf("triggers: %s: no token: %v; the event is taken again later", ev.Subject, err)
+		t.fail(ctx, ev, "token")
 		return
 	}
 	var pr pullRequest
@@ -134,12 +138,12 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	// The pull request as it is now: a comment event says nothing of it,
 	// and it may have changed since the event.
-	if why := pr.skipReason(); why != "" {
-		t.skip(ctx, ev, why)
+	if code, why := pr.skipReason(); code != "" {
+		t.skip(ctx, ev, code, why)
 		return
 	}
 	if data.HeadSHA != "" && data.HeadSHA != pr.HeadSHA && !data.followsHead(ev) {
-		t.skip(ctx, ev, "a newer commit replaced "+data.HeadSHA)
+		t.skip(ctx, ev, "superseded", "a newer commit replaced "+data.HeadSHA)
 		return
 	}
 	// Only someone who may push to the repository starts a task: the
@@ -156,13 +160,13 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		return
 	}
 	if !may {
-		t.skip(ctx, ev, who+" may not push to the repository")
+		t.skip(ctx, ev, "not_allowed", who+" may not push to the repository")
 		return
 	}
 	// An earlier lease of the event recorded its post (publish): whatever
 	// became of it, nothing more is posted for the event.
 	if ev.Posted {
-		t.skip(ctx, ev, "an earlier attempt posted the answer")
+		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
 		return
 	}
 	if err := t.githubCall(ctx, ev, &tok, func(tok githubToken) error { return t.github.read(ctx, tok, &pr, data) }); err != nil {
@@ -177,6 +181,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		var err error
 		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr); err != nil {
 			log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
+			t.fail(ctx, ev, "checkout")
 			return
 		}
 		defer reads.close()
@@ -199,10 +204,12 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s "+reads.writes.what(), given)
 	case err != nil:
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
+		t.fail(ctx, ev, "task")
 	case !done || strings.TrimSpace(answer) == "":
 		// The task ran and ended without an answer: running it again
 		// would most likely end the same.
 		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
+		t.fail(ctx, ev, "no_answer")
 		t.ack(ctx, ev)
 	default:
 		// The agent gave no answer to post: its final answer is posted.
@@ -242,7 +249,7 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		log.Printf("triggers: %s: the control service did not record the post of %s (%v); the event is taken again later", ev.Subject, what, err)
 		return
 	case state == postEarlier:
-		t.skip(ctx, ev, "an earlier attempt posted the answer")
+		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
 		return
 	case state != postRecorded:
 		log.Printf("triggers: %s: the node no longer holds the event; %s is not posted", ev.Subject, what)
@@ -278,28 +285,29 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 	case err == nil:
 		log.Printf("triggers: %s: posted %s", ev.Subject, what)
 		if id > 0 {
-			t.posted(ctx, ev, runPosted, id)
+			t.finish(ctx, ev, runPosted, id, "")
 		} else {
-			t.posted(ctx, ev, runUnknown, 0)
+			t.finish(ctx, ev, runUnknown, 0, "")
 		}
 		t.ack(ctx, ev)
 	case sent.Load() && (!errors.As(err, &status) || status.Status >= 500):
 		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
-		t.posted(ctx, ev, runUnknown, 0)
+		t.finish(ctx, ev, runUnknown, 0, "")
 		t.ack(ctx, ev)
 	default:
-		t.posted(ctx, ev, runRefused, 0)
+		t.finish(ctx, ev, runRefused, 0, "")
 		t.unpost(ctx, ev, what, err)
 	}
 }
 
-// posted tells the control service how the post of ev's recorded run
-// went at GitHub, for the network's history of its runs. A failure is only
-// logged: a review left posting counts as posted for the event, and a
-// deferral refuses it anyway.
-func (t *triggerInbox) posted(ctx context.Context, ev inboxEvent, state string, id int64) {
-	if err := t.inbox.posted(ctx, ev.lease(), state, id); err != nil && ctx.Err() == nil {
-		log.Printf("triggers: %s: the control service did not take how the post went (%s): %v", ev.Subject, state, err)
+// finish tells the control service how ev's run ended, for the network's
+// history of its runs: how its post went (state, GitHub's ID), or why it
+// was skipped or failed (reason). A failure is only logged: a run left
+// posting counts as posted for the event, a deferral ends a run anyway,
+// and one left running ends lost or completed.
+func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, state string, id int64, reason string) {
+	if err := t.inbox.finish(ctx, ev.lease(), state, id, reason); err != nil && ctx.Err() == nil {
+		log.Printf("triggers: %s: the control service did not take how the run ended (%s): %v", ev.Subject, state, err)
 	}
 }
 
@@ -345,7 +353,7 @@ func (t *triggerInbox) reviewedAlready(ctx context.Context, ev inboxEvent, tok *
 		}
 	}
 	if reviewed {
-		t.skip(ctx, ev, "the App already reviewed this diff of "+pr.HeadSHA)
+		t.skip(ctx, ev, "reviewed", "the App already reviewed this diff of "+pr.HeadSHA)
 	}
 	return reviewed
 }
@@ -416,9 +424,16 @@ func (t *triggerInbox) deferFor(ctx context.Context, ev inboxEvent, wait time.Du
 }
 
 // skip acknowledges an event that starts no task, saying why.
-func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, why string) {
+func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, code, why string) {
 	log.Printf("triggers: %s %s: no task: %s", ev.Event, ev.Subject, why)
+	t.finish(ctx, ev, runSkipped, 0, code)
 	t.ack(ctx, ev)
+}
+
+// fail ends ev's run failed, with code, whatever becomes of the event:
+// acknowledged, or left to be taken again.
+func (t *triggerInbox) fail(ctx context.Context, ev inboxEvent, code string) {
+	t.finish(ctx, ev, runFailed, 0, code)
 }
 
 // agentFor picks the agent ev names, if the node hosts it and it takes
@@ -443,10 +458,12 @@ func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what str
 	var status *githubStatusError
 	if errors.As(err, &status) && status.permanent() {
 		log.Printf("triggers: %s: GitHub refused the %s: %v; dropping the event", ev.Subject, what, err)
+		t.fail(ctx, ev, "github_refused")
 		t.ack(ctx, ev)
 		return
 	}
 	log.Printf("triggers: %s: GitHub %s failed: %v; the event is taken again later", ev.Subject, what, err)
+	t.fail(ctx, ev, "github")
 }
 
 func (t *triggerInbox) ack(ctx context.Context, ev inboxEvent) {
@@ -606,16 +623,16 @@ type pullRequest struct {
 // skipReason says why the pull request starts no task, "" when it does:
 // it is closed, a draft or from a fork, whose code the repository's
 // people didn't write.
-func (pr pullRequest) skipReason() string {
+func (pr pullRequest) skipReason() (code, why string) {
 	switch {
 	case pr.State != "open":
-		return "the pull request is " + pr.State
+		return "closed", "the pull request is " + pr.State
 	case pr.FromFork:
-		return "the pull request comes from a fork"
+		return "fork", "the pull request comes from a fork"
 	case pr.Draft:
-		return "the pull request is a draft"
+		return "draft", "the pull request is a draft"
 	}
-	return ""
+	return "", ""
 }
 
 // pull reads pull request number, without its diff, from the repository
