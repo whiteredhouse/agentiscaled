@@ -66,10 +66,13 @@ On a pull request of a repository a rule covers:
 
 ## What a review posts
 
-The answer is posted by the App: a review comment on the commit the agent
-read, or a reply for a mention. It never approves or requests changes. Nothing
-is posted on a pull request that became a draft or was closed while the agent
-worked. If new commits arrive meanwhile, or the base branch changes what the
+The agent posts its own answer, through the node, which posts it as the App: a
+review on the commit the agent read, with a summary and up to 30 inline comments
+on lines of the diff, or a reply for a mention. It never approves or requests
+changes, and an event gets one answer. An agent that posts nothing gets its
+final answer posted instead, as a review without inline comments or as the
+reply. Nothing is posted on a pull request that became a draft or was closed
+while the agent worked. If new commits arrive meanwhile, or the base branch changes what the
 pull request shows, the agent reviews it again as it is then, unless the push
 starts a review of its own (**After every push**). A diff an agent reviewed
 already gets no second review from it on its own, only when someone asks.
@@ -95,20 +98,32 @@ task the node:
   directory and reads files through GitHub instead. A Codex agent does the same
   when the copy has more skills than Codex can turn off on its command line. The copy's own `CLAUDE.md`, `AGENTS.md` and
   skills came with the pull request, so the task loads none of them.
-- gives the agent an MCP server, `agentiscale-github`, whose one tool,
-  `github_get`, reads GitHub with the node's token: the pull request, its files,
-  commits, review comments, reviews and conversation, the issues it or the
-  comment links, and the repository's files, commits and comparisons. It
-  refuses every other pull request and issue, every other repository and
-  anything but reading. Its bearer works only for that task, and ends with it.
+- gives the agent an MCP server, `agentiscale-github`, which calls GitHub with
+  the node's token. Its bearer works only for that task, and ends with it.
+  - `github_get` reads the pull request, its files, commits, review comments,
+    reviews and conversation, the issues it or the comment links, and the
+    repository's files, commits and comparisons. It refuses every other pull
+    request and issue, and every other repository.
+  - `post_review`, for a review, posts a summary and inline comments, each on a
+    file and line of the diff. The agent says only what to post: the node
+    posts it as a comment, never an approval or a request for changes, on the
+    commit the agent read. It refuses more than 30 inline comments or 64 KB in
+    all, and GitHub's own refusal, such as a comment on a line outside the
+    diff, reaches the agent, which can fix the review and post it again.
+  - `reply`, for a mention, posts a reply in the conversation, up to 64 KB.
+
+  Either posts once per event. Right before posting, the node makes the same
+  checks as for its own post: it still holds the event, the pull request is
+  open, its head is the commit the agent read and its diff hasn't changed, and
+  the agent hasn't reviewed that diff already. A post GitHub may or may not
+  have taken is looked for before anything else is posted for the event, so
+  nothing is posted twice.
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`
   and `AGENTS.md`. Branch protection doesn't say who can push to a branch, so
   the task says to follow their checks but not to leave out findings, or make
   them less important, because of them.
-
-The node posts the answer, as before.
 
 ## Who starts a review
 

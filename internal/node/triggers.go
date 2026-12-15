@@ -643,7 +643,7 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text s
 	// task.
 	var grant string
 	if reads != nil && t.grants != nil {
-		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir})
+		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir, writes: reads.writes})
 		if err != nil {
 			return agent.Name, "", false, err
 		}

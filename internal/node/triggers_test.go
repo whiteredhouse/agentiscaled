@@ -219,6 +219,8 @@ type fakeGitHub struct {
 
 	mu         sync.Mutex
 	postStatus int
+	// failAfterPost posts are taken but answered 502.
+	failAfterPost int
 	// limited posts are refused as rate limited, with limit's headers.
 	limited int
 	limit   http.Header
@@ -332,14 +334,29 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	}
 	post := func(into *[]map[string]string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			// Fields other than text, such as a review's inline comments,
+			// are kept as their JSON.
+			body := map[string]string{}
+			for k, v := range raw {
+				if text, ok := v.(string); ok {
+					body[k] = text
+				} else {
+					b, _ := json.Marshal(v)
+					body[k] = string(b)
+				}
+			}
 			f.mu.Lock()
 			entered, release := f.entered, f.release
 			f.mu.Unlock()
 			if entered != nil {
 				entered <- struct{}{}
 				<-release
+				if r.Context().Err() != nil {
+					// The caller gave up on the post: GitHub takes none.
+					return
+				}
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -356,11 +373,17 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 				return
 			}
 			if f.postStatus != 0 {
-				w.WriteHeader(f.postStatus)
+				writeTestJSON(w, f.postStatus, map[string]any{"message": "Unprocessable Entity", "errors": []string{"Line could not be resolved"}})
 				return
 			}
 			body["user_type"] = "Bot"
 			*into = append(*into, body)
+			if f.failAfterPost > 0 {
+				// GitHub took the post but the answer was lost.
+				f.failAfterPost--
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			writeTestJSON(w, http.StatusCreated, map[string]int{"id": 1})
 		}
 	}
