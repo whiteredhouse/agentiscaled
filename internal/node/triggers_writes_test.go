@@ -324,10 +324,11 @@ func TestAgentPostUnknownOutcome(t *testing.T) {
 			}
 		})
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		if !strings.Contains(first, "may or may not have taken the review") || !strings.Contains(first, "don't post again") {
+		// The node found it before it answered the agent.
+		if !strings.Contains(first, "Posted your review") {
 			t.Fatalf("first %q", first)
 		}
-		if retry && !strings.Contains(second, "settled this event") {
+		if retry && !strings.Contains(second, "posted this event's review already") {
 			t.Fatalf("second %q", second)
 		}
 		if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Once.") || len(h.inbox.ackedLeases()) != 1 {
@@ -484,5 +485,54 @@ func TestTaskWritesOutliveTheCall(t *testing.T) {
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 	if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Dropped call.") || len(h.inbox.ackedLeases()) != 1 {
 		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
+	}
+}
+
+// While a review's post is unknown, the next review of the pull request
+// waits: one that shows on GitHub only after its post failed keeps
+// another event's review of the same diff from posting a second one.
+func TestUnknownPostHoldsTheReviewLock(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.lateAfterPost = 50 * time.Millisecond
+	first := prEvent(1, nil)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.t.handleAll(context.Background(), []inboxEvent{first})
+	}()
+	// The second event comes once the first's post failed, its agent free.
+	for {
+		h.gh.mu.Lock()
+		posted := h.gh.posts > 0
+		h.gh.mu.Unlock()
+		if posted {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	second := pushEvent(2)
+	h.t.handleAll(context.Background(), []inboxEvent{second})
+	<-done
+	if len(h.runner.tasks) != 2 || len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
+		t.Fatalf("tasks %d reviews %v acked %v", len(h.runner.tasks), h.gh.reviews, h.inbox.ackedLeases())
+	}
+}
+
+// A later attempt looks for the earlier one's post right before it posts:
+// a reply that shows up while the attempt checks the pull request gets no
+// second one.
+func TestLaterAttemptLooksRightBeforePosting(t *testing.T) {
+	h := newTriggerHarness(t)
+	ev := mentionEvent(1)
+	ev.Attempt = 2
+	h.gh.onPull = func(n int) {
+		// The node's second read is its check right before posting.
+		if n == 2 {
+			h.gh.comments = append(h.gh.comments, map[string]string{"body": "Earlier.\n\n" + eventMark(ev), "user_type": "Bot"})
+		}
+	}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.runner.tasks) != 1 || len(h.gh.comments) != 1 || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("tasks %d comments %v acked %v", len(h.runner.tasks), h.gh.comments, h.inbox.ackedLeases())
 	}
 }

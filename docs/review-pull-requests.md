@@ -119,9 +119,10 @@ task the node:
   holds for the event, also when the agent then ends without an answer: a
   pull request that moved on, or GitHub limiting the App, has the event run
   again later. After a post GitHub may or may not have taken, nothing more is
-  posted for the event until it is known: the node waits until GitHub has
-  surely ended the post and looks for it, and the event's next attempt looks
-  again before it posts, so nothing is posted twice.
+  posted for the event, and no other review of the pull request, until it is
+  known: the node waits until GitHub has surely ended the post and looks for
+  it, and a later attempt looks again right before it posts, so nothing is
+  posted twice.
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`

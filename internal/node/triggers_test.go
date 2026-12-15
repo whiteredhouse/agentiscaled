@@ -224,6 +224,11 @@ type fakeGitHub struct {
 	// lateAfterPost, when set, has the next post answered 502 and shown
 	// only that long after.
 	lateAfterPost time.Duration
+	// pulls counts the reads of the pull request, and onPull, when set,
+	// runs on each, under mu, with the count; posts counts the posts.
+	pulls  int
+	onPull func(n int)
+	posts  int
 	// limited posts are refused as rate limited, with limit's headers.
 	limited int
 	limit   http.Header
@@ -263,6 +268,10 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	mux.HandleFunc("GET /repos/acme/app/pulls/7", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.pulls++
+		if f.onPull != nil {
+			f.onPull(f.pulls)
+		}
 		f.auth = append(f.auth, r.Header.Get("Authorization"))
 		writeTestJSON(w, http.StatusOK, f.pr)
 	})
@@ -351,6 +360,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 				}
 			}
 			f.mu.Lock()
+			f.posts++
 			entered, release := f.entered, f.release
 			f.mu.Unlock()
 			if entered != nil {

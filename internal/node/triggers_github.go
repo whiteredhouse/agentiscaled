@@ -197,7 +197,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	// App, the outcome is unknown), the event goes as that post decided,
 	// whatever became of the task after: its final answer is not posted.
 	if o, settled := reads.closeWrites(); settled {
-		t.settle(ctx, ev, &tok, data, "agent "+agent+"'s own post", o)
+		t.settle(ctx, ev, "agent "+agent+"'s own post", o)
 		return
 	}
 	switch {
@@ -220,7 +220,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	// The agent posted nothing: the node posts its final answer, through
 	// the same checks as a post of the agent's.
-	t.settle(ctx, ev, &tok, data, "agent "+agent+"'s answer", t.publish(ctx, ev, &tok, data, pr, githubWrite{Body: answer, fallback: true}))
+	t.settle(ctx, ev, "agent "+agent+"'s answer", t.publish(ctx, ev, &tok, data, pr, githubWrite{Body: answer, fallback: true}))
 }
 
 // postSettleWait is how long the node waits, after a post whose outcome
@@ -231,11 +231,10 @@ var postSettleWait = 30 * time.Second
 
 // settle handles ev as a post of its answer, what, decided (publish): the
 // one place an event's fate after a post is decided, whether the agent or
-// the node posted. A post whose outcome is unknown is never followed by
-// another in this attempt: the node waits until GitHub has surely ended
-// it, then looks for it, and leaves the event to its next attempt when
-// it isn't there.
-func (t *triggerInbox) settle(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, what string, o postOutcome) {
+// the node posted. A post whose outcome stayed unknown, publish having
+// waited and not found it, leaves the event to its next attempt, and
+// nothing more is posted for it in this one.
+func (t *triggerInbox) settle(ctx context.Context, ev inboxEvent, what string, o postOutcome) {
 	switch {
 	case o.posted:
 		log.Printf("triggers: %s: posted %s", ev.Subject, what)
@@ -248,25 +247,9 @@ func (t *triggerInbox) settle(ctx context.Context, ev inboxEvent, tok *githubTok
 	case errors.Is(o.err, errLeaseEnding):
 		log.Printf("triggers: %s: the lease ends before %s could be posted; the event is taken again later", ev.Subject, what)
 	case o.unknown():
-		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); looking for it in %s", ev.Subject, what, o.err, postSettleWait)
-		if !sleepCtx(ctx, postSettleWait) {
-			return
-		}
-		var found bool
-		err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-			found, err = t.github.posted(ctx, tok, ev, data)
-			return err
-		})
-		switch {
-		case err != nil:
-			t.githubFailed(ctx, ev, "read", err)
-		case found:
-			log.Printf("triggers: %s: posted %s", ev.Subject, what)
-			t.ack(ctx, ev)
-		default:
-			// Its next attempt looks for it again before it posts.
-			log.Printf("triggers: %s: %s is not on the pull request; the event is taken again later", ev.Subject, what)
-		}
+		// publish waited and found no post: its next attempt looks for it
+		// again before it posts.
+		log.Printf("triggers: %s: %s is not on the pull request after %s (%v); the event is taken again later", ev.Subject, what, postSettleWait, o.err)
 	case o.err != nil:
 		t.githubFailed(ctx, ev, o.step, o.err)
 	}
@@ -323,22 +306,6 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		}
 		defer unlock()
 	}
-	if ev.Attempt > 1 {
-		// An earlier attempt's post, which it lost the answer to, may show
-		// up only now: if it did, the answer is posted, whatever the pull
-		// request is now.
-		var found bool
-		err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-			found, err = t.github.posted(ctx, tok, ev, data)
-			return err
-		})
-		if err != nil {
-			return read(err)
-		}
-		if found {
-			return postOutcome{posted: true}
-		}
-	}
 	// The pull request may have changed while the task waited for its
 	// agent and ran: it is checked again as it is now before anything is
 	// posted on it, and a review is posted only on the commit it read.
@@ -389,6 +356,14 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 			}
 		}
 	}
+	if ev.Attempt > 1 {
+		// An earlier attempt's post, which it lost the answer to, may show
+		// up only now: looked for last, right before the post, it is
+		// posted, whatever the checks above found.
+		if found, err := t.foundPost(ctx, ev, tok, data); err != nil || found {
+			return postOutcome{posted: found, step: "read", err: err}
+		}
+	}
 	err = t.githubCall(ctx, ev, tok, func(tok githubToken) error {
 		// The post must end while the node holds the lease: after it,
 		// another node may have the event. The control service confirms
@@ -399,10 +374,35 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		}
 		return t.github.post(ctx, tok, ev, data, pr, w)
 	})
-	if err != nil {
-		return postOutcome{step: "post", err: err}
+	if err == nil {
+		return postOutcome{posted: true}
 	}
-	return postOutcome{posted: true}
+	o := postOutcome{step: "post", err: err}
+	if !o.unknown() {
+		return o
+	}
+	// GitHub may or may not have taken the post. Until that is known,
+	// nothing else is posted for the pull request: the review lock, still
+	// held, keeps the next review of it waiting, and the caller posts
+	// nothing more for the event (settle). The node waits until GitHub has
+	// surely ended the post, then looks for it.
+	log.Printf("triggers: %s: GitHub may or may not have taken the post (%v); looking for it in %s", ev.Subject, err, postSettleWait)
+	if !sleepCtx(ctx, postSettleWait) {
+		return o
+	}
+	if found, ferr := t.foundPost(ctx, ev, tok, data); ferr == nil && found {
+		return postOutcome{posted: true}
+	}
+	return o
+}
+
+// foundPost looks for ev's answer on the pull request (githubAPI.posted).
+func (t *triggerInbox) foundPost(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent) (found bool, err error) {
+	err = t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+		found, err = t.github.posted(ctx, tok, ev, data)
+		return err
+	})
+	return found, err
 }
 
 // reviewedAlready reports whether ev is a review the pull request has: a

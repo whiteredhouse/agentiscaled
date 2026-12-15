@@ -133,7 +133,7 @@ func (w *taskWrites) post(write githubWrite) (string, error) {
 	case o.fixable():
 		return "", fmt.Errorf("not posted: GitHub refused the %s (%d: %s); fix it and post again: GitHub refuses, for one, an inline comment on a line outside the diff", w.what(), status.Status, status.Message)
 	case o.unknown():
-		return "", fmt.Errorf("GitHub failed (%v), and may or may not have taken the %s; don't post again, and end the task: the node looks for it, and takes the event again if it isn't there", o.err, w.what())
+		return "", fmt.Errorf("GitHub failed (%v), and the node found no sign since that it took the %s; don't post again, and end the task: the node takes the event again, and looks for the %s first", o.err, w.what(), w.what())
 	case status != nil && status.RetryAfter > 0:
 		return "", errors.New("not posted: GitHub limits the App's calls now; end the task, and the node tries again later")
 	case o.step != "post":
