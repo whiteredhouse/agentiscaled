@@ -486,7 +486,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
 	if gh := req.GitHub; gh != nil {
-		// Its tool only reads, within what the node allows the task.
+		// Its tools read, and give the answer the node posts once the task
+		// ends, within what the node allows the task, which checks every
+		// call.
 		server := "mcp_servers." + githubServerName
 		args = append(args, "-c", server+".url="+tomlString(gh.URL),
 			"-c", server+".bearer_token_env_var="+tomlString(githubTokenEnv),

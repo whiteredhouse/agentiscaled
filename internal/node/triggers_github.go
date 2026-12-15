@@ -11,11 +11,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,14 +56,14 @@ func (e githubEvent) followsHead(ev inboxEvent) bool {
 // association, which says CONTRIBUTOR for an organization's members who
 // keep their membership private, and MEMBER for members who can only read
 // the repository.
-func (e githubEvent) skipReason() string {
+func (e githubEvent) skipReason() (code, why string) {
 	switch {
 	case e.FromFork != nil && *e.FromFork:
-		return "it comes from a fork"
+		return "fork", "it comes from a fork"
 	case e.Draft != nil && *e.Draft:
-		return "it is a draft"
+		return "draft", "it is a draft"
 	}
-	return ""
+	return "", ""
 }
 
 // handle handles one event: it skips what starts no task, reads the pull
@@ -79,6 +81,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	var data githubEvent
 	if ev.Source != triggerGitHub || json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
 		log.Printf("triggers: event %d: not a GitHub event this node reads", ev.ID)
+		t.fail(ctx, ev, "unreadable")
 		t.ack(ctx, ev)
 		return
 	}
@@ -86,12 +89,13 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// The owner's rule names the agent of every event the control
 		// service queues for GitHub.
 		log.Printf("triggers: event %d: names no agent", ev.ID)
+		t.fail(ctx, ev, "no_agent")
 		t.ack(ctx, ev)
 		return
 	}
 	// What the event says is enough to drop it, whatever its agent does.
-	if why := data.skipReason(); why != "" {
-		t.skip(ctx, ev, why)
+	if code, why := data.skipReason(); code != "" {
+		t.skip(ctx, ev, code, why)
 		return
 	}
 	if _, ok := agentFor(ev, t.agents()); !ok {
@@ -115,10 +119,12 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 			// No token to be had for it: the installation or repository is
 			// gone, or the lease is, which an acknowledgement leaves alone.
 			log.Printf("triggers: %s: %v; dropping the event", ev.Subject, err)
+			t.fail(ctx, ev, "no_token")
 			t.ack(ctx, ev)
 			return
 		}
 		log.Printf("triggers: %s: no token: %v; the event is taken again later", ev.Subject, err)
+		t.fail(ctx, ev, "token")
 		return
 	}
 	var pr pullRequest
@@ -132,12 +138,12 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	// The pull request as it is now: a comment event says nothing of it,
 	// and it may have changed since the event.
-	if why := pr.skipReason(); why != "" {
-		t.skip(ctx, ev, why)
+	if code, why := pr.skipReason(); code != "" {
+		t.skip(ctx, ev, code, why)
 		return
 	}
 	if data.HeadSHA != "" && data.HeadSHA != pr.HeadSHA && !data.followsHead(ev) {
-		t.skip(ctx, ev, "a newer commit replaced "+data.HeadSHA)
+		t.skip(ctx, ev, "superseded", "a newer commit replaced "+data.HeadSHA)
 		return
 	}
 	// Only someone who may push to the repository starts a task: the
@@ -154,24 +160,14 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		return
 	}
 	if !may {
-		t.skip(ctx, ev, who+" may not push to the repository")
+		t.skip(ctx, ev, "not_allowed", who+" may not push to the repository")
 		return
 	}
-	if ev.Attempt > 1 {
-		// An earlier attempt may have posted and lost its acknowledgement.
-		var posted bool
-		err := t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
-			posted, err = t.github.posted(ctx, tok, ev, data)
-			return err
-		})
-		if err != nil {
-			t.githubFailed(ctx, ev, "read", err)
-			return
-		}
-		if posted {
-			t.skip(ctx, ev, "an earlier attempt posted the answer")
-			return
-		}
+	// An earlier lease of the event recorded its post (publish): whatever
+	// became of it, nothing more is posted for the event.
+	if ev.Posted {
+		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
+		return
 	}
 	if err := t.githubCall(ctx, ev, &tok, func(tok githubToken) error { return t.github.read(ctx, tok, &pr, data) }); err != nil {
 		t.githubFailed(ctx, ev, "read", err)
@@ -185,11 +181,15 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		var err error
 		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr); err != nil {
 			log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
+			t.fail(ctx, ev, "checkout")
 			return
 		}
 		defer reads.close()
+		reads.writes = newTaskWrites(data, pr)
 	}
 	agent, answer, done, err := t.dispatch(ctx, ev, data.Repository, pr.prompt(ev, data, reads), reads)
+	// The agent gives no answer from here on.
+	given, ok := reads.closeWrites()
 	switch {
 	case ctx.Err() != nil:
 		// The lease was lost or the node is stopping: nothing is posted.
@@ -198,97 +198,164 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// The next attempt reads the pull request again.
 		t.deferBusy(ctx, ev)
 		return
+	case ok:
+		// The answer the agent gave is posted, whatever became of the
+		// task after.
+		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s "+reads.writes.what(), given)
 	case err != nil:
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
-		return
+		t.fail(ctx, ev, "task")
 	case !done || strings.TrimSpace(answer) == "":
 		// The task ran and ended without an answer: running it again
 		// would most likely end the same.
 		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
+		t.fail(ctx, ev, "no_answer")
+		t.ack(ctx, ev)
+	default:
+		// The agent gave no answer to post: its final answer is posted.
+		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s final answer", githubWrite{Body: answer, fallback: true})
+	}
+}
+
+// publish posts w, what, as the event's answer, once the task has ended:
+// the one way anything is posted for an event. The control service first
+// records the post with the event's lease, so the event's answer is posted
+// at most once: a later lease of it posts nothing, whatever became of this
+// post, and none is granted while this lease runs (one event of a pull
+// request at a time). A review goes on the head commit the task read,
+// whatever was pushed since: the next push's own event reviews that.
+//
+// What becomes of the event:
+//   - posted, or GitHub may have taken the post (the post got a
+//     connection, and no answer or GitHub's own failure came back):
+//     acknowledged;
+//   - GitHub surely refused it (it answered so, or no connection was
+//     made): the record says so, and the event is
+//     deferred, so a later attempt runs the task again, or acknowledged
+//     when GitHub refuses it for good;
+//   - the lease is lost, or the record could not be made: nothing posted,
+//     and the event is taken again after its lease.
+func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, pr pullRequest, what string, w githubWrite) {
+	review := inboxRun{Kind: "reply"}
+	if !data.answers() {
+		review = inboxRun{Kind: "review", Commit: pr.HeadSHA, Diff: diffKey(pr, ev.Agent), Comments: len(w.Comments)}
+	}
+	state, err := t.inbox.post(ctx, ev.lease(), review)
+	if err != nil {
+		// A lost answer: the lease may ask again, and does on its next
+		// lease, which finds the record its own no longer.
+		state, err = t.inbox.post(ctx, ev.lease(), review)
+	}
+	switch {
+	case err != nil:
+		// The record may have been made with both answers lost: nothing
+		// was posted, so the run says it was refused, or a later lease
+		// would take the record for a post and skip the event.
+		log.Printf("triggers: %s: the control service did not record the post of %s (%v); the event is taken again later", ev.Subject, what, err)
+		t.finish(ctx, ev, inboxOutcome{State: runRefused})
+		return
+	case state == postEarlier:
+		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
+		return
+	case state != postRecorded:
+		log.Printf("triggers: %s: the node no longer holds the event; %s is not posted", ev.Subject, what)
+		return
+	}
+	// connected says the post got a connection to GitHub. Only a failure
+	// before that, such as a refused connection or a failed TLS handshake,
+	// surely sent nothing: once connected, GitHub may have the whole
+	// request even when the transport hasn't said it wrote it yet, as with
+	// HTTP/2, which hands the request to a connection that writes it
+	// later.
+	var connected atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		connected.Store(true)
+	}})
+	var id int64
+	comments := len(w.Comments)
+	post := func(w githubWrite) error {
+		connected.Store(false)
+		comments = len(w.Comments)
+		return t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+			id, err = t.github.post(traced, tok, ev, data, pr, w)
+			return err
+		})
+	}
+	err = post(w)
+	var status *githubStatusError
+	if errors.As(err, &status) && status.Status == http.StatusUnprocessableEntity && len(w.Comments) > 0 {
+		// GitHub refused the review for its inline comments, which a
+		// change of the diff since the task read it can explain: GitHub
+		// took nothing, and the comments go in the body instead.
+		log.Printf("triggers: %s: GitHub refused %s's inline comments (%v); posting them in the body", ev.Subject, what, err)
+		err = post(w.inBody())
+	}
+	status = nil
+	answered := errors.As(err, &status)
+	switch {
+	case err == nil:
+		log.Printf("triggers: %s: posted %s", ev.Subject, what)
+		// What was posted: GitHub's ID for it, and the inline comments it
+		// kept, none when they went in the body.
+		o := inboxOutcome{State: runUnknown, Comments: comments}
+		if id > 0 {
+			o.State, o.ID = runPosted, strconv.FormatInt(id, 10)
+		}
+		t.finish(ctx, ev, o)
+		t.ack(ctx, ev)
+	case answered && status.Status >= 500 || !answered && connected.Load():
+		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
+		t.finish(ctx, ev, inboxOutcome{State: runUnknown, Comments: comments})
+		t.ack(ctx, ev)
+	default:
+		t.finish(ctx, ev, inboxOutcome{State: runRefused})
+		t.unpost(ctx, ev, what, err)
+	}
+}
+
+// triggerFinishTimeout bounds saying how a run ended.
+var triggerFinishTimeout = 10 * time.Second
+
+// finish tells the control service how ev's run ended, for the network's
+// history of its runs: how its post went (state, GitHub's ID), or why it
+// was skipped or failed (reason). A failure is only logged: a run left
+// posting counts as posted for the event, a deferral ends a run anyway,
+// and one left running ends lost or completed.
+//
+// It runs on its own short deadline, apart from ctx: a run's end is said
+// also when the lease was lost or the node is stopping, which cancel ctx,
+// as when a post was recorded just before and must be said refused.
+func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, o inboxOutcome) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), triggerFinishTimeout)
+	defer cancel()
+	if err := t.inbox.finish(ctx, ev.lease(), o); err != nil {
+		log.Printf("triggers: %s: the control service did not take how the run ended (%s): %v", ev.Subject, o.State, err)
+	}
+}
+
+// unpost handles a post GitHub surely didn't take, whose record the event
+// holds: it acknowledges the event when GitHub refuses it for good, and
+// otherwise defers it, as long as GitHub limits the App's calls, which
+// takes the record back, so a later attempt runs the task again.
+func (t *triggerInbox) unpost(ctx context.Context, ev inboxEvent, what string, err error) {
+	var status *githubStatusError
+	if errors.As(err, &status) && status.permanent() {
+		log.Printf("triggers: %s: GitHub refused %s: %v; dropping the event", ev.Subject, what, err)
 		t.ack(ctx, ev)
 		return
 	}
-	if !data.answers() {
-		// Two events' reviews of one diff may end at once: one checks and
-		// posts at a time, so the second finds the first's, and sees the
-		// pull request as it is once the first posted.
-		unlock, ok := t.lockReview(ctx, fmt.Sprintf("%d#%d", data.RepositoryID, data.Number))
-		if !ok {
-			return
-		}
-		defer unlock()
+	wait := rateLimited(err)
+	if wait <= 0 {
+		wait = triggerBusyDefer
 	}
-	// The pull request may have changed while the task waited for its
-	// agent and ran: it is checked again as it is now before anything is
-	// posted on it, and a review is posted only on the commit it read.
-	var now pullRequest
-	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
-		now, err = t.github.pull(ctx, tok, data.Number)
-		return err
-	})
-	if err != nil {
-		t.githubFailed(ctx, ev, "read", err)
-		return
-	}
-	if why := now.skipReason(); why != "" {
-		t.skip(ctx, ev, why)
-		return
-	}
-	if !data.answers() && now.HeadSHA != pr.HeadSHA {
-		if data.followsHead(ev) {
-			// No other event may review the newer commit: this one does,
-			// on its next attempt.
-			t.deferFor(ctx, ev, triggerBusyDefer, "a newer commit replaced "+pr.HeadSHA+" while the agent reviewed it; reviewing the newer one")
-			return
-		}
-		t.skip(ctx, ev, "a newer commit replaced "+pr.HeadSHA+" while the agent reviewed it")
-		return
-	}
-	if !data.answers() {
-		var same bool
-		err = t.githubCall(ctx, ev, &tok, func(tok githubToken) (err error) {
-			same, err = t.github.sameDiff(ctx, tok, pr, now)
-			return err
-		})
-		if err != nil {
-			t.githubFailed(ctx, ev, "read", err)
-			return
-		}
-		if !same {
-			// The change of base queues no event, so the review runs again
-			// on the next attempt, of the diff as it is then.
-			t.deferFor(ctx, ev, triggerBusyDefer, "its diff against "+now.BaseRef+" changed while the agent reviewed it")
-			return
-		}
-	}
-	if !data.answers() && t.reviewedAlready(ctx, ev, &tok, data, pr) {
-		return
-	}
-	err = t.githubCall(ctx, ev, &tok, func(tok githubToken) error {
-		// The post must end while the node holds the lease: after it,
-		// another node may have the event. The control service confirms
-		// the lease right before, so an event the owner's rule no longer
-		// gives this agent posts nothing.
-		if !t.confirmLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
-			return errLeaseEnding
-		}
-		return t.github.post(ctx, tok, ev, data, pr, answer)
-	})
-	if errors.Is(err, errLeaseEnding) {
-		log.Printf("triggers: %s: the lease ends before the answer could be posted; the event is taken again later", ev.Subject)
-		return
-	}
-	if err != nil {
-		t.githubFailed(ctx, ev, "post", err)
-		return
-	}
-	log.Printf("triggers: %s: posted agent %s's answer", ev.Subject, agent)
-	t.ack(ctx, ev)
+	t.deferFor(ctx, ev, wait, fmt.Sprintf("%s was not posted (%v)", what, err))
 }
 
 // reviewedAlready reports whether ev is a review the pull request has: a
 // review that follows the head and a push's own review can meet on one
-// diff, and the first posted is enough. A diff that changed with the same
+// diff, and the first posted is enough. The control service names the
+// latest post of the event's pull request, which GitHub may not list yet;
+// GitHub's reviews name older ones. A diff that changed with the same
 // head, its base retargeted, gets a review of its own, and a person who
 // asks gets another. When it reports true, or the check fails, the event
 // was handled.
@@ -296,24 +363,22 @@ func (t *triggerInbox) reviewedAlready(ctx context.Context, ev inboxEvent, tok *
 	if ev.Event != "pull_request" {
 		return false
 	}
-	var reviewed bool
-	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-		reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr, ev.Agent)
-		return err
-	})
-	if err != nil {
-		t.githubFailed(ctx, ev, "read", err)
-		return true
+	reviewed := ev.PostedDiff != "" && ev.PostedDiff == diffKey(pr, ev.Agent)
+	if !reviewed {
+		err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+			reviewed, err = t.github.reviewed(ctx, tok, data.Number, pr, ev.Agent)
+			return err
+		})
+		if err != nil {
+			t.githubFailed(ctx, ev, "read", err)
+			return true
+		}
 	}
 	if reviewed {
-		t.skip(ctx, ev, "the App already reviewed this diff of "+pr.HeadSHA)
+		t.skip(ctx, ev, "reviewed", "the App already reviewed this diff of "+pr.HeadSHA)
 	}
 	return reviewed
 }
-
-// errLeaseEnding says the node would not hold an event's lease to the
-// end of a GitHub call.
-var errLeaseEnding = errors.New("the lease ends too soon")
 
 // token gets the event's token.
 func (t *triggerInbox) token(ctx context.Context, ev inboxEvent) (githubToken, error) {
@@ -381,9 +446,16 @@ func (t *triggerInbox) deferFor(ctx context.Context, ev inboxEvent, wait time.Du
 }
 
 // skip acknowledges an event that starts no task, saying why.
-func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, why string) {
+func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, code, why string) {
 	log.Printf("triggers: %s %s: no task: %s", ev.Event, ev.Subject, why)
+	t.finish(ctx, ev, inboxOutcome{State: runSkipped, Reason: code})
 	t.ack(ctx, ev)
+}
+
+// fail ends ev's run failed, with code, whatever becomes of the event:
+// acknowledged, or left to be taken again.
+func (t *triggerInbox) fail(ctx context.Context, ev inboxEvent, code string) {
+	t.finish(ctx, ev, inboxOutcome{State: runFailed, Reason: code})
 }
 
 // agentFor picks the agent ev names, if the node hosts it and it takes
@@ -408,10 +480,12 @@ func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what str
 	var status *githubStatusError
 	if errors.As(err, &status) && status.permanent() {
 		log.Printf("triggers: %s: GitHub refused the %s: %v; dropping the event", ev.Subject, what, err)
+		t.fail(ctx, ev, "github_refused")
 		t.ack(ctx, ev)
 		return
 	}
 	log.Printf("triggers: %s: GitHub %s failed: %v; the event is taken again later", ev.Subject, what, err)
+	t.fail(ctx, ev, "github")
 }
 
 func (t *triggerInbox) ack(ctx context.Context, ev inboxEvent) {
@@ -441,6 +515,8 @@ func (g githubAPI) url(path string) string {
 type githubStatusError struct {
 	Status     int
 	RetryAfter time.Duration
+	// Message is GitHub's own message, cut short.
+	Message string
 }
 
 func (e *githubStatusError) Error() string {
@@ -516,10 +592,15 @@ func (g githubAPI) do(ctx context.Context, tok githubToken, method, path, accept
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		var answer struct {
-			Message string `json:"message"`
+			Message string            `json:"message"`
+			Errors  []json.RawMessage `json:"errors"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&answer)
-		return nil, &githubStatusError{Status: resp.StatusCode, RetryAfter: githubRetryAfter(resp, answer.Message)}
+		message := answer.Message
+		for _, e := range answer.Errors {
+			message += "; " + string(e)
+		}
+		return nil, &githubStatusError{Status: resp.StatusCode, RetryAfter: githubRetryAfter(resp, answer.Message), Message: cut(message, 1<<10)}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, limit))
 }
@@ -564,16 +645,16 @@ type pullRequest struct {
 // skipReason says why the pull request starts no task, "" when it does:
 // it is closed, a draft or from a fork, whose code the repository's
 // people didn't write.
-func (pr pullRequest) skipReason() string {
+func (pr pullRequest) skipReason() (code, why string) {
 	switch {
 	case pr.State != "open":
-		return "the pull request is " + pr.State
+		return "closed", "the pull request is " + pr.State
 	case pr.FromFork:
-		return "the pull request comes from a fork"
+		return "fork", "the pull request comes from a fork"
 	case pr.Draft:
-		return "the pull request is a draft"
+		return "draft", "the pull request is a draft"
 	}
-	return ""
+	return "", ""
 }
 
 // pull reads pull request number, without its diff, from the repository
@@ -706,65 +787,30 @@ func (g githubAPI) mayStart(ctx context.Context, tok githubToken, pr *pullReques
 	return who, p.Permission == "admin" || p.Permission == "write", nil
 }
 
-// eventMark is the hidden line that ends each answer the node posts,
-// naming its event, so that a later attempt finds it.
-func eventMark(ev inboxEvent) string { return fmt.Sprintf("%s%d -->", eventMarkPrefix, ev.ID) }
-
-const eventMarkPrefix = "<!-- agentiscale event "
-
-// diffMark names the diff a review is of, and the agent that reviewed it,
+// diffKey names the diff a review is of, and the agent that reviewed it,
 // by a hash of the diff the agent read and the agent's ID, so a later
 // review event for the agent finds its review of the same diff, a diff
 // that changed with the same head, its base retargeted, isn't taken for
 // one reviewed, and another agent the owner's rules also send the pull
 // request to reviews it too. A cut diff may differ past the cut, so its
-// merge base names it too.
-func diffMark(pr pullRequest, agent string) string {
+// merge base names it too. The control service keeps it with the post's
+// record, and a review carries it in its mark (diffMark).
+func diffKey(pr pullRequest, agent string) string {
 	base := ""
 	if pr.DiffCut {
 		base = pr.MergeBase
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s", pr.HeadSHA, base, pr.Diff, agent)))
-	return diffMarkPrefix + hex.EncodeToString(sum[:8]) + " -->"
+	return hex.EncodeToString(sum[:8])
+}
+
+// diffMark is the hidden line that ends a review, naming its diff
+// (diffKey).
+func diffMark(pr pullRequest, agent string) string {
+	return diffMarkPrefix + diffKey(pr, agent) + " -->"
 }
 
 const diffMarkPrefix = "<!-- agentiscale diff "
-
-// posted reports whether an App's answer to ev is on the pull request
-// already: a review, or for a mention a comment since the event, by a
-// bot, that ends with the event's mark.
-func (g githubAPI) posted(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent) (bool, error) {
-	const perPage = 100
-	repo := repoPath(tok.Repository)
-	path := fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=%d", repo, data.Number, perPage)
-	if data.answers() {
-		path = fmt.Sprintf("/repos/%s/issues/%d/comments?per_page=%d&since=%s", repo, data.Number, perPage, url.QueryEscape(ev.ReceivedAt.UTC().Format(time.RFC3339)))
-	}
-	mark := eventMark(ev)
-	for page := 1; ; page++ {
-		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("%s&page=%d", path, page), "application/vnd.github+json", nil, 16<<20)
-		if err != nil {
-			return false, err
-		}
-		var items []struct {
-			Body string `json:"body"`
-			User struct {
-				Type string `json:"type"`
-			} `json:"user"`
-		}
-		if err := json.Unmarshal(b, &items); err != nil {
-			return false, fmt.Errorf("unreadable list: %w", err)
-		}
-		for _, it := range items {
-			if it.User.Type == "Bot" && strings.HasSuffix(strings.TrimSpace(it.Body), mark) {
-				return true, nil
-			}
-		}
-		if len(items) < perPage {
-			return false, nil
-		}
-	}
-}
 
 // reviewed reports whether the App posted agent's review of pr's diff
 // already: one by a bot, on its head commit, that carries the diff's mark
@@ -799,29 +845,93 @@ func (g githubAPI) reviewed(ctx context.Context, tok githubToken, number int, pr
 	}
 }
 
-// post posts the agent's answer, ending with the event's mark: a review
-// comment on the commit the task read, never an approval, also for a
-// comment that asked for a review, or, for a comment that mentioned the
-// App, a comment in the pull request's conversation.
-func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent, pr pullRequest, answer string) error {
-	repo := repoPath(tok.Repository)
-	// The answer can't pass for another event's.
-	answer = strings.NewReplacer(eventMarkPrefix, "<!-- ", diffMarkPrefix, "<!-- ").Replace(answer)
-	body := cut(answer, maxGitHubComment-200) + "\n\n"
-	if !data.answers() {
-		body += diffMark(pr, ev.Agent) + "\n"
-	}
-	body += eventMark(ev)
-	if data.answers() {
-		_, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": body}, 1<<20)
-		return err
-	}
-	review := map[string]string{"body": body, "event": "COMMENT", "commit_id": pr.HeadSHA}
-	_, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, data.Number), "application/vnd.github+json", review, 1<<20)
-	return err
+// githubWrite is an event's answer to post: the body of the review or
+// reply, and a review's inline comments.
+type githubWrite struct {
+	Body     string
+	Comments []reviewComment
+	// fallback says it is the agent's final answer, which the node posts
+	// for an agent that gave none to post, cut to fit; an answer the agent
+	// gives is checked to fit (taskWrites).
+	fallback bool
 }
 
-// repoPath escapes owner/name for a URL path.
+// inBody is w with its inline comments in the body instead, cut to fit,
+// for a review GitHub refused them in.
+func (w githubWrite) inBody() githubWrite {
+	var b strings.Builder
+	b.WriteString(w.Body)
+	b.WriteString("\n\n---\n\nInline comments:\n")
+	for _, c := range w.Comments {
+		lines := strconv.Itoa(c.Line)
+		if c.StartLine > 0 {
+			lines = strconv.Itoa(c.StartLine) + "-" + lines
+		}
+		side := ""
+		if c.Side == "LEFT" {
+			side = " (base)"
+		}
+		fmt.Fprintf(&b, "\n**%s:%s**%s\n\n%s\n", c.Path, lines, side, c.Body)
+	}
+	return githubWrite{Body: b.String(), fallback: true}
+}
+
+// reviewComment is an inline comment of a review, on a line of the diff:
+// Line, or StartLine to Line, of Path, on Side's version of the file.
+type reviewComment struct {
+	Path      string `json:"path" jsonschema:"the file's path in the repository, as the pull request's files name it"`
+	Line      int    `json:"line" jsonschema:"the line of the diff the comment is on, or the last of several, numbered as in the file"`
+	Side      string `json:"side,omitempty" jsonschema:"RIGHT for the head's version (the default), LEFT for the base's, as for a removed line"`
+	StartLine int    `json:"start_line,omitempty" jsonschema:"for a comment on several lines, the first"`
+	StartSide string `json:"start_side,omitempty" jsonschema:"start_line's side, when it differs from side"`
+	Body      string `json:"body" jsonschema:"the comment, in Markdown"`
+}
+
+// unmarkAnswer takes the node's mark out of text the agent wrote, so its
+// answer can't pass for a review of another diff.
+func unmarkAnswer(s string) string {
+	return strings.ReplaceAll(s, diffMarkPrefix, "<!-- ")
+}
+
+// post posts the event's answer w, returning GitHub's ID for it: a review comment on the commit the
+// task read, never an approval, also for a comment that asked for a
+// review, ending with its diff's mark; or, for a comment that mentioned
+// the App, a comment in the pull request's conversation.
+func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent, pr pullRequest, w githubWrite) (int64, error) {
+	repo := repoPath(tok.Repository)
+	answer := unmarkAnswer(w.Body)
+	if w.fallback {
+		answer = cut(answer, maxGitHubComment-200)
+	}
+	if data.answers() {
+		b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": answer}, 1<<20)
+		return postedID(b), err
+	}
+	review := map[string]any{"body": answer + "\n\n" + diffMark(pr, ev.Agent), "event": "COMMENT", "commit_id": pr.HeadSHA}
+	if len(w.Comments) > 0 {
+		comments := make([]reviewComment, len(w.Comments))
+		for i, c := range w.Comments {
+			c.Body = unmarkAnswer(c.Body)
+			comments[i] = c
+		}
+		review["comments"] = comments
+	}
+	b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, data.Number), "application/vnd.github+json", review, 1<<20)
+	return postedID(b), err
+}
+
+// postedID is GitHub's ID for what a post created, 0 if its answer names
+// none.
+func postedID(b []byte) int64 {
+	var r struct {
+		ID int64 `json:"id"`
+	}
+	if json.Unmarshal(b, &r) != nil || r.ID < 0 {
+		return 0
+	}
+	return r.ID
+}
+
 // baseTip is the commit a pull request's base branch ref points at now.
 func (g githubAPI) baseTip(ctx context.Context, tok githubToken, ref string) (string, error) {
 	parts := strings.Split(ref, "/")
@@ -881,25 +991,7 @@ func (g githubAPI) diff(ctx context.Context, tok githubToken, base, head string)
 	return string(bytes.ToValidUTF8(b, nil)), cut, nil
 }
 
-// sameDiff says whether pr's diff, which the agent reviewed, is still the
-// one now shows, of the same head commit: its base branch, retargeted or
-// moved on, may have taken in some of the pull request's changes.
-func (g githubAPI) sameDiff(ctx context.Context, tok githubToken, pr, now pullRequest) (bool, error) {
-	tip, err := g.baseTip(ctx, tok, now.BaseRef)
-	if err != nil || tip == pr.BaseSHA {
-		return err == nil, err
-	}
-	if pr.DiffCut {
-		// What changed may be past the cut, where no comparison of the
-		// diffs sees it; the diff is the head's against its merge base, so
-		// the same merge base is the same diff.
-		base, err := g.mergeBase(ctx, tok, tip, now.HeadSHA)
-		return err == nil && base == pr.MergeBase, err
-	}
-	diff, cut, err := g.diff(ctx, tok, tip, now.HeadSHA)
-	return diff == pr.Diff && cut == pr.DiffCut, err
-}
-
+// repoPath escapes owner/name for a URL path.
 func repoPath(fullName string) string {
 	owner, name, _ := strings.Cut(fullName, "/")
 	return url.PathEscape(owner) + "/" + url.PathEscape(name)
@@ -929,9 +1021,15 @@ func (pr pullRequest) prompt(ev inboxEvent, data githubEvent, reads *taskReads) 
 	if data.Command == "review" {
 		why = "a review was asked for in a comment"
 	}
-	if data.answers() {
+	posts := reads != nil && reads.writes != nil
+	switch {
+	case data.answers() && posts:
+		fmt.Fprintf(&b, "@%s mentioned you in a comment on pull request #%d in %s. Answer the comment: give your answer with reply of the %s server, and the node posts it once your task ends, as a reply in the pull request's conversation. If you give none, your final answer is posted as the reply instead.\n\n", pr.Commenter, pr.Number, pr.Repository, githubServerName)
+	case data.answers():
 		fmt.Fprintf(&b, "@%s mentioned you in a comment on pull request #%d in %s. Answer the comment. Your answer is posted as a reply in the pull request's conversation, as you write it.\n\n", pr.Commenter, pr.Number, pr.Repository)
-	} else {
+	case posts:
+		fmt.Fprintf(&b, "Review pull request #%d in %s (%s). Give your review with post_review of the %s server: a summary that leads with your findings, then anything else worth saying, and an inline comment on the lines of the diff each finding is about. The node checks it when you give it, and posts it once your task ends, as a comment on the head commit %s; it doesn't approve or request changes. If you give none, your final answer is posted as the review instead.\n\n", pr.Number, pr.Repository, why, githubServerName, pr.HeadSHA)
+	default:
 		fmt.Fprintf(&b, "Review pull request #%d in %s (%s). Write the review comment to post on it: findings first, each with its file and line, then anything else worth saying. Your answer is posted as you write it, as a comment; it doesn't approve or request changes.\n\n", pr.Number, pr.Repository, why)
 	}
 	if reads != nil {
@@ -979,6 +1077,8 @@ type taskReads struct {
 	copied bool
 	// instructions are the repository's own, from the base branch.
 	instructions repoInstructions
+	// writes is the task's answer, which the agent posts itself.
+	writes *taskWrites
 }
 
 // prepareReads copies the repository at the pull request's head commit
@@ -1034,7 +1134,7 @@ func (r *taskReads) describe(b *strings.Builder, pr pullRequest) {
 	} else {
 		b.WriteString("The repository could not be copied for you: read its files with github_get (contents/<path>).")
 	}
-	fmt.Fprintf(b, " To read more from GitHub, such as the pull request's earlier reviews and comments, its commits, or an issue it links, call github_get of the %s server with a path under the repository, such as pulls/%d/comments. It reads only, and only this pull request's repository.\n\n", githubServerName, pr.Number)
+	fmt.Fprintf(b, " To read more from GitHub, such as the pull request's earlier reviews and comments, its commits, or an issue it links, call github_get of the %s server with a path under the repository, such as pulls/%d/comments. It reads only this pull request's repository.\n\n", githubServerName, pr.Number)
 	i := r.instructions
 	if i.empty() {
 		return

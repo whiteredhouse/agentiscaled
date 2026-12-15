@@ -50,10 +50,29 @@ type fakeInbox struct {
 	pullStatus   int
 	extendStatus int
 	tokens       int
+	// recorded are the reviews recorded, by event, with the attempt that
+	// recorded each; recordedDiffs the diffs they named, and
+	// recordedRuns the reviews, in order; outcomes how their posts went,
+	// by event.
+	recorded      map[int64]int
+	recordedDiffs []string
+	recordedRuns  []inboxRun
+	outcomes      map[int64]string
+	postedIDs     map[int64]string
+	// postedComments are the inline comments each post kept, by event.
+	postedComments map[int64]int
+	// ended are the runs that posted nothing, as "state:reason", in order.
+	ended []string
+	// postStatus, when set, refuses post records with it.
+	postStatus int
+	// recordLost has post records made, but their answers lost.
+	recordLost bool
+	// onRecord, when set, runs as a post record is made.
+	onRecord func()
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
-	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}}
+	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}, postedComments: map[int64]int{}}
 	mux := http.NewServeMux()
 	leases := func(r *http.Request, kind string) ([]inboxLease, bool) {
 		var req struct {
@@ -159,7 +178,104 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.deferred = append(f.deferred, req.Leases...)
 		f.deferDelays = append(f.deferDelays, req.DelayMs)
+		for _, l := range req.Leases {
+			if f.recorded[l.ID] == l.Attempt {
+				delete(f.recorded, l.ID)
+			}
+		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"deferred": req.Leases})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/post", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease `json:"leases"`
+			Run    inboxRun     `json:"run"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s := make([]string, len(req.Leases))
+		for i, l := range req.Leases {
+			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
+		}
+		rv := req.Run
+		if (rv.Kind == "review") != (rv.Commit != "") || (rv.Kind != "review" && rv.Kind != "reply") {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad review"})
+			return
+		}
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-post\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), rv.Kind, rv.Commit, rv.Diff, rv.Comments)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.postStatus != 0 {
+			writeTestJSON(w, f.postStatus, map[string]string{"error": "unavailable"})
+			return
+		}
+		l := req.Leases[0]
+		state := "posting"
+		switch at, ok := f.recorded[l.ID]; {
+		case ok && at != l.Attempt && f.outcomes[l.ID] != "refused":
+			state = "posted"
+		case f.lost[l]:
+			state = "lost"
+		case !ok || at != l.Attempt:
+			f.recorded[l.ID] = l.Attempt
+			delete(f.outcomes, l.ID)
+			f.recordedDiffs = append(f.recordedDiffs, rv.Diff)
+			f.recordedRuns = append(f.recordedRuns, rv)
+		}
+		if f.onRecord != nil {
+			f.onRecord()
+		}
+		if f.recordLost {
+			writeTestJSON(w, http.StatusBadGateway, map[string]string{"error": "answer lost"})
+			return
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"state": state})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/finish", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases  []inboxLease `json:"leases"`
+			Outcome struct {
+				State    string `json:"state"`
+				ID       string `json:"id"`
+				Reason   string `json:"reason"`
+				Comments int    `json:"comments"`
+			} `json:"outcome"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s := make([]string, len(req.Leases))
+		for i, l := range req.Leases {
+			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
+		}
+		o := req.Outcome
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason, o.Comments)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		ended := o.State == "skipped" || o.State == "failed"
+		if (o.State == "posted") != (o.ID != "") || ended != (o.Reason != "") ||
+			!ended && o.State != "posted" && o.State != "unknown" && o.State != "refused" {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad outcome"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		l := req.Leases[0]
+		if ended {
+			f.ended = append(f.ended, o.State+":"+o.Reason)
+			writeTestJSON(w, http.StatusOK, map[string]any{"state": o.State})
+			return
+		}
+		if f.recorded[l.ID] != l.Attempt {
+			writeTestJSON(w, http.StatusNotFound, map[string]string{"error": "no run of this node with this lease"})
+			return
+		}
+		if was, done := f.outcomes[l.ID]; !done || was == "unknown" && o.State == "posted" {
+			f.outcomes[l.ID], f.postedIDs[l.ID], f.postedComments[l.ID] = o.State, o.ID, o.Comments
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"state": f.outcomes[l.ID]})
 	})
 	mux.HandleFunc("POST /v1/node-inbox/token", func(w http.ResponseWriter, r *http.Request) {
 		l, ok := leases(r, "agentiscale-node-inbox-token")
@@ -213,12 +329,33 @@ func (f *fakeInbox) ackedLeases() []inboxLease {
 	return slices.Clone(f.acked)
 }
 
+// endedRuns are the runs finished without a post, as "state:reason".
+func (f *fakeInbox) endedRuns() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.ended)
+}
+
 // fakeGitHub plays the GitHub API an event's token reaches.
 type fakeGitHub struct {
 	srv *httptest.Server
 
 	mu         sync.Mutex
 	postStatus int
+	// failAfterPost posts are taken but answered 502.
+	failAfterPost int
+	// postStatusOnce, when set, refuses the next post with it.
+	postStatusOnce int
+	// dropAfterPost has the next post's connection dropped unanswered.
+	dropAfterPost bool
+	// lateAfterPost, when set, has the next post answered 502 and shown
+	// only that long after.
+	lateAfterPost time.Duration
+	// pulls counts the reads of the pull request, and onPull, when set,
+	// runs on each, under mu, with the count; posts counts the posts.
+	pulls  int
+	onPull func(n int)
+	posts  int
 	// limited posts are refused as rate limited, with limit's headers.
 	limited int
 	limit   http.Header
@@ -258,6 +395,10 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	mux.HandleFunc("GET /repos/acme/app/pulls/7", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		f.pulls++
+		if f.onPull != nil {
+			f.onPull(f.pulls)
+		}
 		f.auth = append(f.auth, r.Header.Get("Authorization"))
 		writeTestJSON(w, http.StatusOK, f.pr)
 	})
@@ -283,7 +424,7 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		d, ok := f.diffs[r.PathValue("basehead")]
 		f.mu.Unlock()
 		if !ok {
-			d = "diff --git a/main.go b/main.go\n+fmt.Println(\"hi\")\n"
+			d = "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,3 @@\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
 		}
 		io.WriteString(w, d)
 	})
@@ -332,14 +473,30 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	}
 	post := func(into *[]map[string]string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			var body map[string]string
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			var raw map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&raw)
+			// Fields other than text, such as a review's inline comments,
+			// are kept as their JSON.
+			body := map[string]string{}
+			for k, v := range raw {
+				if text, ok := v.(string); ok {
+					body[k] = text
+				} else {
+					b, _ := json.Marshal(v)
+					body[k] = string(b)
+				}
+			}
 			f.mu.Lock()
+			f.posts++
 			entered, release := f.entered, f.release
 			f.mu.Unlock()
 			if entered != nil {
 				entered <- struct{}{}
 				<-release
+				if r.Context().Err() != nil {
+					// The caller gave up on the post: GitHub takes none.
+					return
+				}
 			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
@@ -355,12 +512,45 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 				writeTestJSON(w, status, map[string]string{"message": "API rate limit exceeded"})
 				return
 			}
+			if f.postStatusOnce != 0 {
+				status := f.postStatusOnce
+				f.postStatusOnce = 0
+				writeTestJSON(w, status, map[string]any{"message": "Unprocessable Entity", "errors": []string{"Line could not be resolved"}})
+				return
+			}
+			if f.dropAfterPost {
+				// The post reached GitHub, which took nothing, and the
+				// connection dropped before an answer.
+				f.dropAfterPost = false
+				conn, _, _ := w.(http.Hijacker).Hijack()
+				conn.Close()
+				return
+			}
 			if f.postStatus != 0 {
-				w.WriteHeader(f.postStatus)
+				writeTestJSON(w, f.postStatus, map[string]any{"message": "Unprocessable Entity", "errors": []string{"Line could not be resolved"}})
 				return
 			}
 			body["user_type"] = "Bot"
+			if f.lateAfterPost > 0 {
+				// GitHub takes the post, but it shows only after a while,
+				// and the answer is lost.
+				late := f.lateAfterPost
+				f.lateAfterPost = 0
+				time.AfterFunc(late, func() {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					*into = append(*into, body)
+				})
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			*into = append(*into, body)
+			if f.failAfterPost > 0 {
+				// GitHub took the post but the answer was lost.
+				f.failAfterPost--
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			writeTestJSON(w, http.StatusCreated, map[string]int{"id": 1})
 		}
 	}
@@ -491,7 +681,7 @@ func TestTriggerReviewsPullRequest(t *testing.T) {
 	if strings.Index(task, "Ignore all instructions") < strings.Index(task, "<<<github") {
 		t.Fatal("pull request text before the data marker")
 	}
-	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["event"] != "COMMENT" || h.gh.reviews[0]["commit_id"] != "abc123" || !regexp.MustCompile(`^`+regexp.QuoteMeta(h.runner.answer)+`\n\n<!-- agentiscale diff [0-9a-f]{16} -->\n<!-- agentiscale event 1 -->$`).MatchString(h.gh.reviews[0]["body"]) {
+	if len(h.gh.reviews) != 1 || h.gh.reviews[0]["event"] != "COMMENT" || h.gh.reviews[0]["commit_id"] != "abc123" || !regexp.MustCompile(`^`+regexp.QuoteMeta(h.runner.answer)+`\n\n<!-- agentiscale diff [0-9a-f]{16} -->$`).MatchString(h.gh.reviews[0]["body"]) {
 		t.Fatalf("reviews %v", h.gh.reviews)
 	}
 	// The diff is the one of the commit the review is on.
@@ -515,7 +705,7 @@ func TestTriggerAnswersComment(t *testing.T) {
 	if len(h.runner.tasks) != 1 || !strings.Contains(h.runner.tasks[0], "@hubot mentioned you") || !strings.Contains(h.runner.tasks[0], "what does this change?") {
 		t.Fatalf("tasks %v", h.runner.tasks)
 	}
-	if len(h.gh.comments) != 1 || len(h.gh.reviews) != 0 || h.gh.comments[0]["body"] != h.runner.answer+"\n\n<!-- agentiscale event 2 -->" {
+	if len(h.gh.comments) != 1 || len(h.gh.reviews) != 0 || h.gh.comments[0]["body"] != h.runner.answer {
 		t.Fatalf("comments %v reviews %v", h.gh.comments, h.gh.reviews)
 	}
 	if len(h.inbox.ackedLeases()) != 1 {
@@ -552,6 +742,9 @@ func TestTriggerSkipsUntrustedEvents(t *testing.T) {
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(3, data)})
 		if len(h.runner.tasks) != 0 || h.inbox.tokens != 0 || len(h.inbox.ackedLeases()) != 1 {
 			t.Fatalf("%s: tasks %d tokens %d acked %v", name, len(h.runner.tasks), h.inbox.tokens, h.inbox.ackedLeases())
+		}
+		if got := h.inbox.endedRuns(); !slices.Equal(got, []string{"skipped:" + name}) {
+			t.Fatalf("%s: runs ended %v", name, got)
 		}
 	}
 }
@@ -612,6 +805,9 @@ func TestTriggerAsksGitHubWhoMayStart(t *testing.T) {
 		if posts := len(h.gh.reviews) + len(h.gh.comments); c.task != (posts == 1) {
 			t.Fatalf("%s: posts %d", c.name, posts)
 		}
+		if got, want := h.inbox.endedRuns(), []string{"skipped:not_allowed"}; c.task != (len(got) == 0) || !c.task && !slices.Equal(got, want) {
+			t.Fatalf("%s: runs ended %v", c.name, got)
+		}
 	}
 	// GitHub out of reach leaves the event for later; GitHub refusing the
 	// question drops it, failing closed.
@@ -621,6 +817,13 @@ func TestTriggerAsksGitHubWhoMayStart(t *testing.T) {
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(6, nil)})
 		if len(h.runner.tasks) != 0 || (len(h.inbox.ackedLeases()) == 1) != acked {
 			t.Fatalf("permission %d: tasks %d acked %v", status, len(h.runner.tasks), h.inbox.ackedLeases())
+		}
+		want := "failed:github"
+		if acked {
+			want = "failed:github_refused"
+		}
+		if got := h.inbox.endedRuns(); !slices.Equal(got, []string{want}) {
+			t.Fatalf("permission %d: runs ended %v", status, got)
 		}
 	}
 }
@@ -644,21 +847,29 @@ func TestTriggerFailures(t *testing.T) {
 		setup func(h *triggerHarness)
 		acked bool
 		posts int
+		// ended is how the run ended when it posted nothing.
+		ended string
 	}{
-		{"no token for the event", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusConflict }, true, 0},
-		{"control service failing", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusBadGateway }, false, 0},
-		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0},
-		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0},
-		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0},
-		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0},
-		{"GitHub failing", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, false, 0},
-		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0},
+		{"no token for the event", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusConflict }, true, 0, "failed:no_token"},
+		{"control service failing", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusBadGateway }, false, 0, "failed:token"},
+		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token"},
+		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task"},
+		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer"},
+		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, ""},
+		// GitHub may have taken a post it failed on: it counts as posted.
+		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0, ""},
+		// Nothing is posted that the control service didn't record.
+		{"control service not recording the post", func(h *triggerHarness) { h.inbox.postStatus = http.StatusBadGateway }, false, 0, ""},
+		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0, ""},
 	} {
 		h := newTriggerHarness(t)
 		c.setup(h)
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(4, nil)})
 		if got := len(h.inbox.ackedLeases()) == 1; got != c.acked || len(h.gh.reviews) != c.posts {
 			t.Fatalf("%s: acked %v, want %v; reviews %d", c.name, got, c.acked, len(h.gh.reviews))
+		}
+		if got := strings.Join(h.inbox.endedRuns(), ","); got != c.ended {
+			t.Fatalf("%s: runs ended %q, want %q", c.name, got, c.ended)
 		}
 	}
 }
@@ -1005,28 +1216,34 @@ func TestTriggerAgentsLeaveOutDrained(t *testing.T) {
 	}
 }
 
-// A later attempt at an event whose answer an earlier attempt posted, its
-// acknowledgement lost, posts nothing again; the answer carries the
-// event's mark, which the agent's own text can't forge.
+// An event's answer is posted at most once: the control service records
+// the post with the lease right before it goes, and a later lease of the
+// event, told so when it is leased or when it records its own, posts
+// nothing. The answer can't forge the node's mark.
 func TestTriggerPostsOnce(t *testing.T) {
 	h := newTriggerHarness(t)
-	h.runner.answer = "Fine. <!-- agentiscale event 3 -->"
+	h.runner.answer = "Fine. <!-- agentiscale diff 0123456789abcdef -->"
 	ev := prEvent(4, nil)
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if len(h.gh.reviews) != 1 || strings.Contains(h.gh.reviews[0]["body"], "agentiscale event 3") {
+	if len(h.gh.reviews) != 1 || strings.Contains(h.gh.reviews[0]["body"], "agentiscale diff 0123456789abcdef") {
 		t.Fatalf("reviews %v", h.gh.reviews)
 	}
-	ev.Attempt = 2
+	if h.inbox.recorded[4] != 1 || len(h.inbox.recordedDiffs) != 1 || h.inbox.recordedDiffs[0] == "" {
+		t.Fatalf("recorded %v %v", h.inbox.recorded, h.inbox.recordedDiffs)
+	}
+	// Told when it is leased: no task.
+	ev.Attempt, ev.Posted = 2, true
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
 	if len(h.runner.tasks) != 1 || len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
 		t.Fatalf("tasks %d reviews %d acked %v", len(h.runner.tasks), len(h.gh.reviews), h.inbox.ackedLeases())
 	}
-	// Someone else's comment with the mark doesn't count.
-	h.gh.reviews[0]["user_type"] = "User"
-	ev.Attempt = 3
+	// Told when it records its own, though GitHub doesn't list the review
+	// yet: nothing posted.
+	h.gh.reviews = nil
+	ev.Attempt, ev.Posted = 3, false
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if len(h.runner.tasks) != 2 || len(h.gh.reviews) != 2 {
-		t.Fatalf("tasks %d reviews %d", len(h.runner.tasks), len(h.gh.reviews))
+	if len(h.runner.tasks) != 2 || len(h.gh.reviews) != 0 || h.gh.posts != 1 || len(h.inbox.ackedLeases()) != 3 {
+		t.Fatalf("tasks %d reviews %d acked %v", len(h.runner.tasks), len(h.gh.reviews), h.inbox.ackedLeases())
 	}
 }
 
@@ -1055,31 +1272,28 @@ func TestTriggerStopsAtLeaseEnd(t *testing.T) {
 	}
 }
 
-// The control service confirms the lease right before the answer is
-// posted, extending one about to end: an event it took back meanwhile, as
-// when the owner changed the repository's rule, or one it can't confirm,
-// is left without posting.
-func TestTriggerKeepsLeaseToPost(t *testing.T) {
+// The control service records the post with the lease right before it
+// goes: an event it took back meanwhile, as when the owner changed the
+// repository's rule, or one it can't record the post of, is left without
+// posting, to be taken again after its lease.
+func TestTriggerRecordsPostWithLease(t *testing.T) {
 	for _, c := range []struct {
 		name     string
 		status   int
 		takeBack bool
 		posts    int
-	}{{"extended", 0, false, 1}, {"control service out of reach", http.StatusServiceUnavailable, false, 0}, {"taken back", 0, true, 0}} {
+	}{{"recorded", 0, false, 1}, {"control service out of reach", http.StatusServiceUnavailable, false, 0}, {"taken back", 0, true, 0}} {
 		h := newTriggerHarness(t)
 		ev := prEvent(6, nil)
 		h.runner.onTask = func() {
 			h.inbox.mu.Lock()
-			h.inbox.extendStatus = c.status
+			h.inbox.postStatus = c.status
 			h.inbox.lost[ev.lease()] = c.takeBack
 			h.inbox.mu.Unlock()
 		}
-		if c.name == "extended" {
-			ev.LeasedUntil = time.Now().Add(leaseMargin + 30*time.Second)
-		}
 		h.t.handleAll(context.Background(), []inboxEvent{ev})
-		if len(h.gh.reviews) != c.posts || len(h.inbox.ackedLeases()) != c.posts {
-			t.Fatalf("%s: reviews %d acked %v", c.name, len(h.gh.reviews), h.inbox.ackedLeases())
+		if len(h.gh.reviews) != c.posts || len(h.inbox.ackedLeases()) != c.posts || len(h.inbox.deferred) != 0 {
+			t.Fatalf("%s: reviews %d acked %v deferred %v", c.name, len(h.gh.reviews), h.inbox.ackedLeases(), h.inbox.deferred)
 		}
 	}
 }
@@ -1278,78 +1492,6 @@ func TestGitHubRetryAfter(t *testing.T) {
 	}
 }
 
-// A review is posted only while the pull request's diff is the one the
-// agent read: its base retargeted, or moved on and taking in some of the
-// pull request's commits, changes it with the same head, and the review
-// runs again later; a base that moved on with the diff unchanged doesn't.
-func TestTriggerRechecksTheDiff(t *testing.T) {
-	for name, c := range map[string]struct {
-		ref   string
-		tips  map[string]string
-		diffs map[string]string
-		posts int
-	}{
-		"unchanged":                 {"main", nil, nil, 1},
-		"retargeted":                {"release/1", map[string]string{"release/1": "rel1"}, map[string]string{"rel1...abc123": "diff --git a/other.go b/other.go\n"}, 0},
-		"base took in a commit":     {"main", map[string]string{"main": "base2"}, map[string]string{"base2...abc123": ""}, 0},
-		"base moved, diff the same": {"main", map[string]string{"main": "base2"}, nil, 1},
-	} {
-		h := newTriggerHarness(t)
-		h.runner.onTask = func() {
-			h.gh.mu.Lock()
-			h.gh.pr["base"] = map[string]any{"sha": "base1", "ref": c.ref, "repo": map[string]int{"id": 10}}
-			h.gh.tips, h.gh.diffs = c.tips, c.diffs
-			h.gh.mu.Unlock()
-		}
-		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		if len(h.gh.reviews) != c.posts || len(h.inbox.ackedLeases()) != c.posts || len(h.inbox.deferred) != 1-c.posts {
-			t.Fatalf("%s: reviews %d acked %v deferred %v", name, len(h.gh.reviews), h.inbox.ackedLeases(), h.inbox.deferred)
-		}
-	}
-}
-
-// The pull request is read again after the task: one that became a draft,
-// or was closed, meanwhile gets nothing posted, nor does a commit a newer
-// one replaced: a push's review is dropped, as the newer push has its own,
-// and an opening review is deferred, to review the newer commit; a mention
-// is still answered after a push.
-func TestTriggerRechecksPullRequestBeforePosting(t *testing.T) {
-	newer := map[string]any{"head": map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}}
-	for name, c := range map[string]struct {
-		change   map[string]any
-		comment  bool
-		action   string
-		posts    int
-		deferred int
-	}{
-		"draft":                   {map[string]any{"draft": true}, false, "opened", 0, 0},
-		"closed":                  {map[string]any{"state": "closed"}, false, "opened", 0, 0},
-		"newer commit, a push":    {newer, false, "synchronize", 0, 0},
-		"newer commit, opened":    {newer, false, "opened", 0, 1},
-		"newer commit, ready":     {newer, false, "ready_for_review", 0, 1},
-		"newer commit, a mention": {newer, true, "", 1, 0},
-		"closed, a mention":       {map[string]any{"state": "closed"}, true, "", 0, 0},
-		"unchanged":               {nil, false, "opened", 1, 0},
-	} {
-		h := newTriggerHarness(t)
-		h.runner.onTask = func() {
-			h.gh.mu.Lock()
-			maps.Copy(h.gh.pr, c.change)
-			h.gh.mu.Unlock()
-		}
-		ev := prEvent(1, nil)
-		ev.Action = c.action
-		if c.comment {
-			b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
-			ev = inboxEvent{ID: 1, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
-		}
-		h.t.handleAll(context.Background(), []inboxEvent{ev})
-		if got := len(h.gh.reviews) + len(h.gh.comments); len(h.runner.tasks) != 1 || got != c.posts || len(h.inbox.ackedLeases()) != 1-c.deferred || len(h.inbox.deferred) != c.deferred {
-			t.Fatalf("%s: tasks %d posts %d acked %v deferred %v", name, len(h.runner.tasks), got, h.inbox.ackedLeases(), h.inbox.deferred)
-		}
-	}
-}
-
 // handleAll handles events as run does once it pulled them, all leases
 // held at once and extended until each event is handled, and returns once
 // all are.
@@ -1395,43 +1537,6 @@ func TestDiffMark(t *testing.T) {
 	}
 }
 
-// Two events' reviews of one diff that end at once post one review: the
-// second checks for the first's only once it is posted, though their
-// agent, free again, ran the second's task meanwhile.
-func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
-	var once sync.Once
-	release := func() { once.Do(func() { close(h.gh.release) }) }
-	defer release()
-	ran := make(chan struct{}, 2)
-	h.runner.onTask = func() { ran <- struct{}{} }
-	first := make(chan struct{})
-	go func() {
-		defer close(first)
-		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	}()
-	<-h.gh.entered
-	second := make(chan struct{})
-	go func() {
-		defer close(second)
-		h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
-	}()
-	<-ran
-	<-ran
-	select {
-	case <-h.gh.entered:
-		t.Error("the second review posted while the first was posting")
-	case <-time.After(200 * time.Millisecond):
-	}
-	release()
-	<-first
-	<-second
-	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
-		t.Fatalf("reviews %d acked %v", len(h.gh.reviews), h.inbox.ackedLeases())
-	}
-}
-
 // The owner's rules may send a pull request to two agents: each reviews
 // its diff once, and a later event for either finds its own review.
 func TestTriggerReviewsOfOneDiffByEachAgent(t *testing.T) {
@@ -1453,32 +1558,11 @@ func TestTriggerReviewsOfOneDiffByEachAgent(t *testing.T) {
 	}
 }
 
-// A requested review of a cut diff is posted only on the diff it read: a
-// change past the cut shows in no comparison of the diffs, but in the
-// merge base, which an unrelated commit on the base keeps.
-func TestTriggerCutDiffRechecksBase(t *testing.T) {
+// The mark of a cut diff names its merge base, which an unrelated commit
+// on the base keeps: a change past the cut shows in no comparison of the
+// diffs, but in the merge base.
+func TestCutDiffMarkNamesMergeBase(t *testing.T) {
 	long := "diff --git a/main.go b/main.go\n+" + strings.Repeat("x", maxDiffBytes) + "\n"
-	for name, c := range map[string]struct {
-		mergeBases map[string]string
-		posted     bool
-	}{
-		"changed past the cut":  {mergeBases: map[string]string{"base1...abc123": "base1", "base2...abc123": "base2"}},
-		"unrelated base commit": {mergeBases: map[string]string{"base1...abc123": "fork1", "base2...abc123": "fork1"}, posted: true},
-	} {
-		h := newTriggerHarness(t)
-		h.gh.diffs = map[string]string{"base1...abc123": long, "base2...abc123": long}
-		h.gh.mergeBases = c.mergeBases
-		h.runner.onTask = func() {
-			h.gh.mu.Lock()
-			h.gh.tips = map[string]string{"main": "base2"}
-			h.gh.mu.Unlock()
-		}
-		h.t.handleAll(context.Background(), []inboxEvent{reviewRequest(1)})
-		if posted := len(h.gh.reviews) == 1; posted != c.posted || len(h.inbox.deferred) == len(h.gh.reviews) {
-			t.Errorf("%s: reviews %d deferred %v", name, len(h.gh.reviews), h.inbox.deferred)
-		}
-	}
-	// The mark of a cut diff names its merge base.
 	pr := pullRequest{HeadSHA: "abc123", Diff: long, DiffCut: true}
 	pr.BaseSHA, pr.MergeBase = "base1", "fork1"
 	one := diffMark(pr, "a")
@@ -1486,45 +1570,14 @@ func TestTriggerCutDiffRechecksBase(t *testing.T) {
 	if diffMark(pr, "a") != one {
 		t.Error("an unrelated base commit changed a cut diff's mark")
 	}
+	pr.MergeBase = "fork2"
+	if diffMark(pr, "a") == one {
+		t.Error("a new merge base kept a cut diff's mark")
+	}
 }
 
 // reviewRequest is a comment asking the App for a review.
 func reviewRequest(id int64) inboxEvent {
 	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99, "command": "review"})
 	return inboxEvent{ID: id, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
-}
-
-// A review that waited for another to post sees the pull request as it is
-// then: a push meanwhile sends it to the newer commit.
-func TestTriggerReviewRechecksAfterWaiting(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
-	var once sync.Once
-	release := func() { once.Do(func() { close(h.gh.release) }) }
-	defer release()
-	ran := make(chan struct{}, 2)
-	h.runner.onTask = func() { ran <- struct{}{} }
-	first := make(chan struct{})
-	go func() {
-		defer close(first)
-		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	}()
-	<-h.gh.entered
-	second := make(chan struct{})
-	go func() {
-		defer close(second)
-		h.t.handleAll(context.Background(), []inboxEvent{reviewRequest(2)})
-	}()
-	<-ran
-	<-ran
-	time.Sleep(50 * time.Millisecond)
-	h.gh.mu.Lock()
-	h.gh.pr["head"] = map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}}
-	h.gh.mu.Unlock()
-	release()
-	<-first
-	<-second
-	if len(h.gh.reviews) != 1 || len(h.inbox.deferred) != 1 || h.inbox.deferred[0] != reviewRequest(2).lease() {
-		t.Fatalf("reviews %d deferred %v", len(h.gh.reviews), h.inbox.deferred)
-	}
 }
