@@ -128,16 +128,21 @@ func (w *taskWrites) post(write githubWrite) (string, error) {
 		return "", fmt.Errorf("not posted, and nothing will be for this event: %s; end the task", o.skip)
 	case o.later != "":
 		return "", fmt.Errorf("not posted: %s; the node runs the task again later, so end this one", o.later)
+	case o.unknown():
+		// Before any "not posted": the post may have landed.
+		return "", fmt.Errorf("GitHub failed (%v), and may or may not have taken the %s; it counts as posted and is not posted again, so end the task", o.err, w.what())
 	case errors.Is(o.err, errLeaseEnding) || w.ctx.Err() != nil:
 		return "", errors.New("not posted: the node no longer holds the event; end the task")
 	case o.fixable():
 		return "", fmt.Errorf("not posted: GitHub refused the %s (%d: %s); fix it and post again: GitHub refuses, for one, an inline comment on a line outside the diff", w.what(), status.Status, status.Message)
-	case o.unknown():
-		return "", fmt.Errorf("GitHub failed (%v), and may or may not have taken the %s; it counts as posted and is not posted again, so end the task", o.err, w.what())
 	case status != nil && status.RetryAfter > 0:
 		return "", errors.New("not posted: GitHub limits the App's calls now; end the task, and the node tries again later")
 	case o.step != "post":
 		return "", fmt.Errorf("not posted: the node could not check the pull request on GitHub (%v); end the task, and the node tries again later", o.err)
+	case status == nil:
+		// The post never reached GitHub, such as a refused connection or
+		// no token to be had.
+		return "", fmt.Errorf("not posted: the node could not reach GitHub (%v); end the task, and the node tries again later", o.err)
 	}
 	return "", fmt.Errorf("not posted: GitHub refused the %s (%v); end the task", w.what(), o.err)
 }

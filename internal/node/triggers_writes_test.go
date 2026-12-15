@@ -638,3 +638,21 @@ func TestLaterAttemptLooksRightBeforePosting(t *testing.T) {
 		t.Fatalf("tasks %d comments %v acked %v", len(h.runner.tasks), h.gh.comments, h.inbox.ackedLeases())
 	}
 }
+
+// An agent's post that never reached GitHub says so, and leaves the event
+// to be tried again.
+func TestAgentPostNotSent(t *testing.T) {
+	var text string
+	var h *triggerHarness
+	h = newWritesHarness(t, func(s *mcp.ClientSession) {
+		text, _ = callTool(t, s, "post_review", map[string]any{"body": "Findings."})
+	})
+	h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}}
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	if !strings.Contains(text, "not posted: the node could not reach GitHub") {
+		t.Fatalf("text %q", text)
+	}
+	if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
+		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
+	}
+}
