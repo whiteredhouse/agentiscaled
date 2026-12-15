@@ -91,9 +91,9 @@ task the node:
   the code around the change. The copy holds only files and directories, no
   links, and is removed when the task ends. A task that can't get a directory
   of its own doesn't run, and the event is taken again later. A repository over
-  200 MB compressed, 1 GB or 100,000 files, or with too many skills for the task
-  to turn off, is not copied: the task gets an empty directory and reads files
-  through GitHub instead. The copy's own `CLAUDE.md`, `AGENTS.md` and
+  200 MB compressed, 1 GB or 100,000 files is not copied, nor for a Codex agent
+  one with more skills than Codex can turn off on its command line: the task
+  gets an empty directory and reads files through GitHub instead. The copy's own `CLAUDE.md`, `AGENTS.md` and
   skills came with the pull request, so the task loads none of them.
 - gives the agent an MCP server, `agentiscale-github`, whose one tool,
   `github_get`, reads GitHub with the node's token: the pull request, its files,

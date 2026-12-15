@@ -94,7 +94,8 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, why)
 		return
 	}
-	if _, ok := agentFor(ev, t.agents()); !ok {
+	taker, ok := agentFor(ev, t.agents())
+	if !ok {
 		// The control service sends an event only to the node that hosts
 		// its agent; one a reload took away, or drained, is left for later
 		// or to expire.
@@ -183,7 +184,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	var reads *taskReads
 	if t.grants != nil {
 		var err error
-		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr); err != nil {
+		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr, taker.Runtime); err != nil {
 			log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 			return
 		}
@@ -979,6 +980,8 @@ type taskReads struct {
 	copied bool
 	// instructions are the repository's own, from the base branch.
 	instructions repoInstructions
+	// runtime is the runtime of the agent the copy was made for.
+	runtime string
 }
 
 // prepareReads copies the repository at the pull request's head commit
@@ -986,8 +989,8 @@ type taskReads struct {
 // can't be copied, such as one too large, leaves the agent an empty
 // directory and its files to read through GitHub. Without a directory of
 // its own the task doesn't run.
-func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, pr pullRequest) (*taskReads, error) {
-	r := &taskReads{reads: githubReads{Repository: data.Repository, Number: data.Number, HeadSHA: pr.HeadSHA, Issues: linkedIssues(data.Repository, pr.Body, pr.Comment)}}
+func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, pr pullRequest, runtime string) (*taskReads, error) {
+	r := &taskReads{runtime: runtime, reads: githubReads{Repository: data.Repository, Number: data.Number, HeadSHA: pr.HeadSHA, Issues: linkedIssues(data.Repository, pr.Body, pr.Comment)}}
 	var mu sync.Mutex
 	current := *tok
 	r.token = func(ctx context.Context) (githubToken, error) {
@@ -1000,9 +1003,10 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		r.dir, err = t.github.checkout(ctx, tok, pr.HeadSHA)
 		return err
 	})
-	if err == nil {
-		// The runtime turns off each of the copy's skills by name on its
-		// command line (Codex), which holds only so much.
+	if err == nil && runtime == "codex" {
+		// Codex turns off each of the copy's skills by name on its
+		// command line, which holds only so much. Claude turns them all
+		// off with one flag.
 		if skills, serr := checkoutSkills(r.dir); serr != nil || len(disabledSkills(skills)) > maxSkillsArg {
 			os.RemoveAll(r.dir)
 			err = fmt.Errorf("too many skills to turn off (%d)", len(skills))
