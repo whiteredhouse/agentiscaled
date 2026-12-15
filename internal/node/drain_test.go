@@ -421,7 +421,12 @@ func TestAgentDrainWait(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		time.Sleep(time.Duration(slow.Load()))
+		// A slow answer ends early when the command stops asking.
+		select {
+		case <-time.After(time.Duration(slow.Load())):
+		case <-r.Context().Done():
+			return
+		}
 		if failing.Add(-1) >= 0 {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
@@ -469,13 +474,16 @@ func TestAgentDrainWait(t *testing.T) {
 	failing.Store(0)
 
 	// An answer that comes in after -timeout does not count as success.
-	slow.Store(int64(time.Second))
+	// The node takes a minute to answer, so a command that waits for the
+	// answer instead of its -timeout takes a minute too. The limit leaves
+	// a slow machine (-race, a loaded CI runner) seconds to give up.
+	slow.Store(int64(time.Minute))
 	start := time.Now()
 	out, err = run("drain", "codex", "-wait", "-timeout", "50ms")
 	if err == nil || !strings.Contains(err.Error(), "the node did not say within 50ms") {
 		t.Fatalf("late answer: %q %v", out, err)
 	}
-	if took := time.Since(start); took > 150*time.Millisecond {
+	if took := time.Since(start); took > 10*time.Second {
 		t.Fatalf("-timeout 50ms took %s: the question outlived it", took)
 	}
 	slow.Store(0)
