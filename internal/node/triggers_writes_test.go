@@ -136,7 +136,7 @@ func TestAgentGivesItsReview(t *testing.T) {
 			t.Fatalf("first %q, second %q, posts while the task ran %d", first, second, postsMeanwhile)
 		}
 		if len(h.inbox.recordedRuns) != 1 || h.inbox.recordedRuns[0].Kind != "review" || h.inbox.recordedRuns[0].Commit == "" ||
-			h.inbox.recordedRuns[0].Diff == "" || h.inbox.recordedRuns[0].Comments != 3 || h.inbox.outcomes[1] != runPosted || h.inbox.postedIDs[1] != 1 {
+			h.inbox.recordedRuns[0].Diff == "" || h.inbox.recordedRuns[0].Comments != 3 || h.inbox.outcomes[1] != runPosted || h.inbox.postedIDs[1] != "1" {
 			t.Fatalf("recorded %+v outcomes %v ids %v", h.inbox.recordedRuns, h.inbox.outcomes, h.inbox.postedIDs)
 		}
 		if len(h.gh.reviews) != 1 || len(h.gh.comments) != 0 {
@@ -346,8 +346,8 @@ func TestEventAfterItsPost(t *testing.T) {
 		h.inbox.mu.Lock()
 		outcome, id := h.inbox.outcomes[1], h.inbox.postedIDs[1]
 		h.inbox.mu.Unlock()
-		if outcome != c.outcome || (id != 0) != (c.outcome == runPosted) {
-			t.Fatalf("%s: outcome %q id %d", c.name, outcome, id)
+		if outcome != c.outcome || (id != "") != (c.outcome == runPosted) {
+			t.Fatalf("%s: outcome %q id %q", c.name, outcome, id)
 		}
 		if c.name == "rate limited" && (len(h.inbox.deferDelays) != 1 || h.inbox.deferDelays[0] != 7000) {
 			t.Fatalf("rate limited: delays %v", h.inbox.deferDelays)

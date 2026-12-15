@@ -342,10 +342,10 @@ func (c inboxClient) post(ctx context.Context, lease inboxLease, r inboxRun) (st
 // its post, runUnknown or runRefused for a post, or runSkipped or
 // runFailed with a reason code when it posted nothing. The lease need not
 // be live.
-func (c inboxClient) finish(ctx context.Context, lease inboxLease, state string, id int64, reason string) error {
+func (c inboxClient) finish(ctx context.Context, lease inboxLease, state, id, reason string) error {
 	leases := []inboxLease{lease}
 	outcome := map[string]any{"state": state}
-	if id > 0 {
+	if id != "" {
 		outcome["id"] = id
 	}
 	if reason != "" {
@@ -355,7 +355,7 @@ func (c inboxClient) finish(ctx context.Context, lease inboxLease, state string,
 		State string `json:"state"`
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/finish", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%d\n%s", state, id, reason)
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%s\n%s", state, id, reason)
 	}, map[string]any{"leases": leases, "outcome": outcome}, &out)
 	return err
 }

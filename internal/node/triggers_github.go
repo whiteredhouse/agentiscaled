@@ -306,7 +306,11 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 // posting counts as posted for the event, a deferral ends a run anyway,
 // and one left running ends lost or completed.
 func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, state string, id int64, reason string) {
-	if err := t.inbox.finish(ctx, ev.lease(), state, id, reason); err != nil && ctx.Err() == nil {
+	posted := ""
+	if id > 0 {
+		posted = strconv.FormatInt(id, 10)
+	}
+	if err := t.inbox.finish(ctx, ev.lease(), state, posted, reason); err != nil && ctx.Err() == nil {
 		log.Printf("triggers: %s: the control service did not take how the run ended (%s): %v", ev.Subject, state, err)
 	}
 }

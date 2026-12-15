@@ -58,7 +58,7 @@ type fakeInbox struct {
 	recordedDiffs []string
 	recordedRuns  []inboxRun
 	outcomes      map[int64]string
-	postedIDs     map[int64]int64
+	postedIDs     map[int64]string
 	// ended are the runs that posted nothing, as "state:reason", in order.
 	ended []string
 	// postStatus, when set, refuses post records with it.
@@ -66,7 +66,7 @@ type fakeInbox struct {
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
-	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]int64{}}
+	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}}
 	mux := http.NewServeMux()
 	leases := func(r *http.Request, kind string) ([]inboxLease, bool) {
 		var req struct {
@@ -226,7 +226,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			Leases  []inboxLease `json:"leases"`
 			Outcome struct {
 				State  string `json:"state"`
-				ID     int64  `json:"id"`
+				ID     string `json:"id"`
 				Reason string `json:"reason"`
 			} `json:"outcome"`
 		}
@@ -236,12 +236,12 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
 		}
 		o := req.Outcome
-		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%d\n%s", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason)) {
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason)) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
 		ended := o.State == "skipped" || o.State == "failed"
-		if (o.State == "posted") != (o.ID > 0) || ended != (o.Reason != "") ||
+		if (o.State == "posted") != (o.ID != "") || ended != (o.Reason != "") ||
 			!ended && o.State != "posted" && o.State != "unknown" && o.State != "refused" {
 			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad outcome"})
 			return
