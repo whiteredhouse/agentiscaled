@@ -382,6 +382,22 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		return turnResult{}, err
 	}
 	defer os.RemoveAll(tmp)
+	// Codex turns off a trigger task's skills by name on its command
+	// line, which holds only so much: with more, the run sets the
+	// repository's copy aside and works in an empty directory, reading
+	// files through GitHub. Deciding here, where the runtime is known,
+	// leaves nothing to change between the copy and the run.
+	if req.GitHub != nil {
+		if skills, err := checkoutSkills(dir); err != nil || len(disabledSkills(skills)) > maxSkillsArg {
+			empty := filepath.Join(tmp, "empty")
+			if err := os.Mkdir(empty, 0o700); err != nil {
+				return turnResult{}, err
+			}
+			gh := *req.GitHub
+			gh.Dir, gh.SetAside = empty, true
+			req.GitHub, dir = &gh, empty
+		}
+	}
 	last, schema := filepath.Join(tmp, "last-message.txt"), filepath.Join(tmp, "turn-schema.json")
 	if err := os.WriteFile(schema, []byte(turnSchema), 0o600); err != nil {
 		return turnResult{}, err
@@ -410,20 +426,28 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	if !r.policy.OwnerConfig {
 		args = append(args, "-c", `approval_policy="never"`)
 	}
-	if !r.policy.DirInstructions {
+	// A trigger task runs in a copy of the pull request's repository,
+	// whose instruction files and skills came with the pull request.
+	if !r.policy.DirInstructions || req.GitHub != nil {
 		args = append(args, "-c", "project_doc_max_bytes=0")
 	}
-	if !r.policy.DirSkills {
+	if !r.policy.DirSkills || req.GitHub != nil {
 		skills, err := checkoutSkills(dir)
 		if err != nil {
 			return turnResult{}, fmt.Errorf("look for skills in %s: %w", dir, err)
 		}
 		// No skill list in the instructions, and the checkout's own skills
-		// cannot be loaded, even when the request names one.
+		// cannot be loaded, even when the request names one. One argument
+		// holds only so much, and a run that can't turn them all off
+		// doesn't start.
+		disabled := disabledSkills(skills)
+		if len(disabled) > maxSkillsArg {
+			return turnResult{}, fmt.Errorf("%s has too many skills to turn off (%d)", dir, len(skills))
+		}
 		args = append(args,
 			"-c", "skills.include_instructions=false",
 			"-c", "skills.bundled.enabled=false",
-			"-c", "skills.config="+disabledSkills(skills))
+			"-c", "skills.config="+disabled)
 	}
 	args = append(args, "-c", `shell_environment_policy.inherit="core"`)
 	if !r.policy.OwnerConfig {
@@ -461,6 +485,13 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 			"-c", server+".bearer_token_env_var="+tomlString(networkTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
+	if gh := req.GitHub; gh != nil {
+		// Its tool only reads, within what the node allows the task.
+		server := "mcp_servers." + githubServerName
+		args = append(args, "-c", server+".url="+tomlString(gh.URL),
+			"-c", server+".bearer_token_env_var="+tomlString(githubTokenEnv),
+			"-c", server+`.default_tools_approval_mode="approve"`)
+	}
 	args = append(args, "--json", "--output-schema", schema, "--output-last-message", last)
 	args = append(args, r.extra...)
 	if req.Session != "" {
@@ -478,6 +509,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		cmd.Env = r.env.environ(os.Environ())
 	} else {
 		cmd.Env = codexEnv(os.Environ(), r.home)
+	}
+	if req.GitHub != nil {
+		cmd.Env = append(withoutEnv(cmd.Env, []string{githubTokenEnv}), githubTokenEnv+"="+req.GitHub.Token)
 	}
 	if req.Network != nil {
 		bearer, revoke, err := req.Network.runBearer()
@@ -685,6 +719,10 @@ func checkoutSkills(dir string) ([]string, error) {
 }
 
 // disabledSkills is the skills.config value that turns off each skill file.
+// maxSkillsArg bounds the skills.config argument, well under Linux's
+// limit on one argument (MAX_ARG_STRLEN, 128 KiB).
+const maxSkillsArg = 100 << 10
+
 func disabledSkills(paths []string) string {
 	entries := make([]string, len(paths))
 	for i, p := range paths {

@@ -32,6 +32,12 @@ const TriggerMetadataKey = "agentiscale.trigger"
 // an agent that answers to the name but has another ID refuses it.
 const TriggerAgentMetadataKey = "agentiscale.trigger_agent"
 
+// TriggerGrantMetadataKey is the message metadata key under which a node's
+// trigger task names the GitHub access the node made for it: the agent
+// claims it when it starts the task, and only the agent the task names
+// can.
+const TriggerGrantMetadataKey = "agentiscale.trigger_grant"
+
 // TriggersMetadataKey is the service metadata key under which a node lists
 // the trigger sources whose events it lets an agent take, separated by
 // commas, so the owner's console offers the agent for them.

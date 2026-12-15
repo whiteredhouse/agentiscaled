@@ -129,6 +129,11 @@ type taskRequest struct {
 	// which the runtime offers the agent as an MCP server. It works only
 	// while the turn runs.
 	Network *networkAccess
+	// GitHub, if set, is a trigger task's reads of GitHub, which the
+	// runtime offers the agent as an MCP server, and the run's directory
+	// is the repository's copy it names: one whose instruction files and
+	// skills came with the pull request, so the run loads none of them.
+	GitHub *githubAccess
 }
 
 func (r taskRequest) progress(line string) {
@@ -364,6 +369,9 @@ type agentService struct {
 	// network to each turn of its tasks that may delegate.
 	name    caller.AgentName
 	network *taskNetwork
+	// github serves trigger tasks' GitHub reads, which a task the node's
+	// trigger inbox sent claims (caller.TriggerGrantMetadataKey).
+	github *githubGrants
 
 	mu      sync.Mutex
 	current *agentRun
@@ -418,6 +426,9 @@ type agentRun struct {
 	started                     time.Time
 	// release ends the network's count of the turn (holdRun).
 	release func()
+	// github is the trigger task's GitHub access, claimed when it was
+	// admitted.
+	github *githubAccess
 	// clock is the task's time up to this turn, which began at started.
 	clock taskClock
 }
@@ -772,8 +783,13 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 				req.Network, release = access, revoke
 			}
 		}
+		dir := s.dir
+		if run.github != nil {
+			// Never the agent's own directory: the grant has one.
+			req.GitHub, dir = run.github, run.github.Dir
+		}
 		go func() {
-			out, err := s.rt.Run(runCtx, s.dir, req)
+			out, err := s.rt.Run(runCtx, dir, req)
 			release()
 			done <- runOutcome{out, err}
 		}()
@@ -1175,6 +1191,18 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	if s.current != nil {
 		return nil, prior, "refused: a task is already running; try again when it ends", nil
 	}
+	// A trigger task runs with the GitHub access its node made for it, or
+	// not at all: never in the agent's own directory instead of the
+	// repository's copy.
+	var github *githubAccess
+	if id, ok := execCtx.Message.Metadata[caller.TriggerGrantMetadataKey]; ok && prior == nil {
+		grant, _ := id.(string)
+		access, err := s.github.claim(grant, s.id)
+		if err != nil {
+			return nil, prior, "refused: " + err.Error(), nil
+		}
+		github = access
+	}
 	// Without the record a retry after a restart could run the task again,
 	// so a task that cannot be recorded does not start.
 	if err := s.delivered.record(sender, execCtx.Message.ID, execCtx.TaskID); err != nil {
@@ -1188,7 +1216,7 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	// The node waits for the turn until its task lets go of what it holds
 	// over its turns (endTask), which cancels what the task sent.
 	now := time.Now()
-	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now), release: s.network.holdRun()}
+	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now), release: s.network.holdRun(), github: github}
 	return s.current, prior, "", nil
 }
 

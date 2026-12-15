@@ -387,6 +387,7 @@ type fakeRunner struct {
 	agents   []string
 	agentIDs []string
 	triggers []string
+	grants   []string
 	answer   string
 	done     bool
 	err      error
@@ -401,7 +402,7 @@ type fakeRunner struct {
 	onTask func()
 }
 
-func (r *fakeRunner) runTask(ctx context.Context, agent, agentID, text, trigger string) (string, bool, error) {
+func (r *fakeRunner) runTask(ctx context.Context, agent, agentID, text, trigger, grant string) (string, bool, error) {
 	r.mu.Lock()
 	if r.refuse > 0 {
 		r.refuse--
@@ -412,6 +413,7 @@ func (r *fakeRunner) runTask(ctx context.Context, agent, agentID, text, trigger 
 	r.agents = append(r.agents, agent)
 	r.agentIDs = append(r.agentIDs, agentID)
 	r.triggers = append(r.triggers, trigger)
+	r.grants = append(r.grants, grant)
 	block, started, delay, onTask := r.block, r.started, r.delay, r.onTask
 	r.at++
 	r.most = max(r.most, r.at)
@@ -1103,7 +1105,7 @@ func TestAgentFor(t *testing.T) {
 // The prompt cuts a diff over the bound and says so.
 func TestTriggerPromptCutsDiff(t *testing.T) {
 	pr := pullRequest{Repository: "acme/app", Number: 7, Diff: strings.Repeat("x", 10), DiffCut: true}
-	if p := pr.prompt(prEvent(1, nil), githubEvent{Number: 7}); !strings.Contains(p, "cut here") || !strings.HasSuffix(p, "github>>>\n") {
+	if p := pr.prompt(prEvent(1, nil), githubEvent{Number: 7}, nil); !strings.Contains(p, "cut here") || !strings.HasSuffix(p, "github>>>\n") {
 		t.Fatalf("prompt %q", p)
 	}
 	if got := cut(strings.Repeat("é", 10), 5); !strings.HasSuffix(got, "[cut]") || strings.ToValidUTF8(got, "?") != got {
@@ -1181,7 +1183,7 @@ func TestCallerRunnerCancelsTheSentTask(t *testing.T) {
 	c := &fakeTaskClient{}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, done, err := (callerRunner{client: c}).runTask(ctx, "reviewer", "uid-1", "review", "github:acme/app"); err == nil || done {
+	if _, done, err := (callerRunner{client: c}).runTask(ctx, "reviewer", "uid-1", "review", "github:acme/app", ""); err == nil || done {
 		t.Fatalf("done %v err %v", done, err)
 	}
 	if len(c.sent) != 1 || c.sent[0][caller.TriggerMetadataKey] != "github:acme/app" || c.sent[0][caller.TriggerAgentMetadataKey] != "uid-1" {

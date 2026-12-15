@@ -350,14 +350,18 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	if tools, ok := claudeTools(r.def, allowed); ok {
 		args = append(args, "--tools", tools)
 	}
-	if req.Network != nil {
-		config, cleanup, err := claudeNetworkConfig(req.Network)
+	if req.Network != nil || req.GitHub != nil {
+		config, allowed, cleanup, err := claudeMCPConfig(req.Network, req.GitHub)
 		if err != nil {
 			return turnResult{}, err
 		}
 		defer cleanup()
-		args = append(args, "--mcp-config", config, "--allowedTools", "mcp__"+networkServerName)
+		args = append(args, "--mcp-config", config, "--allowedTools", strings.Join(allowed, ","))
 	}
+	// A trigger task runs in a copy of the pull request's repository,
+	// whose instruction files and skills came with the pull request.
+	dirInstructions := r.policy.DirInstructions && req.GitHub == nil
+	dirSkills := r.policy.DirSkills && req.GitHub == nil
 	if d := r.def; d != nil {
 		args = append(args, "--append-system-prompt", d.Instructions)
 		if d.WrittenFor == "claude" {
@@ -369,7 +373,7 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	if model := runModel(r.model, r.def, "claude"); model != "" {
 		args = append(args, "--model", model)
 	}
-	if !r.policy.DirSkills {
+	if !dirSkills {
 		args = append(args, "--disable-slash-commands")
 	}
 	args = append(args, r.extra...)
@@ -380,10 +384,10 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), r.config)
 	}
-	if !r.policy.DirInstructions {
+	if !dirInstructions {
 		cmd.Env = append(cmd.Env, "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1")
 	}
-	if !r.policy.DirSkills {
+	if !dirSkills {
 		cmd.Env = append(cmd.Env, "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1")
 	}
 	cmd.Stdin = strings.NewReader(taskPrompt(req))
@@ -546,36 +550,49 @@ func withoutEnv(environ, names []string) []string {
 	return env
 }
 
-// claudeNetworkConfig writes the MCP configuration that gives a run the
-// network (--mcp-config), readable only by the owner and outside the agent's
-// directory, so that the token is neither on the command line nor in the
-// files the agent works on. The token is the run's own (runBearer).
-// cleanup removes the file and revokes the token, so a later turn of the
-// task does not take it.
-func claudeNetworkConfig(n *networkAccess) (path string, cleanup func(), err error) {
-	bearer, revoke, err := n.runBearer()
-	if err != nil {
-		return "", nil, err
+// claudeMCPConfig writes the MCP configuration that gives a run the
+// node's servers: the network's agents (agentiscale-network) with the
+// run's own bearer, and a trigger task's GitHub reads (agentiscale-github),
+// in a file of its own outside the run's directory, and names their tools
+// for --allowedTools. cleanup removes the file and revokes the network's
+// bearer.
+func claudeMCPConfig(n *networkAccess, gh *githubAccess) (path string, allowed []string, cleanup func(), err error) {
+	servers := map[string]any{}
+	revoke := func() {}
+	if n != nil {
+		bearer, end, err := n.runBearer()
+		if err != nil {
+			return "", nil, nil, err
+		}
+		revoke = end
+		servers[networkServerName] = map[string]any{
+			"type": "http", "url": n.URL, "headers": map[string]string{"Authorization": "Bearer " + bearer},
+		}
+		allowed = append(allowed, "mcp__"+networkServerName)
+	}
+	if gh != nil {
+		servers[githubServerName] = map[string]any{
+			"type": "http", "url": gh.URL, "headers": map[string]string{"Authorization": "Bearer " + gh.Token},
+		}
+		allowed = append(allowed, "mcp__"+githubServerName)
 	}
 	dir, err := os.MkdirTemp("", "agentiscale-claude-")
 	if err != nil {
 		revoke()
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	cleanup = func() {
 		os.RemoveAll(dir)
 		revoke()
 	}
-	config, err := json.Marshal(map[string]any{"mcpServers": map[string]any{networkServerName: map[string]any{
-		"type": "http", "url": n.URL, "headers": map[string]string{"Authorization": "Bearer " + bearer},
-	}}})
+	config, err := json.Marshal(map[string]any{"mcpServers": servers})
 	if err == nil {
 		path = filepath.Join(dir, "mcp.json")
 		err = os.WriteFile(path, config, 0o600)
 	}
 	if err != nil {
 		cleanup()
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	return path, cleanup, nil
+	return path, allowed, cleanup, nil
 }
