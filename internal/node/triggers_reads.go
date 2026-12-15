@@ -499,8 +499,25 @@ func (g githubAPI) checkout(ctx context.Context, tok githubToken, sha string) (s
 // skillCopySuffix ends the name of a skill's SKILL.md in a copy.
 const skillCopySuffix = ".inert"
 
-// isSkillFile says the archive's file name is a skill's SKILL.md.
-func isSkillFile(name string) bool { return strings.EqualFold(path.Base(name), "SKILL.md") }
+// inertPath is where the archive's file (or directory, file false) name
+// goes in a copy: a skill's SKILL.md, and every name that already ends in
+// skillCopySuffix, get it added once more. So no runtime finds a skill to
+// load, and no two names in the archive share a path: a renamed skill
+// never lands on a file the repository holds.
+func inertPath(name string, file bool) string {
+	parts := strings.Split(name, "/")
+	for i, p := range parts {
+		last := i == len(parts)-1
+		if hasFoldSuffix(p, skillCopySuffix) || (last && file && strings.EqualFold(p, "SKILL.md")) {
+			parts[i] = p + skillCopySuffix
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func hasFoldSuffix(s, suffix string) bool {
+	return len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix)
+}
 
 // limitedReader fails, rather than ends, past its limit.
 type limitedReader struct {
@@ -525,9 +542,10 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 // directories, each inside dest, and skips links and anything else, so
 // nothing it writes leads outside dest. Every entry, skipped or not,
 // counts toward the limits, and so does what the archive decompresses to.
-// A skill's SKILL.md is written with skillCopySuffix added to its name, so
-// that a runtime finds no skill to load in the copy and none needs
-// turning off one by one, while the agent can still read it whole.
+// A skill's SKILL.md is written with skillCopySuffix added to its name
+// (inertPath), so that a runtime finds no skill to load in the copy and
+// none needs turning off one by one, while the agent can still read it
+// whole.
 func extractTarball(r io.Reader, dest string) error {
 	gz, err := gzip.NewReader(&limitedReader{r: r, left: maxCheckoutDownload})
 	if err != nil {
@@ -565,9 +583,7 @@ func extractTarball(r io.Reader, dest string) error {
 		if rest == "." || !filepath.IsLocal(filepath.FromSlash(rest)) {
 			continue
 		}
-		if isSkillFile(rest) {
-			rest += skillCopySuffix
-		}
+		rest = inertPath(rest, h.Typeflag == tar.TypeReg)
 		target := filepath.Join(dest, filepath.FromSlash(rest))
 		switch h.Typeflag {
 		case tar.TypeDir:

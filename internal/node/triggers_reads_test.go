@@ -119,6 +119,10 @@ func TestExtractTarball(t *testing.T) {
 		{name: "acme-app-abc123/src/a.go", body: "package src\n", typ: tar.TypeReg},
 		{name: "acme-app-abc123/.agents/skills/deploy/SKILL.md", body: "---\nname: deploy\n---\n", typ: tar.TypeReg},
 		{name: "acme-app-abc123/src/skill.md", body: "x", typ: tar.TypeReg},
+		{name: "acme-app-abc123/.agents/skills/deploy/SKILL.md.inert", body: "tracked", typ: tar.TypeReg},
+		{name: "acme-app-abc123/docs/SKILL.md/", typ: tar.TypeDir},
+		{name: "acme-app-abc123/docs/notes.INERT/", typ: tar.TypeDir},
+		{name: "acme-app-abc123/docs/notes.INERT/a", body: "y", typ: tar.TypeReg},
 		{name: "acme-app-abc123/link", link: outside, typ: tar.TypeSymlink},
 		{name: "acme-app-abc123/hard", link: "/etc/passwd", typ: tar.TypeLink},
 		{name: "acme-app-abc123/../../escape", body: "x", typ: tar.TypeReg},
@@ -138,9 +142,14 @@ func TestExtractTarball(t *testing.T) {
 		return nil
 	})
 	// Skills are kept under another name: no runtime finds one to load.
-	want := []string{".", ".agents", ".agents/skills", ".agents/skills/deploy", ".agents/skills/deploy/SKILL.md.inert", "main.go", "src", "src/a.go", "src/skill.md.inert"}
+	// A name that already ends in .inert gets another, so a renamed skill
+	// never meets a file the repository holds.
+	want := []string{".", ".agents", ".agents/skills", ".agents/skills/deploy", ".agents/skills/deploy/SKILL.md.inert", ".agents/skills/deploy/SKILL.md.inert.inert", "docs", "docs/SKILL.md", "docs/notes.INERT.inert", "docs/notes.INERT.inert/a", "main.go", "src", "src/a.go", "src/skill.md.inert"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("copy holds %v, want %v", got, want)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dest, ".agents/skills/deploy/SKILL.md.inert.inert")); string(b) != "tracked" {
+		t.Fatalf("the tracked .inert file holds %q", b)
 	}
 	if b, _ := os.ReadFile(filepath.Join(dest, "src", "a.go")); string(b) != "package src\n" {
 		t.Fatalf("a.go %q", b)

@@ -90,7 +90,8 @@ task the node:
   and runs the task there, read-only and confined to it, so the agent can read
   the code around the change. The copy holds only files and directories, no
   links, keeps each skill's `SKILL.md` as `SKILL.md.inert` so that nothing
-  loads it, and is removed when the task ends. A task that can't get a
+  loads it (a name that already ends in `.inert` gets one more, so no two
+  files meet), and is removed when the task ends. A task that can't get a
   directory of its own doesn't run, and the event is taken again later. A repository over 200 MB compressed,
   1 GB or 100,000 files is not copied: the task gets an empty directory and
   reads files through GitHub instead. The copy's own `CLAUDE.md`, `AGENTS.md` and
