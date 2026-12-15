@@ -594,8 +594,15 @@ func flagDataDir() string {
 	return nodestate.SelectedDataDir()
 }
 
+// loggingSetup serializes meshnode.SetupLogging: it reads and writes
+// go-log's process-wide config without a lock, and tests run nodes in
+// parallel in one process.
+var loggingSetup sync.Mutex
+
 func run(ctx context.Context, c config) error {
+	loggingSetup.Lock()
 	meshnode.SetupLogging(meshnode.LoggingOptions{Level: c.logLevel, Format: "text", RingBuffer: true})
+	loggingSetup.Unlock()
 
 	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
 		return err
