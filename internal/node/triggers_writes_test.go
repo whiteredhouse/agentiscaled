@@ -357,6 +357,9 @@ func TestEventAfterItsPost(t *testing.T) {
 		{"rate limited", func(h *triggerHarness) {
 			h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"7"}}
 		}, 0, 1, false, runRefused, true},
+		// The record was made but its answers were lost: nothing was
+		// posted, and the run says so.
+		{"record made, its answers lost", func(h *triggerHarness) { h.inbox.recordLost = true }, 0, 0, true, runRefused, true},
 		{"connection dropped after the request", func(h *triggerHarness) { h.gh.dropAfterPost = true }, 1, 0, true, runUnknown, false},
 		{"taken before the transport said it wrote it", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: takenUnseen{http.DefaultTransport}} }, 1, 0, true, runUnknown, false},
 		{"GitHub failed", func(h *triggerHarness) { h.gh.failAfterPost = 1 }, 1, 0, true, runUnknown, false},
@@ -381,6 +384,9 @@ func TestEventAfterItsPost(t *testing.T) {
 		}
 		// A later attempt posts only when the record was taken back.
 		h.t.github.http = githubHTTPClient
+		h.inbox.mu.Lock()
+		h.inbox.recordLost = false
+		h.inbox.mu.Unlock()
 		reviews := len(h.gh.reviews)
 		again := prEvent(1, nil)
 		again.Attempt = 2

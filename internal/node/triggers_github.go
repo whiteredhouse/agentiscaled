@@ -248,7 +248,11 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 	}
 	switch {
 	case err != nil:
+		// The record may have been made with both answers lost: nothing
+		// was posted, so the run says it was refused, or a later lease
+		// would take the record for a post and skip the event.
 		log.Printf("triggers: %s: the control service did not record the post of %s (%v); the event is taken again later", ev.Subject, what, err)
+		t.finish(ctx, ev, inboxOutcome{State: runRefused})
 		return
 	case state == postEarlier:
 		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")

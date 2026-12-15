@@ -65,6 +65,8 @@ type fakeInbox struct {
 	ended []string
 	// postStatus, when set, refuses post records with it.
 	postStatus int
+	// recordLost has post records made, but their answers lost.
+	recordLost bool
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
@@ -219,6 +221,10 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			delete(f.outcomes, l.ID)
 			f.recordedDiffs = append(f.recordedDiffs, rv.Diff)
 			f.recordedRuns = append(f.recordedRuns, rv)
+		}
+		if f.recordLost {
+			writeTestJSON(w, http.StatusBadGateway, map[string]string{"error": "answer lost"})
+			return
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"state": state})
 	})
