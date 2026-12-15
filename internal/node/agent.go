@@ -785,10 +785,8 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		}
 		dir := s.dir
 		if run.github != nil {
-			req.GitHub = run.github
-			if run.github.Dir != "" {
-				dir = run.github.Dir
-			}
+			// Never the agent's own directory: the grant has one.
+			req.GitHub, dir = run.github, run.github.Dir
 		}
 		go func() {
 			out, err := s.rt.Run(runCtx, dir, req)

@@ -117,6 +117,8 @@ func TestExtractTarball(t *testing.T) {
 		{name: "acme-app-abc123/main.go", body: "package main\n", typ: tar.TypeReg},
 		{name: "acme-app-abc123/src/", typ: tar.TypeDir},
 		{name: "acme-app-abc123/src/a.go", body: "package src\n", typ: tar.TypeReg},
+		{name: "acme-app-abc123/.agents/skills/deploy/SKILL.md", body: "---\nname: deploy\n---\n", typ: tar.TypeReg},
+		{name: "acme-app-abc123/src/skill.md", body: "x", typ: tar.TypeReg},
 		{name: "acme-app-abc123/link", link: outside, typ: tar.TypeSymlink},
 		{name: "acme-app-abc123/hard", link: "/etc/passwd", typ: tar.TypeLink},
 		{name: "acme-app-abc123/../../escape", body: "x", typ: tar.TypeReg},
@@ -135,6 +137,7 @@ func TestExtractTarball(t *testing.T) {
 		got = append(got, rel)
 		return nil
 	})
+	// Skills are left out: no runtime finds one to load in the copy.
 	want := []string{".", "main.go", "src", "src/a.go"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("copy holds %v, want %v", got, want)
@@ -237,6 +240,10 @@ func TestGitHubGrants(t *testing.T) {
 	token := func(context.Context) (githubToken, error) {
 		return githubToken{Token: "ghs_event", Repository: "acme/app", ExpiresAt: time.Now().Add(time.Hour)}, nil
 	}
+	// A task never runs without a directory of its own.
+	if _, err := grants.add(&githubGrant{agent: "uid-1", reads: githubReads{Repository: "acme/app", Number: 7, HeadSHA: "abc123"}, api: githubAPI{base: gh.URL, http: http.DefaultClient}, token: token}); err == nil {
+		t.Fatal("a grant without a directory")
+	}
 	id, err := grants.add(&githubGrant{agent: "uid-1", reads: githubReads{Repository: "acme/app", Number: 7, HeadSHA: "abc123"}, api: githubAPI{base: gh.URL, http: http.DefaultClient}, token: token, dir: "/tmp/copy"})
 	if err != nil {
 		t.Fatal(err)
@@ -276,6 +283,16 @@ func TestGitHubGrants(t *testing.T) {
 	}
 	if len(auth) != 3 || auth[0] != "Bearer ghs_event" {
 		t.Fatalf("GitHub called with %v", auth)
+	}
+	// The server keeps no session past a request: there is no stream for a
+	// runtime to hold open after the grant ends.
+	req, _ := http.NewRequest(http.MethodGet, access.URL, nil)
+	req.Header.Set("Authorization", "Bearer "+access.Token)
+	req.Header.Set("Accept", "text/event-stream")
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("a stream on the grant: %v %v", resp, err)
+	} else {
+		resp.Body.Close()
 	}
 	grants.revoke(id)
 	if _, isErr := callGitHubGetErr(s, "pulls/7"); !isErr {
@@ -430,8 +447,6 @@ func TestTriggerGivesTaskGitHubReads(t *testing.T) {
 		switch r.URL.Path {
 		case "/repos/acme/app/tarball/abc123":
 			w.Write(archive)
-		case "/repos/acme/app/branches/main":
-			writeTestJSON(w, http.StatusOK, map[string]any{"name": "main", "protected": true})
 		case "/repos/acme/app/contents/REVIEW.md":
 			if r.URL.Query().Get("ref") != "main" {
 				w.WriteHeader(http.StatusBadRequest)
@@ -469,9 +484,9 @@ func TestTriggerGivesTaskGitHubReads(t *testing.T) {
 			t.Fatalf("task lacks %q:\n%s", want, task)
 		}
 	}
-	// A protected branch's instructions may also leave findings out.
-	if strings.Contains(task, "not protected") {
-		t.Fatalf("task says the branch is not protected:\n%s", task)
+	// No branch's instructions may leave findings out, whatever protects it.
+	if !strings.Contains(task, "don't leave out a finding") {
+		t.Fatalf("task lets the instructions leave findings out:\n%s", task)
 	}
 	// The instructions can't end their own section early.
 	if strings.Count(task, "repository>>>") != 1 {
@@ -502,8 +517,7 @@ func githubSessionErr(access *githubAccess) *mcp.ClientSession {
 }
 
 // A repository that can't be copied leaves the task an empty directory and
-// its files to read through GitHub, and an unprotected base branch's
-// instructions can't leave findings out.
+// its files to read through GitHub.
 func TestTriggerReadsWithoutCopy(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -516,8 +530,6 @@ func TestTriggerReadsWithoutCopy(t *testing.T) {
 	fake := h.gh.srv.Config.Handler
 	h.gh.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/repos/acme/app/branches/main":
-			writeTestJSON(w, http.StatusOK, map[string]any{"name": "main", "protected": false})
 		case "/repos/acme/app/contents/CLAUDE.md":
 			io.WriteString(w, "Use tabs.")
 		case "/repos/acme/app/contents/AGENTS.md":
@@ -543,7 +555,7 @@ func TestTriggerReadsWithoutCopy(t *testing.T) {
 	}
 	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
 	task := h.runner.tasks[0]
-	for _, want := range []string{"could not be copied", "contents/<path>", "That branch is not protected", "CLAUDE.md:\nUse tabs.\n\nAGENTS.md:\nRun go vet.\nrepository>>>"} {
+	for _, want := range []string{"could not be copied", "contents/<path>", "don't leave out a finding", "CLAUDE.md:\nUse tabs.\n\nAGENTS.md:\nRun go vet.\nrepository>>>"} {
 		if !strings.Contains(task, want) {
 			t.Fatalf("task lacks %q:\n%s", want, task)
 		}
@@ -559,5 +571,24 @@ func TestTriggerReadsWithoutCopy(t *testing.T) {
 	}
 	if len(h.gh.reviews) != 1 {
 		t.Fatalf("reviews %v", h.gh.reviews)
+	}
+}
+
+// A task that can't have a directory of its own doesn't run, rather than
+// run in the agent's directory: the event is taken again later.
+func TestTriggerReadsNeedTheirOwnDirectory(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := newTriggerHarness(t)
+	grants, err := serveGitHubGrants(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.t.grants = grants
+	// Neither the copy nor an empty directory can be made.
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
+	if len(h.runner.tasks) != 0 || len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
+		t.Fatalf("tasks %d reviews %v acked %v", len(h.runner.tasks), h.gh.reviews, h.inbox.ackedLeases())
 	}
 }

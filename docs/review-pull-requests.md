@@ -89,7 +89,9 @@ task the node:
 - copies the repository at the pull request's head commit into a new directory
   and runs the task there, read-only and confined to it, so the agent can read
   the code around the change. The copy holds only files and directories, no
-  links, and is removed when the task ends. A repository over 200 MB compressed,
+  links and no skills (`SKILL.md` files, which the agent reads through GitHub
+  instead), and is removed when the task ends. A task that can't get a
+  directory of its own doesn't run, and the event is taken again later. A repository over 200 MB compressed,
   1 GB or 100,000 files is not copied: the task gets an empty directory and
   reads files through GitHub instead. The copy's own `CLAUDE.md`, `AGENTS.md` and
   skills came with the pull request, so the task loads none of them.
@@ -102,9 +104,9 @@ task the node:
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`
-  and `AGENTS.md`. When the base branch is not protected, anyone who can push
-  to it could have written them, so the task says to follow their checks but
-  not to leave out findings, or make them less important, because of them.
+  and `AGENTS.md`. Branch protection doesn't say who can push to a branch, so
+  the task says to follow their checks but not to leave out findings, or make
+  them less important, because of them.
 
 The node posts the answer, as before.
 

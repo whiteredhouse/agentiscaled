@@ -147,6 +147,10 @@ func (gs *githubGrants) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // add registers g for the agent with ID agent and returns the grant's ID,
 // which the task's message carries (caller.TriggerGrantMetadataKey).
 func (gs *githubGrants) add(g *githubGrant) (string, error) {
+	// A task runs in its own directory, never the agent's.
+	if g.dir == "" {
+		return "", errors.New("the task has no directory of its own")
+	}
 	id, err := randomHex(32)
 	if err != nil {
 		return "", err
@@ -169,7 +173,10 @@ func (gs *githubGrants) add(g *githubGrant) (string, error) {
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
 	})
-	g.handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	// Stateless: the server keeps no session past a request, so a revoked
+	// grant leaves nothing open behind it, whether or not the runtime
+	// closed its session.
+	g.handler = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
 	gs.mu.Lock()
 	gs.byID[id] = g
 	gs.byBearer[sha256.Sum256([]byte(bearer))] = g
@@ -485,6 +492,9 @@ func (g githubAPI) checkout(ctx context.Context, tok githubToken, sha string) (s
 	return dir, nil
 }
 
+// isSkillFile says the archive's file name is a skill's SKILL.md.
+func isSkillFile(name string) bool { return strings.EqualFold(path.Base(name), "SKILL.md") }
+
 // limitedReader fails, rather than ends, past its limit.
 type limitedReader struct {
 	r    io.Reader
@@ -506,7 +516,9 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 // extractTarball writes the files of GitHub's archive r under dest,
 // without the archive's top directory. It writes only regular files and
 // directories, each inside dest, and skips links and anything else, so
-// nothing it writes leads outside dest.
+// nothing it writes leads outside dest. It leaves out skills (SKILL.md
+// files), so that a runtime finds none to load in the copy and none needs
+// turning off one by one.
 func extractTarball(r io.Reader, dest string) error {
 	gz, err := gzip.NewReader(&limitedReader{r: r, left: maxCheckoutDownload})
 	if err != nil {
@@ -542,6 +554,9 @@ func extractTarball(r io.Reader, dest string) error {
 				return err
 			}
 		case tar.TypeReg:
+			if isSkillFile(rest) {
+				continue
+			}
 			files++
 			total += h.Size
 			if files > maxCheckoutFiles || total > maxCheckoutBytes || h.Size < 0 {
@@ -572,15 +587,12 @@ func extractTarball(r io.Reader, dest string) error {
 
 // repoInstructions are the repository's own instructions for a review,
 // from the pull request's base branch: REVIEW.md, for reviews alone, and
-// the root CLAUDE.md and AGENTS.md, its project instructions. Protected
-// says the base branch is protected, so only people its rules allow
-// wrote them.
+// the root CLAUDE.md and AGENTS.md, its project instructions.
 type repoInstructions struct {
-	Branch    string
-	Review    string
-	Claude    string
-	Agents    string
-	Protected bool
+	Branch string
+	Review string
+	Claude string
+	Agents string
 }
 
 func (i repoInstructions) empty() bool { return i.Review == "" && i.Claude == "" && i.Agents == "" }
@@ -589,18 +601,6 @@ func (i repoInstructions) empty() bool { return i.Review == "" && i.Claude == ""
 // that isn't there is none.
 func (g githubAPI) instructions(ctx context.Context, tok githubToken, branch string) (repoInstructions, error) {
 	out := repoInstructions{Branch: branch}
-	b, _, err := g.fetch(ctx, tok, fmt.Sprintf("/repos/%s/branches/%s", repoPath(tok.Repository), url.PathEscape(branch)), "application/vnd.github+json", 1<<20)
-	if err != nil && !isNotFound(err) {
-		return out, err
-	}
-	if err == nil {
-		var info struct {
-			Protected bool `json:"protected"`
-		}
-		if json.Unmarshal(b, &info) == nil {
-			out.Protected = info.Protected
-		}
-	}
 	for _, f := range []struct {
 		name string
 		into *string
