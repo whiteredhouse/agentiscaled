@@ -137,8 +137,8 @@ func TestExtractTarball(t *testing.T) {
 		got = append(got, rel)
 		return nil
 	})
-	// Skills are left out: no runtime finds one to load in the copy.
-	want := []string{".", "main.go", "src", "src/a.go"}
+	// Skills are kept under another name: no runtime finds one to load.
+	want := []string{".", ".agents", ".agents/skills", ".agents/skills/deploy", ".agents/skills/deploy/SKILL.md.inert", "main.go", "src", "src/a.go", "src/skill.md.inert"}
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("copy holds %v, want %v", got, want)
 	}
@@ -165,6 +165,21 @@ func TestExtractTarballLimits(t *testing.T) {
 		t.Fatalf("too many files: %v", err)
 	}
 	maxCheckoutFiles = files
+	// What the archive holds counts, even where nothing is written.
+	limit := maxCheckoutBytes
+	maxCheckoutBytes = 1 << 10
+	t.Cleanup(func() { maxCheckoutBytes = limit })
+	for name, entry := range map[string]tarEntry{
+		"outside the copy": {name: "r/../../a", body: strings.Repeat("x", 2<<10), typ: tar.TypeReg},
+		"top level":        {name: "a", body: strings.Repeat("x", 2<<10), typ: tar.TypeReg},
+		"skill":            {name: "r/SKILL.md", body: strings.Repeat("x", 2<<10), typ: tar.TypeReg},
+	} {
+		archive := testTarball(t, []tarEntry{entry})
+		if err := extractTarball(bytes.NewReader(archive), t.TempDir()); !errors.Is(err, errCheckoutTooLarge) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	maxCheckoutBytes = limit
 	download := maxCheckoutDownload
 	maxCheckoutDownload = 16
 	t.Cleanup(func() { maxCheckoutDownload = download })

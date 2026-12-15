@@ -50,11 +50,15 @@ var (
 	maxGitHubRead = 100 << 10
 	// maxCheckoutDownload bounds the repository's compressed archive,
 	// maxCheckoutBytes its files together and maxCheckoutFiles their
-	// number: a larger repository is not copied, and the agent reads its
+	// number (and twice that its entries of every kind): a larger
+	// repository is not copied, and the agent reads its
 	// files through github_get instead.
 	maxCheckoutDownload int64 = 200 << 20
 	maxCheckoutBytes    int64 = 1 << 30
 	maxCheckoutFiles          = 100000
+	// checkoutHeaderBytes is the room the archive's headers may take
+	// beside the files' contents.
+	checkoutHeaderBytes int64 = 64 << 20
 	// checkoutTimeout bounds the archive's download.
 	checkoutTimeout = 10 * time.Minute
 	// maxRepoInstructions bounds each of the repository's own
@@ -492,6 +496,9 @@ func (g githubAPI) checkout(ctx context.Context, tok githubToken, sha string) (s
 	return dir, nil
 }
 
+// skillCopySuffix ends the name of a skill's SKILL.md in a copy.
+const skillCopySuffix = ".inert"
+
 // isSkillFile says the archive's file name is a skill's SKILL.md.
 func isSkillFile(name string) bool { return strings.EqualFold(path.Base(name), "SKILL.md") }
 
@@ -516,17 +523,21 @@ func (l *limitedReader) Read(p []byte) (int, error) {
 // extractTarball writes the files of GitHub's archive r under dest,
 // without the archive's top directory. It writes only regular files and
 // directories, each inside dest, and skips links and anything else, so
-// nothing it writes leads outside dest. It leaves out skills (SKILL.md
-// files), so that a runtime finds none to load in the copy and none needs
-// turning off one by one.
+// nothing it writes leads outside dest. Every entry, skipped or not,
+// counts toward the limits, and so does what the archive decompresses to.
+// A skill's SKILL.md is written with skillCopySuffix added to its name, so
+// that a runtime finds no skill to load in the copy and none needs
+// turning off one by one, while the agent can still read it whole.
 func extractTarball(r io.Reader, dest string) error {
 	gz, err := gzip.NewReader(&limitedReader{r: r, left: maxCheckoutDownload})
 	if err != nil {
 		return fmt.Errorf("unreadable archive: %w", err)
 	}
 	defer gz.Close()
-	tr := tar.NewReader(gz)
-	var files int
+	// Headers, such as long names, take room of their own beside the
+	// files' contents.
+	tr := tar.NewReader(&limitedReader{r: gz, left: maxCheckoutBytes + checkoutHeaderBytes})
+	var entries, files int
 	var total int64
 	for {
 		h, err := tr.Next()
@@ -539,6 +550,13 @@ func extractTarball(r io.Reader, dest string) error {
 			}
 			return fmt.Errorf("unreadable archive: %w", err)
 		}
+		// The next call reads past this entry's contents whether or not
+		// it is written, so it counts either way.
+		entries++
+		total += h.Size
+		if entries > 2*maxCheckoutFiles || total > maxCheckoutBytes || h.Size < 0 {
+			return errCheckoutTooLarge
+		}
 		_, rest, ok := strings.Cut(h.Name, "/")
 		if !ok {
 			continue
@@ -547,6 +565,9 @@ func extractTarball(r io.Reader, dest string) error {
 		if rest == "." || !filepath.IsLocal(filepath.FromSlash(rest)) {
 			continue
 		}
+		if isSkillFile(rest) {
+			rest += skillCopySuffix
+		}
 		target := filepath.Join(dest, filepath.FromSlash(rest))
 		switch h.Typeflag {
 		case tar.TypeDir:
@@ -554,12 +575,7 @@ func extractTarball(r io.Reader, dest string) error {
 				return err
 			}
 		case tar.TypeReg:
-			if isSkillFile(rest) {
-				continue
-			}
-			files++
-			total += h.Size
-			if files > maxCheckoutFiles || total > maxCheckoutBytes || h.Size < 0 {
+			if files++; files > maxCheckoutFiles {
 				return errCheckoutTooLarge
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {

@@ -1030,7 +1030,7 @@ func (r *taskReads) close() {
 // repository's own instructions.
 func (r *taskReads) describe(b *strings.Builder, pr pullRequest) {
 	if r.copied {
-		fmt.Fprintf(b, "Your working directory is a read-only copy of %s at the pull request's head commit %s: read the code around the change there. The copy leaves out skills (SKILL.md files): read those with github_get (contents/<path>).", pr.Repository, pr.HeadSHA)
+		fmt.Fprintf(b, "Your working directory is a read-only copy of %s at the pull request's head commit %s: read the code around the change there. Skills (SKILL.md files) are in it as SKILL.md.inert, so that nothing loads them.", pr.Repository, pr.HeadSHA)
 	} else {
 		b.WriteString("The repository could not be copied for you: read its files with github_get (contents/<path>).")
 	}
