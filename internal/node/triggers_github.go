@@ -1001,14 +1001,6 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		return err
 	})
 	if err == nil {
-		// The runtime turns off each of the copy's skills by name on its
-		// command line (Codex), which holds only so much.
-		if skills, serr := checkoutSkills(r.dir); serr != nil || len(disabledSkills(skills)) > maxSkillsArg {
-			os.RemoveAll(r.dir)
-			err = fmt.Errorf("too many skills to turn off (%d)", len(skills))
-		}
-	}
-	if err == nil {
 		r.copied = true
 	} else {
 		log.Printf("triggers: %s: the repository is not copied for the task: %v", ev.Subject, err)

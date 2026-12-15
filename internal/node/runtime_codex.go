@@ -382,6 +382,22 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		return turnResult{}, err
 	}
 	defer os.RemoveAll(tmp)
+	// Codex turns off a trigger task's skills by name on its command
+	// line, which holds only so much: with more, the run sets the
+	// repository's copy aside and works in an empty directory, reading
+	// files through GitHub. Deciding here, where the runtime is known,
+	// leaves nothing to change between the copy and the run.
+	if req.GitHub != nil {
+		if skills, err := checkoutSkills(dir); err != nil || len(disabledSkills(skills)) > maxSkillsArg {
+			empty := filepath.Join(tmp, "empty")
+			if err := os.Mkdir(empty, 0o700); err != nil {
+				return turnResult{}, err
+			}
+			gh := *req.GitHub
+			gh.Dir, gh.SetAside = empty, true
+			req.GitHub, dir = &gh, empty
+		}
+	}
 	last, schema := filepath.Join(tmp, "last-message.txt"), filepath.Join(tmp, "turn-schema.json")
 	if err := os.WriteFile(schema, []byte(turnSchema), 0o600); err != nil {
 		return turnResult{}, err

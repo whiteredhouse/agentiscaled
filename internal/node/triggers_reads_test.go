@@ -609,9 +609,10 @@ func TestTriggerReadsNeedTheirOwnDirectory(t *testing.T) {
 	}
 }
 
-// A repository with more skills than a run can turn off is not copied: the
-// task gets an empty directory and reads files through GitHub, and Codex
-// refuses to start in a directory like it rather than load its skills.
+// The task's copy holds the repository's skills, whatever the runtime: a
+// Codex run with more than it can turn off sets the copy aside and works
+// in an empty directory, reading files through GitHub, rather than load
+// them or fail.
 func TestTriggerCopyWithTooManySkills(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -634,6 +635,7 @@ func TestTriggerCopyWithTooManySkills(t *testing.T) {
 		}
 		fake.ServeHTTP(w, r)
 	})
+	skills := -1
 	h.runner.onTask = func() {
 		h.runner.mu.Lock()
 		grant := h.runner.grants[len(h.runner.grants)-1]
@@ -643,13 +645,12 @@ func TestTriggerCopyWithTooManySkills(t *testing.T) {
 			t.Errorf("claim: %v", err)
 			return
 		}
-		if entries, err := os.ReadDir(access.Dir); err != nil || len(entries) != 0 {
-			t.Errorf("the task's directory holds %d entries (%v)", len(entries), err)
-		}
+		found, _ := os.ReadDir(filepath.Join(access.Dir, ".agents", "skills"))
+		skills = len(found)
 	}
 	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
-	if task := h.runner.tasks[0]; !strings.Contains(task, "could not be copied") {
-		t.Fatalf("task:\n%s", task)
+	if task := h.runner.tasks[0]; skills != 2000 || !strings.Contains(task, "read-only copy of acme/app") {
+		t.Fatalf("the copy held %d skills, task:\n%s", skills, task)
 	}
 
 	dir := t.TempDir()
@@ -660,10 +661,20 @@ func TestTriggerCopyWithTooManySkills(t *testing.T) {
 	command, record := fakeCodex(t, bin, fakeOutput{Out: codexThreadStarted, Final: "done"})
 	rt := &codexRuntime{command: command, home: filepath.Join(bin, "home"), policy: agentPolicy{DirInstructions: true, DirSkills: true}}
 	access := &githubAccess{URL: "http://127.0.0.1:1234/mcp", Token: "gh-bearer", Dir: dir}
-	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", GitHub: access}); err == nil || !strings.Contains(err.Error(), "too many skills") {
-		t.Fatalf("codex in a directory with too many skills: %v", err)
+	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", GitHub: access}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(record + ".args"); err == nil {
-		t.Fatal("codex started")
+	args := readRecord(t, record+".args")
+	if strings.Contains(args, dir) || strings.Contains(args, "SKILL.md") {
+		t.Fatalf("codex was given the copy or its skills: %q", args)
+	}
+	if prompt := readRecord(t, record+".prompt"); !strings.Contains(prompt, "its copy was set aside") {
+		t.Fatalf("prompt:\n%s", prompt)
+	}
+	// Other runs keep refusing a directory with more skills than they can
+	// turn off.
+	rt.policy.DirSkills = false
+	if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x"}); err == nil || !strings.Contains(err.Error(), "too many skills") {
+		t.Fatalf("codex in a directory with too many skills: %v", err)
 	}
 }

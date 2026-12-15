@@ -73,6 +73,9 @@ type githubAccess struct {
 	URL   string
 	Token string
 	Dir   string
+	// SetAside says the runtime set the copy aside and runs in an empty
+	// directory: Codex can't turn off that many of its skills.
+	SetAside bool
 }
 
 // githubGrants serves each trigger task's GitHub reads on a loopback port.
