@@ -475,15 +475,16 @@ func TestAgentDrainWait(t *testing.T) {
 
 	// An answer that comes in after -timeout does not count as success.
 	// The node takes a minute to answer, so a command that waits for the
-	// answer instead of its -timeout takes a minute too. The limit leaves
-	// a slow machine (-race, a loaded CI runner) seconds to give up.
+	// answer instead of its -timeout takes a minute too, and one that waits
+	// for the question's own time limit takes over two seconds. The limit
+	// leaves a slow machine (-race, a loaded CI runner) a second to give up.
 	slow.Store(int64(time.Minute))
 	start := time.Now()
 	out, err = run("drain", "codex", "-wait", "-timeout", "50ms")
 	if err == nil || !strings.Contains(err.Error(), "the node did not say within 50ms") {
 		t.Fatalf("late answer: %q %v", out, err)
 	}
-	if took := time.Since(start); took > 10*time.Second {
+	if took := time.Since(start); took > time.Second {
 		t.Fatalf("-timeout 50ms took %s: the question outlived it", took)
 	}
 	slow.Store(0)
