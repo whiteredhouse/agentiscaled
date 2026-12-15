@@ -408,6 +408,29 @@ func TestEventAfterItsPost(t *testing.T) {
 	}
 }
 
+// A post recorded as the event's handling is cancelled, with the answer
+// lost, is said refused all the same, so a later attempt posts.
+func TestCancelledRecordIsRefused(t *testing.T) {
+	h := newTriggerHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.inbox.recordLost, h.inbox.onRecord = true, cancel
+	h.t.handleAll(ctx, []inboxEvent{prEvent(1, nil)})
+	h.inbox.mu.Lock()
+	outcome := h.inbox.outcomes[1]
+	h.inbox.recordLost, h.inbox.onRecord = false, nil
+	h.inbox.mu.Unlock()
+	if len(h.gh.reviews) != 0 || outcome != runRefused {
+		t.Fatalf("reviews %d outcome %q", len(h.gh.reviews), outcome)
+	}
+	again := prEvent(1, nil)
+	again.Attempt = 2
+	h.t.handleAll(context.Background(), []inboxEvent{again})
+	if len(h.gh.reviews) != 1 {
+		t.Fatalf("the later attempt posted %d", len(h.gh.reviews))
+	}
+}
+
 // The control service names the diff its latest review of the pull
 // request was of, which GitHub may not list yet: another event of that
 // diff gets no review.

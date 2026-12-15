@@ -313,13 +313,22 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 	}
 }
 
+// triggerFinishTimeout bounds saying how a run ended.
+var triggerFinishTimeout = 10 * time.Second
+
 // finish tells the control service how ev's run ended, for the network's
 // history of its runs: how its post went (state, GitHub's ID), or why it
 // was skipped or failed (reason). A failure is only logged: a run left
 // posting counts as posted for the event, a deferral ends a run anyway,
 // and one left running ends lost or completed.
+//
+// It runs on its own short deadline, apart from ctx: a run's end is said
+// also when the lease was lost or the node is stopping, which cancel ctx,
+// as when a post was recorded just before and must be said refused.
 func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, o inboxOutcome) {
-	if err := t.inbox.finish(ctx, ev.lease(), o); err != nil && ctx.Err() == nil {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), triggerFinishTimeout)
+	defer cancel()
+	if err := t.inbox.finish(ctx, ev.lease(), o); err != nil {
 		log.Printf("triggers: %s: the control service did not take how the run ended (%s): %v", ev.Subject, o.State, err)
 	}
 }
