@@ -808,6 +808,8 @@ func run(ctx context.Context, c config) error {
 		return fmt.Errorf("start node API: %w", err)
 	}
 	defer srv.Close()
+	// inboxDone closes once the trigger inbox, if any, has ended its events.
+	var inboxDone chan struct{}
 	if host != nil {
 		localAPI, err := serveLocalHost(nodeCtx, node, nodeConfig, host, c.dataDir)
 		if err != nil {
@@ -834,7 +836,11 @@ func run(ctx context.Context, c config) error {
 				github: githubAPI{http: githubHTTPClient},
 				grants: host.github,
 			}
-			go inbox.run(nodeCtx)
+			inboxDone = make(chan struct{})
+			go func() {
+				defer close(inboxDone)
+				inbox.run(nodeCtx)
+			}()
 		}
 	}
 	log.Printf("agentiscaled running")
@@ -847,6 +853,16 @@ func run(ctx context.Context, c config) error {
 	}
 	stopNode()
 	stopAgents()
+	if inboxDone != nil {
+		// The inbox's events end before the node does: each says how its
+		// run ended, as a post recorded but never sent must, or a later
+		// lease would skip the review.
+		select {
+		case <-inboxDone:
+		case <-time.After(triggerFinishTimeout + 5*time.Second):
+			log.Printf("triggers: events still ending at shutdown; not waiting longer")
+		}
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
