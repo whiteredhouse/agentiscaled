@@ -221,6 +221,10 @@ type fakeGitHub struct {
 	postStatus int
 	// failAfterPost posts are taken but answered 502.
 	failAfterPost int
+	// postStatusOnce, when set, refuses the next post with it.
+	postStatusOnce int
+	// dropAfterPost has the next post's connection dropped unanswered.
+	dropAfterPost bool
 	// lateAfterPost, when set, has the next post answered 502 and shown
 	// only that long after.
 	lateAfterPost time.Duration
@@ -383,6 +387,20 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 					w.Header()[k] = v
 				}
 				writeTestJSON(w, status, map[string]string{"message": "API rate limit exceeded"})
+				return
+			}
+			if f.postStatusOnce != 0 {
+				status := f.postStatusOnce
+				f.postStatusOnce = 0
+				writeTestJSON(w, status, map[string]any{"message": "Unprocessable Entity", "errors": []string{"Line could not be resolved"}})
+				return
+			}
+			if f.dropAfterPost {
+				// The post reached GitHub, which took nothing, and the
+				// connection dropped before an answer.
+				f.dropAfterPost = false
+				conn, _, _ := w.(http.Hijacker).Hijack()
+				conn.Close()
 				return
 			}
 			if f.postStatus != 0 {
@@ -1457,9 +1475,9 @@ func TestDiffMark(t *testing.T) {
 	}
 }
 
-// Two events' reviews of one diff post one review: the second, coming
-// while the first posts, finds the first's sent, though GitHub doesn't
-// list it yet.
+// Two events' reviews of one diff that end at once post one review: the
+// second checks for the first's only once it is posted, though their
+// agent, free again, ran the second's task meanwhile.
 func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
@@ -1474,15 +1492,21 @@ func TestTriggerReviewsOfOneDiffPostOnce(t *testing.T) {
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 	}()
 	<-h.gh.entered
+	second := make(chan struct{})
+	go func() {
+		defer close(second)
+		h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
+	}()
 	<-ran
-	// The first is posting: the second finds its review sent, and skips
-	// without a task.
-	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
-	if got := h.inbox.ackedLeases(); len(got) != 1 || got[0].ID != 2 || len(ran) != 0 {
-		t.Fatalf("while the first posts: acked %v, tasks run %d", got, len(ran))
+	<-ran
+	select {
+	case <-h.gh.entered:
+		t.Error("the second review posted while the first was posting")
+	case <-time.After(200 * time.Millisecond):
 	}
 	release()
 	<-first
+	<-second
 	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
 		t.Fatalf("reviews %d acked %v", len(h.gh.reviews), h.inbox.ackedLeases())
 	}

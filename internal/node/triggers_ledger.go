@@ -11,7 +11,8 @@ import (
 // time after, so whether a post whose answer was lost (a 5xx, a dropped
 // connection) landed can't be learned from GitHub in time. The node
 // doesn't try: it keeps its own record of the posts it sent, from right
-// before each is sent, and counts one whose outcome is unknown as posted.
+// before each is sent, and counts one GitHub may have taken (its whole
+// request was written, and no answer, or a 5xx, came back) as posted.
 // An event's answer is posted at most once, and so is an agent's review
 // of a diff, whatever GitHub shows yet; a post GitHub surely refused is
 // struck off. GitHub's lists still count, for posts this node didn't
@@ -21,10 +22,27 @@ import (
 // the time GitHub takes to list it.
 var postLedgerTTL = 24 * time.Hour
 
-// postLedger is the posts the node sent, by key, with when.
+// postLedger is the posts the node sent, by key. Each entry belongs to the
+// write that made it (ledgerWrite): pending while that write's post is
+// on its way, then final once GitHub took it or may have. Only a final
+// entry counts as posted. A write rolls back only the pending entries it
+// made itself, never another write's, final or not.
 type postLedger struct {
-	mu   sync.Mutex
-	sent map[string]time.Time
+	mu      sync.Mutex
+	entries map[string]*ledgerEntry
+}
+
+type ledgerEntry struct {
+	owner *ledgerWrite
+	final bool
+	at    time.Time
+}
+
+// ledgerWrite is one post's entries in the ledger.
+type ledgerWrite struct {
+	l    *postLedger
+	keys []string
+	done bool
 }
 
 // eventPostKey names ev's answer; diffPostKey the agent's review of pr's
@@ -44,36 +62,69 @@ func postKeys(ev inboxEvent, data githubEvent, pr pullRequest) []string {
 	return keys
 }
 
-func (l *postLedger) mark(keys []string) {
+// begin makes a pending entry for each of keys that has none, owned by
+// the write it returns; a key another write holds stays that write's.
+func (l *postLedger) begin(keys []string) *ledgerWrite {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	if l.sent == nil {
-		l.sent = map[string]time.Time{}
+	if l.entries == nil {
+		l.entries = map[string]*ledgerEntry{}
 	}
-	for k, at := range l.sent {
-		if now.Sub(at) > postLedgerTTL {
-			delete(l.sent, k)
+	for k, e := range l.entries {
+		if e.final && now.Sub(e.at) > postLedgerTTL {
+			delete(l.entries, k)
 		}
 	}
+	w := &ledgerWrite{l: l}
 	for _, k := range keys {
-		l.sent[k] = now
+		if _, held := l.entries[k]; !held {
+			l.entries[k] = &ledgerEntry{owner: w, at: now}
+			w.keys = append(w.keys, k)
+		}
+	}
+	return w
+}
+
+// finish makes the write's entries final: its post counts as posted.
+func (w *ledgerWrite) finish() {
+	w.l.mu.Lock()
+	defer w.l.mu.Unlock()
+	if w.done {
+		return
+	}
+	w.done = true
+	now := time.Now()
+	for _, k := range w.keys {
+		if e := w.l.entries[k]; e != nil && e.owner == w {
+			e.final, e.at = true, now
+		}
 	}
 }
 
-func (l *postLedger) strike(keys []string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for _, k := range keys {
-		delete(l.sent, k)
+// rollback removes the write's entries, unless it finished: its post
+// surely didn't reach GitHub.
+func (w *ledgerWrite) rollback() {
+	w.l.mu.Lock()
+	defer w.l.mu.Unlock()
+	if w.done {
+		return
+	}
+	w.done = true
+	for _, k := range w.keys {
+		if e := w.l.entries[k]; e != nil && e.owner == w {
+			delete(w.l.entries, k)
+		}
 	}
 }
 
+// has reports whether a post under key counts as posted: its entry is
+// final, and recent.
 func (l *postLedger) has(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	at, ok := l.sent[key]
-	return ok && time.Since(at) <= postLedgerTTL
+	e := l.entries[key]
+	return e != nil && e.final && time.Since(e.at) <= postLedgerTTL
 }
 
 // postedFor reports whether ev's answer was posted: sent by this node, or,

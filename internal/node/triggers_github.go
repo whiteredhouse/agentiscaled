@@ -11,11 +11,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -253,8 +255,9 @@ type postOutcome struct {
 	unsure bool
 }
 
-// unknown says the post was sent and failed in a way that doesn't tell
-// whether GitHub took it: no answer, or GitHub's own failure.
+// unknown says the post's whole request was written to GitHub and failed
+// in a way that doesn't tell whether GitHub took it: no answer, or
+// GitHub's own failure.
 func (o postOutcome) unknown() bool { return o.unsure }
 
 // fixable says the post was refused for its content, which the agent can
@@ -338,8 +341,22 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 	if found, err := t.postedFor(ctx, ev, tok, data); err != nil || found {
 		return postOutcome{posted: found, step: "read", err: err}
 	}
-	keys := postKeys(ev, data, pr)
-	sent := false
+	// The post's entries in the ledger: pending from right before it is
+	// sent, final once GitHub took it or may have, else rolled back.
+	var entry *ledgerWrite
+	defer func() {
+		if entry != nil {
+			entry.rollback()
+		}
+	}()
+	// sent says the whole request was written to GitHub: a failure before
+	// that, such as a refused connection, surely posted nothing.
+	var sent atomic.Bool
+	traced := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(i httptrace.WroteRequestInfo) {
+		if i.Err == nil {
+			sent.Store(true)
+		}
+	}})
 	err = t.githubCall(ctx, ev, tok, func(tok githubToken) error {
 		// The post must end while the node holds the lease: after it,
 		// another node may have the event. The control service confirms
@@ -348,20 +365,16 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		if !t.confirmLease(ctx, ev.lease(), githubHTTPClient.Timeout) {
 			return errLeaseEnding
 		}
-		// Recorded before it is sent: from here on the post counts as
-		// sent, until GitHub surely refuses it.
-		t.ledger.mark(keys)
-		sent = true
-		return t.github.post(ctx, tok, ev, data, pr, w)
+		entry = t.ledger.begin(postKeys(ev, data, pr))
+		return t.github.post(traced, tok, ev, data, pr, w)
 	})
+	var status *githubStatusError
+	o := postOutcome{step: "post", err: err, unsure: err != nil && sent.Load() && (!errors.As(err, &status) || status.Status >= 500)}
+	if err == nil || o.unsure {
+		entry.finish()
+	}
 	if err == nil {
 		return postOutcome{posted: true}
-	}
-	var status *githubStatusError
-	o := postOutcome{step: "post", err: err, unsure: sent && (!errors.As(err, &status) || status.Status >= 500)}
-	if !o.unsure {
-		// GitHub took nothing, or nothing was sent.
-		t.ledger.strike(keys)
 	}
 	return o
 }

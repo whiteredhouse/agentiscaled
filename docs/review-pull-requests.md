@@ -120,10 +120,13 @@ task the node:
   pull request that moved on, or GitHub limiting the App, has the event run
   again later. GitHub lists a post only some time after it takes it,
   and takes no key to tell a repeated post apart, so the node keeps its own
-  record of the posts it sent, from right before each is sent. A post that
-  failed in a way that doesn't say whether GitHub took it (a server error or a
-  lost connection) counts as posted: the event gets nothing more, nor does the
-  diff from that agent, even before GitHub lists it. Nothing is posted twice,
+  record of the posts it sent, from right before each is sent. A post whose
+  whole request reached GitHub and then failed in a way that doesn't say
+  whether GitHub took it (a server error, or the connection lost before an
+  answer) counts as posted; one that never reached GitHub, or that GitHub
+  refused, doesn't, and the event is tried again. Once a post counts, the
+  event gets nothing more, nor does the diff from that agent, even before
+  GitHub lists it. Nothing is posted twice,
   at the cost of a review lost on the rare post GitHub failed and didn't take;
   `@agentiscale-net review` asks for it again.
 - puts the pull request's title, description and diff in the task, marked as

@@ -363,17 +363,31 @@ func TestUnknownPostCountsAsPosted(t *testing.T) {
 	}
 }
 
-// What the node remembers it sent: until GitHub surely refuses it, and
-// for a day.
+// What the node remembers it sent: a write's entries are pending, and
+// count for nothing, until it finishes; it rolls back only its own; a
+// final entry is remembered for a day.
 func TestPostLedger(t *testing.T) {
 	var l postLedger
-	l.mark([]string{"event 1", "diff a"})
-	if !l.has("event 1") || !l.has("diff a") || l.has("event 2") {
-		t.Fatal("marks")
+	first := l.begin([]string{"event 1", "diff a"})
+	if l.has("event 1") || l.has("diff a") {
+		t.Fatal("a pending entry counts")
 	}
-	l.strike([]string{"event 1"})
-	if l.has("event 1") || !l.has("diff a") {
-		t.Fatal("strike")
+	first.finish()
+	first.rollback()
+	if !l.has("event 1") || !l.has("diff a") {
+		t.Fatal("a finished write rolled back")
+	}
+	// Another write of the same diff holds only what it made.
+	second := l.begin([]string{"event 2", "diff a"})
+	second.rollback()
+	if l.has("event 2") || !l.has("diff a") {
+		t.Fatal("a rollback took another write's entry")
+	}
+	third := l.begin([]string{"event 3"})
+	third.rollback()
+	third.finish()
+	if l.has("event 3") {
+		t.Fatal("a rolled back write finished")
 	}
 	ttl := postLedgerTTL
 	postLedgerTTL = 0
@@ -381,11 +395,118 @@ func TestPostLedger(t *testing.T) {
 	if l.has("diff a") {
 		t.Fatal("remembered past its time")
 	}
-	l.mark([]string{"event 3"})
+	l.begin([]string{"event 4"})
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if _, ok := l.sent["diff a"]; ok {
+	if _, ok := l.entries["diff a"]; ok {
 		t.Fatal("not pruned")
+	}
+	if _, ok := l.entries["event 4"]; !ok {
+		t.Fatal("a pending entry pruned")
+	}
+}
+
+// A review whose post is on its way doesn't count for another event of
+// the same diff until GitHub took it: refused, it leaves the review to the
+// other event.
+func TestPendingPostDoesNotCount(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.entered, h.gh.release = make(chan struct{}, 2), make(chan struct{})
+	h.gh.postStatusOnce = http.StatusUnprocessableEntity
+	first := make(chan struct{})
+	go func() {
+		defer close(first)
+		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	}()
+	<-h.gh.entered
+	second := make(chan struct{})
+	go func() {
+		defer close(second)
+		h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
+	}()
+	// The second runs its task, then waits for the first's post.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		h.runner.mu.Lock()
+		n := len(h.runner.tasks)
+		h.runner.mu.Unlock()
+		if n == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(h.gh.release)
+			<-second
+			t.Fatalf("the second event ran no task while the first posted: acked %v", h.inbox.ackedLeases())
+		}
+	}
+	close(h.gh.release)
+	<-first
+	<-second
+	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 2 {
+		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
+	}
+}
+
+// A review asked for again in a comment, refused by GitHub, leaves the
+// earlier review of the diff counted: a later push doesn't post another
+// while GitHub doesn't list the first yet.
+func TestFailedReviewKeepsEarlierEntry(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.lateAfterPost = 500 * time.Millisecond
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "comment_id": 99, "command": "review"})
+	asked := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.gh.mu.Lock()
+	h.gh.postStatusOnce = http.StatusUnprocessableEntity
+	h.gh.mu.Unlock()
+	h.t.handleAll(context.Background(), []inboxEvent{asked})
+	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(3)})
+	if len(h.runner.tasks) != 2 {
+		t.Fatalf("tasks %d", len(h.runner.tasks))
+	}
+	time.Sleep(600 * time.Millisecond)
+	h.gh.mu.Lock()
+	defer h.gh.mu.Unlock()
+	if len(h.gh.reviews) != 1 || h.gh.posts != 2 {
+		t.Fatalf("reviews %v posts %d", h.gh.reviews, h.gh.posts)
+	}
+}
+
+// failPost fails every post before anything is sent, as a refused
+// connection does.
+type failPost struct{ next http.RoundTripper }
+
+func (f failPost) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPost {
+		return nil, errors.New("dial tcp: connection refused")
+	}
+	return f.next.RoundTrip(r)
+}
+
+// A post counts as sent only once its whole request was written: one that
+// never reached GitHub is tried again, and one whose connection dropped
+// after it reached GitHub counts as posted.
+func TestPostCountsOnceWritten(t *testing.T) {
+	h := newTriggerHarness(t)
+	client := h.t.github.http
+	h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}}
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 {
+		t.Fatalf("not sent: reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
+	}
+	h.t.github.http = client
+	again := prEvent(1, nil)
+	again.Attempt = 2
+	h.t.handleAll(context.Background(), []inboxEvent{again})
+	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("again: reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
+	}
+
+	h = newTriggerHarness(t)
+	h.gh.dropAfterPost = true
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	h.t.handleAll(context.Background(), []inboxEvent{pushEvent(2)})
+	if len(h.runner.tasks) != 1 || h.gh.posts != 1 || len(h.inbox.ackedLeases()) != 2 {
+		t.Fatalf("dropped: tasks %d posts %d acked %v", len(h.runner.tasks), h.gh.posts, h.inbox.ackedLeases())
 	}
 }
 
