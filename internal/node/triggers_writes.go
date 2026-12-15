@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"path"
 	"strings"
 	"sync"
@@ -37,10 +36,13 @@ var (
 
 // taskWrites is a trigger task's one answer to post. Writes run one at a
 // time, each to its end under the event's context, not the tool call's:
-// a runtime that drops the call, or stops, doesn't cut a post short and
-// leave it unknown. Once the task ends, close waits for a write in flight
-// and refuses any after, so what the agent posted is settled before the
-// node decides whether to post its final answer.
+// a runtime that drops the call, or stops, doesn't cut a post short. The
+// first post that settles the event, by posting or by deciding it
+// otherwise (triggerInbox.settle), ends the writes: only a post GitHub
+// refused for its content leaves them open, for the agent to fix it. Once
+// the task ends, close waits for a write in flight and refuses any after,
+// so the node knows what the agent's posts decided before it decides on
+// its own post.
 type taskWrites struct {
 	// review says the event gets a review (post_review), else a reply.
 	review bool
@@ -48,43 +50,43 @@ type taskWrites struct {
 	head   string
 	ctx    context.Context
 	// publish checks the pull request and posts w (triggerInbox.publish).
-	publish func(ctx context.Context, w githubWrite, unsure bool) postOutcome
+	publish func(ctx context.Context, w githubWrite) postOutcome
 
-	mu     sync.Mutex
-	posted bool
-	// unsure says a post failed in a way that doesn't tell whether GitHub
-	// took it: a later post, the node's too, looks for it first.
-	unsure bool
-	closed bool
+	mu sync.Mutex
+	// last is the outcome of the post that settled the event, when
+	// settled says one did.
+	last    postOutcome
+	settled bool
+	closed  bool
 }
 
 // newTaskWrites gives ev's task its answer to post, on pr as the task read
 // it.
 func (t *triggerInbox) newTaskWrites(ctx context.Context, ev inboxEvent, tok githubToken, data githubEvent, pr pullRequest) *taskWrites {
 	w := &taskWrites{review: !data.answers(), number: data.Number, head: pr.HeadSHA, ctx: ctx}
-	w.publish = func(ctx context.Context, write githubWrite, unsure bool) postOutcome {
+	w.publish = func(ctx context.Context, write githubWrite) postOutcome {
 		// Called under w.mu: tok is the writes' own.
-		return t.publish(ctx, ev, &tok, data, pr, write, unsure)
+		return t.publish(ctx, ev, &tok, data, pr, write)
 	}
 	return w
 }
 
-// close ends the task's writes, once a write in flight ended, and says
-// whether the answer was posted and whether a post's outcome is unknown.
-func (w *taskWrites) close() (posted, unsure bool) {
+// close ends the task's writes, once a write in flight ended, and gives
+// the outcome of the post that settled the event, if one did.
+func (w *taskWrites) close() (postOutcome, bool) {
 	if w == nil {
-		return false, false
+		return postOutcome{}, false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.closed = true
-	return w.posted, w.unsure
+	return w.last, w.settled
 }
 
 // closeWrites ends the task's writes (taskWrites.close).
-func (r *taskReads) closeWrites() (posted, unsure bool) {
+func (r *taskReads) closeWrites() (postOutcome, bool) {
 	if r == nil {
-		return false, false
+		return postOutcome{}, false
 	}
 	return r.writes.close()
 }
@@ -97,8 +99,8 @@ func (w *taskWrites) what() string {
 }
 
 // post posts write as the event's answer, and says what became of it, for
-// the agent: an error says it was not posted, why, and whether to try
-// again.
+// the agent: an error says it was not posted, or may not have been, why,
+// and whether to post again or end the task.
 func (w *taskWrites) post(write githubWrite) (string, error) {
 	if err := w.check(write); err != nil {
 		return "", err
@@ -108,15 +110,19 @@ func (w *taskWrites) post(write githubWrite) (string, error) {
 	switch {
 	case w.closed:
 		return "", errors.New("refused: the task has ended")
-	case w.posted:
+	case w.settled && w.last.posted:
 		return "", fmt.Errorf("refused: you posted this event's %s already, and an event gets one; end the task", w.what())
+	case w.settled:
+		return "", fmt.Errorf("refused: your earlier post settled this event, and nothing more is posted for it; end the task")
 	}
-	o := w.publish(w.ctx, write, w.unsure)
+	o := w.publish(w.ctx, write)
+	if !o.fixable() {
+		w.last, w.settled = o, true
+	}
 	var status *githubStatusError
 	errors.As(o.err, &status)
 	switch {
 	case o.posted:
-		w.posted = true
 		return fmt.Sprintf("Posted your %s on pull request #%d. You are done: end the task. Your final answer is not posted.", w.what(), w.number), nil
 	case o.skip != "":
 		return "", fmt.Errorf("not posted, and nothing will be for this event: %s; end the task", o.skip)
@@ -124,18 +130,16 @@ func (w *taskWrites) post(write githubWrite) (string, error) {
 		return "", fmt.Errorf("not posted: %s; the node runs the task again later, so end this one", o.later)
 	case errors.Is(o.err, errLeaseEnding) || w.ctx.Err() != nil:
 		return "", errors.New("not posted: the node no longer holds the event; end the task")
+	case o.fixable():
+		return "", fmt.Errorf("not posted: GitHub refused the %s (%d: %s); fix it and post again: GitHub refuses, for one, an inline comment on a line outside the diff", w.what(), status.Status, status.Message)
+	case o.unknown():
+		return "", fmt.Errorf("GitHub failed (%v), and may or may not have taken the %s; don't post again, and end the task: the node looks for it, and takes the event again if it isn't there", o.err, w.what())
 	case status != nil && status.RetryAfter > 0:
 		return "", errors.New("not posted: GitHub limits the App's calls now; end the task, and the node tries again later")
 	case o.step != "post":
-		return "", fmt.Errorf("not posted: the node could not check the pull request on GitHub (%v); you may post again", o.err)
-	case status != nil && status.Status == http.StatusUnprocessableEntity:
-		// GitHub refused the post's content, so it took nothing.
-		return "", fmt.Errorf("not posted: GitHub refused the %s (%d: %s); fix it and post again: GitHub refuses, for one, an inline comment on a line outside the diff", w.what(), status.Status, status.Message)
-	case status != nil && status.Status < 500:
-		return "", fmt.Errorf("not posted: GitHub refused the %s (%d: %s); end the task", w.what(), status.Status, status.Message)
+		return "", fmt.Errorf("not posted: the node could not check the pull request on GitHub (%v); end the task, and the node tries again later", o.err)
 	}
-	w.unsure = true
-	return "", fmt.Errorf("GitHub failed (%v), and may or may not have taken the %s; you may post again: the node looks for it first and posts nothing twice", o.err, w.what())
+	return "", fmt.Errorf("not posted: GitHub refused the %s (%v); end the task", w.what(), o.err)
 }
 
 // check refuses an answer past the limits, or one GitHub would refuse for

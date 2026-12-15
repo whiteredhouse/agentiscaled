@@ -192,15 +192,15 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	agent, answer, done, err := t.dispatch(ctx, ev, data.Repository, pr.prompt(ev, data, reads), reads)
 	// No write of the agent's runs from here on, and one it started has
-	// ended: what it posted is settled.
-	posted, unsure := reads.closeWrites()
-	switch {
-	case posted:
-		// The event's answer is on the pull request, whatever became of
-		// the task after: the agent's final answer is not posted.
-		log.Printf("triggers: %s: agent %s posted its own answer", ev.Subject, agent)
-		t.ack(ctx, ev)
+	// ended. Once the agent posted, or a post of its settled the event
+	// another way (the pull request moved on or closed, GitHub limited the
+	// App, the outcome is unknown), the event goes as that post decided,
+	// whatever became of the task after: its final answer is not posted.
+	if o, settled := reads.closeWrites(); settled {
+		t.settle(ctx, ev, &tok, data, "agent "+agent+"'s own post", o)
 		return
+	}
+	switch {
 	case ctx.Err() != nil:
 		// The lease was lost or the node is stopping: nothing is posted.
 		return
@@ -211,11 +211,6 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	case err != nil:
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		return
-	case unsure && (!done || strings.TrimSpace(answer) == ""):
-		// The agent's post may not have landed, and there is nothing to
-		// post in its place: the next attempt looks for it first.
-		log.Printf("triggers: %s: agent %s's post may not have reached GitHub; the event is taken again later", ev.Subject, agent)
-		return
 	case !done || strings.TrimSpace(answer) == "":
 		// The task ran and ended without an answer: running it again
 		// would most likely end the same.
@@ -225,10 +220,25 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	}
 	// The agent posted nothing: the node posts its final answer, through
 	// the same checks as a post of the agent's.
-	o := t.publish(ctx, ev, &tok, data, pr, githubWrite{Body: answer, fallback: true}, unsure)
+	t.settle(ctx, ev, &tok, data, "agent "+agent+"'s answer", t.publish(ctx, ev, &tok, data, pr, githubWrite{Body: answer, fallback: true}))
+}
+
+// postSettleWait is how long the node waits, after a post whose outcome
+// is unknown, before it looks for the post: past the 10 seconds GitHub
+// takes at most on a REST call, after which it ends it, and some time
+// for the post to show in the pull request's lists.
+var postSettleWait = 30 * time.Second
+
+// settle handles ev as a post of its answer, what, decided (publish): the
+// one place an event's fate after a post is decided, whether the agent or
+// the node posted. A post whose outcome is unknown is never followed by
+// another in this attempt: the node waits until GitHub has surely ended
+// it, then looks for it, and leaves the event to its next attempt when
+// it isn't there.
+func (t *triggerInbox) settle(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, what string, o postOutcome) {
 	switch {
 	case o.posted:
-		log.Printf("triggers: %s: posted agent %s's answer", ev.Subject, agent)
+		log.Printf("triggers: %s: posted %s", ev.Subject, what)
 		t.ack(ctx, ev)
 	case o.skip != "":
 		t.skip(ctx, ev, o.skip)
@@ -236,7 +246,27 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.deferFor(ctx, ev, triggerBusyDefer, o.later)
 	case ctx.Err() != nil:
 	case errors.Is(o.err, errLeaseEnding):
-		log.Printf("triggers: %s: the lease ends before the answer could be posted; the event is taken again later", ev.Subject)
+		log.Printf("triggers: %s: the lease ends before %s could be posted; the event is taken again later", ev.Subject, what)
+	case o.unknown():
+		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); looking for it in %s", ev.Subject, what, o.err, postSettleWait)
+		if !sleepCtx(ctx, postSettleWait) {
+			return
+		}
+		var found bool
+		err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+			found, err = t.github.posted(ctx, tok, ev, data)
+			return err
+		})
+		switch {
+		case err != nil:
+			t.githubFailed(ctx, ev, "read", err)
+		case found:
+			log.Printf("triggers: %s: posted %s", ev.Subject, what)
+			t.ack(ctx, ev)
+		default:
+			// Its next attempt looks for it again before it posts.
+			log.Printf("triggers: %s: %s is not on the pull request; the event is taken again later", ev.Subject, what)
+		}
 	case o.err != nil:
 		t.githubFailed(ctx, ev, o.step, o.err)
 	}
@@ -254,16 +284,34 @@ type postOutcome struct {
 	err    error
 }
 
+// unknown says the post failed in a way that doesn't tell whether GitHub
+// took it: no answer, or GitHub's own failure.
+func (o postOutcome) unknown() bool {
+	if o.step != "post" || o.err == nil || errors.Is(o.err, errLeaseEnding) {
+		return false
+	}
+	var status *githubStatusError
+	return !errors.As(o.err, &status) || status.Status >= 500
+}
+
+// fixable says the post was refused for its content, which the agent can
+// change and post again: GitHub took nothing, and the event's fate is
+// open.
+func (o postOutcome) fixable() bool {
+	var status *githubStatusError
+	return o.step == "post" && errors.As(o.err, &status) && status.Status == http.StatusUnprocessableEntity
+}
+
 // publish posts w as the event's answer if the pull request, as it is
 // now, may still get it: the one way anything is posted for an event,
 // whether the agent posts it or the node posts the agent's final answer.
 // It checks, one review of the pull request at a time, that the pull
 // request is open and no draft; that a review's head commit is the one
 // the task read and its diff the same; that the App hasn't reviewed the
-// diff already; when an earlier post's outcome is unknown (unsure), that
-// it didn't land; and that the node holds the event's lease to the end of
+// diff already; on a later attempt, that an earlier one's post hasn't
+// shown up since; and that the node holds the event's lease to the end of
 // the post.
-func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, pr pullRequest, w githubWrite, unsure bool) postOutcome {
+func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, pr pullRequest, w githubWrite) postOutcome {
 	read := func(err error) postOutcome { return postOutcome{step: "read", err: err} }
 	if !data.answers() {
 		// Two events' reviews of one diff may end at once: one checks and
@@ -275,9 +323,9 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		}
 		defer unlock()
 	}
-	if unsure {
-		// An earlier post failed in a way that doesn't say whether GitHub
-		// took it: if it did, the answer is posted, whatever the pull
+	if ev.Attempt > 1 {
+		// An earlier attempt's post, which it lost the answer to, may show
+		// up only now: if it did, the answer is posted, whatever the pull
 		// request is now.
 		var found bool
 		err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {

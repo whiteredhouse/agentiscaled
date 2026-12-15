@@ -115,9 +115,13 @@ task the node:
   Either posts once per event. Right before posting, the node makes the same
   checks as for its own post: it still holds the event, the pull request is
   open, its head is the commit the agent read and its diff hasn't changed, and
-  the agent hasn't reviewed that diff already. A post GitHub may or may not
-  have taken is looked for before anything else is posted for the event, so
-  nothing is posted twice.
+  the agent hasn't reviewed that diff already. What the agent's post decides
+  holds for the event, also when the agent then ends without an answer: a
+  pull request that moved on, or GitHub limiting the App, has the event run
+  again later. After a post GitHub may or may not have taken, nothing more is
+  posted for the event until it is known: the node waits until GitHub has
+  surely ended the post and looks for it, and the event's next attempt looks
+  again before it posts, so nothing is posted twice.
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`

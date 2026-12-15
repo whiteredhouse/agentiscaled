@@ -308,8 +308,8 @@ func TestAgentPostGitHubRefusal(t *testing.T) {
 }
 
 // A post whose outcome is unknown, GitHub having taken it but its answer
-// lost, is looked for before anything else is posted: neither the agent's
-// next post nor the node's fallback posts it twice.
+// lost, is never followed by another post in the attempt, the agent's or
+// the node's: the node waits, then finds it, and the event is done.
 func TestAgentPostUnknownOutcome(t *testing.T) {
 	for _, retry := range []bool{false, true} {
 		var first, second string
@@ -324,10 +324,10 @@ func TestAgentPostUnknownOutcome(t *testing.T) {
 			}
 		})
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-		if !strings.Contains(first, "may or may not have taken the review") {
+		if !strings.Contains(first, "may or may not have taken the review") || !strings.Contains(first, "don't post again") {
 			t.Fatalf("first %q", first)
 		}
-		if retry && !strings.Contains(second, "Posted your review") {
+		if retry && !strings.Contains(second, "settled this event") {
 			t.Fatalf("second %q", second)
 		}
 		if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Once.") || len(h.inbox.ackedLeases()) != 1 {
@@ -336,11 +336,84 @@ func TestAgentPostUnknownOutcome(t *testing.T) {
 	}
 }
 
+// A post GitHub took but shows only a while later gets no second post,
+// though the node's first look would miss it: the node posts nothing
+// more in the attempt, looks once GitHub has surely ended the post, and
+// a later attempt looks again right before it posts.
+func TestAgentPostShowsLate(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		late time.Duration
+		acks int
+	}{
+		{"shows before the node looks", 20 * time.Millisecond, 1},
+		{"shows only after", 300 * time.Millisecond, 0},
+	} {
+		var h *triggerHarness
+		h = newWritesHarness(t, func(s *mcp.ClientSession) {
+			h.gh.mu.Lock()
+			h.gh.lateAfterPost = c.late
+			h.gh.mu.Unlock()
+			callTool(t, s, "post_review", map[string]any{"body": "Once."})
+		})
+		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+		time.Sleep(c.late)
+		h.gh.mu.Lock()
+		reviews := len(h.gh.reviews)
+		h.gh.mu.Unlock()
+		if reviews != 1 || len(h.inbox.ackedLeases()) != c.acks {
+			t.Fatalf("%s: reviews %v acked %v", c.name, h.gh.reviews, h.inbox.ackedLeases())
+		}
+		if c.acks == 1 {
+			continue
+		}
+		// The next attempt finds it, before or after its task.
+		ev := prEvent(1, nil)
+		ev.Attempt = 2
+		h.t.handleAll(context.Background(), []inboxEvent{ev})
+		if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 1 {
+			t.Fatalf("%s: retry: reviews %v acked %v", c.name, h.gh.reviews, h.inbox.ackedLeases())
+		}
+	}
+}
+
+// What an agent's post decided about the event holds when the agent ends
+// without a final answer: a pull request that moved on, or GitHub's limit
+// on the App's calls, has the event run again later, not dropped.
+func TestAgentPostDecidesWithoutAnswer(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		setup func(f *fakeGitHub)
+	}{
+		{"head moved", func(f *fakeGitHub) { f.pr["head"] = map[string]any{"sha": "def456", "repo": map[string]int{"id": 10}} }},
+		{"rate limited", func(f *fakeGitHub) {
+			f.limited, f.limit = 1, http.Header{"Retry-After": {"60"}}
+		}},
+	} {
+		var text string
+		var h *triggerHarness
+		h = newWritesHarness(t, func(s *mcp.ClientSession) {
+			h.gh.mu.Lock()
+			c.setup(h.gh)
+			h.gh.mu.Unlock()
+			text, _ = callTool(t, s, "post_review", map[string]any{"body": "Findings."})
+		})
+		h.runner.answer = ""
+		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+		if !strings.Contains(text, "not posted") || !strings.Contains(text, "end ") {
+			t.Fatalf("%s: %q", c.name, text)
+		}
+		if len(h.gh.reviews) != 0 || len(h.inbox.ackedLeases()) != 0 || len(h.inbox.deferred) != 1 {
+			t.Fatalf("%s: reviews %v acked %v deferred %v", c.name, h.gh.reviews, h.inbox.ackedLeases(), h.inbox.deferred)
+		}
+	}
+}
+
 // Writes end with the task: a write in flight ends before the node
 // decides on its fallback, and none runs after.
 func TestTaskWritesEndWithTheTask(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
-	w := &taskWrites{review: true, number: 7, ctx: context.Background(), publish: func(context.Context, githubWrite, bool) postOutcome {
+	w := &taskWrites{review: true, number: 7, ctx: context.Background(), publish: func(context.Context, githubWrite) postOutcome {
 		close(entered)
 		<-release
 		return postOutcome{posted: true}
@@ -349,8 +422,8 @@ func TestTaskWritesEndWithTheTask(t *testing.T) {
 	<-entered
 	closed := make(chan bool)
 	go func() {
-		posted, _ := w.close()
-		closed <- posted
+		o, settled := w.close()
+		closed <- settled && o.posted
 	}()
 	select {
 	case <-closed:
@@ -365,7 +438,7 @@ func TestTaskWritesEndWithTheTask(t *testing.T) {
 		t.Fatalf("a post after the task: %v", err)
 	}
 	var none *taskReads
-	if posted, unsure := none.closeWrites(); posted || unsure {
+	if _, settled := none.closeWrites(); settled {
 		t.Fatal("a task without reads posted")
 	}
 }
@@ -411,28 +484,5 @@ func TestTaskWritesOutliveTheCall(t *testing.T) {
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 	if len(h.gh.reviews) != 1 || !strings.HasPrefix(h.gh.reviews[0]["body"], "Dropped call.") || len(h.inbox.ackedLeases()) != 1 {
 		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
-	}
-}
-
-// A post whose outcome is unknown, with no final answer to post in its
-// place, leaves the event to its next attempt, which finds the post.
-func TestAgentPostUnknownWithoutAnswer(t *testing.T) {
-	var h *triggerHarness
-	h = newWritesHarness(t, func(s *mcp.ClientSession) {
-		h.gh.mu.Lock()
-		h.gh.failAfterPost = 1
-		h.gh.mu.Unlock()
-		callTool(t, s, "post_review", map[string]any{"body": "Once."})
-	})
-	h.runner.done = false
-	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 0 {
-		t.Fatalf("reviews %v acked %v", h.gh.reviews, h.inbox.ackedLeases())
-	}
-	ev := prEvent(1, nil)
-	ev.Attempt = 2
-	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if len(h.runner.tasks) != 1 || len(h.gh.reviews) != 1 || len(h.inbox.ackedLeases()) != 1 {
-		t.Fatalf("retry: tasks %d reviews %v acked %v", len(h.runner.tasks), h.gh.reviews, h.inbox.ackedLeases())
 	}
 }

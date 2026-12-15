@@ -221,6 +221,9 @@ type fakeGitHub struct {
 	postStatus int
 	// failAfterPost posts are taken but answered 502.
 	failAfterPost int
+	// lateAfterPost, when set, has the next post answered 502 and shown
+	// only that long after.
+	lateAfterPost time.Duration
 	// limited posts are refused as rate limited, with limit's headers.
 	limited int
 	limit   http.Header
@@ -377,6 +380,19 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 				return
 			}
 			body["user_type"] = "Bot"
+			if f.lateAfterPost > 0 {
+				// GitHub takes the post, but it shows only after a while,
+				// and the answer is lost.
+				late := f.lateAfterPost
+				f.lateAfterPost = 0
+				time.AfterFunc(late, func() {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					*into = append(*into, body)
+				})
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
 			*into = append(*into, body)
 			if f.failAfterPost > 0 {
 				// GitHub took the post but the answer was lost.
@@ -470,6 +486,10 @@ func newTriggerHarness(t *testing.T) *triggerHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A post whose outcome is unknown is looked for after a short wait.
+	wait := postSettleWait
+	postSettleWait = 100 * time.Millisecond
+	t.Cleanup(func() { postSettleWait = wait })
 	h := &triggerHarness{inbox: newFakeInbox(t, priv.GetPublic()), gh: newFakeGitHub(t), runner: &fakeRunner{answer: "Looks fine; main.go:1 prints.", done: true}}
 	h.t = &triggerInbox{
 		inbox:  inboxClient{control: h.inbox.srv.URL, network: testNetwork, priv: priv, http: http.DefaultClient},
