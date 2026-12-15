@@ -77,7 +77,32 @@ A pull request's events for one agent run one at a time, oldest first, so two
 reviews of one pull request never run at once. A review is posted on the
 commit the agent read, whatever was pushed meanwhile: with **After every
 push**, the newer commit gets its own review. A diff an agent reviewed already
-gets no second review from it on its own, only when someone asks.
+gets no second review from it on its own, only when someone asks, also when
+the same lines are pushed again on another commit, such as after a rebase
+that changed nothing.
+
+### Later reviews build on earlier ones
+
+A later review of a pull request by the same agent picks up where the last
+one left off. The control service tells the node, with each event, which of
+the agent's reviews of that pull request were posted (the commit and GitHub's
+ID, never the text), and the node reads the rest from GitHub. The agent gets:
+
+- its latest review's summary and the commit it was on;
+- the open threads of its earlier reviews, named T1, T2 and so on, each with
+  the replies people wrote in it and whether its lines changed since;
+- what people wrote in the conversation since that review;
+- the changes since that commit, when the branch still holds it. After a
+  rebase or force push that dropped it, the agent reviews the whole diff
+  again, with its earlier review in mind.
+
+The agent focuses on what changed, says which earlier findings still stand
+without repeating them, and answers the replies. With `post_review`'s
+`resolve`, it names its open threads whose issue the changes fixed: once the
+node has posted the review, it resolves those threads as the App. It resolves
+only the agent's own threads, never another agent's or a person's, and only
+when the review was posted. A review whose run the control service no longer
+keeps (runs are kept 30 days) isn't built on.
 
 ## What the agent can access
 
@@ -112,6 +137,8 @@ task the node:
     commit the agent read. It refuses more than 30 inline comments or 64 KB in
     all, and an inline comment on a line the diff doesn't show, saying why, so
     the agent can fix the review and give it again.
+    With `resolve`, it names the open threads of its earlier reviews that the
+    changes fixed, which the node resolves once it posts the review.
   - `reply`, for a mention, gives a reply for the conversation, up to 64 KB.
 
   Nothing is posted while the task runs: the node keeps the last answer the

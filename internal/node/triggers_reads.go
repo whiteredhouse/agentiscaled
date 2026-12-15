@@ -186,7 +186,7 @@ func (gs *githubGrants) add(g *githubGrant) (string, error) {
 			Description: githubPostReviewDescription(w),
 			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false), OpenWorldHint: new(true)},
 		}, func(_ context.Context, _ *mcp.CallToolRequest, in postReviewIn) (*mcp.CallToolResult, any, error) {
-			return toolResult(w.post(githubWrite{Body: in.Body, Comments: in.Comments})), nil, nil
+			return toolResult(w.post(githubWrite{Body: in.Body, Comments: in.Comments, Resolve: in.Resolve})), nil, nil
 		})
 	} else if w != nil {
 		mcp.AddTool(server, &mcp.Tool{

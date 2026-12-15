@@ -147,6 +147,10 @@ type inboxEvent struct {
 	// PostedDiff names the diff of the latest review posted for the
 	// event's pull request and agent (diffKey), "" if none is known.
 	PostedDiff string `json:"posted_diff,omitempty"`
+	// Reviews are the earlier review runs of the event's pull request and
+	// agent that GitHub took or may have, newest first: what its review
+	// builds on (continuity).
+	Reviews []earlierReview `json:"reviews,omitempty"`
 }
 
 func (e inboxEvent) lease() inboxLease { return inboxLease{ID: e.ID, Attempt: e.Attempt} }

@@ -3,6 +3,7 @@ package node
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,10 @@ type taskWrites struct {
 	head   string
 	// lines are the diff's lines an inline comment may be on.
 	lines diffLines
+	// threads are the open threads of the agent's earlier reviews a
+	// review may resolve, by the name the task gives them (T1, T2...),
+	// with GitHub's node ID for each.
+	threads map[string]string
 
 	mu     sync.Mutex
 	write  *githubWrite
@@ -49,7 +54,14 @@ type taskWrites struct {
 
 // newTaskWrites gives ev's task its answer, on pr as the task read it.
 func newTaskWrites(data githubEvent, pr pullRequest) *taskWrites {
-	return &taskWrites{review: !data.answers(), number: data.Number, head: pr.HeadSHA, lines: parseDiffLines(pr.Diff, pr.DiffCut)}
+	w := &taskWrites{review: !data.answers(), number: data.Number, head: pr.HeadSHA, lines: parseDiffLines(pr.Diff, pr.DiffCut)}
+	if pr.Earlier != nil && w.review {
+		w.threads = map[string]string{}
+		for _, th := range pr.Earlier.Threads {
+			w.threads[th.Handle] = th.id
+		}
+	}
+	return w
 }
 
 // close ends the task's writes and gives the answer the agent gave, if it
@@ -95,6 +107,12 @@ func (w *taskWrites) post(write githubWrite) (string, error) {
 	}
 	again := w.write != nil
 	write.Comments = append([]reviewComment(nil), write.Comments...)
+	write.resolve = nil
+	for _, h := range write.Resolve {
+		if id := w.threads[h]; !slices.Contains(write.resolve, id) {
+			write.resolve = append(write.resolve, id)
+		}
+	}
 	w.write = &write
 	where := fmt.Sprintf("in pull request #%d's conversation", w.number)
 	if w.review {
@@ -142,6 +160,14 @@ func (w *taskWrites) check(write githubWrite) error {
 		}
 		if why := w.lines.outside(c); why != "" {
 			return refuse("inline comment %d: %s; put a comment on a line the diff doesn't show in the body", n, why)
+		}
+	}
+	for _, h := range write.Resolve {
+		if _, ok := w.threads[h]; !ok {
+			if len(w.threads) == 0 {
+				return refuse("resolve: you have no open threads of earlier reviews to resolve; leave it out")
+			}
+			return refuse("resolve: %q is not one of your open threads (T1, T2 and so on, as the task lists them)", h)
 		}
 	}
 	if total > maxAnswerBytes {
@@ -299,6 +325,7 @@ func sideName(s string) string {
 type postReviewIn struct {
 	Body     string          `json:"body" jsonschema:"the review's summary, in Markdown: findings first, most important first"`
 	Comments []reviewComment `json:"comments,omitempty" jsonschema:"inline comments, each on lines of the pull request's diff, at most 30"`
+	Resolve  []string        `json:"resolve,omitempty" jsonschema:"your open threads of earlier reviews (T1, T2 and so on, as the task lists them) whose issue the changes fixed: the node resolves them once it posts the review"`
 }
 
 type replyIn struct {
@@ -308,7 +335,16 @@ type replyIn struct {
 func githubPostReviewDescription(w *taskWrites) string {
 	return fmt.Sprintf(`Give your review of pull request #%[1]d: a summary body and inline comments on lines of its diff. The node checks it now and posts it once your task ends, as a comment on the head commit %[2]s that you read: never an approval or a request for changes. Calling it again replaces the review you gave; your final answer is not posted once you gave one.
 An inline comment's path is a file the pull request changes, and line a line the diff shows in that file: on the head's version (side RIGHT, the default: added or unchanged lines), or on the base's (side LEFT: removed or unchanged lines). For several lines, start_line is the first and line the last.
-At most %[3]d inline comments and %[4]d KB in all. An error says what to fix.`, w.number, w.head, maxReviewComments, maxAnswerBytes>>10)
+At most %[3]d inline comments and %[4]d KB in all. An error says what to fix.%[5]s`, w.number, w.head, maxReviewComments, maxAnswerBytes>>10, resolveNote(w))
+}
+
+// resolveNote tells the agent of post_review's resolve, when it has
+// threads to resolve.
+func resolveNote(w *taskWrites) string {
+	if len(w.threads) == 0 {
+		return ""
+	}
+	return "\nresolve names your open threads of earlier reviews (T1, T2 and so on, as the task lists them) whose issue the changes fixed; the node resolves them once it posts the review. Leave out a thread whose issue still stands."
 }
 
 func githubReplyDescription(w *taskWrites) string {

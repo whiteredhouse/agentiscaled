@@ -382,6 +382,10 @@ type fakeGitHub struct {
 	// waits for release to close.
 	entered chan struct{}
 	release chan struct{}
+	// threads are the pull request's review threads, as GitHub's GraphQL
+	// API gives them; resolved the IDs of those resolved through it.
+	threads  []map[string]any
+	resolved []string
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -465,7 +469,13 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			out := []map[string]any{}
 			if r.URL.Query().Get("page") == "1" {
 				for _, p := range *from {
-					out = append(out, map[string]any{"body": p["body"], "commit_id": p["commit_id"], "user": map[string]string{"type": p["user_type"]}})
+					id, _ := strconv.Atoi(p["id"])
+					var at any
+					if p["at"] != "" {
+						at = p["at"]
+					}
+					out = append(out, map[string]any{"id": id, "body": p["body"], "commit_id": p["commit_id"], "submitted_at": at, "created_at": at,
+						"user": map[string]string{"type": p["user_type"], "login": p["login"]}})
 				}
 			}
 			writeTestJSON(w, http.StatusOK, out)
@@ -554,6 +564,42 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			writeTestJSON(w, http.StatusCreated, map[string]int{"id": 1})
 		}
 	}
+	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, p := range f.reviews {
+			if p["id"] == r.PathValue("id") {
+				writeTestJSON(w, http.StatusOK, map[string]any{"id": p["id"], "submitted_at": p["at"]})
+				return
+			}
+		}
+		writeTestJSON(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+	})
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if strings.Contains(req.Query, "resolveReviewThread") {
+			id, _ := req.Variables["id"].(string)
+			f.resolved = append(f.resolved, id)
+			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
+			return
+		}
+		if req.Variables["owner"] != "acme" || req.Variables["name"] != "app" || req.Variables["number"] != float64(7) {
+			writeTestJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "unexpected variables"}}})
+			return
+		}
+		nodes := f.threads
+		if nodes == nil {
+			nodes = []map[string]any{}
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{"reviewThreads": map[string]any{
+			"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": nodes}}}}})
+	})
 	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews", list(&f.reviews))
 	mux.HandleFunc("GET /repos/acme/app/issues/7/comments", list(&f.comments))
 	mux.HandleFunc("POST /repos/acme/app/pulls/7/reviews", post(&f.reviews))
