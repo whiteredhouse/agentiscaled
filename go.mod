@@ -168,4 +168,4 @@ replace github.com/google/agentmesh => github.com/whiteredhouse/agentmesh v0.0.0
 // agentiscale's fork of the A2A Go SDK v2.9.0, which lets an agent publish
 // task updates outside a request. See AGENTISCALE.md on the fork's
 // agentiscale branch.
-replace github.com/a2aproject/a2a-go/v2 => github.com/whiteredhouse/a2a-go/v2 v2.0.0-20261215021756-dfb85be828e4
+replace github.com/a2aproject/a2a-go/v2 => github.com/whiteredhouse/a2a-go/v2 v2.0.0-20261215023201-1caa4cd9fbfa
