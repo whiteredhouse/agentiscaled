@@ -503,17 +503,25 @@ const skillCopySuffix = ".inert"
 // goes in a copy: a skill's SKILL.md, and every name that already ends in
 // skillCopySuffix, get it added once more. So no runtime finds a skill to
 // load, and no two names in the archive share a path: a renamed skill
-// never lands on a file the repository holds.
-func inertPath(name string, file bool) string {
+// never lands on a file the repository holds. ok is false when a name
+// would grow past what a file system takes (maxNameBytes): the entry is
+// left out of the copy, rather than the copy lost.
+func inertPath(name string, file bool) (string, bool) {
 	parts := strings.Split(name, "/")
 	for i, p := range parts {
 		last := i == len(parts)-1
 		if hasFoldSuffix(p, skillCopySuffix) || (last && file && strings.EqualFold(p, "SKILL.md")) {
+			if len(p)+len(skillCopySuffix) > maxNameBytes {
+				return "", false
+			}
 			parts[i] = p + skillCopySuffix
 		}
 	}
-	return strings.Join(parts, "/")
+	return strings.Join(parts, "/"), true
 }
+
+// maxNameBytes is the longest file name common file systems take.
+const maxNameBytes = 255
 
 func hasFoldSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && strings.EqualFold(s[len(s)-len(suffix):], suffix)
@@ -583,7 +591,9 @@ func extractTarball(r io.Reader, dest string) error {
 		if rest == "." || !filepath.IsLocal(filepath.FromSlash(rest)) {
 			continue
 		}
-		rest = inertPath(rest, h.Typeflag == tar.TypeReg)
+		if rest, ok = inertPath(rest, h.Typeflag == tar.TypeReg); !ok {
+			continue
+		}
 		target := filepath.Join(dest, filepath.FromSlash(rest))
 		switch h.Typeflag {
 		case tar.TypeDir:

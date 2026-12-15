@@ -123,6 +123,10 @@ func TestExtractTarball(t *testing.T) {
 		{name: "acme-app-abc123/docs/SKILL.md/", typ: tar.TypeDir},
 		{name: "acme-app-abc123/docs/notes.INERT/", typ: tar.TypeDir},
 		{name: "acme-app-abc123/docs/notes.INERT/a", body: "y", typ: tar.TypeReg},
+		// Too long to rename: left out, with what it holds.
+		{name: "acme-app-abc123/docs/" + strings.Repeat("n", 250) + ".inert", body: "z", typ: tar.TypeReg},
+		{name: "acme-app-abc123/" + strings.Repeat("d", 250) + ".inert/", typ: tar.TypeDir},
+		{name: "acme-app-abc123/" + strings.Repeat("d", 250) + ".inert/b", body: "z", typ: tar.TypeReg},
 		{name: "acme-app-abc123/link", link: outside, typ: tar.TypeSymlink},
 		{name: "acme-app-abc123/hard", link: "/etc/passwd", typ: tar.TypeLink},
 		{name: "acme-app-abc123/../../escape", body: "x", typ: tar.TypeReg},
