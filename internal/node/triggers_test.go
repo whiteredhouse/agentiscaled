@@ -292,9 +292,9 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		answer := map[string]any{"state": f.outcomes[l.ID]}
 		if f.outcomes[l.ID] == "posted" {
-			answer["resolve"] = f.resolve[l.ID]
+			answer["resolving"] = f.resolve[l.ID]
 			if f.allow != nil {
-				answer["resolve"] = f.allow
+				answer["resolving"] = f.allow
 			}
 		}
 		writeTestJSON(w, http.StatusOK, answer)
@@ -405,11 +405,10 @@ type fakeGitHub struct {
 	entered chan struct{}
 	release chan struct{}
 	// threads are the review threads, as GitHub's GraphQL API gives them;
-	// resolved those resolved through it, in order.
+	// resolved are the threads the node tried to resolve through it, in
+	// order, which GitHub refuses a token without contents write.
 	threads  []map[string]any
 	resolved []string
-	// onResolve, when set, hears of each thread resolved.
-	onResolve func()
 	// postID is the ID GitHub gives each post, 1 when unset.
 	postID int64
 }
@@ -631,10 +630,9 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		if strings.Contains(req.Query, "resolveReviewThread") {
 			id, _ := req.Variables["id"].(string)
 			f.resolved = append(f.resolved, id)
-			if f.onResolve != nil {
-				f.onResolve()
-			}
-			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
+			// As GitHub answers a token without contents write.
+			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"resolveReviewThread": nil},
+				"errors": []map[string]string{{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}}})
 			return
 		}
 		if ids, ok := req.Variables["ids"].([]any); ok {

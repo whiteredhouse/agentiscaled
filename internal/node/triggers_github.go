@@ -311,11 +311,8 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 				o.Threads, o.Resolve = t.startedThreads(ctx, ev, tok, data, id, comments), w.resolve
 			}
 		}
-		resolve := t.finish(ctx, ev, o)
-		if o.State == runPosted {
-			// Before the ack, while the lease still lets the token be
-			// renewed.
-			t.resolveThreads(ctx, ev, tok, resolve)
+		if resolving := t.finish(ctx, ev, o); len(resolving) > 0 {
+			log.Printf("triggers: %s: the control service resolves %d thread(s) of earlier reviews", ev.Subject, len(resolving))
 		}
 		t.ack(ctx, ev)
 	case answered && status.Status >= 500 || !answered && connected.Load():
@@ -914,8 +911,8 @@ type githubWrite struct {
 	fallback bool
 	// Resolve names the threads of the agent's earlier reviews that the
 	// changes fixed (T1, T2...), as the agent gives them; resolve holds
-	// their GitHub node IDs, once checked, which the node resolves after
-	// posting the review.
+	// their GitHub node IDs, once checked, which the node reports with the
+	// posted review, for the control service to resolve.
 	Resolve []string
 	resolve []string
 }

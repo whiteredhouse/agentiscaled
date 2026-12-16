@@ -25,10 +25,9 @@ import (
 // commit the latest review read. The agent reviews what changed, says
 // which earlier findings still stand, and names the threads the changes
 // fixed. The control service, not the node, decides which threads are the
-// agent's: the node reports, when it finishes a posted review's run, the
-// threads the review started and those it fixed (inboxOutcome), and
-// resolves those of the fixed ones the control service answers
-// (resolveThreads). Nothing of it is needed: a read that fails, other than
+// agent's and resolves them: the node reports, when it finishes a posted
+// review's run, the threads the review started and those it fixed
+// (inboxOutcome). Nothing of it is needed: a read that fails, other than
 // for GitHub's limits, leaves the review without it.
 
 // Limits on what a review gets of the earlier ones.
@@ -542,44 +541,6 @@ func (g githubAPI) graphqlWith(ctx context.Context, tok githubToken, query strin
 		return fmt.Errorf("GraphQL: %s", cut(answer.Errors[0].Message, 1<<10))
 	}
 	return json.Unmarshal(answer.Data, out)
-}
-
-// resolveThread resolves the review thread with GitHub node ID id.
-func (g githubAPI) resolveThread(ctx context.Context, tok githubToken, id string) error {
-	const mutation = `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }`
-	var out struct {
-		Resolve struct {
-			Thread struct {
-				IsResolved bool `json:"isResolved"`
-			} `json:"thread"`
-		} `json:"resolveReviewThread"`
-	}
-	if err := g.graphql(ctx, tok, mutation, map[string]any{"id": id}, &out); err != nil {
-		return err
-	}
-	if !out.Resolve.Thread.IsResolved {
-		return errors.New("the thread is still open")
-	}
-	return nil
-}
-
-// resolveThreads resolves, with ev's token, the threads of earlier reviews
-// that the control service answered the posted review may resolve. A
-// thread that can't be resolved is only logged: the review stands, and the
-// thread stays open for a later review.
-func (t *triggerInbox) resolveThreads(ctx context.Context, ev inboxEvent, tok *githubToken, ids []string) {
-	resolved := 0
-	for _, id := range ids {
-		err := t.githubCall(ctx, ev, tok, func(tok githubToken) error { return t.github.resolveThread(ctx, tok, id) })
-		if err != nil {
-			log.Printf("triggers: %s: a fixed thread of an earlier review is not resolved: %v", ev.Subject, err)
-			continue
-		}
-		resolved++
-	}
-	if resolved > 0 {
-		log.Printf("triggers: %s: resolved %d thread(s) of earlier reviews", ev.Subject, resolved)
-	}
 }
 
 // describe tells the agent what its review builds on; the earlier review's
