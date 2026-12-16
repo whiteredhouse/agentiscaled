@@ -851,7 +851,8 @@ func (e *runtimeError) Error() string {
 // exhaustedWords are what runtimes say, word for word, when their
 // account may run no more until its plan resets or it is paid for. Claude
 // Code's error reference (code.claude.com/docs/en/errors): "You've hit
-// your limit", "… your session / weekly / Opus / Sonnet limit", "… your
+// your limit", "… your 5-hour limit" (the session limit, renamed in
+// 2.1.312), "… your session / weekly / Opus / Sonnet limit", "… your
 // monthly / individual / org's monthly / channel's monthly spend limit",
 // "… your team's shared budget", "… your individual usage limit", "Usage
 // limit reached", "spend limit reached", "Usage credits ran out" and
@@ -859,7 +860,7 @@ func (e *runtimeError) Error() string {
 // exceeds your group's budget". Codex: "You've hit your usage limit",
 // "out of credits". OpenAI: "You exceeded your current quota"
 // (insufficient_quota).
-var exhaustedWords = regexp.MustCompile(`(?i)hit your [a-z'’ ]{0,40}?(limit|budget)\b|usage limit reached|limit reached\W+resets|spend limit reached|usage credits|out of credits|credit balance is too low|credit balance too low|exceeds your [a-z'’ ]{0,40}?budget|exceeded your current quota|insufficient_quota`)
+var exhaustedWords = regexp.MustCompile(`(?i)hit your [\w'’ -]{0,40}?(limit|budget)\b|usage limit reached|limit reached\W+resets|spend limit reached|usage credits|out of credits|credit balance is too low|credit balance too low|exceeds your [\w'’ -]{0,40}?budget|exceeded your current quota|insufficient_quota`)
 
 // throttleWords are what a provider says of a throttle that passes within
 // minutes: OpenAI's "Rate limit reached for requests", the APIs'
