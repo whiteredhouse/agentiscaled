@@ -465,6 +465,19 @@ type triggerInbox struct {
 	// running are the agents a trigger task runs with, by ID: an agent
 	// runs one task at a time.
 	running map[string]bool
+	// slackPages are the first pages of Slack threads whose mention read
+	// is held up, by event ID (slackRead).
+	slackPages map[int64]slackPage
+	// wait, when set, stands in for sleepCtx: tests wait no time.
+	wait func(context.Context, time.Duration) bool
+}
+
+// sleep waits d, or until ctx ends: false if it ended.
+func (t *triggerInbox) sleep(ctx context.Context, d time.Duration) bool {
+	if t.wait != nil {
+		return t.wait(ctx, d)
+	}
+	return sleepCtx(ctx, d)
 }
 
 // heldLease is a lease the node holds: until is its end on the node's

@@ -86,9 +86,11 @@ type fakeInbox struct {
 	slackMore     bool
 	slackReads    []string
 	slackLimited  int
-	slackReplies  []string
-	replyStatus   int
-	replyStatuses []int
+	// slackLimitMention rate limits that many reads of the mention alone.
+	slackLimitMention int
+	slackReplies      []string
+	replyStatus       int
+	replyStatuses     []int
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
@@ -346,8 +348,12 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.slackLimited > 0 {
-			f.slackLimited--
+		if f.slackLimited > 0 || (req.Part == "mention" && f.slackLimitMention > 0) {
+			if req.Part == "mention" && f.slackLimitMention > 0 {
+				f.slackLimitMention--
+			} else {
+				f.slackLimited--
+			}
 			w.Header().Set("Retry-After", "42")
 			writeTestJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Slack is rate limiting the app"})
 			return

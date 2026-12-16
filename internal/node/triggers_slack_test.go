@@ -163,3 +163,58 @@ func TestSlackAnswerCut(t *testing.T) {
 		t.Fatal("short answer changed")
 	}
 }
+
+// A long thread's mention read, which Slack holds up right after the first
+// page, is waited for as Slack says while the node holds the lease.
+func TestTriggerSlackMentionReadWaits(t *testing.T) {
+	h := newTriggerHarness(t)
+	slackThreadOf(h)
+	h.inbox.slackMore = true
+	h.inbox.slackLimitMention = 1
+	var waits []time.Duration
+	h.t.wait = func(_ context.Context, d time.Duration) bool { waits = append(waits, d); return true }
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if !slices.Equal(waits, []time.Duration{42 * time.Second}) || !slices.Equal(h.inbox.slackReads, []string{"thread", "mention"}) ||
+		len(h.runner.tasks) != 1 || len(h.inbox.deferred) != 0 {
+		t.Fatalf("waits %v reads %v tasks %d deferred %v", waits, h.inbox.slackReads, len(h.runner.tasks), h.inbox.deferred)
+	}
+}
+
+// A mention read held up past the node's tries defers the event, and its
+// next attempt starts from the first page it already read: it reads only
+// the mention, so each attempt gets further.
+func TestTriggerSlackMentionReadResumes(t *testing.T) {
+	h := newTriggerHarness(t)
+	slackThreadOf(h)
+	h.inbox.slackMore = true
+	h.inbox.slackLimitMention = slackReadTries
+	h.t.wait = func(context.Context, time.Duration) bool { return true }
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if len(h.runner.tasks) != 0 || len(h.inbox.deferred) != 1 || !slices.Equal(h.inbox.slackReads, []string{"thread"}) {
+		t.Fatalf("held up: tasks %d deferred %v reads %v", len(h.runner.tasks), h.inbox.deferred, h.inbox.slackReads)
+	}
+	again := slackEventOf(1, nil)
+	again.Attempt = 2
+	h.t.handleAll(context.Background(), []inboxEvent{again})
+	if !slices.Equal(h.inbox.slackReads, []string{"thread", "mention"}) || len(h.runner.tasks) != 1 ||
+		!strings.Contains(h.runner.tasks[0], "is the build red?") || !strings.Contains(h.runner.tasks[0], "<@U0BOT> why?") {
+		t.Fatalf("resumed: reads %v tasks %d", h.inbox.slackReads, len(h.runner.tasks))
+	}
+	if _, ok := h.t.slackPage(1); ok {
+		t.Fatal("the first page is still kept")
+	}
+}
+
+// A node stopped while waiting to post an answer Slack rate limited says
+// the post was refused, so the event's next attempt answers the mention
+// instead of taking it as answered.
+func TestTriggerSlackStoppedWhilePostWaits(t *testing.T) {
+	h := newTriggerHarness(t)
+	slackThreadOf(h)
+	h.inbox.replyStatus = http.StatusServiceUnavailable
+	h.t.wait = func(context.Context, time.Duration) bool { return false }
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if h.inbox.outcomes[1] != "refused" || len(h.inbox.ackedLeases()) != 0 || len(h.inbox.slackReplies) != 0 {
+		t.Fatalf("outcome %q acked %v replies %v", h.inbox.outcomes[1], h.inbox.ackedLeases(), h.inbox.slackReplies)
+	}
+}

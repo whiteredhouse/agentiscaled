@@ -75,8 +75,10 @@ const (
 	maxSlackReply = 39000
 	// maxSlackText bounds each message's text in a task.
 	maxSlackText = 8 << 10
-	// slackPostTries bounds the posts of one answer Slack rate limits.
+	// slackPostTries bounds the posts of one answer Slack rate limits, and
+	// slackReadTries the reads of a mention it holds up, in one attempt.
 	slackPostTries = 3
+	slackReadTries = 3
 )
 
 // slackThread reads part of the thread of lease's Slack event through the
@@ -151,14 +153,7 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 		t.deferBusy(ctx, ev)
 		return
 	}
-	messages, more, err := t.inbox.slackThread(ctx, ev.lease(), slackReadThread)
-	if err == nil && more {
-		// The page ends before the mention: read it alone.
-		var mention []slackMessage
-		if mention, _, err = t.inbox.slackThread(ctx, ev.lease(), slackReadMention); err == nil {
-			messages = append(messages, mention...)
-		}
-	}
+	messages, more, err := t.slackRead(ctx, ev)
 	if err != nil {
 		t.slackFailed(ctx, ev, "read", err)
 		return
@@ -192,6 +187,87 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 	default:
 		t.publishSlack(ctx, ev, "agent "+agent+"'s answer", slackAnswer(answer))
 	}
+}
+
+// slackRead reads the mention's thread through the control service: its
+// first page, and when that ends before the mention, the mention alone.
+// Slack lets an app outside its Marketplace read a workspace's threads
+// about once a minute, so the second read is often held up right after
+// the first: the node waits for it, as Slack says, a few times while it
+// holds the lease, and keeps the first page (slackPages) for the event's
+// next attempt on this node should it still be held up, so each attempt
+// gets further and none starts over.
+func (t *triggerInbox) slackRead(ctx context.Context, ev inboxEvent) ([]slackMessage, bool, error) {
+	page, ok := t.slackPage(ev.ID)
+	if !ok {
+		var more bool
+		var err error
+		page, more, err = t.inbox.slackThread(ctx, ev.lease(), slackReadThread)
+		if err != nil || !more {
+			return page, false, err
+		}
+		t.keepSlackPage(ev.ID, page)
+	}
+	for try := 1; ; try++ {
+		mention, _, err := t.inbox.slackThread(ctx, ev.lease(), slackReadMention)
+		var refused *inboxError
+		switch {
+		case err == nil:
+			t.dropSlackPage(ev.ID)
+			return append(slices.Clip(page), mention...), true, nil
+		case errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable && try < slackReadTries:
+			wait := refused.RetryAfter
+			if wait <= 0 {
+				wait = time.Minute
+			}
+			if !t.sleep(ctx, wait) {
+				return nil, false, ctx.Err()
+			}
+		default:
+			return nil, false, err
+		}
+	}
+}
+
+// slackPage is the first page of a mention's thread, kept for the event's
+// next attempt while its read of the mention is held up.
+type slackPage struct {
+	messages []slackMessage
+	at       time.Time
+}
+
+// slackPageKeep is how long a first page is kept: about as long as an
+// event waits for Slack.
+const slackPageKeep = 15 * time.Minute
+
+func (t *triggerInbox) slackPage(id int64) ([]slackMessage, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	p, ok := t.slackPages[id]
+	if !ok || time.Since(p.at) > slackPageKeep {
+		return nil, false
+	}
+	return p.messages, true
+}
+
+func (t *triggerInbox) keepSlackPage(id int64, messages []slackMessage) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.slackPages == nil {
+		t.slackPages = make(map[int64]slackPage)
+	}
+	for k, p := range t.slackPages {
+		if time.Since(p.at) > slackPageKeep {
+			delete(t.slackPages, k)
+		}
+	}
+	t.slackPages[id] = slackPage{messages: messages, at: time.Now()}
+}
+
+func (t *triggerInbox) dropSlackPage(id int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.slackPages, id)
 }
 
 // slackFailed handles a read the control service couldn't make: deferred
@@ -268,7 +344,12 @@ func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, te
 			if wait <= 0 {
 				wait = time.Second
 			}
-			if !sleepCtx(ctx, wait) {
+			if !t.sleep(ctx, wait) {
+				// Stopped while waiting: nothing was posted, and the run says
+				// so, though the event's context has ended.
+				fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				t.finish(fctx, ev, inboxOutcome{State: runRefused})
+				cancel()
 				return
 			}
 		case errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable:
