@@ -43,8 +43,11 @@ const TriggerGrantMetadataKey = "agentiscale.trigger_grant"
 // commas, so the owner's console offers the agent for them.
 const TriggersMetadataKey = "agentiscale.triggers"
 
-// TriggerSourceGitHub is the Agentiscale GitHub App, the one trigger source.
-const TriggerSourceGitHub = "github"
+// The trigger sources: the Agentiscale GitHub App and Slack app.
+const (
+	TriggerSourceGitHub = "github"
+	TriggerSourceSlack  = "slack"
+)
 
 // RuntimeMetadataKey is the service metadata key under which a node says
 // what runs one of its agents (codex, claude, acp). The node writes it for

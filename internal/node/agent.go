@@ -1370,7 +1370,7 @@ func (a agentActivity) serviceMetadata() map[string]string {
 		md[caller.RuntimeMetadataKey] = a.Runtime
 	}
 	if a.Triggers {
-		md[caller.TriggersMetadataKey] = caller.TriggerSourceGitHub
+		md[caller.TriggersMetadataKey] = caller.TriggerSourceGitHub + "," + caller.TriggerSourceSlack
 	}
 	// "" says the agent runs its runtime's default model, so the key is
 	// there even then: only a node too old to say leaves it out, and so
