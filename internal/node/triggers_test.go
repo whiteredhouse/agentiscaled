@@ -979,6 +979,15 @@ func TestTriggerFailures(t *testing.T) {
 		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token"},
 		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task"},
 		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer"},
+		// A runtime that stopped on an error says so. Its account's limit
+		// lasts hours or days: the event is dropped. Any other error is
+		// taken again.
+		{"runtime out of usage", func(h *triggerHarness) {
+			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro"}
+		}, true, 0, "failed:runtime_limit"},
+		{"runtime failing", func(h *triggerHarness) {
+			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "API Error: 529 Overloaded"}
+		}, false, 0, "failed:runtime"},
 		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, ""},
 		// GitHub may have taken a post it failed on: it counts as posted.
 		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0, ""},
@@ -1529,6 +1538,92 @@ func TestCallerRunnerCancelsTheSentTask(t *testing.T) {
 	}
 	if !slices.Equal(c.cancelled, []string{"task-1"}) {
 		t.Fatalf("cancelled %v", c.cancelled)
+	}
+}
+
+// endedTaskClient plays a node API whose task has already ended as ended.
+type endedTaskClient struct {
+	fakeTaskClient
+	ended caller.Task
+}
+
+func (c *endedTaskClient) Watch(context.Context, caller.Target, a2a.TaskID, time.Duration, func(string)) (caller.Task, error) {
+	return c.ended, nil
+}
+
+// A task whose runtime failed, or ran out of time, is an error, so its
+// event is taken again while attempts remain; a task someone cancelled
+// ends without an answer, as one that completed with none.
+func TestCallerRunnerFailedTaskIsAnError(t *testing.T) {
+	for _, c := range []struct {
+		terminal string
+		fails    bool
+	}{
+		{"failed", true},
+		{"timeout", true},
+		{"cancelled", false},
+		{"completed", false},
+	} {
+		client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: c.terminal, Terminal: c.terminal, Message: "API Error: 529 overloaded"}}
+		_, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "review", "github:acme/app", "")
+		if (err != nil) != c.fails || done != (c.terminal == "completed") {
+			t.Fatalf("%s: done %v err %v", c.terminal, done, err)
+		}
+		var stopped *runtimeError
+		if c.fails && (!errors.As(err, &stopped) || !strings.Contains(err.Error(), "529 overloaded") || stopped.limited()) {
+			t.Fatalf("%s: err %v leaves out why", c.terminal, err)
+		}
+	}
+}
+
+// A runtime's account limit is told from its other errors by what the
+// runtime says: the messages Codex, Claude Code and the model APIs give.
+func TestRuntimeErrorLimited(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"task failed: codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 19th, 2026 10:24 AM.": true,
+		"Your workspace is out of credits":                                    true,
+		"You've hit your limit · resets 9pm (America/New_York)":               true,
+		"You’ve hit your limit · resets May 5 at 9pm (America/New_York)":      true,
+		"Claude AI usage limit reached|1765900800":                            true,
+		"Credit balance is too low":                                           true,
+		"Credit balance too low · Add funds: https://console.anthropic.com":   true,
+		"You exceeded your current quota, please check your plan and billing": true,
+		"5-hour limit reached ∙ resets 2am":                                   true,
+		"Error code: 429 - {'error': {'code': 'insufficient_quota'}}":         true,
+		// Claude Code's error reference, every account limit it names.
+		"You've hit your 5-hour limit · resets 9pm (America/New_York)": true,
+		"You’ve hit your 5-hour limit · resets Dec 16 at 11pm":         true,
+		"You've hit your session limit · resets 3pm (Europe/London)":   true,
+		"You've hit your weekly limit · resets Dec 21 at 9am":          true,
+		"You've hit your Opus limit · /model to switch":                true,
+		"You've hit your Sonnet limit":                                 true,
+		"You've hit your monthly spend limit":                          true,
+		"You've hit your individual spend limit":                       true,
+		"You've hit your org's monthly spend limit":                    true,
+		"You’ve hit your channel’s monthly spend limit":                true,
+		"You've hit your team's shared budget":                         true,
+		"You've hit your individual usage limit":                       true,
+		"Usage limit reached · wrapping up":                            true,
+		"Usage credits ran out before the response was finished.":      true,
+		"Claude stopped here because Opus now requires usage credits":  true,
+		"spend limit reached":                                          true,
+		"This request exceeds your group's budget":                     true,
+		"Request rejected (429)":                                       false,
+		"Opus is experiencing high load":                               false,
+		"API Error: Repeated 529 Overloaded errors":                    false,
+		// A rate limit, an overload or a server throttle passes within
+		// minutes, whatever else it says.
+		"Rate limit reached for gpt-5.1-codex in organization org-x on requests per min (RPM): Limit 500, Used 500, Requested 1. Please try again in 120ms.": false,
+		"API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited":                                                           false,
+		"Your workspace is out of credits; rate limited, try again shortly":                                                                                  false,
+		"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}":                                                                      false,
+		"API Error: 529 Overloaded":           false,
+		"Invalid API key · Please run /login": false,
+		"exit status 1":                       false,
+	} {
+		if got := (&runtimeError{message: msg}).limited(); got != want {
+			t.Errorf("%q: limited %v, want %v", msg, got, want)
+		}
 	}
 }
 

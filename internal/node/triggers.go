@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -830,7 +831,55 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 		// signed in, which the event's log line alone doesn't say.
 		log.Printf("triggers: task %s of %s ended %s: %s", id, agent, task.Terminal, cut(task.Message, 500))
 	}
+	if task.Terminal == "failed" || task.Terminal == "timeout" {
+		// The runtime stopped on an error, such as a usage limit or an
+		// overloaded model API, not with an answer: the event is taken
+		// again while attempts remain. A task someone cancelled is not.
+		return "", false, &runtimeError{task: id, terminal: task.Terminal, message: task.Message}
+	}
 	return task.Result, task.Terminal == "completed", nil
+}
+
+// runtimeError is a task whose runtime stopped on an error: it failed or
+// ran out of time, with the runtime's message.
+type runtimeError struct{ task, terminal, message string }
+
+func (e *runtimeError) Error() string {
+	return fmt.Sprintf("task %s ended %s: %s", e.task, e.terminal, cut(e.message, 500))
+}
+
+// exhaustedWords are what runtimes say, word for word, when their
+// account may run no more until its plan resets or it is paid for. Claude
+// Code's error reference (code.claude.com/docs/en/errors): "You've hit
+// your limit", "… your 5-hour limit" (the session limit, renamed in
+// 2.1.312), "… your session / weekly / Opus / Sonnet limit", "… your
+// monthly / individual / org's monthly / channel's monthly spend limit",
+// "… your team's shared budget", "… your individual usage limit", "Usage
+// limit reached", "spend limit reached", "Usage credits ran out" and
+// "requires usage credits", "Credit balance is too low", "This request
+// exceeds your group's budget". Codex: "You've hit your usage limit",
+// "out of credits". OpenAI: "You exceeded your current quota"
+// (insufficient_quota).
+var exhaustedWords = regexp.MustCompile(`(?i)hit your [\w'’ -]{0,40}?(limit|budget)\b|usage limit reached|limit reached\W+resets|spend limit reached|usage credits|out of credits|credit balance is too low|credit balance too low|exceeds your [\w'’ -]{0,40}?budget|exceeded your current quota|insufficient_quota`)
+
+// throttleWords are what a provider says of a throttle that passes within
+// minutes: OpenAI's "Rate limit reached for requests", the APIs'
+// rate_limit_error (429) and overloaded_error (529), Claude Code's "Server
+// is temporarily limiting requests (not your usage limit)", "Request
+// rejected (429)", "Opus is experiencing high load". They win over
+// exhaustedWords: a review taken again costs a few attempts, one dropped
+// is lost.
+var throttleWords = regexp.MustCompile(`(?i)rate.?limit|temporarily|not your usage limit|overloaded|too many requests|high load|request rejected`)
+
+// limited reports whether the runtime's account hit a limit, which the
+// owner lifts with the runtime's provider, hours or days away: taking the
+// event again would spend its attempts while it holds back later events of
+// the pull request, so it is dropped (runtime_limit), and the owner asks
+// for the review again. Any other runtime error, a throttle among them, is
+// taken again (runtime). The message itself stays in the node's log: the
+// control service keeps no text of a run.
+func (e *runtimeError) limited() bool {
+	return exhaustedWords.MatchString(e.message) && !throttleWords.MatchString(e.message)
 }
 
 // cancel cancels a task, also once ctx ended.
