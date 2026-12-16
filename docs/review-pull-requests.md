@@ -79,9 +79,9 @@ commit the agent read, whatever was pushed meanwhile: with **After every
 push**, the newer commit gets its own review. A diff an agent reviewed already
 gets no second review from it on its own, only when someone asks. That holds
 on a new commit too, as long as the pull request still makes the same changes
-in the same places, as after an empty commit, or a clean merge of the base
-branch or a clean rebase that leaves the code around the changes alone. The
-same change moved to another function is reviewed again.
+at the same lines, as after an empty commit, or a clean merge of the base
+branch or a clean rebase that changes nothing above or around them in their
+files. The same change at another place is reviewed again.
 
 ### Later reviews build on earlier ones
 
@@ -96,8 +96,8 @@ node reads the rest from GitHub. The agent gets:
   with the replies people wrote in it and whether its lines changed since;
 - what people wrote in the conversation since that review;
 - the changes since that commit, when the branch still holds it. After a
-  rebase or force push that dropped it, or when GitHub can't give those
-  changes (a diff too large to compare), the agent reviews the whole diff
+  rebase or force push that dropped it, or when those changes are too long
+  to show whole or GitHub can't give them, the agent reviews the whole diff
   again, with its earlier review in mind.
 
 A review that starts on its own focuses on what changed; one asked for with

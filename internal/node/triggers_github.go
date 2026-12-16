@@ -812,8 +812,8 @@ func (g githubAPI) mayStart(ctx context.Context, tok githubToken, pr *pullReques
 // review event for the agent finds its review of the same diff, also on
 // another commit: a whole diff is named by its changes in their places
 // (changedLines), so a push that keeps them, such as an empty commit, or a
-// clean merge of the base or a clean rebase that leaves the code around
-// them alone, keeps the earlier review. A diff that changed with the same
+// clean merge of the base or a clean rebase that changes nothing above or
+// around them in their files, keeps the earlier review. A diff that changed with the same
 // head, its base retargeted, isn't taken for one reviewed, and another
 // agent the owner's rules also send the pull request to reviews it too. A
 // cut diff may differ past the cut, so its head and merge base name it
@@ -828,12 +828,11 @@ func diffKey(pr pullRequest, agent string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// changedLines is what a diff changes and where, by file: its file
-// headers, its hunks' section headings (the function a hunk is in) and
-// their added, removed and context lines, without what a clean rebase or
-// a merge of the base changes in it elsewhere (blob IDs, line numbers). The
-// same edit moved to another function, or beside other code, is another
-// diff.
+// changedLines is what a diff changes and where, by file: the diff
+// without what a clean rebase or a merge of the base changes in it
+// without touching the changed lines or moving them (blob IDs, rename
+// similarity). Hunk headers keep their line numbers, so the same edit at
+// another place, even among identical blocks, is another diff.
 func changedLines(diff string) string {
 	var b strings.Builder
 	for line := range strings.SplitSeq(diff, "\n") {
@@ -841,12 +840,6 @@ func changedLines(diff string) string {
 		case strings.HasPrefix(line, "index "), strings.HasPrefix(line, "similarity index "),
 			strings.HasPrefix(line, "dissimilarity index "), line == "":
 			continue
-		case strings.HasPrefix(line, "@@ "):
-			// "@@ -a,b +c,d @@ heading": keep the hunk and its heading,
-			// not its line numbers.
-			if i := strings.Index(line[3:], " @@"); i >= 0 {
-				line = "@@" + line[3+i+3:]
-			}
 		}
 		b.WriteString(line)
 		b.WriteByte('\n')

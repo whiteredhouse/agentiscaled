@@ -172,6 +172,49 @@ func TestReviewReadsTheLatestConversation(t *testing.T) {
 	}
 }
 
+// Changes since longer than the prompt holds, as after a large merge of
+// the base, may be cut before the pull request's own edits: the agent
+// reviews the whole diff again.
+func TestReviewWithCutChangesSinceCoversTheWholeDiff(t *testing.T) {
+	h := newTriggerHarness(t)
+	earlierGitHub(h)
+	h.gh.diffs = map[string]string{"old111...abc123": "diff --git a/vendor.go b/vendor.go\n--- a/vendor.go\n+++ b/vendor.go\n@@ -1,1 +1,5000 @@\n" + strings.Repeat("+// merged from the base branch\n", 5000)}
+	ev := pushEvent(1)
+	ev.Reviews = earlierReviews("41")
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	task := h.runner.tasks[0]
+	for _, want := range []string{"too long to show whole", "review the whole diff again", "were cut here"} {
+		if !strings.Contains(task, want) {
+			t.Fatalf("task lacks %q:\n%s", want, task)
+		}
+	}
+	if strings.Contains(task, "Focus on the changes since") {
+		t.Fatalf("task focuses on cut changes:\n%s", task)
+	}
+}
+
+// A review whose ID the node never learnt is the newest with its commit
+// and mark: a review asked for again on the same commit carries the
+// same mark as the one before it.
+func TestUnansweredReviewIsTheNewestWithItsMark(t *testing.T) {
+	h := newTriggerHarness(t)
+	earlierGitHub(h)
+	h.gh.mu.Lock()
+	h.gh.reviews = append(h.gh.reviews, map[string]string{"id": "42", "body": "Asked again: the error is still dropped.\n\n<!-- agentiscale diff 0123456789abcdef -->", "commit_id": "old111", "user_type": "Bot", "at": "2026-12-15T11:15:00Z"})
+	h.gh.mu.Unlock()
+	ev := pushEvent(1)
+	ev.Reviews = earlierReviews("")
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	task := h.runner.tasks[0]
+	if !strings.Contains(task, "Asked again: the error is still dropped.") || strings.Contains(task, "Earlier finding") {
+		t.Fatalf("not the newest review:\n%s", task)
+	}
+	// The conversation since is since that review.
+	if strings.Contains(task, "Pushed a fix for the error.") {
+		t.Fatalf("conversation from before the newest review:\n%s", task)
+	}
+}
+
 // Without earlier reviews GitHub has, as when none was taken, the review
 // starts afresh, as before.
 func TestReviewWithoutEarlierReviews(t *testing.T) {
@@ -312,24 +355,28 @@ func TestRefusedReviewResolvesNothing(t *testing.T) {
 // the diff's key. Another added line doesn't.
 func TestDiffKeyNamesChangedLines(t *testing.T) {
 	before := "diff --git a/main.go b/main.go\nindex 1111111..2222222 100644\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,3 @@ func main() {\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
-	// Rebased on a base that added code above: other blob IDs and line
-	// numbers, the same edit in the same place.
-	rebased := "diff --git a/main.go b/main.go\nindex 3333333..4444444 100644\n--- a/main.go\n+++ b/main.go\n@@ -10,2 +10,3 @@ func main() {\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
-	other := strings.Replace(rebased, `"hi"`, `"hello"`, 1)
+	// Rebased on a base that changed nothing in the file: other blob
+	// IDs, the same edit in the same place.
+	rebased := strings.Replace(before, "index 1111111..2222222", "index 3333333..4444444", 1)
+	other := strings.Replace(before, `"hi"`, `"hello"`, 1)
 	moved := strings.Replace(before, "@@ func main() {", "@@ func run() {", 1)
 	beside := strings.Replace(before, " func main() {}", " func run() {}", 1)
+	// The same setting changed in the second of two identical blocks:
+	// the same heading and lines, another place.
+	block := "@@ -%d,3 +%d,3 @@ var defaults = map[string]int{\n \"a\": 1,\n-\"b\": 2,\n+\"b\": 3,\n"
+	first := "diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n" + fmt.Sprintf(block, 10, 10)
+	second := "diff --git a/c.go b/c.go\n--- a/c.go\n+++ b/c.go\n" + fmt.Sprintf(block, 20, 20)
 	key := func(d string) string { return diffKey(pullRequest{HeadSHA: d[:8], Diff: d}, "a") }
 	if key(before) != key(rebased) {
 		t.Error("a clean rebase changed the key")
 	}
-	if key(before) == key(other) {
-		t.Error("another added line kept the key")
+	for name, d := range map[string]string{"another added line": other, "the same edit in another function": moved, "the same edit beside other code": beside} {
+		if key(before) == key(d) {
+			t.Errorf("%s kept the key", name)
+		}
 	}
-	if key(before) == key(moved) {
-		t.Error("the same edit moved to another function kept the key")
-	}
-	if key(before) == key(beside) {
-		t.Error("the same edit beside other code kept the key")
+	if key(first) == key(second) {
+		t.Error("the same edit in another of identical blocks kept the key")
 	}
 }
 

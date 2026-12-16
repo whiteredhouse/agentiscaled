@@ -216,7 +216,11 @@ func (g githubAPI) latestReview(ctx context.Context, tok githubToken, number int
 	}
 	find := func(r earlierReview) *review {
 		id, _ := strconv.ParseInt(r.ID, 10, 64)
-		for i, it := range all {
+		// GitHub lists reviews oldest first; a review whose ID the node
+		// never learnt is the newest with its commit and mark, as a
+		// review asked for again on one commit carries the same mark.
+		for i := len(all) - 1; i >= 0; i-- {
+			it := all[i]
 			if it.User.Type != "Bot" || it.CommitID != r.Commit {
 				continue
 			}
@@ -573,6 +577,8 @@ func (c *continuity) describe(b *strings.Builder, pr pullRequest, data githubEve
 		b.WriteString(" The branch was rewritten since (rebased or force-pushed), so that commit is no longer in its history: review the whole diff again, keeping your earlier review in mind.")
 	case c.SinceDiff == "":
 		b.WriteString(" The changes since that commit can't be shown here (GitHub didn't give them, as for a diff too large to compare): review the whole diff again, keeping your earlier review in mind.")
+	case c.SinceCut:
+		b.WriteString(" The changes since that commit are too long to show whole (\"Changes since your last review\" below is cut, and a merge of the base branch may fill it): review the whole diff again, keeping your earlier review in mind.")
 	default:
 		fmt.Fprintf(b, " Focus on the changes since that commit (\"Changes since your last review\" below); the whole diff is there for context, and an inline comment goes on a line of the whole diff.")
 	}
