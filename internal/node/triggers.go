@@ -59,6 +59,18 @@ var (
 	// triggerBusyDefer is how long an event waits, deferred, while its
 	// agent runs another task.
 	triggerBusyDefer = 30 * time.Second
+	// inboxBusyWait bounds a pull's wait while one of the node's agents
+	// runs a task, so an agent that becomes free is soon in a pull again.
+	inboxBusyWait = 5 * time.Second
+	// triggerRetryFirst is how long an event the node failed to handle
+	// waits before its next attempt, after its first; each attempt waits
+	// four times as long as the one before, up to triggerRetryMax, so the
+	// control service's 5 attempts span more than an hour of an outage.
+	triggerRetryFirst = time.Minute
+	triggerRetryMax   = time.Hour
+	// triggerLimitDefer is how long an event waits, deferred, while its
+	// agent's runtime account is out of its usage limit.
+	triggerLimitDefer = 30 * time.Minute
 	// leaseMargin is taken off each lease's end, for the control
 	// service's clock read to the second (the Date header) and the
 	// answer's trip.
@@ -137,6 +149,10 @@ type inboxEvent struct {
 	Data    json.RawMessage `json:"data"`
 	Agent   string          `json:"agent,omitempty"`
 	Attempt int             `json:"attempt"`
+	// Counted is how many of the event's attempts its leases spent, this
+	// one included (a deferral spends none); 0 from a control service
+	// from before it said.
+	Counted int `json:"counted,omitempty"`
 	// ReceivedAt is when the control service took the event in.
 	ReceivedAt time.Time `json:"received_at"`
 	// LeasedUntil is when the lease ends, on the node's clock once pull
@@ -248,7 +264,7 @@ func (c inboxClient) pull(ctx context.Context, agents []string, wait time.Durati
 		Events []inboxEvent `json:"events"`
 	}
 	ahead, err := c.call(ctx, "/v1/node-inbox", func(pid string, ts int64) []byte { return inboxPayload(c.network, pid, ts, agents) },
-		map[string]any{"agents": agents, "wait_ms": wait.Milliseconds(), "max": most}, &out)
+		map[string]any{"agents": agents, "wait_ms": wait.Milliseconds(), "max": most, "sources": triggerSources}, &out)
 	for i := range out.Events {
 		out.Events[i].LeasedUntil = out.Events[i].LeasedUntil.Add(-ahead)
 	}
@@ -300,6 +316,24 @@ func (c inboxClient) deferLease(ctx context.Context, lease inboxLease, delay tim
 		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-defer", c.network, pid, ts, leases), "\n%d", delayMs)
 	}, map[string]any{"leases": leases, "delay_ms": delayMs}, &out)
 	return slices.Contains(out.Deferred, lease), err
+}
+
+// retryLease gives the event of lease back to the control service, which
+// leases it again no sooner than delay from now, after the node failed to
+// handle it: unlike a deferral, the lease spent one of the event's
+// attempts. It reports whether the node still held the lease to give
+// back; a control service from before retries answers 404, and the event
+// waits for its lease to run out.
+func (c inboxClient) retryLease(ctx context.Context, lease inboxLease, delay time.Duration) (bool, error) {
+	var out struct {
+		Retried []inboxLease `json:"retried"`
+	}
+	leases := []inboxLease{lease}
+	delayMs := max(delay.Milliseconds(), 1)
+	_, err := c.call(ctx, "/v1/node-inbox/retry", func(pid string, ts int64) []byte {
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-retry", c.network, pid, ts, leases), "\n%d", delayMs)
+	}, map[string]any{"leases": leases, "delay_ms": delayMs}, &out)
+	return slices.Contains(out.Retried, lease), err
 }
 
 // The states of a run's record (inboxClient.post).
@@ -511,11 +545,17 @@ func (t *triggerInbox) run(ctx context.Context) {
 			}
 			continue
 		}
-		ids := make([]string, len(agents))
-		for i, a := range agents {
-			ids[i] = a.ID
+		// Only agents free to take a task now are pulled for: a busy
+		// agent's events wait in the control service's queue, in order,
+		// rather than leased only to be deferred. With every agent busy
+		// the node still pulls, for none, so it learns at once when its
+		// network no longer admits it.
+		ids := t.idle(agents)
+		wait := inboxWait
+		if len(ids) < len(agents) {
+			wait = min(wait, inboxBusyWait)
 		}
-		events, err := t.inbox.pull(ctx, ids, inboxWait, n)
+		events, err := t.inbox.pull(ctx, ids, wait, n)
 		var refused *inboxError
 		switch {
 		case ctx.Err() != nil:
@@ -750,6 +790,19 @@ func (t *triggerInbox) free(id string) {
 	t.mu.Lock()
 	delete(t.running, id)
 	t.mu.Unlock()
+}
+
+// idle are the IDs of agents that run no task now, theirs or a trigger's.
+func (t *triggerInbox) idle(agents []triggerAgent) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ids := make([]string, 0, len(agents))
+	for _, a := range agents {
+		if !a.Busy && !t.running[a.ID] {
+			ids = append(ids, a.ID)
+		}
+	}
+	return ids
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {

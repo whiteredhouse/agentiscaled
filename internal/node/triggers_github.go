@@ -102,7 +102,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// The control service sends an event only to the node that hosts
 		// its agent; one a reload took away, or drained, is left for later
 		// or to expire.
-		log.Printf("triggers: event %d: its agent takes no events here now", ev.ID)
+		t.retry(ctx, ev, "its agent takes no events here now")
 		return
 	}
 	if t.busyFor(ev) {
@@ -123,8 +123,8 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 			t.ack(ctx, ev)
 			return
 		}
-		log.Printf("triggers: %s: no token: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "token")
+		t.retry(ctx, ev, fmt.Sprintf("no token: %v", err))
 		return
 	}
 	var pr pullRequest
@@ -184,8 +184,8 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	if t.grants != nil {
 		var err error
 		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr); err != nil {
-			log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 			t.fail(ctx, ev, "checkout")
+			t.retry(ctx, ev, err.Error())
 			return
 		}
 		defer reads.close()
@@ -209,19 +209,19 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s "+reads.writes.what(), given)
 	case errors.As(err, &stopped) && stopped.limited():
 		// The runtime's account hit its limit: the run says so, and the
-		// event is dropped, as running it again before the owner lifts
-		// the limit ends the same.
-		log.Printf("triggers: %s: agent %s's runtime hit its account's limit: %v; dropping the event", ev.Subject, agent, err)
+		// event waits, deferred, spending no attempt, until the limit may
+		// have lifted, at most until it expires: it is not lost to a limit
+		// that resets within hours.
 		t.fail(ctx, ev, "runtime_limit")
-		t.ack(ctx, ev)
+		t.deferFor(ctx, ev, triggerLimitDefer, fmt.Sprintf("agent %s's runtime hit its account's limit (%v)", agent, err))
 	case errors.As(err, &stopped):
 		// The runtime's own error, such as an overloaded model API: the
 		// run says so, not that the agent gave no answer.
-		log.Printf("triggers: %s: agent %s's runtime stopped: %v; the event is taken again later", ev.Subject, agent, err)
 		t.fail(ctx, ev, "runtime")
+		t.retry(ctx, ev, fmt.Sprintf("agent %s's runtime stopped: %v", agent, err))
 	case err != nil:
-		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")
+		t.retry(ctx, ev, err.Error())
 	case !done || strings.TrimSpace(answer) == "":
 		// The task ran and ended without an answer: running it again
 		// would most likely end the same.
@@ -268,8 +268,8 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		// The record may have been made with both answers lost: nothing
 		// was posted, so the run says it was refused, or a later lease
 		// would take the record for a post and skip the event.
-		log.Printf("triggers: %s: the control service did not record the post of %s (%v); the event is taken again later", ev.Subject, what, err)
 		t.finish(ctx, ev, inboxOutcome{State: runRefused})
+		t.retry(ctx, ev, fmt.Sprintf("the control service did not record the post of %s (%v)", what, err))
 		return
 	case state == postEarlier:
 		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
@@ -473,6 +473,41 @@ func (t *triggerInbox) deferFor(ctx context.Context, ev inboxEvent, wait time.Du
 	log.Printf("triggers: %s: %s; the event waits %s", ev.Subject, why, wait)
 }
 
+// retry gives ev back to the control service after the node failed to
+// handle it, why, to be taken again after retryDelay: the lease spent an
+// attempt, and the agent's later events need not wait for it to run out.
+// When the control service doesn't take it back (one from before retries,
+// out of reach, or the lease is gone), the event is taken again after its
+// lease, as before.
+func (t *triggerInbox) retry(ctx context.Context, ev inboxEvent, why string) {
+	if ctx.Err() != nil {
+		// The lease was lost or the node is stopping.
+		log.Printf("triggers: %s: %s; the event is taken again after its lease", ev.Subject, why)
+		return
+	}
+	wait := retryDelay(ev)
+	if held, err := t.inbox.retryLease(ctx, ev.lease(), wait); err != nil || !held {
+		log.Printf("triggers: %s: %s; the event is taken again after its lease (not given back: %v)", ev.Subject, why, err)
+		return
+	}
+	log.Printf("triggers: %s: %s; the event is taken again in %s", ev.Subject, why, wait)
+}
+
+// retryDelay is how long ev waits after a failed attempt: triggerRetryFirst
+// after its first, four times as long after each one since, at most
+// triggerRetryMax.
+func retryDelay(ev inboxEvent) time.Duration {
+	n := max(ev.Counted, 1)
+	d := triggerRetryFirst
+	for range n - 1 {
+		if d >= triggerRetryMax {
+			break
+		}
+		d *= 4
+	}
+	return min(d, triggerRetryMax)
+}
+
 // skip acknowledges an event that starts no task, saying why.
 func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, code, why string) {
 	log.Printf("triggers: %s %s: no task: %s", ev.Event, ev.Subject, why)
@@ -512,8 +547,8 @@ func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what str
 		t.ack(ctx, ev)
 		return
 	}
-	log.Printf("triggers: %s: GitHub %s failed: %v; the event is taken again later", ev.Subject, what, err)
 	t.fail(ctx, ev, "github")
+	t.retry(ctx, ev, fmt.Sprintf("GitHub %s failed: %v", what, err))
 }
 
 func (t *triggerInbox) ack(ctx context.Context, ev inboxEvent) {
