@@ -61,6 +61,13 @@ type fakeInbox struct {
 	postedIDs     map[int64]string
 	// postedComments are the inline comments each post kept, by event.
 	postedComments map[int64]int
+	// threads and resolve are the threads each posted review started and
+	// those it fixed, by event, as the node finished its run.
+	threads map[int64][]string
+	resolve map[int64][]string
+	// allow, when set, are the threads the control service answers a
+	// posted review may resolve; unset, all it names.
+	allow []string
 	// ended are the runs that posted nothing, as "state:reason", in order.
 	ended []string
 	// postStatus, when set, refuses post records with it.
@@ -72,7 +79,8 @@ type fakeInbox struct {
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
-	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}, postedComments: map[int64]int{}}
+	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}, postedComments: map[int64]int{},
+		threads: map[int64][]string{}, resolve: map[int64][]string{}}
 	mux := http.NewServeMux()
 	leases := func(r *http.Request, kind string) ([]inboxLease, bool) {
 		var req struct {
@@ -238,10 +246,12 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			signedFields
 			Leases  []inboxLease `json:"leases"`
 			Outcome struct {
-				State    string `json:"state"`
-				ID       string `json:"id"`
-				Reason   string `json:"reason"`
-				Comments int    `json:"comments"`
+				State    string   `json:"state"`
+				ID       string   `json:"id"`
+				Reason   string   `json:"reason"`
+				Comments int      `json:"comments"`
+				Threads  []string `json:"threads"`
+				Resolve  []string `json:"resolve"`
 			} `json:"outcome"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -250,12 +260,16 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
 		}
 		o := req.Outcome
-		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason, o.Comments)) {
+		payload := fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason, o.Comments)
+		if len(o.Threads) > 0 || len(o.Resolve) > 0 {
+			payload += "\n" + strings.Join(o.Threads, ",") + "\n" + strings.Join(o.Resolve, ",")
+		}
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, payload) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
 		ended := o.State == "skipped" || o.State == "failed"
-		if (o.State == "posted") != (o.ID != "") || ended != (o.Reason != "") ||
+		if (o.State == "posted") != (o.ID != "") || ended != (o.Reason != "") || o.State != "posted" && len(o.Threads)+len(o.Resolve) > 0 ||
 			!ended && o.State != "posted" && o.State != "unknown" && o.State != "refused" {
 			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad outcome"})
 			return
@@ -274,8 +288,16 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		if was, done := f.outcomes[l.ID]; !done || was == "unknown" && o.State == "posted" {
 			f.outcomes[l.ID], f.postedIDs[l.ID], f.postedComments[l.ID] = o.State, o.ID, o.Comments
+			f.threads[l.ID], f.resolve[l.ID] = o.Threads, o.Resolve
 		}
-		writeTestJSON(w, http.StatusOK, map[string]any{"state": f.outcomes[l.ID]})
+		answer := map[string]any{"state": f.outcomes[l.ID]}
+		if f.outcomes[l.ID] == "posted" {
+			answer["resolve"] = f.resolve[l.ID]
+			if f.allow != nil {
+				answer["resolve"] = f.allow
+			}
+		}
+		writeTestJSON(w, http.StatusOK, answer)
 	})
 	mux.HandleFunc("POST /v1/node-inbox/token", func(w http.ResponseWriter, r *http.Request) {
 		l, ok := leases(r, "agentiscale-node-inbox-token")
@@ -382,7 +404,18 @@ type fakeGitHub struct {
 	// waits for release to close.
 	entered chan struct{}
 	release chan struct{}
+	// threads are the review threads, as GitHub's GraphQL API gives them;
+	// resolved those resolved through it, in order.
+	threads  []map[string]any
+	resolved []string
+	// onResolve, when set, hears of each thread resolved.
+	onResolve func()
+	// postID is the ID GitHub gives each post, 1 when unset.
+	postID int64
 }
+
+// tooLargeDiff, as a fake diff, is one GitHub won't give: 406.
+const tooLargeDiff = "too large"
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	f := &fakeGitHub{pr: map[string]any{
@@ -426,6 +459,10 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		if !ok {
 			d = "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,3 @@\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
 		}
+		if d == tooLargeDiff {
+			writeTestJSON(w, http.StatusNotAcceptable, map[string]string{"message": "Sorry, this diff is taking too long to generate."})
+			return
+		}
 		io.WriteString(w, d)
 	})
 	mux.HandleFunc("GET /repos/acme/app/git/ref/heads/{ref...}", func(w http.ResponseWriter, r *http.Request) {
@@ -463,9 +500,23 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			out := []map[string]any{}
-			if r.URL.Query().Get("page") == "1" {
-				for _, p := range *from {
-					out = append(out, map[string]any{"body": p["body"], "commit_id": p["commit_id"], "user": map[string]string{"type": p["user_type"]}})
+			// Pages of per_page items, all on page 1 without one.
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			items := *from
+			if per, _ := strconv.Atoi(r.URL.Query().Get("per_page")); per > 0 && page >= 1 {
+				items = items[min((page-1)*per, len(items)):min(page*per, len(items))]
+			} else if page != 1 {
+				items = nil
+			}
+			{
+				for _, p := range items {
+					id, _ := strconv.Atoi(p["id"])
+					var at any
+					if p["at"] != "" {
+						at = p["at"]
+					}
+					out = append(out, map[string]any{"id": id, "body": p["body"], "commit_id": p["commit_id"], "submitted_at": at, "created_at": at,
+						"user": map[string]string{"type": p["user_type"], "login": p["login"]}})
 				}
 			}
 			writeTestJSON(w, http.StatusOK, out)
@@ -551,9 +602,84 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
-			writeTestJSON(w, http.StatusCreated, map[string]int{"id": 1})
+			id := f.postID
+			if id == 0 {
+				id = 1
+			}
+			writeTestJSON(w, http.StatusCreated, map[string]int64{"id": id})
 		}
 	}
+	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, p := range f.reviews {
+			if p["id"] == r.PathValue("id") {
+				writeTestJSON(w, http.StatusOK, map[string]any{"id": p["id"], "submitted_at": p["at"]})
+				return
+			}
+		}
+		writeTestJSON(w, http.StatusNotFound, map[string]string{"message": "Not Found"})
+	})
+	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if strings.Contains(req.Query, "resolveReviewThread") {
+			id, _ := req.Variables["id"].(string)
+			f.resolved = append(f.resolved, id)
+			if f.onResolve != nil {
+				f.onResolve()
+			}
+			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
+			return
+		}
+		if ids, ok := req.Variables["ids"].([]any); ok {
+			// Threads by ID: one GitHub doesn't have comes back null, with
+			// an error.
+			nodes := []any{}
+			var errs []map[string]string
+			for _, id := range ids {
+				var found map[string]any
+				for _, th := range f.threads {
+					if th["id"] == id {
+						found = th
+					}
+				}
+				if found == nil {
+					errs = append(errs, map[string]string{"type": "NOT_FOUND", "message": fmt.Sprintf("Could not resolve to a node with the global id of '%v'", id)})
+					nodes = append(nodes, nil)
+				} else {
+					// As the query asks: the first comment, and the
+					// latest with their count.
+					th := maps.Clone(found)
+					all, _ := found["comments"].(map[string]any)["nodes"].([]map[string]any)
+					th["first"] = map[string]any{"nodes": all[:min(1, len(all))]}
+					latest := all[:min(maxThreadComments-1, len(all))]
+					if strings.Contains(req.Query, "latest: comments(last:") {
+						latest = all[max(0, len(all)-(maxThreadComments-1)):]
+					}
+					th["latest"] = map[string]any{"totalCount": len(all), "nodes": latest}
+					nodes = append(nodes, th)
+				}
+			}
+			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"nodes": nodes}, "errors": errs})
+			return
+		}
+		if req.Variables["owner"] != "acme" || req.Variables["name"] != "app" || req.Variables["number"] != float64(7) {
+			writeTestJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "unexpected variables"}}})
+			return
+		}
+		nodes := f.threads
+		if nodes == nil {
+			nodes = []map[string]any{}
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{"reviewThreads": map[string]any{
+			"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": nodes}}}}})
+	})
 	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews", list(&f.reviews))
 	mux.HandleFunc("GET /repos/acme/app/issues/7/comments", list(&f.comments))
 	mux.HandleFunc("POST /repos/acme/app/pulls/7/reviews", post(&f.reviews))

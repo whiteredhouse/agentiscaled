@@ -77,7 +77,47 @@ A pull request's events for one agent run one at a time, oldest first, so two
 reviews of one pull request never run at once. A review is posted on the
 commit the agent read, whatever was pushed meanwhile: with **After every
 push**, the newer commit gets its own review. A diff an agent reviewed already
-gets no second review from it on its own, only when someone asks.
+gets no second review from it on its own, only when someone asks. That holds
+on a new commit too, as long as the pull request still makes the same changes
+at the same lines, as after an empty commit, or a clean merge of the base
+branch or a clean rebase that changes nothing above or around them in their
+files. The same change at another place is reviewed again.
+
+### Later reviews build on earlier ones
+
+A later review of a pull request by the same agent picks up where the last
+one left off. The control service tells the node, with each event, which of
+the agent's reviews of that pull request were posted (the commit, GitHub's
+ID and the IDs of the review threads each started, never the text), and the
+node reads the rest from GitHub. The agent gets:
+
+- its latest review's summary and the commit it was on;
+- the open threads its earlier reviews started, named T1, T2 and so on, each
+  with its finding, the latest replies people wrote in it (saying when
+  earlier replies were left out) and whether its lines changed since;
+- what people wrote in the conversation since that review;
+- the changes since that commit, when the branch still holds it, to start
+  with. The review still covers the whole diff, which can hold code no
+  earlier review saw, as after the base branch changed. After a
+  rebase or force push that dropped it, or when those changes are too long
+  to show whole or GitHub can't give them, the agent reviews the whole diff
+  again, with its earlier review in mind.
+
+A review that starts on its own focuses on what changed; one asked for with
+`@agentiscale-net review` covers the whole pull request again. Either way the
+agent says which earlier findings still stand without repeating them, and
+answers the replies. With `post_review`'s `resolve`, it names its open
+threads whose issue the changes fixed. When the node reports the posted
+review to the control service, it names the threads the review started and
+those the agent named. The control service keeps the first, and answers which
+of the second the agent may resolve: only threads that the same agent's
+earlier reviews of that pull request started. The node then resolves those,
+with the event's token, and no others. So it never resolves another agent's
+or a person's thread, nor any when the review wasn't posted. A thread that
+fails to resolve stays open for a later review. A review
+whose run the control service no longer keeps (runs are kept 30 days) isn't
+built on, and a review posted before the control service kept threads has
+none to build on.
 
 ## What the agent can access
 
@@ -112,6 +152,8 @@ task the node:
     commit the agent read. It refuses more than 30 inline comments or 64 KB in
     all, and an inline comment on a line the diff doesn't show, saying why, so
     the agent can fix the review and give it again.
+    With `resolve`, it names the open threads of its earlier reviews that the
+    changes fixed, which are resolved once the review is posted.
   - `reply`, for a mention, gives a reply for the conversation, up to 64 KB.
 
   Nothing is posted while the task runs: the node keeps the last answer the

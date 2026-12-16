@@ -147,6 +147,15 @@ type inboxEvent struct {
 	// PostedDiff names the diff of the latest review posted for the
 	// event's pull request and agent (diffKey), "" if none is known.
 	PostedDiff string `json:"posted_diff,omitempty"`
+	// Reviews are the earlier review runs of the event's pull request and
+	// agent that GitHub took or may have, newest first: what its review
+	// builds on (continuity).
+	Reviews []earlierReview `json:"reviews,omitempty"`
+	// KeepsThreads says the control service keeps a review's threads and
+	// decides which of them a later review may resolve
+	// (inboxOutcome.Threads and Resolve): the node reports them when it
+	// finishes the run, and resolves those the control service answers.
+	KeepsThreads bool `json:"keeps_threads,omitempty"`
 }
 
 func (e inboxEvent) lease() inboxLease { return inboxLease{ID: e.ID, Attempt: e.Attempt} }
@@ -347,18 +356,42 @@ type inboxOutcome struct {
 	ID       string `json:"id,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	Comments int    `json:"comments,omitempty"`
+	// Threads are, for a posted review, GitHub's IDs of the threads it
+	// started; Resolve those of the agent's earlier threads its changes
+	// fixed, of which the control service answers those that are the
+	// agent's, for the node to resolve. Only to a control service that
+	// keeps threads.
+	Threads []string `json:"threads,omitempty"`
+	Resolve []string `json:"resolve,omitempty"`
 }
 
-// finish says how the run of lease ended. The lease need not be live.
-func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcome) error {
+// finish says how the run of lease ended. The lease need not be live. For
+// a posted review it returns the threads the control service lets the node
+// resolve, of those o names as fixed.
+func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcome) ([]string, error) {
 	leases := []inboxLease{lease}
 	var out struct {
-		State string `json:"state"`
+		State   string   `json:"state"`
+		Resolve []string `json:"resolve"`
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/finish", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%s\n%s\n%d", o.State, o.ID, o.Reason, o.Comments)
+		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%s\n%s\n%d", o.State, o.ID, o.Reason, o.Comments)
+		if len(o.Threads) > 0 || len(o.Resolve) > 0 {
+			b = fmt.Appendf(b, "\n%s\n%s", strings.Join(o.Threads, ","), strings.Join(o.Resolve, ","))
+		}
+		return b
 	}, map[string]any{"leases": leases, "outcome": o}, &out)
-	return err
+	if err != nil {
+		return nil, err
+	}
+	// Only threads the node named.
+	var resolve []string
+	for _, id := range out.Resolve {
+		if slices.Contains(o.Resolve, id) && !slices.Contains(resolve, id) {
+			resolve = append(resolve, id)
+		}
+	}
+	return resolve, nil
 }
 
 // githubToken is an installation token for one event.
