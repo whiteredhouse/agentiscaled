@@ -103,7 +103,22 @@ type reviewThread struct {
 	Path     string
 	Line     int
 	Outdated bool
+	// Comments are the finding that started the thread and the latest
+	// replies; Omitted counts the replies between, left out.
 	Comments []earlierComment
+	Omitted  int
+}
+
+// threadComments are comments of a review thread, as GitHub's GraphQL API
+// gives them.
+type threadComments struct {
+	TotalCount int `json:"totalCount"`
+	Nodes      []struct {
+		Body   string `json:"body"`
+		Author *struct {
+			Login string `json:"login"`
+		} `json:"author"`
+	} `json:"nodes"`
 }
 
 // earlierComment is a comment of a thread or of the conversation.
@@ -257,7 +272,8 @@ func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int,
     ... on PullRequestReviewThread {
       id isResolved isOutdated path line originalLine
       pullRequest { number repository { nameWithOwner } }
-      comments(first: ` + strconv.Itoa(maxThreadComments) + `) { nodes { body author { login } } }
+      first: comments(first: 1) { nodes { body author { login } } }
+      latest: comments(last: ` + strconv.Itoa(maxThreadComments-1) + `) { totalCount nodes { body author { login } } }
     }
   }
 }`
@@ -280,14 +296,10 @@ func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int,
 						NameWithOwner string `json:"nameWithOwner"`
 					} `json:"repository"`
 				} `json:"pullRequest"`
-				Comments struct {
-					Nodes []struct {
-						Body   string `json:"body"`
-						Author *struct {
-							Login string `json:"login"`
-						} `json:"author"`
-					} `json:"nodes"`
-				} `json:"comments"`
+				// The finding, and the latest replies: the one a thread
+				// is resolved by is the latest.
+				First  threadComments `json:"first"`
+				Latest threadComments `json:"latest"`
 			} `json:"nodes"`
 		}
 		// A thread GitHub no longer has comes back null, with an error for
@@ -297,7 +309,7 @@ func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int,
 		}
 		for _, th := range page.Nodes {
 			if th == nil || th.ID == "" || th.IsResolved || th.PullRequest == nil || th.PullRequest.Number != number ||
-				!strings.EqualFold(th.PullRequest.Repository.NameWithOwner, tok.Repository) || len(th.Comments.Nodes) == 0 {
+				!strings.EqualFold(th.PullRequest.Repository.NameWithOwner, tok.Repository) || len(th.First.Nodes) == 0 {
 				continue
 			}
 			if len(out) == maxEarlierThreads {
@@ -310,7 +322,14 @@ func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int,
 			case th.OriginalLine != nil:
 				rt.Line = *th.OriginalLine
 			}
-			for _, c := range th.Comments.Nodes {
+			comments := th.Latest.Nodes
+			if th.Latest.TotalCount > len(th.Latest.Nodes) {
+				// The finding is not among the latest: it goes first, and
+				// the replies between are left out.
+				comments = append(th.First.Nodes[:1:1], comments...)
+				rt.Omitted = th.Latest.TotalCount - len(comments)
+			}
+			for _, c := range comments {
 				author := ""
 				if c.Author != nil {
 					author = c.Author.Login
@@ -580,7 +599,9 @@ func (c *continuity) describe(b *strings.Builder, pr pullRequest, data githubEve
 	case c.SinceCut:
 		b.WriteString(" The changes since that commit are too long to show whole (\"Changes since your last review\" below is cut, and a merge of the base branch may fill it): review the whole diff again, keeping your earlier review in mind.")
 	default:
-		fmt.Fprintf(b, " Focus on the changes since that commit (\"Changes since your last review\" below); the whole diff is there for context, and an inline comment goes on a line of the whole diff.")
+		// The changes since lead, but the scope stays the whole diff: it
+		// can hold code no review saw, as after the base branch changed.
+		b.WriteString(" Your review covers the whole diff. Start with the changes since that commit (\"Changes since your last review\" below): they are what's new. The whole diff can also hold code your earlier review didn't see, as after the pull request's base branch changed, so review that too. An inline comment goes on a line of the whole diff.")
 	}
 	b.WriteString(" Don't repeat a finding of your earlier review that still stands: say in a line which ones still stand. Read the replies in your open threads and the conversation since, and answer what they ask in your review.")
 	if posts && len(c.Threads) > 0 {
@@ -601,8 +622,11 @@ func (c *continuity) describeData(b *strings.Builder) {
 				state = " (outdated: the lines changed since)"
 			}
 			fmt.Fprintf(b, "\n%s, %s:%d%s\n", th.Handle, unmarked(th.Path), th.Line, state)
-			for _, cm := range th.Comments {
+			for i, cm := range th.Comments {
 				fmt.Fprintf(b, "@%s: %s\n", cm.Author, unmarked(cm.Body))
+				if i == 0 && th.Omitted > 0 {
+					fmt.Fprintf(b, "[%d earlier replies left out; the latest follow.]\n", th.Omitted)
+				}
 			}
 		}
 	}

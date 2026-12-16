@@ -84,7 +84,7 @@ func TestReviewBuildsOnTheEarlierReview(t *testing.T) {
 	}
 	task := h.runner.tasks[0]
 	for _, want := range []string{
-		"your latest review is on commit old111", "Focus on the changes since that commit",
+		"your latest review is on commit old111", "Your review covers the whole diff", "Start with the changes since that commit",
 		"Your latest review, on commit old111:\nEarlier finding: greet() ignores its error.\n",
 		"T1, main.go:2 (outdated", "@agentiscale-net: greet() drops the error.", "@octocat: Fixed in the next commit?",
 		"The conversation since your latest review:\n\n@octocat: Pushed a fix for the error.",
@@ -142,7 +142,7 @@ func TestReviewWithoutTheChangesSinceCoversTheWholeDiff(t *testing.T) {
 			t.Fatalf("task lacks %q:\n%s", want, task)
 		}
 	}
-	for _, unwanted := range []string{"Focus on the changes since", "Changes since your last review ("} {
+	for _, unwanted := range []string{"Start with the changes since", "Changes since your last review ("} {
 		if strings.Contains(task, unwanted) {
 			t.Fatalf("task has %q:\n%s", unwanted, task)
 		}
@@ -188,7 +188,7 @@ func TestReviewWithCutChangesSinceCoversTheWholeDiff(t *testing.T) {
 			t.Fatalf("task lacks %q:\n%s", want, task)
 		}
 	}
-	if strings.Contains(task, "Focus on the changes since") {
+	if strings.Contains(task, "Start with the changes since") {
 		t.Fatalf("task focuses on cut changes:\n%s", task)
 	}
 }
@@ -212,6 +212,34 @@ func TestUnansweredReviewIsTheNewestWithItsMark(t *testing.T) {
 	// The conversation since is since that review.
 	if strings.Contains(task, "Pushed a fix for the error.") {
 		t.Fatalf("conversation from before the newest review:\n%s", task)
+	}
+}
+
+// A thread with more replies than the task holds gives the agent the
+// finding and the latest replies, saying some between were left out: the
+// latest may say the issue still stands.
+func TestLongThreadKeepsItsLatestReply(t *testing.T) {
+	h := newTriggerHarness(t)
+	earlierGitHub(h)
+	h.gh.mu.Lock()
+	comments := [][2]string{{"agentiscale-net", "greet() drops the error."}}
+	for i := 1; i < 25; i++ {
+		comments = append(comments, [2]string{"octocat", fmt.Sprintf("Reply %02d.", i)})
+	}
+	comments[24][1] = "Still broken after the fix."
+	h.gh.threads[0] = thread("PRRT_open", 41, false, true, "main.go", 2, comments...)
+	h.gh.mu.Unlock()
+	ev := pushEvent(1)
+	ev.Reviews = earlierReviews("41")
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	task := h.runner.tasks[0]
+	for _, want := range []string{"@agentiscale-net: greet() drops the error.\n[5 earlier replies left out; the latest follow.]\n@octocat: Reply 06.", "@octocat: Still broken after the fix."} {
+		if !strings.Contains(task, want) {
+			t.Fatalf("task lacks %q:\n%s", want, task)
+		}
+	}
+	if strings.Contains(task, "Reply 05.") {
+		t.Fatalf("task has a left-out reply:\n%s", task)
 	}
 }
 
@@ -394,7 +422,7 @@ func TestRequestedReviewCoversTheWholePullRequest(t *testing.T) {
 			t.Fatalf("task lacks %q:\n%s", want, task)
 		}
 	}
-	if strings.Contains(task, "Focus on the changes since") {
+	if strings.Contains(task, "Start with the changes since") {
 		t.Fatalf("a requested review limited to the changes since:\n%s", task)
 	}
 }

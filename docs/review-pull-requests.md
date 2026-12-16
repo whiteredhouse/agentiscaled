@@ -93,9 +93,12 @@ node reads the rest from GitHub. The agent gets:
 
 - its latest review's summary and the commit it was on;
 - the open threads its earlier reviews started, named T1, T2 and so on, each
-  with the replies people wrote in it and whether its lines changed since;
+  with its finding, the latest replies people wrote in it (saying when
+  earlier replies were left out) and whether its lines changed since;
 - what people wrote in the conversation since that review;
-- the changes since that commit, when the branch still holds it. After a
+- the changes since that commit, when the branch still holds it, to start
+  with. The review still covers the whole diff, which can hold code no
+  earlier review saw, as after the base branch changed. After a
   rebase or force push that dropped it, or when those changes are too long
   to show whole or GitHub can't give them, the agent reviews the whole diff
   again, with its earlier review in mind.

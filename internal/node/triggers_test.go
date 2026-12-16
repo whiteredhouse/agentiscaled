@@ -653,7 +653,17 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 					errs = append(errs, map[string]string{"type": "NOT_FOUND", "message": fmt.Sprintf("Could not resolve to a node with the global id of '%v'", id)})
 					nodes = append(nodes, nil)
 				} else {
-					nodes = append(nodes, found)
+					// As the query asks: the first comment, and the
+					// latest with their count.
+					th := maps.Clone(found)
+					all, _ := found["comments"].(map[string]any)["nodes"].([]map[string]any)
+					th["first"] = map[string]any{"nodes": all[:min(1, len(all))]}
+					latest := all[:min(maxThreadComments-1, len(all))]
+					if strings.Contains(req.Query, "latest: comments(last:") {
+						latest = all[max(0, len(all)-(maxThreadComments-1)):]
+					}
+					th["latest"] = map[string]any{"totalCount": len(all), "nodes": latest}
+					nodes = append(nodes, th)
 				}
 			}
 			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"nodes": nodes}, "errors": errs})
