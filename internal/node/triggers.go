@@ -849,21 +849,26 @@ func (e *runtimeError) Error() string {
 }
 
 // exhaustedWords are what runtimes say, word for word, when their
-// account may run no more until its plan resets or it is paid for:
-// Codex's "You've hit your usage limit" and "out of credits", Claude
-// Code's "You've hit your limit · resets …", "5-hour limit reached ∙
-// resets …" and "Claude AI usage limit reached", the Claude API's "Credit
-// balance is too low", OpenAI's "You exceeded your current quota"
+// account may run no more until its plan resets or it is paid for. Claude
+// Code's error reference (code.claude.com/docs/en/errors): "You've hit
+// your limit", "… your session / weekly / Opus / Sonnet limit", "… your
+// monthly / individual / org's monthly / channel's monthly spend limit",
+// "… your team's shared budget", "… your individual usage limit", "Usage
+// limit reached", "spend limit reached", "Usage credits ran out" and
+// "requires usage credits", "Credit balance is too low", "This request
+// exceeds your group's budget". Codex: "You've hit your usage limit",
+// "out of credits". OpenAI: "You exceeded your current quota"
 // (insufficient_quota).
-var exhaustedWords = regexp.MustCompile(`(?i)hit your (usage )?limit|usage limit reached|limit reached\W+resets|out of credits|credit balance is too low|credit balance too low|exceeded your current quota|insufficient_quota`)
+var exhaustedWords = regexp.MustCompile(`(?i)hit your [a-z'’ ]{0,40}?(limit|budget)\b|usage limit reached|limit reached\W+resets|spend limit reached|usage credits|out of credits|credit balance is too low|credit balance too low|exceeds your [a-z'’ ]{0,40}?budget|exceeded your current quota|insufficient_quota`)
 
 // throttleWords are what a provider says of a throttle that passes within
 // minutes: OpenAI's "Rate limit reached for requests", the APIs'
 // rate_limit_error (429) and overloaded_error (529), Claude Code's "Server
-// is temporarily limiting requests (not your usage limit)". They win over
+// is temporarily limiting requests (not your usage limit)", "Request
+// rejected (429)", "Opus is experiencing high load". They win over
 // exhaustedWords: a review taken again costs a few attempts, one dropped
 // is lost.
-var throttleWords = regexp.MustCompile(`(?i)rate.?limit|temporarily|not your usage limit|overloaded|too many requests`)
+var throttleWords = regexp.MustCompile(`(?i)rate.?limit|temporarily|not your usage limit|overloaded|too many requests|high load|request rejected`)
 
 // limited reports whether the runtime's account hit a limit, which the
 // owner lifts with the runtime's provider, hours or days away: taking the
