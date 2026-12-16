@@ -312,7 +312,7 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 			}
 		}
 		if resolving := t.finish(ctx, ev, o); len(resolving) > 0 {
-			log.Printf("triggers: %s: the control service resolves %d thread(s) of earlier reviews", ev.Subject, len(resolving))
+			log.Printf("triggers: %s: %d fixed thread(s) of earlier reviews handed to the control service, which resolves those GitHub shows the App started", ev.Subject, len(resolving))
 		}
 		t.ack(ctx, ev)
 	case answered && status.Status >= 500 || !answered && connected.Load():

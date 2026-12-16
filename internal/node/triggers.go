@@ -365,9 +365,11 @@ type inboxOutcome struct {
 }
 
 // finish says how the run of lease ended. The lease need not be live. For
-// a posted review it returns the threads the control service resolves, of
-// those o names as fixed: GitHub resolves a thread only for a token that
-// may write contents, which the node isn't given.
+// a posted review it returns the threads, of those o names as fixed, that
+// the control service takes to resolve: candidates, which it resolves only
+// if GitHub shows the App started them and lets it. GitHub resolves a
+// thread only for a token that may write contents, which the node isn't
+// given.
 func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcome) ([]string, error) {
 	leases := []inboxLease{lease}
 	var out struct {
