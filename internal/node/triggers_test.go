@@ -1588,8 +1588,14 @@ func TestRuntimeErrorLimited(t *testing.T) {
 		"Credit balance is too low":                                           true,
 		"Credit balance too low · Add funds: https://console.anthropic.com":   true,
 		"You exceeded your current quota, please check your plan and billing": true,
-		// A rate limit or an overload passes within minutes.
-		"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}": false,
+		"5-hour limit reached ∙ resets 2am":                                   true,
+		"Error code: 429 - {'error': {'code': 'insufficient_quota'}}":         true,
+		// A rate limit, an overload or a server throttle passes within
+		// minutes, whatever else it says.
+		"Rate limit reached for gpt-5.1-codex in organization org-x on requests per min (RPM): Limit 500, Used 500, Requested 1. Please try again in 120ms.": false,
+		"API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited":                                                           false,
+		"Your workspace is out of credits; rate limited, try again shortly":                                                                                  false,
+		"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}":                                                                      false,
 		"API Error: 529 Overloaded":           false,
 		"Invalid API key · Please run /login": false,
 		"exit status 1":                       false,

@@ -848,24 +848,32 @@ func (e *runtimeError) Error() string {
 	return fmt.Sprintf("task %s ended %s: %s", e.task, e.terminal, cut(e.message, 500))
 }
 
-// limitWords are what runtimes say when their account may run no more
-// until its plan resets or it is paid for: Codex's "You've hit your usage
-// limit" and "out of credits", Claude Code's "You've hit your limit ·
+// exhaustedWords are what runtimes say, word for word, when their
+// account may run no more until its plan resets or it is paid for:
+// Codex's "You've hit your usage limit" and "out of credits", Claude
+// Code's "You've hit your limit · resets …", "5-hour limit reached ∙
 // resets …" and "Claude AI usage limit reached", the Claude API's "Credit
-// balance is too low", OpenAI's "You exceeded your current quota". A
-// model API's rate limit (429) or overload (529) passes within minutes,
-// so it is not one of them.
-var limitWords = regexp.MustCompile(`(?i)usage limit|hit your limit|limit reached|out of credits|more credits|credit balance|extra usage|quota`)
+// balance is too low", OpenAI's "You exceeded your current quota"
+// (insufficient_quota).
+var exhaustedWords = regexp.MustCompile(`(?i)hit your (usage )?limit|usage limit reached|limit reached\W+resets|out of credits|credit balance is too low|credit balance too low|exceeded your current quota|insufficient_quota`)
+
+// throttleWords are what a provider says of a throttle that passes within
+// minutes: OpenAI's "Rate limit reached for requests", the APIs'
+// rate_limit_error (429) and overloaded_error (529), Claude Code's "Server
+// is temporarily limiting requests (not your usage limit)". They win over
+// exhaustedWords: a review taken again costs a few attempts, one dropped
+// is lost.
+var throttleWords = regexp.MustCompile(`(?i)rate.?limit|temporarily|not your usage limit|overloaded|too many requests`)
 
 // limited reports whether the runtime's account hit a limit, which the
 // owner lifts with the runtime's provider, hours or days away: taking the
 // event again would spend its attempts while it holds back later events of
 // the pull request, so it is dropped (runtime_limit), and the owner asks
-// for the review again. Any other runtime error is taken again (runtime).
-// The message itself stays in the node's log: the control service keeps
-// no text of a run.
+// for the review again. Any other runtime error, a throttle among them, is
+// taken again (runtime). The message itself stays in the node's log: the
+// control service keeps no text of a run.
 func (e *runtimeError) limited() bool {
-	return limitWords.MatchString(e.message)
+	return exhaustedWords.MatchString(e.message) && !throttleWords.MatchString(e.message)
 }
 
 // cancel cancels a task, also once ctx ended.
