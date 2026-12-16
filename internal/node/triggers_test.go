@@ -1460,6 +1460,27 @@ func TestTriggerPromptCutsDiff(t *testing.T) {
 	}
 }
 
+// The prompt says why the review runs: a re-run of its check, or a
+// comment asking for one.
+func TestTriggerPromptSaysWhy(t *testing.T) {
+	pr := pullRequest{Repository: "acme/app", Number: 7}
+	for event, want := range map[string]string{
+		"check_run":     "asked for again by re-running its check",
+		"check_suite":   "asked for again by re-running its check",
+		"issue_comment": "asked for in a comment",
+	} {
+		ev := prEvent(1, nil)
+		ev.Event, ev.Action = event, "rerequested"
+		data := githubEvent{Number: 7, Command: "review"}
+		if event == "issue_comment" {
+			ev.Action, data.CommentID = "created", 555
+		}
+		if p := pr.prompt(ev, data, nil); !strings.Contains(p, want) {
+			t.Fatalf("%s: prompt %q", event, p)
+		}
+	}
+}
+
 // Only an agent that runs a trigger's task read-only, confined to its own
 // directory, with none of the owner's configuration and no other agent to
 // call, and that has an ID in the network for the console to name, takes
