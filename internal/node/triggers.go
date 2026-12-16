@@ -10,6 +10,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -830,7 +831,37 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 		// signed in, which the event's log line alone doesn't say.
 		log.Printf("triggers: task %s of %s ended %s: %s", id, agent, task.Terminal, cut(task.Message, 500))
 	}
+	if task.Terminal == "failed" || task.Terminal == "timeout" {
+		// The runtime stopped on an error, such as a usage limit or an
+		// overloaded model API, not with an answer: the event is taken
+		// again while attempts remain. A task someone cancelled is not.
+		return "", false, &runtimeError{task: id, terminal: task.Terminal, message: task.Message}
+	}
 	return task.Result, task.Terminal == "completed", nil
+}
+
+// runtimeError is a task whose runtime stopped on an error: it failed or
+// ran out of time, with the runtime's message.
+type runtimeError struct{ task, terminal, message string }
+
+func (e *runtimeError) Error() string {
+	return fmt.Sprintf("task %s ended %s: %s", e.task, e.terminal, cut(e.message, 500))
+}
+
+// limitWords are what runtimes say when their account may run no more
+// for now: Codex's "You've hit your usage limit", Claude Code's "usage
+// limit reached", a model API's rate limit or quota.
+var limitWords = regexp.MustCompile(`(?i)usage limit|rate limit|rate_limit|quota|out of credits|purchase more credits|too many requests|\b429\b`)
+
+// reason is the run's reason code: runtime_limit when the runtime's
+// account hit a limit, which the owner fixes there, else runtime. The
+// message itself stays in the node's log: the control service keeps no
+// text of a run.
+func (e *runtimeError) reason() string {
+	if limitWords.MatchString(e.message) {
+		return "runtime_limit"
+	}
+	return "runtime"
 }
 
 // cancel cancels a task, also once ctx ended.

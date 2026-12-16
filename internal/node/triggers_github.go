@@ -194,6 +194,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	agent, answer, done, err := t.dispatch(ctx, ev, data.Repository, pr.prompt(ev, data, reads), reads)
 	// The agent gives no answer from here on.
 	given, ok := reads.closeWrites()
+	var stopped *runtimeError
 	switch {
 	case ctx.Err() != nil:
 		// The lease was lost or the node is stopping: nothing is posted.
@@ -206,6 +207,11 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// The answer the agent gave is posted, whatever became of the
 		// task after.
 		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s "+reads.writes.what(), given)
+	case errors.As(err, &stopped):
+		// The runtime's own error, such as a usage limit: the run says
+		// so, not that the agent gave no answer.
+		log.Printf("triggers: %s: agent %s's runtime stopped: %v; the event is taken again later", ev.Subject, agent, err)
+		t.fail(ctx, ev, stopped.reason())
 	case err != nil:
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")

@@ -214,8 +214,13 @@ nothing, such as a fork, draft or closed pull request (`fork`, `draft`,
 `closed`), a newer commit (`superseded`), a person who may not push
 (`not_allowed`), a diff the App already reviewed (`reviewed`) or an earlier
 try already answered (`posted_earlier`), or a failure (`no_token`, `token`,
-`github`, `github_refused`, `checkout`, `task`, `no_answer`). A run given back
-for later ends as deferred, and one whose node stopped answering, as lost.
+`github`, `github_refused`, `checkout`, `task`, `no_answer`). An agent whose
+runtime stopped on an error ends as `runtime_limit` when the runtime's account
+hit a usage or rate limit, which you fix with the runtime's provider or by
+moving the agent to another runtime (`agent set -runtime`), and as `runtime`
+otherwise; either is taken again while tries remain. The runtime's message is
+in the node's log, as `task … of AGENT ended failed: …`. A run given back for
+later ends as deferred, and one whose node stopped answering, as lost.
 
 ## Compare ways to get a review
 

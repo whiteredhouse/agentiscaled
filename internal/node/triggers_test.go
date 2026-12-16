@@ -979,6 +979,13 @@ func TestTriggerFailures(t *testing.T) {
 		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token"},
 		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task"},
 		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer"},
+		// A runtime that stopped on an error says so, and is taken again.
+		{"runtime out of usage", func(h *triggerHarness) {
+			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro"}
+		}, false, 0, "failed:runtime_limit"},
+		{"runtime failing", func(h *triggerHarness) {
+			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "claude: not signed in"}
+		}, false, 0, "failed:runtime"},
 		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, ""},
 		// GitHub may have taken a post it failed on: it counts as posted.
 		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0, ""},
@@ -1529,6 +1536,59 @@ func TestCallerRunnerCancelsTheSentTask(t *testing.T) {
 	}
 	if !slices.Equal(c.cancelled, []string{"task-1"}) {
 		t.Fatalf("cancelled %v", c.cancelled)
+	}
+}
+
+// endedTaskClient plays a node API whose task has already ended as ended.
+type endedTaskClient struct {
+	fakeTaskClient
+	ended caller.Task
+}
+
+func (c *endedTaskClient) Watch(context.Context, caller.Target, a2a.TaskID, time.Duration, func(string)) (caller.Task, error) {
+	return c.ended, nil
+}
+
+// A task whose runtime failed, or ran out of time, is an error, so its
+// event is taken again while attempts remain; a task someone cancelled
+// ends without an answer, as one that completed with none.
+func TestCallerRunnerFailedTaskIsAnError(t *testing.T) {
+	for _, c := range []struct {
+		terminal string
+		fails    bool
+	}{
+		{"failed", true},
+		{"timeout", true},
+		{"cancelled", false},
+		{"completed", false},
+	} {
+		client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: c.terminal, Terminal: c.terminal, Message: "API Error: 529 overloaded"}}
+		_, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "review", "github:acme/app", "")
+		if (err != nil) != c.fails || done != (c.terminal == "completed") {
+			t.Fatalf("%s: done %v err %v", c.terminal, done, err)
+		}
+		var stopped *runtimeError
+		if c.fails && (!errors.As(err, &stopped) || !strings.Contains(err.Error(), "529 overloaded") || stopped.reason() != "runtime") {
+			t.Fatalf("%s: err %v leaves out why", c.terminal, err)
+		}
+	}
+}
+
+// A runtime's account limit is told from its other errors by what the
+// runtime says.
+func TestRuntimeErrorReason(t *testing.T) {
+	for msg, want := range map[string]string{
+		"task failed: codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 19th, 2026 10:24 AM.": "runtime_limit",
+		"Claude AI usage limit reached|1765900800":                                      "runtime_limit",
+		"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}": "runtime_limit",
+		"You exceeded your current quota":                                               "runtime_limit",
+		"Invalid API key · Please run /login":                                           "runtime",
+		"exit status 1":                                                                 "runtime",
+		"timeout after 4290 ms":                                                         "runtime",
+	} {
+		if got := (&runtimeError{message: msg}).reason(); got != want {
+			t.Errorf("%q: %s, want %s", msg, got, want)
+		}
 	}
 }
 
