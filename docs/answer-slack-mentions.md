@@ -66,7 +66,8 @@ so mentions that come together are answered one after another. A thread
 longer than one page takes two reads: when Slack holds up the second,
 the node keeps the first page for the event's next try, which reads only
 the mention. An answer Slack holds up is kept the same way, and posted
-on the next try without running the task again. While the
+on the next try without running the task again, if the mention is still
+there. While the
 agent runs another task, its next mention waits in the same way.
 
 The node says how each run ended, as for GitHub events: the answer it posted,

@@ -155,8 +155,18 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 		return
 	}
 	if kept := t.slackKept(ev.ID); kept.answer != "" {
-		// An earlier attempt's answer Slack held up: post it.
-		t.publishSlack(ctx, ev, kept.what, kept.answer)
+		// An earlier attempt's answer Slack held up: post it, if the
+		// mention is still there to answer.
+		mention, _, err := t.inbox.slackThread(ctx, ev.lease(), slackReadMention)
+		switch {
+		case err != nil:
+			t.slackFailed(ctx, ev, "read", err)
+		case !slices.ContainsFunc(mention, func(m slackMessage) bool { return m.TS == data.TS }):
+			t.dropSlack(ev.ID)
+			t.skip(ctx, ev, "gone", "the mention is no longer in the thread")
+		default:
+			t.publishSlack(ctx, ev, kept.what, kept.answer)
+		}
 		return
 	}
 	if t.busyFor(ev) {
@@ -326,17 +336,16 @@ func (t *triggerInbox) slackFailed(ctx context.Context, ev inboxEvent, what stri
 //   - Slack rate limited it: asked again after Slack's wait while that is
 //     short, a few times; otherwise the run says it was refused and the
 //     event is deferred for Slack's wait;
-//   - Slack failed once the message was sent: the run ends unknown, and
-//     the event is acknowledged;
-//   - any other answer from the control service, or none: the event is
-//     deferred, and the control service, which records how its send
-//     went, tells the next attempt whether it was posted;
+//   - any other answer, or none, as when Slack failed once the message
+//     was sent or a gateway in between failed: the event is deferred, and
+//     the control service, which records how its send went, tells the
+//     next attempt whether it was posted;
 //   - the lease is lost, or the record could not be made: nothing posted,
 //     and the event is taken again after its lease.
 //
 // Until the answer is posted or refused for good, the node keeps it
 // (slackKept), so a later attempt on the node posts it without running
-// the task again.
+// the task again, once it reads that the mention is still there.
 func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, text string) {
 	t.keepSlack(ev.ID, func(k *slackKept) { k.answer, k.what, k.page = text, what, nil })
 	reply := inboxRun{Kind: "reply"}
@@ -395,19 +404,13 @@ func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, te
 			t.dropSlack(ev.ID)
 			t.ack(ctx, ev)
 			return
-		case errors.As(err, &refused) && refused.Status == http.StatusBadGateway:
-			// The control service says Slack failed once the message was
-			// sent: it ended the run unknown.
-			log.Printf("triggers: %s: Slack may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
-			t.dropSlack(ev.ID)
-			t.finish(ctx, ev, inboxOutcome{State: runUnknown})
-			t.ack(ctx, ev)
-			return
 		default:
-			// Any other answer, or none: the control service records how
-			// its send went, if it made one, and holds the event while it
-			// is out, so the next attempt learns whether to post the kept
-			// answer.
+			// Any other answer, or none, such as a gateway's 502 or one of
+			// the control service's after Slack failed: only the control
+			// service knows whether it sent the answer. It records how its
+			// send went and holds the event while it is out, so the next
+			// attempt learns whether to post the kept answer (an unknown
+			// send counts as posted).
 			log.Printf("triggers: %s: posting %s failed (%v); the event is taken again later", ev.Subject, what, err)
 			t.deferFor(ctx, ev, time.Minute, what+": the control service did not post it")
 			return

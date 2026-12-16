@@ -117,7 +117,7 @@ func TestTriggerSlackReadLimited(t *testing.T) {
 
 // How a post Slack didn't take ends: refused for good, acknowledged;
 // rate limited, asked again, and after a few tries the run says it was
-// refused and the event waits; failed once sent, unknown and acknowledged.
+// refused and the event waits.
 func TestTriggerSlackReplyFailures(t *testing.T) {
 	h := newTriggerHarness(t)
 	slackThreadOf(h)
@@ -143,13 +143,6 @@ func TestTriggerSlackReplyFailures(t *testing.T) {
 		t.Fatalf("kept limited: %q deferred %v acked %v", h.inbox.outcomes[1], h.inbox.deferred, h.inbox.ackedLeases())
 	}
 
-	h = newTriggerHarness(t)
-	slackThreadOf(h)
-	h.inbox.replyStatus = http.StatusBadGateway
-	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
-	if h.inbox.outcomes[1] != "unknown" || len(h.inbox.ackedLeases()) != 1 {
-		t.Fatalf("unknown: %q acked %v", h.inbox.outcomes[1], h.inbox.ackedLeases())
-	}
 }
 
 // An answer longer than Slack shows whole is cut, on a character.
@@ -220,6 +213,7 @@ func TestTriggerSlackAnswerKept(t *testing.T) {
 		{name: "long rate limit", status: http.StatusServiceUnavailable, after: "30", outcome: "refused", delay: 30000},
 		{name: "stopped while waiting", status: http.StatusServiceUnavailable, stop: true, outcome: "refused", delay: 60000},
 		{name: "server error", status: http.StatusInternalServerError, delay: 60000},
+		{name: "gateway error", status: http.StatusBadGateway, delay: 60000},
 		{name: "no answer", status: -1, delay: 60000},
 	} {
 		h := newTriggerHarness(t)
@@ -238,11 +232,36 @@ func TestTriggerSlackAnswerKept(t *testing.T) {
 		again := slackEventOf(1, nil)
 		again.Attempt = 2
 		h.t.handleAll(context.Background(), []inboxEvent{again})
-		if len(h.runner.tasks) != 1 || len(h.inbox.slackReplies) != 1 || h.inbox.outcomes[1] != "posted" || len(h.inbox.ackedLeases()) != 1 {
-			t.Fatalf("%s, next attempt: tasks %d replies %v outcome %q", c.name, len(h.runner.tasks), h.inbox.slackReplies, h.inbox.outcomes[1])
+		if len(h.runner.tasks) != 1 || len(h.inbox.slackReplies) != 1 || h.inbox.outcomes[1] != "posted" || len(h.inbox.ackedLeases()) != 1 ||
+			!slices.Equal(h.inbox.slackReads, []string{"thread", "mention"}) {
+			t.Fatalf("%s, next attempt: tasks %d replies %v outcome %q reads %v", c.name, len(h.runner.tasks), h.inbox.slackReplies, h.inbox.outcomes[1], h.inbox.slackReads)
 		}
 		if h.t.slackKept(1).answer != "" {
 			t.Fatalf("%s: the answer is still kept", c.name)
 		}
+	}
+}
+
+// A kept answer whose mention was deleted while Slack held up its post
+// is not posted: the next attempt reads the mention first.
+func TestTriggerSlackKeptAnswerMentionGone(t *testing.T) {
+	h := newTriggerHarness(t)
+	slackThreadOf(h)
+	h.inbox.replyStatus = http.StatusServiceUnavailable
+	h.inbox.replyRetryAfter = "30"
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if len(h.inbox.deferred) != 1 || h.t.slackKept(1).answer == "" {
+		t.Fatalf("deferred %v kept %q", h.inbox.deferred, h.t.slackKept(1).answer)
+	}
+	h.inbox.mu.Lock()
+	h.inbox.replyStatus = 0
+	h.inbox.slackMessages = h.inbox.slackMessages[:len(h.inbox.slackMessages)-1]
+	h.inbox.mu.Unlock()
+	again := slackEventOf(1, nil)
+	again.Attempt = 2
+	h.t.handleAll(context.Background(), []inboxEvent{again})
+	if len(h.inbox.slackReplies) != 0 || len(h.runner.tasks) != 1 || h.t.slackKept(1).answer != "" ||
+		!slices.Contains(h.inbox.endedRuns(), "skipped:gone") {
+		t.Fatalf("replies %v tasks %d ended %v", h.inbox.slackReplies, len(h.runner.tasks), h.inbox.endedRuns())
 	}
 }
