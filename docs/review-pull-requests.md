@@ -86,12 +86,13 @@ clean rebase.
 
 A later review of a pull request by the same agent picks up where the last
 one left off. The control service tells the node, with each event, which of
-the agent's reviews of that pull request were posted (the commit and GitHub's
-ID, never the text), and the node reads the rest from GitHub. The agent gets:
+the agent's reviews of that pull request were posted (the commit, GitHub's
+ID and the IDs of the review threads each started, never the text), and the
+node reads the rest from GitHub. The agent gets:
 
 - its latest review's summary and the commit it was on;
-- the open threads of its earlier reviews, named T1, T2 and so on, each with
-  the replies people wrote in it and whether its lines changed since;
+- the open threads its earlier reviews started, named T1, T2 and so on, each
+  with the replies people wrote in it and whether its lines changed since;
 - what people wrote in the conversation since that review;
 - the changes since that commit, when the branch still holds it. After a
   rebase or force push that dropped it, the agent reviews the whole diff
@@ -101,11 +102,16 @@ A review that starts on its own focuses on what changed; one asked for with
 `@agentiscale-net review` covers the whole pull request again. Either way the
 agent says which earlier findings still stand without repeating them, and
 answers the replies. With `post_review`'s `resolve`, it names its open
-threads whose issue the changes fixed: once the node has posted the review,
-it resolves those threads as the App. It resolves only the agent's own
-threads, never another agent's or a person's, and only when the review was
-posted. A review whose run the control service no longer
-keeps (runs are kept 30 days) isn't built on.
+threads whose issue the changes fixed. The node resolves nothing itself: when
+it reports the posted review to the control service, it names the threads the
+review started and those the agent named. The control service keeps the
+first, checks the second are threads the same agent's earlier reviews of
+that pull request started, and resolves them as the App, with a token that
+can only write pull requests of that repository. It never resolves another
+agent's or a person's thread, nor any when the review wasn't posted. A review
+whose run the control service no longer keeps (runs are kept 30 days) isn't
+built on, and a review posted before the control service kept threads has
+none to build on.
 
 ## What the agent can access
 
@@ -141,7 +147,8 @@ task the node:
     all, and an inline comment on a line the diff doesn't show, saying why, so
     the agent can fix the review and give it again.
     With `resolve`, it names the open threads of its earlier reviews that the
-    changes fixed, which the node resolves once it posts the review.
+    changes fixed, which the control service resolves once the review is
+    posted.
   - `reply`, for a mention, gives a reply for the conversation, up to 64 KB.
 
   Nothing is posted while the task runs: the node keeps the last answer the

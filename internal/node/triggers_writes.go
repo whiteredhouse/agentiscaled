@@ -344,7 +344,7 @@ func resolveNote(w *taskWrites) string {
 	if len(w.threads) == 0 {
 		return ""
 	}
-	return "\nresolve names your open threads of earlier reviews (T1, T2 and so on, as the task lists them) whose issue the changes fixed; the node resolves them once it posts the review. Leave out a thread whose issue still stands."
+	return "\nresolve names your open threads of earlier reviews (T1, T2 and so on, as the task lists them) whose issue the changes fixed; they are resolved once your review is posted. Leave out a thread whose issue still stands."
 }
 
 func githubReplyDescription(w *taskWrites) string {

@@ -151,6 +151,10 @@ type inboxEvent struct {
 	// agent that GitHub took or may have, newest first: what its review
 	// builds on (continuity).
 	Reviews []earlierReview `json:"reviews,omitempty"`
+	// KeepsThreads says the control service keeps a review's threads and
+	// resolves those a later review fixed (inboxOutcome.Threads and
+	// Resolve): the node reports them when it finishes the run.
+	KeepsThreads bool `json:"keeps_threads,omitempty"`
 }
 
 func (e inboxEvent) lease() inboxLease { return inboxLease{ID: e.ID, Attempt: e.Attempt} }
@@ -351,6 +355,12 @@ type inboxOutcome struct {
 	ID       string `json:"id,omitempty"`
 	Reason   string `json:"reason,omitempty"`
 	Comments int    `json:"comments,omitempty"`
+	// Threads are, for a posted review, GitHub's IDs of the threads it
+	// started; Resolve those of the agent's earlier threads its changes
+	// fixed, which the control service checks are the agent's and
+	// resolves. Only to a control service that keeps threads.
+	Threads []string `json:"threads,omitempty"`
+	Resolve []string `json:"resolve,omitempty"`
 }
 
 // finish says how the run of lease ended. The lease need not be live.
@@ -360,7 +370,11 @@ func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcom
 		State string `json:"state"`
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/finish", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%s\n%s\n%d", o.State, o.ID, o.Reason, o.Comments)
+		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%s\n%s\n%d", o.State, o.ID, o.Reason, o.Comments)
+		if len(o.Threads) > 0 || len(o.Resolve) > 0 {
+			b = fmt.Appendf(b, "\n%s\n%s", strings.Join(o.Threads, ","), strings.Join(o.Resolve, ","))
+		}
+		return b
 	}, map[string]any{"leases": leases, "outcome": o}, &out)
 	return err
 }

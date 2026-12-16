@@ -304,12 +304,14 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		o := inboxOutcome{State: runUnknown, Comments: comments}
 		if id > 0 {
 			o.State, o.ID = runPosted, strconv.FormatInt(id, 10)
+			if ev.KeepsThreads && !data.answers() {
+				// The control service keeps the threads the review started,
+				// and resolves the earlier ones it fixed.
+				o.Threads, o.Resolve = t.startedThreads(ctx, ev, tok, data, id, comments), w.resolve
+			}
 		}
 		t.finish(ctx, ev, o)
 		t.ack(ctx, ev)
-		// The earlier threads the review's changes fixed, once the review
-		// that says so is there.
-		t.resolveThreads(ctx, ev, tok, w.resolve)
 	case answered && status.Status >= 500 || !answered && connected.Load():
 		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
 		t.finish(ctx, ev, inboxOutcome{State: runUnknown, Comments: comments})

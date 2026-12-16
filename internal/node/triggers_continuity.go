@@ -16,16 +16,19 @@ import (
 
 // A review builds on the agent's earlier reviews of the pull request. The
 // control service names, with each lease, the review runs of the event's
-// rule and pull request that GitHub took or may have (inboxEvent.Reviews):
-// the commit each read, its diff's key and GitHub's ID for it. The node
-// reads the rest from GitHub, with the event's token: the latest review's
-// summary, the threads of those reviews still open with the replies to
-// them, the conversation since, and the changes since the commit the
-// latest review read. The agent reviews what changed, says which earlier
-// findings still stand, and names the threads the changes fixed, which the
-// node resolves once it has posted the review. Nothing of it is needed: a
-// read that fails, other than for GitHub's limits, leaves the review
-// without it.
+// rule, pull request and agent that GitHub took or may have
+// (inboxEvent.Reviews): the commit each read, its diff's key, GitHub's ID
+// for it and the threads it started that are still open as far as the
+// control service knows. The node reads the text from GitHub, with the
+// event's token: the latest review's summary, those threads with the
+// replies to them, the conversation since, and the changes since the
+// commit the latest review read. The agent reviews what changed, says
+// which earlier findings still stand, and names the threads the changes
+// fixed. The control service, not the node, decides which threads are the
+// agent's and resolves them: the node reports, when it finishes a posted
+// review's run, the threads the review started and those it fixed
+// (inboxOutcome). Nothing of it is needed: a read that fails, other than
+// for GitHub's limits, leaves the review without it.
 
 // Limits on what a review gets of the earlier ones.
 var (
@@ -58,6 +61,9 @@ type earlierReview struct {
 	Commit string `json:"commit"`
 	Diff   string `json:"diff,omitempty"`
 	ID     string `json:"id,omitempty"`
+	// Threads are the review threads this review started that are still
+	// open, as the control service keeps them.
+	Threads []string `json:"threads,omitempty"`
 }
 
 // continuity is what a review builds on: the agent's latest review of the
@@ -110,9 +116,8 @@ func (t *triggerInbox) earlier(ctx context.Context, ev inboxEvent, tok *githubTo
 		return nil, nil
 	}
 	var c *continuity
-	var ids []int64
 	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
-		c, ids, err = t.github.latestReview(ctx, tok, data.Number, ev.Reviews)
+		c, err = t.github.latestReview(ctx, tok, data.Number, ev.Reviews)
 		return err
 	})
 	if err != nil || c == nil {
@@ -120,6 +125,14 @@ func (t *triggerInbox) earlier(ctx context.Context, ev inboxEvent, tok *githubTo
 			log.Printf("triggers: %s: the earlier reviews are not read: %v", ev.Subject, err)
 		}
 		return nil, limitedOnly(err)
+	}
+	var ids []string
+	for _, r := range ev.Reviews {
+		for _, id := range r.Threads {
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
 	}
 	err = t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
 		c.Threads, err = t.github.openThreads(ctx, tok, data.Number, ids)
@@ -167,11 +180,11 @@ func limitedOnly(err error) error {
 }
 
 // latestReview finds, among GitHub's reviews of pull request number, the
-// latest of the earlier reviews runs names that GitHub has, and the IDs of
-// all of them it has: by GitHub's ID, or, for a review whose ID the node
-// never learnt, by a bot's review on its commit with its diff's mark. It
-// returns nil when GitHub has none of them.
-func (g githubAPI) latestReview(ctx context.Context, tok githubToken, number int, runs []earlierReview) (*continuity, []int64, error) {
+// latest of the earlier reviews runs names that GitHub has: by GitHub's
+// ID, or, for a review whose ID the node never learnt, by a bot's review
+// on its commit with its diff's mark. It returns nil when GitHub has none
+// of them.
+func (g githubAPI) latestReview(ctx context.Context, tok githubToken, number int, runs []earlierReview) (*continuity, error) {
 	type review struct {
 		ID       int64  `json:"id"`
 		Body     string `json:"body"`
@@ -185,11 +198,11 @@ func (g githubAPI) latestReview(ctx context.Context, tok githubToken, number int
 	for page := 1; page <= maxReviewPages; page++ {
 		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/pulls/%d/reviews?per_page=%d&page=%d", repoPath(tok.Repository), number, perPage, page), "application/vnd.github+json", nil, 16<<20)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		var items []review
 		if err := json.Unmarshal(b, &items); err != nil {
-			return nil, nil, fmt.Errorf("unreadable list: %w", err)
+			return nil, fmt.Errorf("unreadable list: %w", err)
 		}
 		all = append(all, items...)
 		if len(items) < perPage {
@@ -208,19 +221,12 @@ func (g githubAPI) latestReview(ctx context.Context, tok githubToken, number int
 		}
 		return nil
 	}
-	var c *continuity
-	var ids []int64
 	for _, r := range runs {
-		found := find(r)
-		if found == nil || slices.Contains(ids, found.ID) {
-			continue
-		}
-		ids = append(ids, found.ID)
-		if c == nil {
-			c = &continuity{ID: found.ID, Commit: found.CommitID, Body: cut(unmarkedReview(found.Body), maxEarlierBody)}
+		if found := find(r); found != nil {
+			return &continuity{ID: found.ID, Commit: found.CommitID, Body: cut(unmarkedReview(found.Body), maxEarlierBody)}, nil
 		}
 	}
-	return c, ids, nil
+	return nil, nil
 }
 
 // unmarkedReview is a review's body without the node's mark that ends it.
@@ -231,29 +237,117 @@ func unmarkedReview(body string) string {
 	return strings.TrimSpace(body)
 }
 
-// openThreads reads the open threads of pull request number that start
-// with an inline comment of one of the reviews ids, at most
+// openThreads reads, of the review threads ids the control service
+// names, those of pull request number that are still open, at most
 // maxEarlierThreads, each with its comments: GitHub's REST API says
 // neither which comments make a thread nor whether it is resolved, its
-// GraphQL API does.
-func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int, ids []int64) ([]reviewThread, error) {
-	owner, name, _ := strings.Cut(tok.Repository, "/")
-	query := `query($owner: String!, $name: String!, $number: Int!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100, after: $after) {
-        pageInfo { hasNextPage endCursor }
-        nodes {
-          id isResolved isOutdated path line originalLine
-          comments(first: ` + strconv.Itoa(maxThreadComments) + `) {
-            nodes { body author { login } pullRequestReview { databaseId } }
-          }
-        }
-      }
+// GraphQL API does. A thread of another pull request is left out.
+func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int, ids []string) ([]reviewThread, error) {
+	query := `query($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on PullRequestReviewThread {
+      id isResolved isOutdated path line originalLine
+      pullRequest { number repository { nameWithOwner } }
+      comments(first: ` + strconv.Itoa(maxThreadComments) + `) { nodes { body author { login } } }
     }
   }
 }`
 	var out []reviewThread
+	for chunk := range slices.Chunk(ids, 100) {
+		if len(out) == maxEarlierThreads {
+			break
+		}
+		var page struct {
+			Nodes []*struct {
+				ID           string `json:"id"`
+				IsResolved   bool   `json:"isResolved"`
+				IsOutdated   bool   `json:"isOutdated"`
+				Path         string `json:"path"`
+				Line         *int   `json:"line"`
+				OriginalLine *int   `json:"originalLine"`
+				PullRequest  *struct {
+					Number     int `json:"number"`
+					Repository struct {
+						NameWithOwner string `json:"nameWithOwner"`
+					} `json:"repository"`
+				} `json:"pullRequest"`
+				Comments struct {
+					Nodes []struct {
+						Body   string `json:"body"`
+						Author *struct {
+							Login string `json:"login"`
+						} `json:"author"`
+					} `json:"nodes"`
+				} `json:"comments"`
+			} `json:"nodes"`
+		}
+		// A thread GitHub no longer has comes back null, with an error for
+		// it: the others still count.
+		if err := g.graphqlPartial(ctx, tok, query, map[string]any{"ids": chunk}, &page); err != nil {
+			return nil, err
+		}
+		for _, th := range page.Nodes {
+			if th == nil || th.ID == "" || th.IsResolved || th.PullRequest == nil || th.PullRequest.Number != number ||
+				!strings.EqualFold(th.PullRequest.Repository.NameWithOwner, tok.Repository) || len(th.Comments.Nodes) == 0 {
+				continue
+			}
+			if len(out) == maxEarlierThreads {
+				break
+			}
+			rt := reviewThread{Handle: "T" + strconv.Itoa(len(out)+1), id: th.ID, Path: th.Path, Outdated: th.IsOutdated}
+			switch {
+			case th.Line != nil:
+				rt.Line = *th.Line
+			case th.OriginalLine != nil:
+				rt.Line = *th.OriginalLine
+			}
+			for _, c := range th.Comments.Nodes {
+				author := ""
+				if c.Author != nil {
+					author = c.Author.Login
+				}
+				rt.Comments = append(rt.Comments, earlierComment{Author: author, Body: cut(unmarkAnswer(c.Body), maxEarlierComment)})
+			}
+			out = append(out, rt)
+		}
+	}
+	return out, nil
+}
+
+// startedThreads reads the IDs of the threads that review reviewID, just
+// posted on ev's pull request with comments inline comments, started, for
+// the control service to keep. A failed read is only logged: the review
+// stands, without threads a later review could resolve.
+func (t *triggerInbox) startedThreads(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent, reviewID int64, comments int) []string {
+	if comments == 0 {
+		return nil
+	}
+	var ids []string
+	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+		ids, err = t.github.reviewThreads(ctx, tok, data.Number, reviewID)
+		return err
+	})
+	if err != nil {
+		log.Printf("triggers: %s: the review's threads are not read: %v", ev.Subject, err)
+	}
+	return ids
+}
+
+// reviewThreads reads the IDs of the threads of pull request number that
+// review reviewID started, at most maxReviewComments.
+func (g githubAPI) reviewThreads(ctx context.Context, tok githubToken, number int, reviewID int64) ([]string, error) {
+	owner, name, _ := strings.Cut(tok.Repository, "/")
+	const query = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id comments(first: 1) { nodes { pullRequestReview { databaseId } } } }
+      }
+    }
+  }
+}`
+	var out []string
 	var after *string
 	for range maxThreadPages {
 		var page struct {
@@ -265,18 +359,9 @@ func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int,
 							EndCursor   string `json:"endCursor"`
 						} `json:"pageInfo"`
 						Nodes []struct {
-							ID           string `json:"id"`
-							IsResolved   bool   `json:"isResolved"`
-							IsOutdated   bool   `json:"isOutdated"`
-							Path         string `json:"path"`
-							Line         *int   `json:"line"`
-							OriginalLine *int   `json:"originalLine"`
-							Comments     struct {
+							ID       string `json:"id"`
+							Comments struct {
 								Nodes []struct {
-									Body   string `json:"body"`
-									Author *struct {
-										Login string `json:"login"`
-									} `json:"author"`
 									Review *struct {
 										DatabaseID int64 `json:"databaseId"`
 									} `json:"pullRequestReview"`
@@ -287,37 +372,18 @@ func (g githubAPI) openThreads(ctx context.Context, tok githubToken, number int,
 				} `json:"pullRequest"`
 			} `json:"repository"`
 		}
-		vars := map[string]any{"owner": owner, "name": name, "number": number, "after": after}
-		if err := g.graphql(ctx, tok, query, vars, &page); err != nil {
-			return nil, err
+		if err := g.graphql(ctx, tok, query, map[string]any{"owner": owner, "name": name, "number": number, "after": after}, &page); err != nil {
+			return out, err
 		}
 		if page.Repository == nil || page.Repository.PullRequest == nil {
-			return nil, errors.New("unreadable review threads")
+			return out, errors.New("unreadable review threads")
 		}
 		threads := page.Repository.PullRequest.ReviewThreads
 		for _, th := range threads.Nodes {
 			cs := th.Comments.Nodes
-			if th.IsResolved || len(cs) == 0 || cs[0].Review == nil || !slices.Contains(ids, cs[0].Review.DatabaseID) {
-				continue
+			if len(cs) > 0 && cs[0].Review != nil && cs[0].Review.DatabaseID == reviewID && len(out) < maxReviewComments {
+				out = append(out, th.ID)
 			}
-			if len(out) == maxEarlierThreads {
-				return out, nil
-			}
-			rt := reviewThread{Handle: "T" + strconv.Itoa(len(out)+1), id: th.ID, Path: th.Path, Outdated: th.IsOutdated}
-			switch {
-			case th.Line != nil:
-				rt.Line = *th.Line
-			case th.OriginalLine != nil:
-				rt.Line = *th.OriginalLine
-			}
-			for _, c := range cs {
-				author := ""
-				if c.Author != nil {
-					author = c.Author.Login
-				}
-				rt.Comments = append(rt.Comments, earlierComment{Author: author, Body: cut(unmarkAnswer(c.Body), maxEarlierComment)})
-			}
-			out = append(out, rt)
 		}
 		if !threads.PageInfo.HasNextPage {
 			break
@@ -393,6 +459,17 @@ func (g githubAPI) since(ctx context.Context, tok githubToken, commit, head stri
 // graphql runs query with vars on GitHub's GraphQL API and decodes its
 // data into out. An answer with errors fails.
 func (g githubAPI) graphql(ctx context.Context, tok githubToken, query string, vars map[string]any, out any) error {
+	return g.graphqlWith(ctx, tok, query, vars, out, false)
+}
+
+// graphqlPartial is graphql that takes an answer with errors when it has
+// data, as GitHub gives for nodes of which some are gone; a rate limit
+// still fails it.
+func (g githubAPI) graphqlPartial(ctx context.Context, tok githubToken, query string, vars map[string]any, out any) error {
+	return g.graphqlWith(ctx, tok, query, vars, out, true)
+}
+
+func (g githubAPI) graphqlWith(ctx context.Context, tok githubToken, query string, vars map[string]any, out any, partial bool) error {
 	base := g.base
 	if base == "" {
 		base = defaultGitHubAPI
@@ -417,51 +494,15 @@ func (g githubAPI) graphql(ctx context.Context, tok githubToken, query string, v
 	if err := json.Unmarshal(b, &answer); err != nil {
 		return fmt.Errorf("unreadable GraphQL answer: %w", err)
 	}
-	if len(answer.Errors) > 0 {
-		e := answer.Errors[0]
+	for _, e := range answer.Errors {
 		if e.Type == "RATE_LIMITED" {
 			return &githubStatusError{Status: http.StatusForbidden, RetryAfter: githubRateLimitWait, Message: cut(e.Message, 1<<10)}
 		}
-		return fmt.Errorf("GraphQL: %s", cut(e.Message, 1<<10))
+	}
+	if len(answer.Errors) > 0 && !(partial && len(answer.Data) > 0 && string(answer.Data) != "null") {
+		return fmt.Errorf("GraphQL: %s", cut(answer.Errors[0].Message, 1<<10))
 	}
 	return json.Unmarshal(answer.Data, out)
-}
-
-// resolveThread resolves the review thread with GitHub's node ID id.
-func (g githubAPI) resolveThread(ctx context.Context, tok githubToken, id string) error {
-	const mutation = `mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }`
-	var out struct {
-		Resolve struct {
-			Thread struct {
-				IsResolved bool `json:"isResolved"`
-			} `json:"thread"`
-		} `json:"resolveReviewThread"`
-	}
-	if err := g.graphql(ctx, tok, mutation, map[string]any{"id": id}, &out); err != nil {
-		return err
-	}
-	if !out.Resolve.Thread.IsResolved {
-		return errors.New("the thread is still open")
-	}
-	return nil
-}
-
-// resolveThreads resolves the threads of ev's earlier reviews that the
-// agent said its review's changes fixed, once the review is posted. A
-// thread that can't be resolved is only logged: the review stands.
-func (t *triggerInbox) resolveThreads(ctx context.Context, ev inboxEvent, tok *githubToken, ids []string) {
-	resolved := 0
-	for _, id := range ids {
-		err := t.githubCall(ctx, ev, tok, func(tok githubToken) error { return t.github.resolveThread(ctx, tok, id) })
-		if err != nil {
-			log.Printf("triggers: %s: a fixed thread of an earlier review is not resolved: %v", ev.Subject, err)
-			continue
-		}
-		resolved++
-	}
-	if resolved > 0 {
-		log.Printf("triggers: %s: resolved %d thread(s) of earlier reviews", ev.Subject, resolved)
-	}
 }
 
 // describe tells the agent what its review builds on; the earlier review's
@@ -481,7 +522,7 @@ func (c *continuity) describe(b *strings.Builder, pr pullRequest, data githubEve
 	}
 	b.WriteString(" Don't repeat a finding of your earlier review that still stands: say in a line which ones still stand. Read the replies in your open threads and the conversation since, and answer what they ask in your review.")
 	if posts && len(c.Threads) > 0 {
-		fmt.Fprintf(b, " For each of your open threads (T1, T2 and so on) whose issue the changes fixed, put its name in post_review's resolve: the node resolves it once it posts your review. Leave a thread open when its issue still stands or a reply in it waits for an answer.")
+		fmt.Fprintf(b, " For each of your open threads (T1, T2 and so on) whose issue the changes fixed, put its name in post_review's resolve: it is resolved once your review is posted. Leave a thread open when its issue still stands or a reply in it waits for an answer.")
 	}
 	b.WriteString("\n\n")
 }

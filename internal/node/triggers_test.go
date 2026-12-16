@@ -61,6 +61,10 @@ type fakeInbox struct {
 	postedIDs     map[int64]string
 	// postedComments are the inline comments each post kept, by event.
 	postedComments map[int64]int
+	// threads and resolve are the threads each posted review started and
+	// those it fixed, by event, as the node finished its run.
+	threads map[int64][]string
+	resolve map[int64][]string
 	// ended are the runs that posted nothing, as "state:reason", in order.
 	ended []string
 	// postStatus, when set, refuses post records with it.
@@ -72,7 +76,8 @@ type fakeInbox struct {
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
-	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}, postedComments: map[int64]int{}}
+	f := &fakeInbox{t: t, pub: pub, lost: map[inboxLease]bool{}, recorded: map[int64]int{}, outcomes: map[int64]string{}, postedIDs: map[int64]string{}, postedComments: map[int64]int{},
+		threads: map[int64][]string{}, resolve: map[int64][]string{}}
 	mux := http.NewServeMux()
 	leases := func(r *http.Request, kind string) ([]inboxLease, bool) {
 		var req struct {
@@ -238,10 +243,12 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			signedFields
 			Leases  []inboxLease `json:"leases"`
 			Outcome struct {
-				State    string `json:"state"`
-				ID       string `json:"id"`
-				Reason   string `json:"reason"`
-				Comments int    `json:"comments"`
+				State    string   `json:"state"`
+				ID       string   `json:"id"`
+				Reason   string   `json:"reason"`
+				Comments int      `json:"comments"`
+				Threads  []string `json:"threads"`
+				Resolve  []string `json:"resolve"`
 			} `json:"outcome"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -250,12 +257,16 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
 		}
 		o := req.Outcome
-		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason, o.Comments)) {
+		payload := fmt.Sprintf("agentiscale-node-inbox-finish\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), o.State, o.ID, o.Reason, o.Comments)
+		if len(o.Threads) > 0 || len(o.Resolve) > 0 {
+			payload += "\n" + strings.Join(o.Threads, ",") + "\n" + strings.Join(o.Resolve, ",")
+		}
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, payload) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
 		ended := o.State == "skipped" || o.State == "failed"
-		if (o.State == "posted") != (o.ID != "") || ended != (o.Reason != "") ||
+		if (o.State == "posted") != (o.ID != "") || ended != (o.Reason != "") || o.State != "posted" && len(o.Threads)+len(o.Resolve) > 0 ||
 			!ended && o.State != "posted" && o.State != "unknown" && o.State != "refused" {
 			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad outcome"})
 			return
@@ -274,6 +285,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		if was, done := f.outcomes[l.ID]; !done || was == "unknown" && o.State == "posted" {
 			f.outcomes[l.ID], f.postedIDs[l.ID], f.postedComments[l.ID] = o.State, o.ID, o.Comments
+			f.threads[l.ID], f.resolve[l.ID] = o.Threads, o.Resolve
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"state": f.outcomes[l.ID]})
 	})
@@ -382,10 +394,11 @@ type fakeGitHub struct {
 	// waits for release to close.
 	entered chan struct{}
 	release chan struct{}
-	// threads are the pull request's review threads, as GitHub's GraphQL
-	// API gives them; resolved the IDs of those resolved through it.
-	threads  []map[string]any
-	resolved []string
+	// threads are the review threads, as GitHub's GraphQL API gives them;
+	// mutations the GraphQL mutations asked for, which the node makes none
+	// of.
+	threads   []map[string]any
+	mutations int
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -583,10 +596,31 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if strings.Contains(req.Query, "resolveReviewThread") {
-			id, _ := req.Variables["id"].(string)
-			f.resolved = append(f.resolved, id)
-			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
+		if strings.HasPrefix(strings.TrimSpace(req.Query), "mutation") {
+			f.mutations++
+			writeTestJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "unexpected mutation"}}})
+			return
+		}
+		if ids, ok := req.Variables["ids"].([]any); ok {
+			// Threads by ID: one GitHub doesn't have comes back null, with
+			// an error.
+			nodes := []any{}
+			var errs []map[string]string
+			for _, id := range ids {
+				var found map[string]any
+				for _, th := range f.threads {
+					if th["id"] == id {
+						found = th
+					}
+				}
+				if found == nil {
+					errs = append(errs, map[string]string{"type": "NOT_FOUND", "message": fmt.Sprintf("Could not resolve to a node with the global id of '%v'", id)})
+					nodes = append(nodes, nil)
+				} else {
+					nodes = append(nodes, found)
+				}
+			}
+			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"nodes": nodes}, "errors": errs})
 			return
 		}
 		if req.Variables["owner"] != "acme" || req.Variables["name"] != "app" || req.Variables["number"] != float64(7) {

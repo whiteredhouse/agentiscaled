@@ -9,8 +9,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// thread is a review thread as GitHub's GraphQL API gives it, started by
-// an inline comment of review, with replies.
+// thread is a review thread of pull request acme/app#7 as GitHub's
+// GraphQL API gives it, started by an inline comment of review, with
+// replies.
 func thread(id string, review int, resolved, outdated bool, path string, line int, comments ...[2]string) map[string]any {
 	var nodes []map[string]any
 	for i, c := range comments {
@@ -21,13 +22,15 @@ func thread(id string, review int, resolved, outdated bool, path string, line in
 		nodes = append(nodes, n)
 	}
 	return map[string]any{"id": id, "isResolved": resolved, "isOutdated": outdated, "path": path, "line": line, "originalLine": line,
-		"comments": map[string]any{"nodes": nodes}}
+		"pullRequest": map[string]any{"number": 7, "repository": map[string]any{"nameWithOwner": "acme/app"}},
+		"comments":    map[string]any{"nodes": nodes}}
 }
 
 // earlierGitHub gives h's pull request an earlier review by the agent, on
 // commit old111, with an open thread and its reply, a resolved thread,
 // another agent's review and thread, and a comment in the conversation
-// since; the pull request's head abc123 builds on old111.
+// since; a thread of another pull request; and a thread the agent's new
+// review starts. The pull request's head abc123 builds on old111.
 func earlierGitHub(h *triggerHarness) {
 	h.gh.mu.Lock()
 	defer h.gh.mu.Unlock()
@@ -44,20 +47,33 @@ func earlierGitHub(h *triggerHarness) {
 		thread("PRRT_open", 41, false, true, "main.go", 2, [2]string{"agentiscale-net", "greet() drops the error."}, [2]string{"octocat", "Fixed in the next commit?"}),
 		thread("PRRT_done", 41, true, false, "main.go", 3, [2]string{"agentiscale-net", "Already resolved."}),
 		thread("PRRT_other", 40, false, false, "main.go", 1, [2]string{"agentiscale-net", "Another agent's thread."}),
+		thread("PRRT_elsewhere", 41, false, false, "main.go", 1, [2]string{"agentiscale-net", "A thread of another pull request."}),
+		// The fake answers each post with review ID 1.
+		thread("PRRT_new", 1, false, false, "main.go", 2, [2]string{"agentiscale-net", "Unchecked error."}),
 	}
+	h.gh.threads[3]["pullRequest"] = map[string]any{"number": 8, "repository": map[string]any{"nameWithOwner": "acme/app"}}
 	h.gh.diffs = map[string]string{"old111...abc123": "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -2,1 +2,1 @@\n-greet()\n+if err := greet(); err != nil { return }\n"}
 }
 
+// earlierReviews are the agent's earlier review runs as the control
+// service names them: the review on old111, with GitHub's ID id, and the
+// threads it keeps for it, of which GitHub has one resolved since, one on
+// another pull request, and one no longer.
+func earlierReviews(id string) []earlierReview {
+	return []earlierReview{{Commit: "old111", Diff: "0123456789abcdef", ID: id, Threads: []string{"PRRT_gone", "PRRT_done", "PRRT_elsewhere", "PRRT_open"}}}
+}
+
 // A review builds on the agent's earlier review the control service
-// names: the task gets that review, its open threads with their replies,
-// the conversation since, and the changes since its commit, but not
-// another agent's review, a resolved thread, a bot's comment or one from
-// before.
+// names: the task gets that review, the open threads the control service
+// keeps for it with their replies, the conversation since, and the
+// changes since its commit, but not another agent's review or thread, a
+// resolved thread, one of another pull request, a bot's comment or one
+// from before.
 func TestReviewBuildsOnTheEarlierReview(t *testing.T) {
 	h := newTriggerHarness(t)
 	earlierGitHub(h)
 	ev := pushEvent(1)
-	ev.Reviews = []earlierReview{{Commit: "old111", Diff: "0123456789abcdef", ID: "41"}}
+	ev.Reviews = earlierReviews("41")
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
 	if len(h.runner.tasks) != 1 || len(h.gh.reviews) != 3 {
 		t.Fatalf("tasks %d reviews %d", len(h.runner.tasks), len(h.gh.reviews))
@@ -74,7 +90,7 @@ func TestReviewBuildsOnTheEarlierReview(t *testing.T) {
 			t.Fatalf("task lacks %q:\n%s", want, task)
 		}
 	}
-	for _, unwanted := range []string{"Another agent", "Already resolved", "Written before", "A bot's status", "T2", "agentiscale diff 0123"} {
+	for _, unwanted := range []string{"Another agent", "Already resolved", "another pull request", "Written before", "A bot's status", "T2", "agentiscale diff 0123"} {
 		if strings.Contains(task, unwanted) {
 			t.Fatalf("task has %q:\n%s", unwanted, task)
 		}
@@ -93,7 +109,7 @@ func TestReviewBuildsOnAnUnansweredReviewAfterARewrite(t *testing.T) {
 	earlierGitHub(h)
 	h.gh.mergeBases = map[string]string{"old111...abc123": "root000"}
 	ev := pushEvent(1)
-	ev.Reviews = []earlierReview{{Commit: "old111", Diff: "0123456789abcdef"}}
+	ev.Reviews = earlierReviews("")
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
 	task := h.runner.tasks[0]
 	for _, want := range []string{"Earlier finding: greet() ignores its error.", "The branch was rewritten since", "T1, main.go:2"} {
@@ -151,31 +167,44 @@ func TestSameLinesPushedAgainKeepTheReview(t *testing.T) {
 }
 
 // The agent names the threads of its earlier reviews that the changes
-// fixed: the node checks they are its open threads, and resolves them
-// once it posts the review, not before.
-func TestAgentResolvesFixedThreads(t *testing.T) {
+// fixed, which the node checks are its open threads. The node resolves
+// none itself: it reports, when it finishes the posted review's run, the
+// threads the review started and those it fixed, for the control service
+// to check and resolve.
+func TestReviewReportsItsThreads(t *testing.T) {
 	var refused, other string
-	var resolvedMeanwhile int
 	var h *triggerHarness
-	h = newWritesHarness(t, func(s *mcp.ClientSession) {
+	review := func(s *mcp.ClientSession) {
 		refused, _ = callTool(t, s, "post_review", map[string]any{"body": "Fixed.", "resolve": []string{"T2"}})
-		callTool(t, s, "post_review", map[string]any{"body": "The error is handled now; nothing else stands.", "resolve": []string{"T1", "T1"}})
-		h.gh.mu.Lock()
-		resolvedMeanwhile = len(h.gh.resolved)
-		h.gh.mu.Unlock()
-	})
+		callTool(t, s, "post_review", map[string]any{"body": "The error is handled now; one thing stands.", "resolve": []string{"T1", "T1"},
+			"comments": []map[string]any{{"path": "main.go", "line": 2, "body": "Unchecked error."}}})
+	}
+	h = newWritesHarness(t, review)
 	earlierGitHub(h)
 	ev := pushEvent(1)
-	ev.Reviews = []earlierReview{{Commit: "old111", Diff: "0123456789abcdef", ID: "41"}}
+	ev.Reviews, ev.KeepsThreads = earlierReviews("41"), true
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
 	if !strings.Contains(refused, `"T2" is not one of your open threads`) {
 		t.Fatalf("an unknown thread: %q", refused)
 	}
-	if resolvedMeanwhile != 0 || !slices.Equal(h.gh.resolved, []string{"PRRT_open"}) || len(h.gh.reviews) != 3 {
-		t.Fatalf("resolved %v (meanwhile %d), reviews %d", h.gh.resolved, resolvedMeanwhile, len(h.gh.reviews))
+	if h.inbox.outcomes[1] != "posted" || !slices.Equal(h.inbox.threads[1], []string{"PRRT_new"}) || !slices.Equal(h.inbox.resolve[1], []string{"PRRT_open"}) {
+		t.Fatalf("run %s threads %v resolve %v", h.inbox.outcomes[1], h.inbox.threads[1], h.inbox.resolve[1])
+	}
+	if h.gh.mutations != 0 || len(h.gh.reviews) != 3 {
+		t.Fatalf("mutations %d reviews %d", h.gh.mutations, len(h.gh.reviews))
 	}
 	if !strings.Contains(h.runner.tasks[0], "post_review's resolve") {
 		t.Fatalf("the task doesn't say how to resolve:\n%s", h.runner.tasks[0])
+	}
+
+	// A control service that doesn't keep threads gets none.
+	h = newWritesHarness(t, review)
+	earlierGitHub(h)
+	ev = pushEvent(1)
+	ev.Reviews = earlierReviews("41")
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if h.inbox.outcomes[1] != "posted" || h.inbox.threads[1] != nil || h.inbox.resolve[1] != nil {
+		t.Fatalf("without keeps_threads: run %s threads %v resolve %v", h.inbox.outcomes[1], h.inbox.threads[1], h.inbox.resolve[1])
 	}
 
 	// Without threads to resolve, resolve is refused.
@@ -183,23 +212,23 @@ func TestAgentResolvesFixedThreads(t *testing.T) {
 		other, _ = callTool(t, s, "post_review", map[string]any{"body": "Fine.", "resolve": []string{"T1"}})
 	})
 	h2.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if !strings.Contains(other, "no open threads") || len(h2.gh.resolved) != 0 {
-		t.Fatalf("no threads: %q resolved %v", other, h2.gh.resolved)
+	if !strings.Contains(other, "no open threads") {
+		t.Fatalf("no threads: %q", other)
 	}
 }
 
-// A review GitHub refused resolves nothing.
-func TestRefusedReviewResolvesNothing(t *testing.T) {
+// A review GitHub refused reports no threads.
+func TestRefusedReviewReportsNoThreads(t *testing.T) {
 	h := newWritesHarness(t, func(s *mcp.ClientSession) {
 		callTool(t, s, "post_review", map[string]any{"body": "Fixed.", "resolve": []string{"T1"}})
 	})
 	earlierGitHub(h)
 	h.gh.postStatus = 403
 	ev := pushEvent(1)
-	ev.Reviews = []earlierReview{{Commit: "old111", Diff: "0123456789abcdef", ID: "41"}}
+	ev.Reviews, ev.KeepsThreads = earlierReviews("41"), true
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if len(h.gh.resolved) != 0 {
-		t.Fatalf("resolved %v", h.gh.resolved)
+	if h.inbox.outcomes[1] == "posted" || h.inbox.resolve[1] != nil || h.gh.mutations != 0 {
+		t.Fatalf("run %s resolve %v mutations %d", h.inbox.outcomes[1], h.inbox.resolve[1], h.gh.mutations)
 	}
 }
 
@@ -225,7 +254,7 @@ func TestRequestedReviewCoversTheWholePullRequest(t *testing.T) {
 	h := newTriggerHarness(t)
 	earlierGitHub(h)
 	ev := reviewRequest(1)
-	ev.Reviews = []earlierReview{{Commit: "old111", Diff: "0123456789abcdef", ID: "41"}}
+	ev.Reviews = earlierReviews("41")
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
 	task := h.runner.tasks[0]
 	for _, want := range []string{"review the whole pull request again", "T1, main.go:2"} {
