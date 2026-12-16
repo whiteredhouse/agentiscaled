@@ -290,28 +290,21 @@ func TestSameLinesPushedAgainKeepTheReview(t *testing.T) {
 // The agent names the threads of its earlier reviews that the changes
 // fixed, which the node checks are its open threads. When it finishes the
 // posted review's run, the node reports the threads the review started
-// and those it fixed, and resolves, after the post, only those the
-// control service answers, of those it named.
-func TestReviewResolvesTheThreadsControlAllows(t *testing.T) {
+// and those it fixed, for the control service to resolve: the node
+// resolves none itself, since GitHub resolves a thread only for a token
+// that may write contents, which the node's isn't.
+func TestReviewReportsTheThreadsItFixed(t *testing.T) {
 	var refused, other string
-	var resolvedMeanwhile int
 	var h *triggerHarness
 	review := func(s *mcp.ClientSession) {
 		refused, _ = callTool(t, s, "post_review", map[string]any{"body": "Fixed.", "resolve": []string{"T2"}})
 		callTool(t, s, "post_review", map[string]any{"body": "The error is handled now; one thing stands.", "resolve": []string{"T1", "T1"},
 			"comments": []map[string]any{{"path": "main.go", "line": 2, "body": "Unchecked error."}}})
-		h.gh.mu.Lock()
-		resolvedMeanwhile = len(h.gh.resolved)
-		h.gh.mu.Unlock()
 	}
 	h = newWritesHarness(t, review)
 	earlierGitHub(h)
-	// The control service answers a thread the node didn't name too.
-	h.inbox.allow = []string{"PRRT_open", "PRRT_other"}
-	// Threads are resolved while the lease is live, before the ack, so
-	// the event's token can still be renewed.
-	ackedBefore := -1
-	h.gh.onResolve = func() { ackedBefore = len(h.inbox.ackedLeases()) }
+	// The control service answers it resolves them.
+	h.inbox.allow = []string{"PRRT_open"}
 	ev := pushEvent(1)
 	ev.Reviews, ev.KeepsThreads = earlierReviews("41"), true
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
@@ -321,17 +314,14 @@ func TestReviewResolvesTheThreadsControlAllows(t *testing.T) {
 	if h.inbox.outcomes[1] != "posted" || !slices.Equal(h.inbox.threads[1], []string{"PRRT_new"}) || !slices.Equal(h.inbox.resolve[1], []string{"PRRT_open"}) {
 		t.Fatalf("run %s threads %v resolve %v", h.inbox.outcomes[1], h.inbox.threads[1], h.inbox.resolve[1])
 	}
-	if resolvedMeanwhile != 0 || !slices.Equal(h.gh.resolved, []string{"PRRT_open"}) || len(h.gh.reviews) != 3 {
-		t.Fatalf("resolved %v (meanwhile %d), reviews %d", h.gh.resolved, resolvedMeanwhile, len(h.gh.reviews))
-	}
-	if ackedBefore != 0 || len(h.inbox.ackedLeases()) != 1 {
-		t.Fatalf("acked %d before resolving, %d after", ackedBefore, len(h.inbox.ackedLeases()))
+	if len(h.gh.resolved) != 0 || len(h.gh.reviews) != 3 || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("the node resolved %v; reviews %d, acked %v", h.gh.resolved, len(h.gh.reviews), h.inbox.ackedLeases())
 	}
 	if !strings.Contains(h.runner.tasks[0], "post_review's resolve") {
 		t.Fatalf("the task doesn't say how to resolve:\n%s", h.runner.tasks[0])
 	}
 
-	// A thread the control service doesn't allow stays open.
+	// The control service resolving none changes nothing for the node.
 	h = newWritesHarness(t, review)
 	earlierGitHub(h)
 	h.inbox.allow = []string{}
@@ -364,7 +354,7 @@ func TestReviewResolvesTheThreadsControlAllows(t *testing.T) {
 }
 
 // A review GitHub refused reports and resolves no thread.
-func TestRefusedReviewResolvesNothing(t *testing.T) {
+func TestRefusedReviewReportsNoThreads(t *testing.T) {
 	h := newWritesHarness(t, func(s *mcp.ClientSession) {
 		callTool(t, s, "post_review", map[string]any{"body": "Fixed.", "resolve": []string{"T1"}})
 	})

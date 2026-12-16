@@ -154,7 +154,7 @@ type inboxEvent struct {
 	// KeepsThreads says the control service keeps a review's threads and
 	// decides which of them a later review may resolve
 	// (inboxOutcome.Threads and Resolve): the node reports them when it
-	// finishes the run, and resolves those the control service answers.
+	// finishes the run, and the control service resolves them.
 	KeepsThreads bool `json:"keeps_threads,omitempty"`
 }
 
@@ -358,21 +358,23 @@ type inboxOutcome struct {
 	Comments int    `json:"comments,omitempty"`
 	// Threads are, for a posted review, GitHub's IDs of the threads it
 	// started; Resolve those of the agent's earlier threads its changes
-	// fixed, of which the control service answers those that are the
-	// agent's, for the node to resolve. Only to a control service that
-	// keeps threads.
+	// fixed, of which the control service resolves those that are the
+	// agent's. Only to a control service that keeps threads.
 	Threads []string `json:"threads,omitempty"`
 	Resolve []string `json:"resolve,omitempty"`
 }
 
 // finish says how the run of lease ended. The lease need not be live. For
-// a posted review it returns the threads the control service lets the node
-// resolve, of those o names as fixed.
+// a posted review it returns the threads, of those o names as fixed, that
+// the control service takes to resolve: candidates, which it resolves only
+// if GitHub shows the App started them and lets it. GitHub resolves a
+// thread only for a token that may write contents, which the node isn't
+// given.
 func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcome) ([]string, error) {
 	leases := []inboxLease{lease}
 	var out struct {
-		State   string   `json:"state"`
-		Resolve []string `json:"resolve"`
+		State     string   `json:"state"`
+		Resolving []string `json:"resolving"`
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/finish", func(pid string, ts int64) []byte {
 		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%s\n%s\n%d", o.State, o.ID, o.Reason, o.Comments)
@@ -386,7 +388,7 @@ func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcom
 	}
 	// Only threads the node named.
 	var resolve []string
-	for _, id := range out.Resolve {
+	for _, id := range out.Resolving {
 		if slices.Contains(o.Resolve, id) && !slices.Contains(resolve, id) {
 			resolve = append(resolve, id)
 		}

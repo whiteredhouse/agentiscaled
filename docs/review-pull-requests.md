@@ -109,12 +109,16 @@ agent says which earlier findings still stand without repeating them, and
 answers the replies. With `post_review`'s `resolve`, it names its open
 threads whose issue the changes fixed. When the node reports the posted
 review to the control service, it names the threads the review started and
-those the agent named. The control service keeps the first, and answers which
-of the second the agent may resolve: only threads that the same agent's
-earlier reviews of that pull request started. The node then resolves those,
-with the event's token, and no others. So it never resolves another agent's
-or a person's thread, nor any when the review wasn't posted. A thread that
-fails to resolve stays open for a later review. A review
+those the agent named. The control service keeps the first, and resolves
+those of the second that are the agent's: only threads that the same agent's
+earlier reviews of that pull request started, as GitHub confirms. GitHub
+resolves a thread only for a token that may write the repository's contents,
+so the control service resolves them with a token of the App's that it
+mints for that alone and never hands out: the node's and the agent's access
+to the code stays read-only. So it never resolves another agent's or a
+person's thread, nor any when the review wasn't posted. A thread that fails
+to resolve stays open for a later review, as do threads of an installation
+whose owner hasn't accepted the App's Contents write permission. A review
 whose run the control service no longer keeps (runs are kept 30 days) isn't
 built on, and a review posted before the control service kept threads has
 none to build on.
