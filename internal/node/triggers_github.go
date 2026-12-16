@@ -306,12 +306,16 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 			o.State, o.ID = runPosted, strconv.FormatInt(id, 10)
 			if ev.KeepsThreads && !data.answers() {
 				// The control service keeps the threads the review started,
-				// and resolves the earlier ones it fixed.
+				// and says which of the earlier ones it fixed are the
+				// agent's to resolve.
 				o.Threads, o.Resolve = t.startedThreads(ctx, ev, tok, data, id, comments), w.resolve
 			}
 		}
-		t.finish(ctx, ev, o)
+		resolve := t.finish(ctx, ev, o)
 		t.ack(ctx, ev)
+		if o.State == runPosted {
+			t.resolveThreads(ctx, ev, tok, resolve)
+		}
 	case answered && status.Status >= 500 || !answered && connected.Load():
 		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
 		t.finish(ctx, ev, inboxOutcome{State: runUnknown, Comments: comments})
@@ -334,12 +338,14 @@ var triggerFinishTimeout = 10 * time.Second
 // It runs on its own short deadline, apart from ctx: a run's end is said
 // also when the lease was lost or the node is stopping, which cancel ctx,
 // as when a post was recorded just before and must be said refused.
-func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, o inboxOutcome) {
+func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, o inboxOutcome) []string {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), triggerFinishTimeout)
 	defer cancel()
-	if err := t.inbox.finish(ctx, ev.lease(), o); err != nil {
+	resolve, err := t.inbox.finish(ctx, ev.lease(), o)
+	if err != nil {
 		log.Printf("triggers: %s: the control service did not take how the run ended (%s): %v", ev.Subject, o.State, err)
 	}
+	return resolve
 }
 
 // unpost handles a post GitHub surely didn't take, whose record the event

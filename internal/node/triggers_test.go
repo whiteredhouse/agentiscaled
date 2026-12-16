@@ -65,6 +65,9 @@ type fakeInbox struct {
 	// those it fixed, by event, as the node finished its run.
 	threads map[int64][]string
 	resolve map[int64][]string
+	// allow, when set, are the threads the control service answers a
+	// posted review may resolve; unset, all it names.
+	allow []string
 	// ended are the runs that posted nothing, as "state:reason", in order.
 	ended []string
 	// postStatus, when set, refuses post records with it.
@@ -287,7 +290,14 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			f.outcomes[l.ID], f.postedIDs[l.ID], f.postedComments[l.ID] = o.State, o.ID, o.Comments
 			f.threads[l.ID], f.resolve[l.ID] = o.Threads, o.Resolve
 		}
-		writeTestJSON(w, http.StatusOK, map[string]any{"state": f.outcomes[l.ID]})
+		answer := map[string]any{"state": f.outcomes[l.ID]}
+		if f.outcomes[l.ID] == "posted" {
+			answer["resolve"] = f.resolve[l.ID]
+			if f.allow != nil {
+				answer["resolve"] = f.allow
+			}
+		}
+		writeTestJSON(w, http.StatusOK, answer)
 	})
 	mux.HandleFunc("POST /v1/node-inbox/token", func(w http.ResponseWriter, r *http.Request) {
 		l, ok := leases(r, "agentiscale-node-inbox-token")
@@ -395,10 +405,9 @@ type fakeGitHub struct {
 	entered chan struct{}
 	release chan struct{}
 	// threads are the review threads, as GitHub's GraphQL API gives them;
-	// mutations the GraphQL mutations asked for, which the node makes none
-	// of.
-	threads   []map[string]any
-	mutations int
+	// resolved those resolved through it, in order.
+	threads  []map[string]any
+	resolved []string
 	// postID is the ID GitHub gives each post, 1 when unset.
 	postID int64
 }
@@ -602,9 +611,10 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if strings.HasPrefix(strings.TrimSpace(req.Query), "mutation") {
-			f.mutations++
-			writeTestJSON(w, http.StatusOK, map[string]any{"errors": []map[string]string{{"message": "unexpected mutation"}}})
+		if strings.Contains(req.Query, "resolveReviewThread") {
+			id, _ := req.Variables["id"].(string)
+			f.resolved = append(f.resolved, id)
+			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
 			return
 		}
 		if ids, ok := req.Variables["ids"].([]any); ok {

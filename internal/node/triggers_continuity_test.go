@@ -169,20 +169,26 @@ func TestSameLinesPushedAgainKeepTheReview(t *testing.T) {
 }
 
 // The agent names the threads of its earlier reviews that the changes
-// fixed, which the node checks are its open threads. The node resolves
-// none itself: it reports, when it finishes the posted review's run, the
-// threads the review started and those it fixed, for the control service
-// to check and resolve.
-func TestReviewReportsItsThreads(t *testing.T) {
+// fixed, which the node checks are its open threads. When it finishes the
+// posted review's run, the node reports the threads the review started
+// and those it fixed, and resolves, after the post, only those the
+// control service answers, of those it named.
+func TestReviewResolvesTheThreadsControlAllows(t *testing.T) {
 	var refused, other string
+	var resolvedMeanwhile int
 	var h *triggerHarness
 	review := func(s *mcp.ClientSession) {
 		refused, _ = callTool(t, s, "post_review", map[string]any{"body": "Fixed.", "resolve": []string{"T2"}})
 		callTool(t, s, "post_review", map[string]any{"body": "The error is handled now; one thing stands.", "resolve": []string{"T1", "T1"},
 			"comments": []map[string]any{{"path": "main.go", "line": 2, "body": "Unchecked error."}}})
+		h.gh.mu.Lock()
+		resolvedMeanwhile = len(h.gh.resolved)
+		h.gh.mu.Unlock()
 	}
 	h = newWritesHarness(t, review)
 	earlierGitHub(h)
+	// The control service answers a thread the node didn't name too.
+	h.inbox.allow = []string{"PRRT_open", "PRRT_other"}
 	ev := pushEvent(1)
 	ev.Reviews, ev.KeepsThreads = earlierReviews("41"), true
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
@@ -192,21 +198,33 @@ func TestReviewReportsItsThreads(t *testing.T) {
 	if h.inbox.outcomes[1] != "posted" || !slices.Equal(h.inbox.threads[1], []string{"PRRT_new"}) || !slices.Equal(h.inbox.resolve[1], []string{"PRRT_open"}) {
 		t.Fatalf("run %s threads %v resolve %v", h.inbox.outcomes[1], h.inbox.threads[1], h.inbox.resolve[1])
 	}
-	if h.gh.mutations != 0 || len(h.gh.reviews) != 3 {
-		t.Fatalf("mutations %d reviews %d", h.gh.mutations, len(h.gh.reviews))
+	if resolvedMeanwhile != 0 || !slices.Equal(h.gh.resolved, []string{"PRRT_open"}) || len(h.gh.reviews) != 3 {
+		t.Fatalf("resolved %v (meanwhile %d), reviews %d", h.gh.resolved, resolvedMeanwhile, len(h.gh.reviews))
 	}
 	if !strings.Contains(h.runner.tasks[0], "post_review's resolve") {
 		t.Fatalf("the task doesn't say how to resolve:\n%s", h.runner.tasks[0])
 	}
 
-	// A control service that doesn't keep threads gets none.
+	// A thread the control service doesn't allow stays open.
+	h = newWritesHarness(t, review)
+	earlierGitHub(h)
+	h.inbox.allow = []string{}
+	ev = pushEvent(1)
+	ev.Reviews, ev.KeepsThreads = earlierReviews("41"), true
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if !slices.Equal(h.inbox.resolve[1], []string{"PRRT_open"}) || len(h.gh.resolved) != 0 {
+		t.Fatalf("not allowed: resolve %v resolved %v", h.inbox.resolve[1], h.gh.resolved)
+	}
+
+	// A control service that doesn't keep threads gets none, and none is
+	// resolved.
 	h = newWritesHarness(t, review)
 	earlierGitHub(h)
 	ev = pushEvent(1)
 	ev.Reviews = earlierReviews("41")
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if h.inbox.outcomes[1] != "posted" || h.inbox.threads[1] != nil || h.inbox.resolve[1] != nil {
-		t.Fatalf("without keeps_threads: run %s threads %v resolve %v", h.inbox.outcomes[1], h.inbox.threads[1], h.inbox.resolve[1])
+	if h.inbox.outcomes[1] != "posted" || h.inbox.threads[1] != nil || h.inbox.resolve[1] != nil || len(h.gh.resolved) != 0 {
+		t.Fatalf("without keeps_threads: run %s threads %v resolve %v resolved %v", h.inbox.outcomes[1], h.inbox.threads[1], h.inbox.resolve[1], h.gh.resolved)
 	}
 
 	// Without threads to resolve, resolve is refused.
@@ -219,8 +237,8 @@ func TestReviewReportsItsThreads(t *testing.T) {
 	}
 }
 
-// A review GitHub refused reports no threads.
-func TestRefusedReviewReportsNoThreads(t *testing.T) {
+// A review GitHub refused reports and resolves no thread.
+func TestRefusedReviewResolvesNothing(t *testing.T) {
 	h := newWritesHarness(t, func(s *mcp.ClientSession) {
 		callTool(t, s, "post_review", map[string]any{"body": "Fixed.", "resolve": []string{"T1"}})
 	})
@@ -229,8 +247,8 @@ func TestRefusedReviewReportsNoThreads(t *testing.T) {
 	ev := pushEvent(1)
 	ev.Reviews, ev.KeepsThreads = earlierReviews("41"), true
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if h.inbox.outcomes[1] == "posted" || h.inbox.resolve[1] != nil || h.gh.mutations != 0 {
-		t.Fatalf("run %s resolve %v mutations %d", h.inbox.outcomes[1], h.inbox.resolve[1], h.gh.mutations)
+	if h.inbox.outcomes[1] == "posted" || h.inbox.resolve[1] != nil || len(h.gh.resolved) != 0 {
+		t.Fatalf("run %s resolve %v resolved %v", h.inbox.outcomes[1], h.inbox.resolve[1], h.gh.resolved)
 	}
 }
 

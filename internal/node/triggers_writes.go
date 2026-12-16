@@ -325,7 +325,7 @@ func sideName(s string) string {
 type postReviewIn struct {
 	Body     string          `json:"body" jsonschema:"the review's summary, in Markdown: findings first, most important first"`
 	Comments []reviewComment `json:"comments,omitempty" jsonschema:"inline comments, each on lines of the pull request's diff, at most 30"`
-	Resolve  []string        `json:"resolve,omitempty" jsonschema:"your open threads of earlier reviews (T1, T2 and so on, as the task lists them) whose issue the changes fixed: the node resolves them once it posts the review"`
+	Resolve  []string        `json:"resolve,omitempty" jsonschema:"your open threads of earlier reviews (T1, T2 and so on, as the task lists them) whose issue the changes fixed: they are resolved once the review is posted"`
 }
 
 type replyIn struct {

@@ -102,13 +102,14 @@ A review that starts on its own focuses on what changed; one asked for with
 `@agentiscale-net review` covers the whole pull request again. Either way the
 agent says which earlier findings still stand without repeating them, and
 answers the replies. With `post_review`'s `resolve`, it names its open
-threads whose issue the changes fixed. The node resolves nothing itself: when
-it reports the posted review to the control service, it names the threads the
-review started and those the agent named. The control service keeps the
-first, checks the second are threads the same agent's earlier reviews of
-that pull request started, and resolves them as the App, with a token that
-can only write pull requests of that repository. It never resolves another
-agent's or a person's thread, nor any when the review wasn't posted. A review
+threads whose issue the changes fixed. When the node reports the posted
+review to the control service, it names the threads the review started and
+those the agent named. The control service keeps the first, and answers which
+of the second the agent may resolve: only threads that the same agent's
+earlier reviews of that pull request started. The node then resolves those,
+with the event's token, and no others. So it never resolves another agent's
+or a person's thread, nor any when the review wasn't posted. A thread that
+fails to resolve stays open for a later review. A review
 whose run the control service no longer keeps (runs are kept 30 days) isn't
 built on, and a review posted before the control service kept threads has
 none to build on.
@@ -147,8 +148,7 @@ task the node:
     all, and an inline comment on a line the diff doesn't show, saying why, so
     the agent can fix the review and give it again.
     With `resolve`, it names the open threads of its earlier reviews that the
-    changes fixed, which the control service resolves once the review is
-    posted.
+    changes fixed, which are resolved once the review is posted.
   - `reply`, for a mention, gives a reply for the conversation, up to 64 KB.
 
   Nothing is posted while the task runs: the node keeps the last answer the
