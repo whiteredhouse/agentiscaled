@@ -399,6 +399,8 @@ type fakeGitHub struct {
 	// of.
 	threads   []map[string]any
 	mutations int
+	// postID is the ID GitHub gives each post, 1 when unset.
+	postID int64
 }
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
@@ -574,7 +576,11 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 				w.WriteHeader(http.StatusBadGateway)
 				return
 			}
-			writeTestJSON(w, http.StatusCreated, map[string]int{"id": 1})
+			id := f.postID
+			if id == 0 {
+				id = 1
+			}
+			writeTestJSON(w, http.StatusCreated, map[string]int64{"id": id})
 		}
 	}
 	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews/{id}", func(w http.ResponseWriter, r *http.Request) {

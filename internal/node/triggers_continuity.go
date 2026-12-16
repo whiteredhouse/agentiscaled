@@ -342,7 +342,7 @@ func (g githubAPI) reviewThreads(ctx context.Context, tok githubToken, number in
     pullRequest(number: $number) {
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
-        nodes { id comments(first: 1) { nodes { pullRequestReview { databaseId } } } }
+        nodes { id comments(first: 1) { nodes { pullRequestReview { fullDatabaseId } } } }
       }
     }
   }
@@ -363,7 +363,9 @@ func (g githubAPI) reviewThreads(ctx context.Context, tok githubToken, number in
 							Comments struct {
 								Nodes []struct {
 									Review *struct {
-										DatabaseID int64 `json:"databaseId"`
+										// A BigInt, as a string: review IDs
+										// outgrew databaseId's 32 bits.
+										FullDatabaseID string `json:"fullDatabaseId"`
 									} `json:"pullRequestReview"`
 								} `json:"nodes"`
 							} `json:"comments"`
@@ -381,7 +383,7 @@ func (g githubAPI) reviewThreads(ctx context.Context, tok githubToken, number in
 		threads := page.Repository.PullRequest.ReviewThreads
 		for _, th := range threads.Nodes {
 			cs := th.Comments.Nodes
-			if len(cs) > 0 && cs[0].Review != nil && cs[0].Review.DatabaseID == reviewID && len(out) < maxReviewComments {
+			if len(cs) > 0 && cs[0].Review != nil && cs[0].Review.FullDatabaseID == strconv.FormatInt(reviewID, 10) && len(out) < maxReviewComments {
 				out = append(out, th.ID)
 			}
 		}

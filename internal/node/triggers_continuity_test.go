@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,7 +18,7 @@ func thread(id string, review int, resolved, outdated bool, path string, line in
 	for i, c := range comments {
 		n := map[string]any{"body": c[1], "author": map[string]string{"login": c[0]}}
 		if i == 0 {
-			n["pullRequestReview"] = map[string]any{"databaseId": review}
+			n["pullRequestReview"] = map[string]any{"fullDatabaseId": strconv.Itoa(review)}
 		}
 		nodes = append(nodes, n)
 	}
@@ -48,9 +49,10 @@ func earlierGitHub(h *triggerHarness) {
 		thread("PRRT_done", 41, true, false, "main.go", 3, [2]string{"agentiscale-net", "Already resolved."}),
 		thread("PRRT_other", 40, false, false, "main.go", 1, [2]string{"agentiscale-net", "Another agent's thread."}),
 		thread("PRRT_elsewhere", 41, false, false, "main.go", 1, [2]string{"agentiscale-net", "A thread of another pull request."}),
-		// The fake answers each post with review ID 1.
-		thread("PRRT_new", 1, false, false, "main.go", 2, [2]string{"agentiscale-net", "Unchecked error."}),
+		// The fake answers each post with review ID postID, past 32 bits.
+		thread("PRRT_new", 3000000001, false, false, "main.go", 2, [2]string{"agentiscale-net", "Unchecked error."}),
 	}
+	h.gh.postID = 3000000001
 	h.gh.threads[3]["pullRequest"] = map[string]any{"number": 8, "repository": map[string]any{"nameWithOwner": "acme/app"}}
 	h.gh.diffs = map[string]string{"old111...abc123": "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -2,1 +2,1 @@\n-greet()\n+if err := greet(); err != nil { return }\n"}
 }
