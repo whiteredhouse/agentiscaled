@@ -312,10 +312,12 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 			}
 		}
 		resolve := t.finish(ctx, ev, o)
-		t.ack(ctx, ev)
 		if o.State == runPosted {
+			// Before the ack, while the lease still lets the token be
+			// renewed.
 			t.resolveThreads(ctx, ev, tok, resolve)
 		}
+		t.ack(ctx, ev)
 	case answered && status.Status >= 500 || !answered && connected.Load():
 		log.Printf("triggers: %s: GitHub may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
 		t.finish(ctx, ev, inboxOutcome{State: runUnknown, Comments: comments})
@@ -808,14 +810,15 @@ func (g githubAPI) mayStart(ctx context.Context, tok githubToken, pr *pullReques
 // diffKey names the diff a review is of, and the agent that reviewed it,
 // by a hash of the diff the agent read and the agent's ID, so a later
 // review event for the agent finds its review of the same diff, also on
-// another commit: a whole diff is named by the lines it adds and removes
-// (changedLines), so a push that keeps them, such as an empty commit, a
-// clean merge of the base or a clean rebase, keeps the earlier review. A diff that changed with
-// the same head, its base retargeted, isn't taken for one reviewed, and
-// another agent the owner's rules also send the pull request to reviews
-// it too. A cut diff may differ past the cut, so its head and merge base
-// name it too. The control service keeps it with the post's record, and
-// a review carries it in its mark (diffMark).
+// another commit: a whole diff is named by its changes in their places
+// (changedLines), so a push that keeps them, such as an empty commit, or a
+// clean merge of the base or a clean rebase that leaves the code around
+// them alone, keeps the earlier review. A diff that changed with the same
+// head, its base retargeted, isn't taken for one reviewed, and another
+// agent the owner's rules also send the pull request to reviews it too. A
+// cut diff may differ past the cut, so its head and merge base name it
+// too. The control service keeps it with the post's record, and a review
+// carries it in its mark (diffMark).
 func diffKey(pr pullRequest, agent string) string {
 	in := fmt.Sprintf("lines\x00%s\x00%s", changedLines(pr.Diff), agent)
 	if pr.DiffCut {
@@ -825,16 +828,25 @@ func diffKey(pr pullRequest, agent string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-// changedLines is what a diff adds and removes, by file: its file
-// headers and its added and removed lines, without what a clean rebase or
-// a merge of the base changes in it (blob IDs, hunk positions, context).
+// changedLines is what a diff changes and where, by file: its file
+// headers, its hunks' section headings (the function a hunk is in) and
+// their added, removed and context lines, without what a clean rebase or
+// a merge of the base changes in it elsewhere (blob IDs, line numbers). The
+// same edit moved to another function, or beside other code, is another
+// diff.
 func changedLines(diff string) string {
 	var b strings.Builder
 	for line := range strings.SplitSeq(diff, "\n") {
 		switch {
-		case strings.HasPrefix(line, "index "), strings.HasPrefix(line, "@@"), strings.HasPrefix(line, " "),
-			strings.HasPrefix(line, "similarity index "), strings.HasPrefix(line, "dissimilarity index "), line == "":
+		case strings.HasPrefix(line, "index "), strings.HasPrefix(line, "similarity index "),
+			strings.HasPrefix(line, "dissimilarity index "), line == "":
 			continue
+		case strings.HasPrefix(line, "@@ "):
+			// "@@ -a,b +c,d @@ heading": keep the hunk and its heading,
+			// not its line numbers.
+			if i := strings.Index(line[3:], " @@"); i >= 0 {
+				line = "@@" + line[3+i+3:]
+			}
 		}
 		b.WriteString(line)
 		b.WriteByte('\n')

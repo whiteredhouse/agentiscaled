@@ -2,10 +2,12 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -124,6 +126,52 @@ func TestReviewBuildsOnAnUnansweredReviewAfterARewrite(t *testing.T) {
 	}
 }
 
+// Changes since that GitHub won't give, as for a diff too large to
+// compare, leave the agent to review the whole diff again, not to look for
+// a section that isn't there.
+func TestReviewWithoutTheChangesSinceCoversTheWholeDiff(t *testing.T) {
+	h := newTriggerHarness(t)
+	earlierGitHub(h)
+	h.gh.diffs = map[string]string{"old111...abc123": tooLargeDiff}
+	ev := pushEvent(1)
+	ev.Reviews = earlierReviews("41")
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	task := h.runner.tasks[0]
+	for _, want := range []string{"Earlier finding: greet() ignores its error.", "can't be shown here", "review the whole diff again"} {
+		if !strings.Contains(task, want) {
+			t.Fatalf("task lacks %q:\n%s", want, task)
+		}
+	}
+	for _, unwanted := range []string{"Focus on the changes since", "Changes since your last review ("} {
+		if strings.Contains(task, unwanted) {
+			t.Fatalf("task has %q:\n%s", unwanted, task)
+		}
+	}
+}
+
+// A busy conversation since, past a page of comments, gives the agent
+// its latest comments.
+func TestReviewReadsTheLatestConversation(t *testing.T) {
+	h := newTriggerHarness(t)
+	earlierGitHub(h)
+	h.gh.mu.Lock()
+	at := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	for i := range 150 {
+		h.gh.comments = append(h.gh.comments, map[string]string{"body": fmt.Sprintf("Comment %03d.", i), "login": "octocat", "user_type": "User", "at": at.Add(time.Duration(i) * time.Minute).Format(time.RFC3339)})
+	}
+	h.gh.mu.Unlock()
+	ev := pushEvent(1)
+	ev.Reviews = earlierReviews("41")
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	task := h.runner.tasks[0]
+	if !strings.Contains(task, "@octocat: Comment 149.") || !strings.Contains(task, "@octocat: Comment 130.") {
+		t.Fatalf("task lacks the latest comments:\n%s", task)
+	}
+	if strings.Contains(task, "Comment 129.") || strings.Contains(task, "Pushed a fix") {
+		t.Fatalf("task has more than the latest %d comments:\n%s", maxConversation, task)
+	}
+}
+
 // Without earlier reviews GitHub has, as when none was taken, the review
 // starts afresh, as before.
 func TestReviewWithoutEarlierReviews(t *testing.T) {
@@ -189,6 +237,10 @@ func TestReviewResolvesTheThreadsControlAllows(t *testing.T) {
 	earlierGitHub(h)
 	// The control service answers a thread the node didn't name too.
 	h.inbox.allow = []string{"PRRT_open", "PRRT_other"}
+	// Threads are resolved while the lease is live, before the ack, so
+	// the event's token can still be renewed.
+	ackedBefore := -1
+	h.gh.onResolve = func() { ackedBefore = len(h.inbox.ackedLeases()) }
 	ev := pushEvent(1)
 	ev.Reviews, ev.KeepsThreads = earlierReviews("41"), true
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
@@ -200,6 +252,9 @@ func TestReviewResolvesTheThreadsControlAllows(t *testing.T) {
 	}
 	if resolvedMeanwhile != 0 || !slices.Equal(h.gh.resolved, []string{"PRRT_open"}) || len(h.gh.reviews) != 3 {
 		t.Fatalf("resolved %v (meanwhile %d), reviews %d", h.gh.resolved, resolvedMeanwhile, len(h.gh.reviews))
+	}
+	if ackedBefore != 0 || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("acked %d before resolving, %d after", ackedBefore, len(h.inbox.ackedLeases()))
 	}
 	if !strings.Contains(h.runner.tasks[0], "post_review's resolve") {
 		t.Fatalf("the task doesn't say how to resolve:\n%s", h.runner.tasks[0])
@@ -256,15 +311,25 @@ func TestRefusedReviewResolvesNothing(t *testing.T) {
 // its blob IDs and context, but adds and removes the same lines: it keeps
 // the diff's key. Another added line doesn't.
 func TestDiffKeyNamesChangedLines(t *testing.T) {
-	before := "diff --git a/main.go b/main.go\nindex 1111111..2222222 100644\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,3 @@\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
-	rebased := "diff --git a/main.go b/main.go\nindex 3333333..4444444 100644\n--- a/main.go\n+++ b/main.go\n@@ -10,2 +10,3 @@ import \"fmt\"\n package other\n+fmt.Println(\"hi\")\n func run() {}\n"
+	before := "diff --git a/main.go b/main.go\nindex 1111111..2222222 100644\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,3 @@ func main() {\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
+	// Rebased on a base that added code above: other blob IDs and line
+	// numbers, the same edit in the same place.
+	rebased := "diff --git a/main.go b/main.go\nindex 3333333..4444444 100644\n--- a/main.go\n+++ b/main.go\n@@ -10,2 +10,3 @@ func main() {\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
 	other := strings.Replace(rebased, `"hi"`, `"hello"`, 1)
+	moved := strings.Replace(before, "@@ func main() {", "@@ func run() {", 1)
+	beside := strings.Replace(before, " func main() {}", " func run() {}", 1)
 	key := func(d string) string { return diffKey(pullRequest{HeadSHA: d[:8], Diff: d}, "a") }
 	if key(before) != key(rebased) {
 		t.Error("a clean rebase changed the key")
 	}
 	if key(before) == key(other) {
 		t.Error("another added line kept the key")
+	}
+	if key(before) == key(moved) {
+		t.Error("the same edit moved to another function kept the key")
+	}
+	if key(before) == key(beside) {
+		t.Error("the same edit beside other code kept the key")
 	}
 }
 

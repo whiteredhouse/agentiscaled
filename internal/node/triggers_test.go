@@ -408,9 +408,14 @@ type fakeGitHub struct {
 	// resolved those resolved through it, in order.
 	threads  []map[string]any
 	resolved []string
+	// onResolve, when set, hears of each thread resolved.
+	onResolve func()
 	// postID is the ID GitHub gives each post, 1 when unset.
 	postID int64
 }
+
+// tooLargeDiff, as a fake diff, is one GitHub won't give: 406.
+const tooLargeDiff = "too large"
 
 func newFakeGitHub(t *testing.T) *fakeGitHub {
 	f := &fakeGitHub{pr: map[string]any{
@@ -454,6 +459,10 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		if !ok {
 			d = "diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,3 @@\n package main\n+fmt.Println(\"hi\")\n func main() {}\n"
 		}
+		if d == tooLargeDiff {
+			writeTestJSON(w, http.StatusNotAcceptable, map[string]string{"message": "Sorry, this diff is taking too long to generate."})
+			return
+		}
 		io.WriteString(w, d)
 	})
 	mux.HandleFunc("GET /repos/acme/app/git/ref/heads/{ref...}", func(w http.ResponseWriter, r *http.Request) {
@@ -491,8 +500,16 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			out := []map[string]any{}
-			if r.URL.Query().Get("page") == "1" {
-				for _, p := range *from {
+			// Pages of per_page items, all on page 1 without one.
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			items := *from
+			if per, _ := strconv.Atoi(r.URL.Query().Get("per_page")); per > 0 && page >= 1 {
+				items = items[min((page-1)*per, len(items)):min(page*per, len(items))]
+			} else if page != 1 {
+				items = nil
+			}
+			{
+				for _, p := range items {
 					id, _ := strconv.Atoi(p["id"])
 					var at any
 					if p["at"] != "" {
@@ -614,6 +631,9 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 		if strings.Contains(req.Query, "resolveReviewThread") {
 			id, _ := req.Variables["id"].(string)
 			f.resolved = append(f.resolved, id)
+			if f.onResolve != nil {
+				f.onResolve()
+			}
 			writeTestJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"resolveReviewThread": map[string]any{"thread": map[string]any{"isResolved": true}}}})
 			return
 		}

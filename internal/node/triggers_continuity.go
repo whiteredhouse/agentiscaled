@@ -45,6 +45,9 @@ var (
 	// maxConversation bounds the conversation's comments since the
 	// latest review.
 	maxConversation = 20
+	// maxConversationPages bounds the pages of the conversation since
+	// read, 100 comments each.
+	maxConversationPages = 10
 	// maxSinceDiffBytes bounds the diff of the changes since the latest
 	// review.
 	maxSinceDiffBytes = 100 << 10
@@ -82,7 +85,8 @@ type continuity struct {
 	// conversation since the latest review.
 	Conversation []earlierComment
 	// SinceDiff is the diff of the changes since Commit, cut when
-	// SinceCut; empty with Rewritten, or when the head is Commit.
+	// SinceCut; empty with Rewritten, when the head is Commit, or when
+	// GitHub didn't give it (too large to compare, or unreadable).
 	SinceDiff string
 	SinceCut  bool
 	// Rewritten says the head's history no longer holds Commit: the
@@ -166,7 +170,7 @@ func (t *triggerInbox) earlier(ctx context.Context, ev inboxEvent, tok *githubTo
 				return nil, err
 			}
 			// Without them, the whole diff is reviewed again.
-			c.SinceDiff, c.SinceCut, c.Rewritten = "", false, true
+			c.SinceDiff, c.SinceCut, c.Rewritten = "", false, false
 		}
 	}
 	return c, nil
@@ -409,33 +413,42 @@ func (g githubAPI) conversationSince(ctx context.Context, tok githubToken, numbe
 	if err := json.Unmarshal(b, &r); err != nil || r.SubmittedAt.IsZero() {
 		return nil, errors.New("unreadable review")
 	}
-	q := url.Values{"since": {r.SubmittedAt.UTC().Format(time.RFC3339)}, "per_page": {"100"}, "page": {"1"}}
-	b, err = g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/%d/comments?%s", repoPath(tok.Repository), number, q.Encode()), "application/vnd.github+json", nil, 16<<20)
-	if err != nil {
-		return nil, err
-	}
-	var items []struct {
-		Body      string    `json:"body"`
-		CreatedAt time.Time `json:"created_at"`
-		User      *struct {
-			Login string `json:"login"`
-			Type  string `json:"type"`
-		} `json:"user"`
-	}
-	if err := json.Unmarshal(b, &items); err != nil {
-		return nil, fmt.Errorf("unreadable comments: %w", err)
-	}
+	// GitHub lists the comments oldest first, so all the pages since are
+	// read to keep the latest; a conversation past maxConversationPages
+	// pages keeps the latest of those.
+	const perPage = 100
 	var out []earlierComment
-	for _, it := range items {
-		// since takes comments updated since: one written before the
-		// review is not of the conversation since.
-		if it.User == nil || it.User.Type == "Bot" || !it.CreatedAt.After(r.SubmittedAt) {
-			continue
+	for page := 1; page <= maxConversationPages; page++ {
+		q := url.Values{"since": {r.SubmittedAt.UTC().Format(time.RFC3339)}, "per_page": {strconv.Itoa(perPage)}, "page": {strconv.Itoa(page)}}
+		b, err = g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/%d/comments?%s", repoPath(tok.Repository), number, q.Encode()), "application/vnd.github+json", nil, 16<<20)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, earlierComment{Author: it.User.Login, Body: cut(it.Body, maxEarlierComment)})
-	}
-	if len(out) > maxConversation {
-		out = out[len(out)-maxConversation:]
+		var items []struct {
+			Body      string    `json:"body"`
+			CreatedAt time.Time `json:"created_at"`
+			User      *struct {
+				Login string `json:"login"`
+				Type  string `json:"type"`
+			} `json:"user"`
+		}
+		if err := json.Unmarshal(b, &items); err != nil {
+			return nil, fmt.Errorf("unreadable comments: %w", err)
+		}
+		for _, it := range items {
+			// since takes comments updated since: one written before the
+			// review is not of the conversation since.
+			if it.User == nil || it.User.Type == "Bot" || !it.CreatedAt.After(r.SubmittedAt) {
+				continue
+			}
+			out = append(out, earlierComment{Author: it.User.Login, Body: cut(it.Body, maxEarlierComment)})
+			if len(out) > maxConversation {
+				out = out[len(out)-maxConversation:]
+			}
+		}
+		if len(items) < perPage {
+			break
+		}
 	}
 	return out, nil
 }
@@ -558,6 +571,8 @@ func (c *continuity) describe(b *strings.Builder, pr pullRequest, data githubEve
 		b.WriteString(" No commit was pushed since: look at it again, as you were asked, without repeating what your earlier review said unless it still matters.")
 	case c.Rewritten:
 		b.WriteString(" The branch was rewritten since (rebased or force-pushed), so that commit is no longer in its history: review the whole diff again, keeping your earlier review in mind.")
+	case c.SinceDiff == "":
+		b.WriteString(" The changes since that commit can't be shown here (GitHub didn't give them, as for a diff too large to compare): review the whole diff again, keeping your earlier review in mind.")
 	default:
 		fmt.Fprintf(b, " Focus on the changes since that commit (\"Changes since your last review\" below); the whole diff is there for context, and an inline comment goes on a line of the whole diff.")
 	}
