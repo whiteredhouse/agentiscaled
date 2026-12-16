@@ -390,6 +390,13 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		if len(f.replyStatuses) > 0 {
 			status, f.replyStatuses = f.replyStatuses[0], f.replyStatuses[1:]
 		}
+		if status == -1 {
+			// No answer: the connection drops.
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				conn.Close()
+			}
+			return
+		}
 		if status != 0 {
 			if status == http.StatusServiceUnavailable {
 				w.Header().Set("Retry-After", "1")

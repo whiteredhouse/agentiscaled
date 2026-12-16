@@ -307,6 +307,9 @@ func (t *triggerInbox) slackFailed(ctx context.Context, ev inboxEvent, what stri
 //     later attempt runs the task again;
 //   - Slack failed once the message was sent: the run ends unknown, and
 //     the event is acknowledged;
+//   - the control service gave no answer: the event is deferred, and the
+//     control service, which records how its send went, tells the next
+//     attempt whether it was posted;
 //   - the lease is lost, or the record could not be made: nothing posted,
 //     and the event is taken again after its lease.
 func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, text string) {
@@ -362,10 +365,19 @@ func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, te
 			log.Printf("triggers: %s: Slack refused %s: %v; dropping the event", ev.Subject, what, err)
 			t.ack(ctx, ev)
 			return
-		default:
+		case errors.As(err, &refused):
+			// The control service says Slack failed once the message was
+			// sent: it ended the run unknown.
 			log.Printf("triggers: %s: Slack may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
 			t.finish(ctx, ev, inboxOutcome{State: runUnknown})
 			t.ack(ctx, ev)
+			return
+		default:
+			// No answer from the control service, which may still be
+			// sending: it records how the send went and holds the event
+			// until then, so the next attempt learns whether to answer.
+			log.Printf("triggers: %s: no answer on posting %s (%v); the event is taken again later", ev.Subject, what, err)
+			t.deferFor(ctx, ev, time.Minute, what+": no answer from the control service")
 			return
 		}
 	}

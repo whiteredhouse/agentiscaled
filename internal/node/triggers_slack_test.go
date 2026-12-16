@@ -218,3 +218,16 @@ func TestTriggerSlackStoppedWhilePostWaits(t *testing.T) {
 		t.Fatalf("outcome %q acked %v replies %v", h.inbox.outcomes[1], h.inbox.ackedLeases(), h.inbox.slackReplies)
 	}
 }
+
+// A post the control service gave no answer to, as when the connection
+// dropped, is neither counted as posted nor acknowledged: the event waits,
+// and the control service tells its next attempt how the post went.
+func TestTriggerSlackPostWithoutAnswer(t *testing.T) {
+	h := newTriggerHarness(t)
+	slackThreadOf(h)
+	h.inbox.replyStatus = -1
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if h.inbox.outcomes[1] != "" || len(h.inbox.deferred) != 1 || h.inbox.deferDelays[0] != 60000 || len(h.inbox.ackedLeases()) != 0 {
+		t.Fatalf("outcome %q deferred %v %v acked %v", h.inbox.outcomes[1], h.inbox.deferred, h.inbox.deferDelays, h.inbox.ackedLeases())
+	}
+}
