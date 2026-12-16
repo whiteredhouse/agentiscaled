@@ -1084,7 +1084,12 @@ func utf8ValidEnd(s string) bool { return strings.ToValidUTF8(s, "") == s }
 func (pr pullRequest) prompt(ev inboxEvent, data githubEvent, reads *taskReads) string {
 	var b strings.Builder
 	why := ev.Action
-	if data.Command == "review" {
+	switch {
+	case ev.Event == "check_run" || ev.Event == "check_suite":
+		// The control service queues a re-run of the App's review check
+		// run, or of every check of its commit, as a request for a review.
+		why = "a review was asked for again by re-running its check"
+	case data.Command == "review":
 		why = "a review was asked for in a comment"
 	}
 	posts := reads != nil && reads.writes != nil
