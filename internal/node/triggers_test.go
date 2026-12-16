@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -76,6 +77,18 @@ type fakeInbox struct {
 	recordLost bool
 	// onRecord, when set, runs as a post record is made.
 	onRecord func()
+	// slackMessages is the thread slack/thread reads, slackMore whether
+	// it says it goes on; slackReads are the parts read. slackLimited
+	// rate limits that many reads. slackReplies are the answers posted;
+	// replyStatus, when set, refuses them with it, replyStatuses each in
+	// turn.
+	slackMessages []map[string]any
+	slackMore     bool
+	slackReads    []string
+	slackLimited  int
+	slackReplies  []string
+	replyStatus   int
+	replyStatuses []int
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
@@ -319,6 +332,72 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			return
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"token": "ghs_event", "expires_at": time.Now().Add(time.Hour), "repository": "acme/app"})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/slack/thread", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease `json:"leases"`
+			Part   string       `json:"part"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-slack-thread\n%s\n%s\n%d\n%d:%d\n%s", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt, req.Part)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.slackLimited > 0 {
+			f.slackLimited--
+			w.Header().Set("Retry-After", "42")
+			writeTestJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Slack is rate limiting the app"})
+			return
+		}
+		f.slackReads = append(f.slackReads, req.Part)
+		messages, more := f.slackMessages, f.slackMore
+		if req.Part == "mention" {
+			messages, more = messages[len(messages)-1:], false
+		} else if more {
+			messages = messages[:len(messages)-2]
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"messages": messages, "more": more})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/slack/reply", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease `json:"leases"`
+			Text   string       `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sum := sha256.Sum256([]byte(req.Text))
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-slack-reply\n%s\n%s\n%d\n%d:%d\n%x", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt, sum)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		l := req.Leases[0]
+		if f.recorded[l.ID] != l.Attempt {
+			writeTestJSON(w, http.StatusConflict, map[string]string{"error": "record a reply run of this lease first"})
+			return
+		}
+		status := f.replyStatus
+		if len(f.replyStatuses) > 0 {
+			status, f.replyStatuses = f.replyStatuses[0], f.replyStatuses[1:]
+		}
+		if status != 0 {
+			if status == http.StatusServiceUnavailable {
+				w.Header().Set("Retry-After", "1")
+			}
+			if status == http.StatusConflict {
+				f.outcomes[l.ID] = "refused"
+			}
+			writeTestJSON(w, status, map[string]string{"error": "Slack refused: not_in_channel"})
+			return
+		}
+		f.slackReplies = append(f.slackReplies, req.Text)
+		ts := fmt.Sprintf("1700000100.%06d", len(f.slackReplies))
+		f.outcomes[l.ID], f.postedIDs[l.ID] = "posted", ts
+		writeTestJSON(w, http.StatusOK, map[string]any{"ts": ts, "state": "posted"})
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -1510,7 +1589,7 @@ func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 		}
 	}
 	md := agentActivity{Name: "reviewer", Triggers: true}.serviceMetadata()
-	if md[caller.TriggersMetadataKey] != "github" {
+	if md[caller.TriggersMetadataKey] != "github,slack" {
 		t.Fatalf("metadata %v", md)
 	}
 	if md := (agentActivity{Name: "reviewer"}).serviceMetadata(); md[caller.TriggersMetadataKey] != "" {

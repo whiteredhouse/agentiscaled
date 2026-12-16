@@ -435,6 +435,12 @@ An agent can review pull requests and answer mentions in your GitHub
 repositories, set up per repository in the console. See [Review pull
 requests](review-pull-requests.md).
 
+## Take work from Slack
+
+An agent can answer people who mention the Agentiscale app in your Slack
+channels, set up per channel in the console. See [Answer Slack
+mentions](answer-slack-mentions.md).
+
 ## More than one node on a machine
 
 One node offers all the agents of a machine, so most machines need no other.

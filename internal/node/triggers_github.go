@@ -78,6 +78,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// Its lease was lost while it waited its turn.
 		return
 	}
+	if ev.Source == triggerSlack {
+		t.handleSlack(ctx, ev)
+		return
+	}
 	var data githubEvent
 	if ev.Source != triggerGitHub || json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
 		log.Printf("triggers: event %d: not a GitHub event this node reads", ev.ID)

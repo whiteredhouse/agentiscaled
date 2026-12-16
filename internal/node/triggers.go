@@ -37,9 +37,12 @@ import (
 // as a review comment, never an approval.
 
 // Trigger sources an agent can take.
-const triggerGitHub = "github"
+const (
+	triggerGitHub = "github"
+	triggerSlack  = "slack"
+)
 
-var triggerSources = []string{triggerGitHub}
+var triggerSources = []string{triggerGitHub, triggerSlack}
 
 // The inbox's timings.
 var (
