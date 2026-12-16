@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -86,8 +87,12 @@ type fakeInbox struct {
 	slackMore     bool
 	slackReads    []string
 	slackLimited  int
-	// slackLimitMention rate limits that many reads of the mention alone.
+	// slackLimitMention rate limits that many reads of the mention alone;
+	// slackRetryAfter, when set, is the wait its limits ask for, and
+	// replyRetryAfter that of rate limited replies.
 	slackLimitMention int
+	slackRetryAfter   string
+	replyRetryAfter   string
 	slackReplies      []string
 	replyStatus       int
 	replyStatuses     []int
@@ -354,7 +359,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			} else {
 				f.slackLimited--
 			}
-			w.Header().Set("Retry-After", "42")
+			w.Header().Set("Retry-After", cmp.Or(f.slackRetryAfter, "42"))
 			writeTestJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Slack is rate limiting the app"})
 			return
 		}
@@ -399,7 +404,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		if status != 0 {
 			if status == http.StatusServiceUnavailable {
-				w.Header().Set("Retry-After", "1")
+				w.Header().Set("Retry-After", cmp.Or(f.replyRetryAfter, "1"))
 			}
 			if status == http.StatusConflict {
 				f.outcomes[l.ID] = "refused"

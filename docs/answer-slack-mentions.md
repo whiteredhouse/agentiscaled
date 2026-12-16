@@ -63,9 +63,10 @@ Slack lets an app that isn't listed in its Marketplace read a workspace's
 threads about once a minute. When Slack limits the app's reads or posts, the
 node gives the event back for later, which doesn't count as one of its tries,
 so mentions that come together are answered one after another. A thread
-longer than one page takes two reads: the node waits for the second
-while it holds the event, and keeps the first page for the event's next
-try on this node, so a later try reads only the mention. While the
+longer than one page takes two reads: when Slack holds up the second,
+the node keeps the first page for the event's next try, which reads only
+the mention. An answer Slack holds up is kept the same way, and posted
+on the next try without running the task again. While the
 agent runs another task, its next mention waits in the same way.
 
 The node says how each run ended, as for GitHub events: the answer it posted,

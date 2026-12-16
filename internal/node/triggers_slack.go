@@ -79,6 +79,10 @@ const (
 	// slackReadTries the reads of a mention it holds up, in one attempt.
 	slackPostTries = 3
 	slackReadTries = 3
+	// slackWaitHere is the longest wait Slack asks for that the node
+	// waits out while handling the event: a longer one defers it, so a
+	// worker shared with other events isn't held.
+	slackWaitHere = 5 * time.Second
 )
 
 // slackThread reads part of the thread of lease's Slack event through the
@@ -142,11 +146,17 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 		return
 	}
 	if ev.Posted {
+		t.dropSlack(ev.ID)
 		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
 		return
 	}
 	if _, ok := agentFor(ev, t.agents()); !ok {
 		log.Printf("triggers: event %d: its agent takes no events here now", ev.ID)
+		return
+	}
+	if kept := t.slackKept(ev.ID); kept.answer != "" {
+		// An earlier attempt's answer Slack held up: post it.
+		t.publishSlack(ctx, ev, kept.what, kept.answer)
 		return
 	}
 	if t.busyFor(ev) {
@@ -193,81 +203,92 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 // first page, and when that ends before the mention, the mention alone.
 // Slack lets an app outside its Marketplace read a workspace's threads
 // about once a minute, so the second read is often held up right after
-// the first: the node waits for it, as Slack says, a few times while it
-// holds the lease, and keeps the first page (slackPages) for the event's
-// next attempt on this node should it still be held up, so each attempt
-// gets further and none starts over.
+// the first. The node waits for it only when Slack's wait is short
+// (slackWaitHere): a longer one defers the event, so a worker shared with
+// other events isn't held, and the first page is kept (slackKept) for the
+// event's next attempt, which reads only the mention.
 func (t *triggerInbox) slackRead(ctx context.Context, ev inboxEvent) ([]slackMessage, bool, error) {
-	page, ok := t.slackPage(ev.ID)
-	if !ok {
+	page := t.slackKept(ev.ID).page
+	if page == nil {
 		var more bool
 		var err error
 		page, more, err = t.inbox.slackThread(ctx, ev.lease(), slackReadThread)
 		if err != nil || !more {
 			return page, false, err
 		}
-		t.keepSlackPage(ev.ID, page)
+		t.keepSlack(ev.ID, func(k *slackKept) { k.page = page })
 	}
 	for try := 1; ; try++ {
 		mention, _, err := t.inbox.slackThread(ctx, ev.lease(), slackReadMention)
-		var refused *inboxError
-		switch {
-		case err == nil:
-			t.dropSlackPage(ev.ID)
+		if err == nil {
 			return append(slices.Clip(page), mention...), true, nil
-		case errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable && try < slackReadTries:
-			wait := refused.RetryAfter
-			if wait <= 0 {
-				wait = time.Minute
-			}
-			if !t.sleep(ctx, wait) {
-				return nil, false, ctx.Err()
-			}
-		default:
+		}
+		wait, limited := slackLimited(err)
+		if !limited || wait > slackWaitHere || try >= slackReadTries {
 			return nil, false, err
 		}
-	}
-}
-
-// slackPage is the first page of a mention's thread, kept for the event's
-// next attempt while its read of the mention is held up.
-type slackPage struct {
-	messages []slackMessage
-	at       time.Time
-}
-
-// slackPageKeep is how long a first page is kept: about as long as an
-// event waits for Slack.
-const slackPageKeep = 15 * time.Minute
-
-func (t *triggerInbox) slackPage(id int64) ([]slackMessage, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	p, ok := t.slackPages[id]
-	if !ok || time.Since(p.at) > slackPageKeep {
-		return nil, false
-	}
-	return p.messages, true
-}
-
-func (t *triggerInbox) keepSlackPage(id int64, messages []slackMessage) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.slackPages == nil {
-		t.slackPages = make(map[int64]slackPage)
-	}
-	for k, p := range t.slackPages {
-		if time.Since(p.at) > slackPageKeep {
-			delete(t.slackPages, k)
+		if !t.sleep(ctx, wait) {
+			return nil, false, ctx.Err()
 		}
 	}
-	t.slackPages[id] = slackPage{messages: messages, at: time.Now()}
 }
 
-func (t *triggerInbox) dropSlackPage(id int64) {
+// slackLimited reports whether err says Slack rate limits the app, and
+// for how long.
+func slackLimited(err error) (time.Duration, bool) {
+	var refused *inboxError
+	if !errors.As(err, &refused) || refused.Status != http.StatusServiceUnavailable {
+		return 0, false
+	}
+	return refused.RetryAfter, true
+}
+
+// slackKept is what an attempt at a Slack event got that the event's next
+// attempt on this node starts from, rather than asking Slack or the agent
+// again: the thread's first page while the mention read is held up, and
+// the agent's answer while its post is.
+type slackKept struct {
+	page   []slackMessage
+	answer string
+	what   string
+	at     time.Time
+}
+
+// slackKeep is how long what an attempt got is kept: about as long as an
+// event waits for Slack.
+const slackKeep = 15 * time.Minute
+
+func (t *triggerInbox) slackKept(id int64) slackKept {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.slackPages, id)
+	k, ok := t.slackKeeps[id]
+	if !ok || time.Since(k.at) > slackKeep {
+		return slackKept{}
+	}
+	return k
+}
+
+func (t *triggerInbox) keepSlack(id int64, change func(*slackKept)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.slackKeeps == nil {
+		t.slackKeeps = make(map[int64]slackKept)
+	}
+	for k, kept := range t.slackKeeps {
+		if time.Since(kept.at) > slackKeep {
+			delete(t.slackKeeps, k)
+		}
+	}
+	k := t.slackKeeps[id]
+	change(&k)
+	k.at = time.Now()
+	t.slackKeeps[id] = k
+}
+
+func (t *triggerInbox) dropSlack(id int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.slackKeeps, id)
 }
 
 // slackFailed handles a read the control service couldn't make: deferred
@@ -302,17 +323,22 @@ func (t *triggerInbox) slackFailed(ctx context.Context, ev inboxEvent, what stri
 //   - posted: acknowledged;
 //   - Slack refused it (the control service records the run refused):
 //     acknowledged, as asking again ends the same;
-//   - Slack rate limited it: asked again after Slack's wait, a few times,
-//     then the run says it was refused and the event is deferred, so a
-//     later attempt runs the task again;
+//   - Slack rate limited it: asked again after Slack's wait while that is
+//     short, a few times; otherwise the run says it was refused and the
+//     event is deferred for Slack's wait;
 //   - Slack failed once the message was sent: the run ends unknown, and
 //     the event is acknowledged;
-//   - the control service gave no answer: the event is deferred, and the
-//     control service, which records how its send went, tells the next
-//     attempt whether it was posted;
+//   - any other answer from the control service, or none: the event is
+//     deferred, and the control service, which records how its send
+//     went, tells the next attempt whether it was posted;
 //   - the lease is lost, or the record could not be made: nothing posted,
 //     and the event is taken again after its lease.
+//
+// Until the answer is posted or refused for good, the node keeps it
+// (slackKept), so a later attempt on the node posts it without running
+// the task again.
 func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, text string) {
+	t.keepSlack(ev.ID, func(k *slackKept) { k.answer, k.what, k.page = text, what, nil })
 	reply := inboxRun{Kind: "reply"}
 	state, err := t.inbox.post(ctx, ev.lease(), reply)
 	if err != nil {
@@ -324,60 +350,66 @@ func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, te
 		t.finish(ctx, ev, inboxOutcome{State: runRefused})
 		return
 	case state == postEarlier:
+		t.dropSlack(ev.ID)
 		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
 		return
 	case state != postRecorded:
 		log.Printf("triggers: %s: the node no longer holds the event; %s is not posted", ev.Subject, what)
 		return
 	}
+	notPosted := func(why string, wait time.Duration) {
+		// Nothing was posted: the run says so, with a context of its own in
+		// case the event's has ended, and the event waits.
+		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		t.finish(fctx, ev, inboxOutcome{State: runRefused})
+		t.deferFor(fctx, ev, wait, what+" was not posted: "+why)
+	}
 	for try := 1; ; try++ {
 		ts, state, err := t.inbox.slackReply(ctx, ev.lease(), text)
 		var refused *inboxError
+		wait, limited := slackLimited(err)
+		if wait <= 0 {
+			wait = time.Second
+		}
 		switch {
 		case err == nil:
 			log.Printf("triggers: %s: posted %s", ev.Subject, what)
+			t.dropSlack(ev.ID)
 			if state != runPosted {
 				// Posted, but the control service couldn't record it.
 				t.finish(ctx, ev, inboxOutcome{State: runPosted, ID: ts})
 			}
 			t.ack(ctx, ev)
 			return
-		case errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable && try < slackPostTries:
-			wait := refused.RetryAfter
-			if wait <= 0 {
-				wait = time.Second
-			}
+		case limited && wait <= slackWaitHere && try < slackPostTries:
 			if !t.sleep(ctx, wait) {
-				// Stopped while waiting: nothing was posted, and the run says
-				// so, though the event's context has ended.
-				fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-				t.finish(fctx, ev, inboxOutcome{State: runRefused})
-				cancel()
+				notPosted("the node stopped", time.Minute)
 				return
 			}
-		case errors.As(err, &refused) && refused.Status == http.StatusServiceUnavailable:
-			// Nothing was posted: the run says so, and the event waits, so a
-			// later attempt runs the task again.
-			t.finish(ctx, ev, inboxOutcome{State: runRefused})
-			t.deferFor(ctx, ev, max(refused.RetryAfter, time.Minute), what+" was not posted: Slack limits the app's posts")
+		case limited:
+			notPosted("Slack limits the app's posts", max(wait, slackWaitHere))
 			return
 		case errors.As(err, &refused) && refused.Status == http.StatusConflict:
 			log.Printf("triggers: %s: Slack refused %s: %v; dropping the event", ev.Subject, what, err)
+			t.dropSlack(ev.ID)
 			t.ack(ctx, ev)
 			return
-		case errors.As(err, &refused):
+		case errors.As(err, &refused) && refused.Status == http.StatusBadGateway:
 			// The control service says Slack failed once the message was
 			// sent: it ended the run unknown.
 			log.Printf("triggers: %s: Slack may or may not have taken %s (%v); it counts as posted, and is not posted again", ev.Subject, what, err)
+			t.dropSlack(ev.ID)
 			t.finish(ctx, ev, inboxOutcome{State: runUnknown})
 			t.ack(ctx, ev)
 			return
 		default:
-			// No answer from the control service, which may still be
-			// sending: it records how the send went and holds the event
-			// until then, so the next attempt learns whether to answer.
-			log.Printf("triggers: %s: no answer on posting %s (%v); the event is taken again later", ev.Subject, what, err)
-			t.deferFor(ctx, ev, time.Minute, what+": no answer from the control service")
+			// Any other answer, or none: the control service records how
+			// its send went, if it made one, and holds the event while it
+			// is out, so the next attempt learns whether to post the kept
+			// answer.
+			log.Printf("triggers: %s: posting %s failed (%v); the event is taken again later", ev.Subject, what, err)
+			t.deferFor(ctx, ev, time.Minute, what+": the control service did not post it")
 			return
 		}
 	}

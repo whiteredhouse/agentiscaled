@@ -164,34 +164,32 @@ func TestSlackAnswerCut(t *testing.T) {
 	}
 }
 
-// A long thread's mention read, which Slack holds up right after the first
-// page, is waited for as Slack says while the node holds the lease.
-func TestTriggerSlackMentionReadWaits(t *testing.T) {
+// A long thread's mention read Slack holds up briefly is waited for; one
+// it holds up longer defers the event at once, keeping the first page, so
+// the next attempt reads only the mention and no worker waits a minute.
+func TestTriggerSlackMentionRead(t *testing.T) {
 	h := newTriggerHarness(t)
 	slackThreadOf(h)
 	h.inbox.slackMore = true
 	h.inbox.slackLimitMention = 1
+	h.inbox.slackRetryAfter = "2"
 	var waits []time.Duration
 	h.t.wait = func(_ context.Context, d time.Duration) bool { waits = append(waits, d); return true }
 	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
-	if !slices.Equal(waits, []time.Duration{42 * time.Second}) || !slices.Equal(h.inbox.slackReads, []string{"thread", "mention"}) ||
-		len(h.runner.tasks) != 1 || len(h.inbox.deferred) != 0 {
-		t.Fatalf("waits %v reads %v tasks %d deferred %v", waits, h.inbox.slackReads, len(h.runner.tasks), h.inbox.deferred)
+	if !slices.Equal(waits, []time.Duration{2 * time.Second}) || len(h.runner.tasks) != 1 || len(h.inbox.deferred) != 0 {
+		t.Fatalf("short wait: waits %v tasks %d deferred %v", waits, len(h.runner.tasks), h.inbox.deferred)
 	}
-}
 
-// A mention read held up past the node's tries defers the event, and its
-// next attempt starts from the first page it already read: it reads only
-// the mention, so each attempt gets further.
-func TestTriggerSlackMentionReadResumes(t *testing.T) {
-	h := newTriggerHarness(t)
+	h = newTriggerHarness(t)
 	slackThreadOf(h)
 	h.inbox.slackMore = true
-	h.inbox.slackLimitMention = slackReadTries
-	h.t.wait = func(context.Context, time.Duration) bool { return true }
+	h.inbox.slackLimitMention = 1
+	waits = nil
+	h.t.wait = func(_ context.Context, d time.Duration) bool { waits = append(waits, d); return true }
 	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
-	if len(h.runner.tasks) != 0 || len(h.inbox.deferred) != 1 || !slices.Equal(h.inbox.slackReads, []string{"thread"}) {
-		t.Fatalf("held up: tasks %d deferred %v reads %v", len(h.runner.tasks), h.inbox.deferred, h.inbox.slackReads)
+	if len(waits) != 0 || len(h.runner.tasks) != 0 || len(h.inbox.deferred) != 1 || h.inbox.deferDelays[0] != 42000 ||
+		!slices.Equal(h.inbox.slackReads, []string{"thread"}) {
+		t.Fatalf("long wait: waits %v tasks %d deferred %v reads %v", waits, len(h.runner.tasks), h.inbox.deferDelays, h.inbox.slackReads)
 	}
 	again := slackEventOf(1, nil)
 	again.Attempt = 2
@@ -200,34 +198,51 @@ func TestTriggerSlackMentionReadResumes(t *testing.T) {
 		!strings.Contains(h.runner.tasks[0], "is the build red?") || !strings.Contains(h.runner.tasks[0], "<@U0BOT> why?") {
 		t.Fatalf("resumed: reads %v tasks %d", h.inbox.slackReads, len(h.runner.tasks))
 	}
-	if _, ok := h.t.slackPage(1); ok {
-		t.Fatal("the first page is still kept")
+	if h.t.slackKept(1).page != nil {
+		t.Fatal("the first page is still kept after the answer")
 	}
 }
 
-// A node stopped while waiting to post an answer Slack rate limited says
-// the post was refused, so the event's next attempt answers the mention
-// instead of taking it as answered.
-func TestTriggerSlackStoppedWhilePostWaits(t *testing.T) {
-	h := newTriggerHarness(t)
-	slackThreadOf(h)
-	h.inbox.replyStatus = http.StatusServiceUnavailable
-	h.t.wait = func(context.Context, time.Duration) bool { return false }
-	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
-	if h.inbox.outcomes[1] != "refused" || len(h.inbox.ackedLeases()) != 0 || len(h.inbox.slackReplies) != 0 {
-		t.Fatalf("outcome %q acked %v replies %v", h.inbox.outcomes[1], h.inbox.ackedLeases(), h.inbox.slackReplies)
-	}
-}
-
-// A post the control service gave no answer to, as when the connection
-// dropped, is neither counted as posted nor acknowledged: the event waits,
-// and the control service tells its next attempt how the post went.
-func TestTriggerSlackPostWithoutAnswer(t *testing.T) {
-	h := newTriggerHarness(t)
-	slackThreadOf(h)
-	h.inbox.replyStatus = -1
-	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
-	if h.inbox.outcomes[1] != "" || len(h.inbox.deferred) != 1 || h.inbox.deferDelays[0] != 60000 || len(h.inbox.ackedLeases()) != 0 {
-		t.Fatalf("outcome %q deferred %v %v acked %v", h.inbox.outcomes[1], h.inbox.deferred, h.inbox.deferDelays, h.inbox.ackedLeases())
+// An answer Slack holds up longer than the node waits, or the control
+// service doesn't post for another reason, is kept: the event is deferred
+// without acknowledging it, and its next attempt posts the kept answer
+// without running the task again. A node stopped while it waits says the
+// post was refused.
+func TestTriggerSlackAnswerKept(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		status  int
+		after   string
+		stop    bool
+		outcome string
+		delay   int64
+	}{
+		{name: "long rate limit", status: http.StatusServiceUnavailable, after: "30", outcome: "refused", delay: 30000},
+		{name: "stopped while waiting", status: http.StatusServiceUnavailable, stop: true, outcome: "refused", delay: 60000},
+		{name: "server error", status: http.StatusInternalServerError, delay: 60000},
+		{name: "no answer", status: -1, delay: 60000},
+	} {
+		h := newTriggerHarness(t)
+		slackThreadOf(h)
+		h.inbox.replyStatus = c.status
+		h.inbox.replyRetryAfter = c.after
+		h.t.wait = func(context.Context, time.Duration) bool { return !c.stop }
+		h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+		if h.inbox.outcomes[1] != c.outcome || len(h.inbox.deferred) != 1 || h.inbox.deferDelays[0] != c.delay ||
+			len(h.inbox.ackedLeases()) != 0 || len(h.inbox.slackReplies) != 0 {
+			t.Fatalf("%s: outcome %q deferred %v acked %v", c.name, h.inbox.outcomes[1], h.inbox.deferDelays, h.inbox.ackedLeases())
+		}
+		h.inbox.mu.Lock()
+		h.inbox.replyStatus = 0
+		h.inbox.mu.Unlock()
+		again := slackEventOf(1, nil)
+		again.Attempt = 2
+		h.t.handleAll(context.Background(), []inboxEvent{again})
+		if len(h.runner.tasks) != 1 || len(h.inbox.slackReplies) != 1 || h.inbox.outcomes[1] != "posted" || len(h.inbox.ackedLeases()) != 1 {
+			t.Fatalf("%s, next attempt: tasks %d replies %v outcome %q", c.name, len(h.runner.tasks), h.inbox.slackReplies, h.inbox.outcomes[1])
+		}
+		if h.t.slackKept(1).answer != "" {
+			t.Fatalf("%s: the answer is still kept", c.name)
+		}
 	}
 }

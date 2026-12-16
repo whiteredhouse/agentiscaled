@@ -465,9 +465,9 @@ type triggerInbox struct {
 	// running are the agents a trigger task runs with, by ID: an agent
 	// runs one task at a time.
 	running map[string]bool
-	// slackPages are the first pages of Slack threads whose mention read
-	// is held up, by event ID (slackRead).
-	slackPages map[int64]slackPage
+	// slackKeeps are what attempts at Slack events got that their next
+	// attempts start from, by event ID (slackKept).
+	slackKeeps map[int64]slackKept
 	// wait, when set, stands in for sleepCtx: tests wait no time.
 	wait func(context.Context, time.Duration) bool
 }
