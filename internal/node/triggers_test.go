@@ -979,12 +979,14 @@ func TestTriggerFailures(t *testing.T) {
 		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token"},
 		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task"},
 		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer"},
-		// A runtime that stopped on an error says so, and is taken again.
+		// A runtime that stopped on an error says so. Its account's limit
+		// lasts hours or days: the event is dropped. Any other error is
+		// taken again.
 		{"runtime out of usage", func(h *triggerHarness) {
 			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro"}
-		}, false, 0, "failed:runtime_limit"},
+		}, true, 0, "failed:runtime_limit"},
 		{"runtime failing", func(h *triggerHarness) {
-			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "claude: not signed in"}
+			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "API Error: 529 Overloaded"}
 		}, false, 0, "failed:runtime"},
 		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, ""},
 		// GitHub may have taken a post it failed on: it counts as posted.
@@ -1568,26 +1570,32 @@ func TestCallerRunnerFailedTaskIsAnError(t *testing.T) {
 			t.Fatalf("%s: done %v err %v", c.terminal, done, err)
 		}
 		var stopped *runtimeError
-		if c.fails && (!errors.As(err, &stopped) || !strings.Contains(err.Error(), "529 overloaded") || stopped.reason() != "runtime") {
+		if c.fails && (!errors.As(err, &stopped) || !strings.Contains(err.Error(), "529 overloaded") || stopped.limited()) {
 			t.Fatalf("%s: err %v leaves out why", c.terminal, err)
 		}
 	}
 }
 
 // A runtime's account limit is told from its other errors by what the
-// runtime says.
-func TestRuntimeErrorReason(t *testing.T) {
-	for msg, want := range map[string]string{
-		"task failed: codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 19th, 2026 10:24 AM.": "runtime_limit",
-		"Claude AI usage limit reached|1765900800":                                      "runtime_limit",
-		"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}": "runtime_limit",
-		"You exceeded your current quota":                                               "runtime_limit",
-		"Invalid API key · Please run /login":                                           "runtime",
-		"exit status 1":                                                                 "runtime",
-		"timeout after 4290 ms":                                                         "runtime",
+// runtime says: the messages Codex, Claude Code and the model APIs give.
+func TestRuntimeErrorLimited(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"task failed: codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 19th, 2026 10:24 AM.": true,
+		"Your workspace is out of credits":                                    true,
+		"You've hit your limit · resets 9pm (America/New_York)":               true,
+		"You’ve hit your limit · resets May 5 at 9pm (America/New_York)":      true,
+		"Claude AI usage limit reached|1765900800":                            true,
+		"Credit balance is too low":                                           true,
+		"Credit balance too low · Add funds: https://console.anthropic.com":   true,
+		"You exceeded your current quota, please check your plan and billing": true,
+		// A rate limit or an overload passes within minutes.
+		"API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}": false,
+		"API Error: 529 Overloaded":           false,
+		"Invalid API key · Please run /login": false,
+		"exit status 1":                       false,
 	} {
-		if got := (&runtimeError{message: msg}).reason(); got != want {
-			t.Errorf("%q: %s, want %s", msg, got, want)
+		if got := (&runtimeError{message: msg}).limited(); got != want {
+			t.Errorf("%q: limited %v, want %v", msg, got, want)
 		}
 	}
 }

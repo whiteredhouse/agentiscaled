@@ -207,11 +207,18 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// The answer the agent gave is posted, whatever became of the
 		// task after.
 		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s "+reads.writes.what(), given)
+	case errors.As(err, &stopped) && stopped.limited():
+		// The runtime's account hit its limit: the run says so, and the
+		// event is dropped, as running it again before the owner lifts
+		// the limit ends the same.
+		log.Printf("triggers: %s: agent %s's runtime hit its account's limit: %v; dropping the event", ev.Subject, agent, err)
+		t.fail(ctx, ev, "runtime_limit")
+		t.ack(ctx, ev)
 	case errors.As(err, &stopped):
-		// The runtime's own error, such as a usage limit: the run says
-		// so, not that the agent gave no answer.
+		// The runtime's own error, such as an overloaded model API: the
+		// run says so, not that the agent gave no answer.
 		log.Printf("triggers: %s: agent %s's runtime stopped: %v; the event is taken again later", ev.Subject, agent, err)
-		t.fail(ctx, ev, stopped.reason())
+		t.fail(ctx, ev, "runtime")
 	case err != nil:
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")

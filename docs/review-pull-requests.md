@@ -216,10 +216,13 @@ nothing, such as a fork, draft or closed pull request (`fork`, `draft`,
 try already answered (`posted_earlier`), or a failure (`no_token`, `token`,
 `github`, `github_refused`, `checkout`, `task`, `no_answer`). An agent whose
 runtime stopped on an error ends as `runtime_limit` when the runtime's account
-hit a usage or rate limit, which you fix with the runtime's provider or by
-moving the agent to another runtime (`agent set -runtime`), and as `runtime`
-otherwise; either is taken again while tries remain. The runtime's message is
-in the node's log, as `task … of AGENT ended failed: …`. A run given back for
+hit its usage limit or ran out of credits, and as `runtime` otherwise, such as
+an overloaded model API. A `runtime` run is taken again while tries remain. A
+`runtime_limit` run is not, because the limit can last hours or days: lift it
+with the runtime's provider, or move the agent to another runtime
+(`agent set -runtime`), then ask for the review again with
+`@agentiscale-net review`. The runtime's message is in the node's log, as
+`task … of AGENT ended failed: …`. A run given back for
 later ends as deferred, and one whose node stopped answering, as lost.
 
 ## Compare ways to get a review

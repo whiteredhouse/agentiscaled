@@ -849,19 +849,23 @@ func (e *runtimeError) Error() string {
 }
 
 // limitWords are what runtimes say when their account may run no more
-// for now: Codex's "You've hit your usage limit", Claude Code's "usage
-// limit reached", a model API's rate limit or quota.
-var limitWords = regexp.MustCompile(`(?i)usage limit|rate limit|rate_limit|quota|out of credits|purchase more credits|too many requests|\b429\b`)
+// until its plan resets or it is paid for: Codex's "You've hit your usage
+// limit" and "out of credits", Claude Code's "You've hit your limit ·
+// resets …" and "Claude AI usage limit reached", the Claude API's "Credit
+// balance is too low", OpenAI's "You exceeded your current quota". A
+// model API's rate limit (429) or overload (529) passes within minutes,
+// so it is not one of them.
+var limitWords = regexp.MustCompile(`(?i)usage limit|hit your limit|limit reached|out of credits|more credits|credit balance|extra usage|quota`)
 
-// reason is the run's reason code: runtime_limit when the runtime's
-// account hit a limit, which the owner fixes there, else runtime. The
-// message itself stays in the node's log: the control service keeps no
-// text of a run.
-func (e *runtimeError) reason() string {
-	if limitWords.MatchString(e.message) {
-		return "runtime_limit"
-	}
-	return "runtime"
+// limited reports whether the runtime's account hit a limit, which the
+// owner lifts with the runtime's provider, hours or days away: taking the
+// event again would spend its attempts while it holds back later events of
+// the pull request, so it is dropped (runtime_limit), and the owner asks
+// for the review again. Any other runtime error is taken again (runtime).
+// The message itself stays in the node's log: the control service keeps
+// no text of a run.
+func (e *runtimeError) limited() bool {
+	return limitWords.MatchString(e.message)
 }
 
 // cancel cancels a task, also once ctx ended.
