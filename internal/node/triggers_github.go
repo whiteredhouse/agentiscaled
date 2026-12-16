@@ -832,18 +832,34 @@ func diffKey(pr pullRequest, agent string) string {
 // without what a clean rebase or a merge of the base changes in it
 // without touching the changed lines or moving them (blob IDs, rename
 // similarity). Hunk headers keep their line numbers, so the same edit at
-// another place, even among identical blocks, is another diff.
+// another place, even among identical blocks, is another diff. A file
+// whose diff has no hunks, such as a binary one ("Binary files ...
+// differ"), keeps its blob IDs: they are all that says what changed.
 func changedLines(diff string) string {
 	var b strings.Builder
+	var file []string
+	hunks := false
+	flush := func() {
+		for _, line := range file {
+			if !hunks || !strings.HasPrefix(line, "index ") {
+				b.WriteString(line)
+				b.WriteByte('\n')
+			}
+		}
+		file, hunks = file[:0], false
+	}
 	for line := range strings.SplitSeq(diff, "\n") {
 		switch {
-		case strings.HasPrefix(line, "index "), strings.HasPrefix(line, "similarity index "),
-			strings.HasPrefix(line, "dissimilarity index "), line == "":
+		case strings.HasPrefix(line, "diff --git "):
+			flush()
+		case strings.HasPrefix(line, "similarity index "), strings.HasPrefix(line, "dissimilarity index "), line == "":
 			continue
+		case strings.HasPrefix(line, "@@ "):
+			hunks = true
 		}
-		b.WriteString(line)
-		b.WriteByte('\n')
+		file = append(file, line)
 	}
+	flush()
 	return b.String()
 }
 

@@ -406,6 +406,18 @@ func TestDiffKeyNamesChangedLines(t *testing.T) {
 	if key(first) == key(second) {
 		t.Error("the same edit in another of identical blocks kept the key")
 	}
+	// A binary file's diff says only that it differs: its blob IDs name
+	// the version.
+	binary := "diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\nBinary files a/logo.png and b/logo.png differ\n"
+	if key(binary) == key(strings.Replace(binary, "..2222222", "..3333333", 1)) {
+		t.Error("another version of a binary file kept the key")
+	}
+	if key(before+binary) == key(rebased+strings.Replace(binary, "..2222222", "..3333333", 1)) {
+		t.Error("another version of a binary file beside a text file kept the key")
+	}
+	if key(before+binary) != key(rebased+binary) {
+		t.Error("a clean rebase beside a binary file changed the key")
+	}
 }
 
 // A person who asks for a review gets the whole pull request reviewed
