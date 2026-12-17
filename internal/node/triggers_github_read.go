@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -107,6 +108,9 @@ func (g githubAPI) relayedLink(location, control string) (string, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && c != nil && c.Scheme == "http") {
 		return "", errors.New("GitHub redirected the read to a link that isn't HTTPS")
 	}
+	if origin(u) == "" {
+		return "", errors.New("GitHub redirected the read to a link with no port the node reads")
+	}
 	if c != nil && origin(u) == origin(c) {
 		return "", errors.New("GitHub redirected the read to the control service")
 	}
@@ -114,18 +118,26 @@ func (g githubAPI) relayedLink(location, control string) (string, error) {
 }
 
 // origin is where u goes, compared as HTTP compares origins' hosts: its
-// host name in lower case, without a final dot, and its port, the scheme's
-// default when it names none.
+// host name in lower case, without a final dot, or its IP address in one
+// form, and its port as a number, the scheme's default when it names none;
+// "" for a port that is no number.
 func origin(u *url.URL) string {
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	port := u.Port()
-	if port == "" {
-		switch strings.ToLower(u.Scheme) {
-		case "https":
-			port = "443"
-		case "http":
-			port = "80"
-		}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
 	}
-	return net.JoinHostPort(host, port)
+	port := 0
+	switch p := u.Port(); {
+	case p != "":
+		n, err := strconv.ParseUint(p, 10, 16)
+		if err != nil {
+			return ""
+		}
+		port = int(n)
+	case strings.EqualFold(u.Scheme, "https"):
+		port = 443
+	case strings.EqualFold(u.Scheme, "http"):
+		port = 80
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
