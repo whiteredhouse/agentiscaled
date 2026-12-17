@@ -402,6 +402,11 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	if err := os.WriteFile(schema, []byte(turnSchema), 0o600); err != nil {
 		return turnResult{}, err
 	}
+	// Codex writes its last message here, as the agent user if it runs as
+	// one.
+	if err := handToAgent(tmp); err != nil {
+		return turnResult{}, err
+	}
 	// A new task starts a session (codex exec); the caller's answer to the
 	// agent's question resumes it (codex exec resume), which takes the same
 	// options except -C, -s and --color.

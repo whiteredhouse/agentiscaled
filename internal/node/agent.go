@@ -30,6 +30,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -179,14 +180,24 @@ type agentPolicy struct {
 // only by case or be dot names; hashing the exact key keeps them distinct
 // even on a case-insensitive filesystem.
 func agentStateDir(dataDir, key string) string {
-	if !validAgentName(key) {
-		key = fmt.Sprintf("~%x", sha256.Sum256([]byte(key)))
-	}
-	return filepath.Join(dataDir, "agents", key)
+	return filepath.Join(dataDir, "agents", agentKeyDir(key))
 }
 
-// agentProfileDir holds the runtime's private configuration and sign-in.
+// agentKeyDir is the directory name that stands for an agent's state key.
+func agentKeyDir(key string) string {
+	if !validAgentName(key) {
+		return fmt.Sprintf("~%x", sha256.Sum256([]byte(key)))
+	}
+	return key
+}
+
+// agentProfileDir holds the runtime's private configuration and sign-in:
+// in the agent's state, or, for agents that run as a user of their own
+// (useAgentUser), in that user's home, out of the node's data directory.
 func agentProfileDir(dataDir, key string) string {
+	if a := agentUser.Load(); a != nil {
+		return filepath.Join(a.profiles, agentKeyDir(key))
+	}
 	return filepath.Join(agentStateDir(dataDir, key), "profile")
 }
 
@@ -308,6 +319,7 @@ func (s ownerSettings) shown() string {
 func probe(env ownerSettings, path string, args ...string) ([]byte, error) {
 	cmd := exec.Command(path, args...)
 	cmd.Env = env.environ(os.Environ())
+	runproc.AsRunUser(cmd)
 	return cmd.Output()
 }
 

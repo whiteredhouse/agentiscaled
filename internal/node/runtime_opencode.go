@@ -116,6 +116,7 @@ func (r *opencodeRuntime) version(ctx context.Context, dir string) (version stri
 	cmd.Dir = dir
 	cmd.Env = opencodeEnv(cmd)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	runproc.AsRunUser(cmd)
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
@@ -309,6 +310,9 @@ func (r *opencodeRuntime) networkConfig(n *networkAccess) (config string, cleanu
 	}}})
 	if err == nil {
 		err = os.WriteFile(ticketFile, []byte(ticket), 0o600)
+	}
+	if err == nil {
+		err = handToAgent(root)
 	}
 	if err != nil {
 		cleanup()

@@ -144,6 +144,7 @@ func (r *grokRuntime) version(ctx context.Context, dir string) (grokVersion, err
 	cmd.Dir = dir
 	cmd.Env = r.environ(cmd)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	runproc.AsRunUser(cmd)
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
@@ -266,6 +267,11 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 		if cerr := promptFile.Close(); err == nil {
 			err = cerr
 		}
+	}
+	if err == nil {
+		// The run's own files, the network's CLI among them, are the
+		// agent user's when it runs as one.
+		err = handToAgent(work)
 	}
 	if err != nil {
 		return "", err

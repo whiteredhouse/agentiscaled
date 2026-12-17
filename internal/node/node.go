@@ -62,6 +62,32 @@ type config struct {
 	// signInToken is the owner's access token during `agentiscaled up`.
 	// It lives in memory for enrollment only and is never stored.
 	signInToken string
+
+	// What a node the control service launched (agentiscaled launched)
+	// runs with. idleExit stops the node once none of its agents has run a
+	// task, and the trigger inbox has held no event, for that long; 0
+	// never does. relayOnly takes GitHub events only when the control
+	// service reads and posts GitHub for the node (triggerInbox.relayOnly).
+	// haltExits ends the node when its network halts it, rather than
+	// waiting halted for its owner to reset it.
+	idleExit  time.Duration
+	relayOnly bool
+	haltExits bool
+	// joined is the control service's answer to a launch token, which
+	// enroll enrolls with.
+	joined *joinAnswer
+}
+
+// halt records h and, for a node that exits when halted (haltExits),
+// returns it as the error; else waits as a halted node.
+func (c config) halt(ctx context.Context, h nodeHalt) error {
+	if !c.haltExits {
+		return halt(ctx, c.dataDir, h)
+	}
+	if err := saveHalt(c.dataDir, h); err != nil {
+		log.Printf("save %s: %v", haltFile, err)
+	}
+	return errors.New(h.Message)
 }
 
 // defaultControl is agentiscale's hosted control service.
@@ -537,7 +563,22 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	a.Dir = dir
+	// An agent that runs as a user of its own keeps its profile in that
+	// user's home, and owns it, before its runtime first runs there; the
+	// runtime may add to it, which the agent then owns too.
+	profile := agentProfileDir(dataDir, a.stateKey())
+	if agentUser.Load() != nil {
+		if err := os.MkdirAll(profile, 0o700); err != nil {
+			return nil, err
+		}
+		if err := handToAgent(profile); err != nil {
+			return nil, err
+		}
+	}
 	rt, err := a.newRuntime(ctx, dataDir, a.ownerVars(pinned))
+	if err == nil {
+		err = handToAgent(profile)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 	}
@@ -693,7 +734,7 @@ func run(ctx context.Context, c config) error {
 		log.Printf("control plane sync before start failed, using stored config: %v", err)
 		if meshAnswerOf(err).suspect() {
 			if h := diag.check(ctx, err); h != nil {
-				return halt(ctx, c.dataDir, *h)
+				return c.halt(ctx, *h)
 			}
 		}
 	}
@@ -704,7 +745,7 @@ func run(ctx context.Context, c config) error {
 		return err
 	} else if h != nil {
 		node.Teardown()
-		return halt(ctx, c.dataDir, *h)
+		return c.halt(ctx, *h)
 	} else if ctx.Err() != nil {
 		return nil
 	}
@@ -810,6 +851,7 @@ func run(ctx context.Context, c config) error {
 	defer srv.Close()
 	// inboxDone closes once the trigger inbox, if any, has ended its events.
 	var inboxDone chan struct{}
+	var inbox *triggerInbox
 	if host != nil {
 		localAPI, err := serveLocalHost(nodeCtx, node, nodeConfig, host, c.dataDir)
 		if err != nil {
@@ -819,7 +861,7 @@ func run(ctx context.Context, c config) error {
 		// Agents set to take a trigger get its events from the control
 		// service's inbox.
 		if c.control != "" && diag.network != "" {
-			inbox := &triggerInbox{
+			inbox = &triggerInbox{
 				gone: func() {
 					select {
 					case recheck <- struct{}{}:
@@ -833,8 +875,9 @@ func run(ctx context.Context, c config) error {
 					BaseURL: "http://agentiscaled",
 					Local:   nodeclient.SocketClient(filepath.Join(c.dataDir, localAgentSocketName)),
 				}},
-				github: githubAPI{http: githubHTTPClient},
-				grants: host.github,
+				github:    githubAPI{http: githubHTTPClient},
+				grants:    host.github,
+				relayOnly: c.relayOnly,
 			}
 			inboxDone = make(chan struct{})
 			go func() {
@@ -845,11 +888,23 @@ func run(ctx context.Context, c config) error {
 	}
 	log.Printf("agentiscaled running")
 
+	// idle closes once the node has been idle for c.idleExit, if set.
+	var idle <-chan struct{}
+	if c.idleExit > 0 {
+		idle = watchIdle(nodeCtx, c.idleExit, idleCheckEvery, func() bool {
+			if inbox != nil && inbox.active() {
+				return true
+			}
+			return host != nil && slices.ContainsFunc(host.services(), (*agentService).busy)
+		})
+	}
 	var halted *nodeHalt
 	select {
 	case <-ctx.Done():
 	case h := <-watchNetwork(nodeCtx, node, diag, recheck):
 		halted = &h
+	case <-idle:
+		log.Printf("no task for %s; stopping the node", c.idleExit)
 	}
 	stopNode()
 	stopAgents()
@@ -872,7 +927,7 @@ func run(ctx context.Context, c config) error {
 		return nil
 	}
 	teardown.Do(func() { node.Teardown() })
-	return halt(ctx, c.dataDir, *halted)
+	return c.halt(ctx, *halted)
 }
 
 // startNodeAPI requires the owned Unix listener: the CLI, `agentiscaled mcp`,
@@ -969,6 +1024,10 @@ func enroll(ctx context.Context, c config, store *meshnode.Store, priv crypto.Pr
 		return "", errors.New("pass --join-code-path or --oidc-token-path, not both")
 	}
 	switch {
+	case c.joined != nil:
+		// The control service admitted the node already, for a launch
+		// token (enrollLaunch).
+		c.controlPlane, token, networkID = c.joined.MeshURL, c.joined.BootstrapToken, c.joined.NetworkID
 	case c.oidcTokenPath != "":
 		if c.control == "" || c.networkID == "" {
 			return "", errors.New("--oidc-token-path needs --network, the ID of the network that trusts the workflow or role, and --control")
@@ -1097,10 +1156,17 @@ func redeemJoinCode(ctx context.Context, control, code, peerID, machineName stri
 // network that is still starting (503) from a final answer.
 func postJoin(ctx context.Context, url, bearer string, body map[string]string) (joinAnswer, int, error) {
 	var answer joinAnswer
+	status, err := postJoinTo(ctx, url, bearer, body, &answer, &answer)
+	return answer, status, err
+}
+
+// postJoinTo is postJoin decoding the answer into out, of which joined is
+// the join answer, checked as postJoin checks it.
+func postJoinTo(ctx context.Context, url, bearer string, body map[string]string, out any, joined *joinAnswer) (int, error) {
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
-		return answer, 0, err
+		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if bearer != "" {
@@ -1108,7 +1174,7 @@ func postJoin(ctx context.Context, url, bearer string, body map[string]string) (
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return answer, 0, fmt.Errorf("join: %w", err)
+		return 0, fmt.Errorf("join: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -1116,15 +1182,15 @@ func postJoin(ctx context.Context, url, bearer string, body map[string]string) (
 			Error string `json:"error"`
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&e)
-		return answer, resp.StatusCode, fmt.Errorf("join refused: %s (%s)", e.Error, resp.Status)
+		return resp.StatusCode, fmt.Errorf("join refused: %s (%s)", e.Error, resp.Status)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
-		return answer, resp.StatusCode, fmt.Errorf("join: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return resp.StatusCode, fmt.Errorf("join: %w", err)
 	}
-	if answer.MeshURL == "" || answer.BootstrapToken == "" {
-		return answer, resp.StatusCode, errors.New("join: the control service answered without a mesh URL or token")
+	if joined.MeshURL == "" || joined.BootstrapToken == "" {
+		return resp.StatusCode, errors.New("join: the control service answered without a mesh URL or token")
 	}
-	return answer, resp.StatusCode, nil
+	return resp.StatusCode, nil
 }
 
 // httpClient bounds every call to the control service and the identity provider.
@@ -1233,4 +1299,34 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 		return agentCredential{}, errors.New("the mesh's rules give the agent's credential no access yet")
 	}
 	return agentCredential{token: base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), expires: resp.GetExpireTime().AsTime()}, nil
+}
+
+// idleCheckEvery is how often a node that stops when idle (idleExit) looks
+// at whether it is busy.
+var idleCheckEvery = 10 * time.Second
+
+// watchIdle closes the channel it returns once busy has said false at every
+// look, one every check, for idle, counted from now and from the last look
+// that said true; or never, once ctx ends.
+func watchIdle(ctx context.Context, idle, check time.Duration, busy func() bool) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		since := time.Now()
+		tick := time.NewTicker(check)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-tick.C:
+				if busy() {
+					since = now
+				} else if now.Sub(since) >= idle {
+					close(done)
+					return
+				}
+			}
+		}
+	}()
+	return done
 }

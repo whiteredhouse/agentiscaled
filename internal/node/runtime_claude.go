@@ -150,6 +150,7 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), config)
 	}
+	runproc.AsRunUser(cmd)
 	// It may exit non-zero when signed out; the answer is in its output.
 	out, _ := cmd.Output()
 	var status struct {
@@ -589,6 +590,9 @@ func claudeMCPConfig(n *networkAccess, gh *githubAccess) (path string, allowed [
 	if err == nil {
 		path = filepath.Join(dir, "mcp.json")
 		err = os.WriteFile(path, config, 0o600)
+	}
+	if err == nil {
+		err = handToAgent(dir)
 	}
 	if err != nil {
 		cleanup()

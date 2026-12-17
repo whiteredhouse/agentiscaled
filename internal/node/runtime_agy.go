@@ -70,7 +70,9 @@ func newAgyRuntime(command, _ string, policy agentPolicy, _ ownerSettings) (runt
 	if len(off) > 0 {
 		return nil, fmt.Errorf("agy cannot leave out the directory's instruction files or skills: run it without %s", strings.Join(off, " and "))
 	}
-	out, err := exec.Command(path, "--version").Output()
+	version := exec.Command(path, "--version")
+	runproc.AsRunUser(version)
+	out, err := version.Output()
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
@@ -344,6 +346,9 @@ func (r *agyRuntime) networkDir(n *networkAccess, settings []byte) (dir, setting
 	}
 	if err == nil {
 		err = os.WriteFile(filepath.Join(dir, ".agents", "mcp_config.json"), config, 0o600)
+	}
+	if err == nil {
+		err = handToAgent(root)
 	}
 	if err != nil {
 		cleanup()

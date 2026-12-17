@@ -563,6 +563,11 @@ type triggerInbox struct {
 	// agentiscale-github server. Without it the task has only what its
 	// text says.
 	grants *githubGrants
+	// relayOnly takes GitHub events only when the control service reads
+	// and posts GitHub for the node (inboxEvent.GitHubReads and
+	// GitHubPosts), so that the node never holds a GitHub token: any other
+	// is dropped (relay_required).
+	relayOnly bool
 	// gone, when set, tells the node the control service refused the
 	// inbox as from a node its network no longer admits: the node's watch
 	// checks at once and halts the node, which stops its agents' tasks,
@@ -864,6 +869,14 @@ func (t *triggerInbox) busyFor(ev inboxEvent) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return agent.Busy || t.running[agent.ID]
+}
+
+// active reports whether the inbox holds an event's lease, or runs a task
+// for one.
+func (t *triggerInbox) active() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.held) > 0 || len(t.running) > 0
 }
 
 // take marks the agent with ID id as running a trigger task, unless it
