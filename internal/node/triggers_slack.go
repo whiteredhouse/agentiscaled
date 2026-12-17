@@ -123,8 +123,9 @@ func (c inboxClient) slackReply(ctx context.Context, lease inboxLease, text stri
 // reads the thread through the control service, runs the agent's task on
 // it and posts the answer in the thread, and acknowledges the event once
 // it is handled. An event whose agent is busy, or whose read Slack holds
-// up, is deferred; one it could not handle otherwise stays
-// unacknowledged, so it is taken again after its lease.
+// up, or whose agent's runtime is out of its usage limit, is deferred;
+// one it could not handle otherwise is given back to be taken again after
+// a wait that grows by attempt (retry).
 func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 	var data slackEvent
 	if json.Unmarshal(ev.Data, &data) != nil || !data.valid() {
@@ -151,10 +152,10 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 		return
 	}
 	if _, ok := agentFor(ev, t.agents()); !ok {
-		log.Printf("triggers: event %d: its agent takes no events here now", ev.ID)
+		t.retry(ctx, ev, "its agent takes no events here now")
 		return
 	}
-	if kept := t.slackKept(ev.ID); kept.answer != "" {
+	if kept := t.slackKept(ev); kept.answer != "" {
 		// An earlier attempt's answer Slack held up: post it, if the
 		// mention is still there to answer.
 		mention, _, err := t.inbox.slackThread(ctx, ev.lease(), slackReadMention)
@@ -191,15 +192,14 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 	case errors.Is(err, errAgentBusy):
 		t.deferBusy(ctx, ev)
 	case errors.As(err, &stopped) && stopped.limited():
-		log.Printf("triggers: %s: agent %s's runtime hit its account's limit: %v; dropping the event", ev.Subject, agent, err)
 		t.fail(ctx, ev, "runtime_limit")
-		t.ack(ctx, ev)
+		t.deferFor(ctx, ev, triggerLimitDefer, fmt.Sprintf("agent %s's runtime hit its account's limit (%v)", agent, err))
 	case errors.As(err, &stopped):
-		log.Printf("triggers: %s: agent %s's runtime stopped: %v; the event is taken again later", ev.Subject, agent, err)
 		t.fail(ctx, ev, "runtime")
+		t.retry(ctx, ev, fmt.Sprintf("agent %s's runtime stopped: %v", agent, err))
 	case err != nil:
-		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")
+		t.retry(ctx, ev, err.Error())
 	case !done || strings.TrimSpace(answer) == "":
 		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
 		t.fail(ctx, ev, "no_answer")
@@ -218,7 +218,7 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 // other events isn't held, and the first page is kept (slackKept) for the
 // event's next attempt, which reads only the mention.
 func (t *triggerInbox) slackRead(ctx context.Context, ev inboxEvent) ([]slackMessage, bool, error) {
-	page := t.slackKept(ev.ID).page
+	page := t.slackKept(ev).page
 	if page == nil {
 		var more bool
 		var err error
@@ -226,7 +226,7 @@ func (t *triggerInbox) slackRead(ctx context.Context, ev inboxEvent) ([]slackMes
 		if err != nil || !more {
 			return page, false, err
 		}
-		t.keepSlack(ev.ID, func(k *slackKept) { k.page = page })
+		t.keepSlack(ev, func(k *slackKept) { k.page = page })
 	}
 	for try := 1; ; try++ {
 		mention, _, err := t.inbox.slackThread(ctx, ev.lease(), slackReadMention)
@@ -256,29 +256,37 @@ func slackLimited(err error) (time.Duration, bool) {
 // slackKept is what an attempt at a Slack event got that the event's next
 // attempt on this node starts from, rather than asking Slack or the agent
 // again: the thread's first page while the mention read is held up, and
-// the agent's answer while its post is.
+// the agent's answer while its post is. It is the agent's that the event
+// was for: an event a rule change moved to another agent starts afresh.
 type slackKept struct {
+	agent  string
 	page   []slackMessage
 	answer string
 	what   string
 	at     time.Time
 }
 
-// slackKeep is how long what an attempt got is kept: about as long as an
-// event waits for Slack.
-const slackKeep = 15 * time.Minute
+// slackKeep is how long what an attempt got is kept: past the longest
+// wait before the event's next attempt (triggerRetryMax, or a deferral
+// for Slack, which is shorter), with that attempt's lease, so the answer
+// an agent gave is the one posted.
+var slackKeep = triggerRetryMax + 15*time.Minute
 
-func (t *triggerInbox) slackKept(id int64) slackKept {
+// slackKept is what an earlier attempt at ev on this node kept, if it was
+// for ev's agent.
+func (t *triggerInbox) slackKept(ev inboxEvent) slackKept {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	k, ok := t.slackKeeps[id]
-	if !ok || time.Since(k.at) > slackKeep {
+	k, ok := t.slackKeeps[ev.ID]
+	if !ok || time.Since(k.at) > slackKeep || k.agent != ev.Agent {
 		return slackKept{}
 	}
 	return k
 }
 
-func (t *triggerInbox) keepSlack(id int64, change func(*slackKept)) {
+// keepSlack changes what is kept for ev, starting afresh when what is
+// kept was for another agent.
+func (t *triggerInbox) keepSlack(ev inboxEvent, change func(*slackKept)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.slackKeeps == nil {
@@ -289,10 +297,13 @@ func (t *triggerInbox) keepSlack(id int64, change func(*slackKept)) {
 			delete(t.slackKeeps, k)
 		}
 	}
-	k := t.slackKeeps[id]
+	k := t.slackKeeps[ev.ID]
+	if k.agent != ev.Agent {
+		k = slackKept{agent: ev.Agent}
+	}
 	change(&k)
 	k.at = time.Now()
-	t.slackKeeps[id] = k
+	t.slackKeeps[ev.ID] = k
 }
 
 func (t *triggerInbox) dropSlack(id int64) {
@@ -304,7 +315,7 @@ func (t *triggerInbox) dropSlack(id int64) {
 // slackFailed handles a read the control service couldn't make: deferred
 // while Slack rate limits the app, dropped when Slack refused it for good
 // (the workspace was unlinked, or the app left the channel), and otherwise
-// taken again after its lease.
+// given back to be taken again (retry).
 func (t *triggerInbox) slackFailed(ctx context.Context, ev inboxEvent, what string, err error) {
 	var refused *inboxError
 	switch {
@@ -319,8 +330,8 @@ func (t *triggerInbox) slackFailed(ctx context.Context, ev inboxEvent, what stri
 		t.fail(ctx, ev, "slack_refused")
 		t.ack(ctx, ev)
 	default:
-		log.Printf("triggers: %s: Slack %s failed: %v; the event is taken again later", ev.Subject, what, err)
 		t.fail(ctx, ev, "slack")
+		t.retry(ctx, ev, fmt.Sprintf("Slack %s failed: %v", what, err))
 	}
 }
 
@@ -347,7 +358,7 @@ func (t *triggerInbox) slackFailed(ctx context.Context, ev inboxEvent, what stri
 // (slackKept), so a later attempt on the node posts it without running
 // the task again, once it reads that the mention is still there.
 func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, text string) {
-	t.keepSlack(ev.ID, func(k *slackKept) { k.answer, k.what, k.page = text, what, nil })
+	t.keepSlack(ev, func(k *slackKept) { k.answer, k.what, k.page = text, what, nil })
 	reply := inboxRun{Kind: "reply"}
 	state, err := t.inbox.post(ctx, ev.lease(), reply)
 	if err != nil {
@@ -355,8 +366,8 @@ func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, te
 	}
 	switch {
 	case err != nil:
-		log.Printf("triggers: %s: the control service did not record the post of %s (%v); the event is taken again later", ev.Subject, what, err)
 		t.finish(ctx, ev, inboxOutcome{State: runRefused})
+		t.retry(ctx, ev, fmt.Sprintf("the control service did not record the post of %s (%v)", what, err))
 		return
 	case state == postEarlier:
 		t.dropSlack(ev.ID)

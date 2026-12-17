@@ -200,12 +200,22 @@ task the node:
 ## How events reach your node
 
 Only the node that hosts an agent a rule names takes the events for that agent.
-An event the node could not handle, such as when GitHub is unreachable, goes
-to it again a few minutes later. While GitHub limits the App's calls, or the
-agent runs another task, the node gives the event back for later, which
-doesn't count as one of its tries; a drained agent takes none. Picking another
-agent or **None** also stops events already waiting, and nothing is posted for
-an event once its repository's agent changed.
+Like a CI runner with its queue, an agent takes one event at a time, the
+oldest that is ready: while it runs a task, its other events wait in the
+control service's queue, and the node takes them once the agent is free. An
+event waiting out a retry, or given back for later, isn't ready, so a newer
+event of another pull request can go first; the events of one pull request
+always go in order. An event the node could
+not handle, such as when GitHub or the model's API is unreachable, goes back
+to the queue and is taken again after a wait that grows with each try: a
+minute, then 4, then 16, then an hour, so its 5 tries span more than an hour.
+After the last, no node takes it again.
+While GitHub limits the App's calls, or the agent's runtime account is out of
+its usage limit, the node gives the event back for later, which doesn't count
+as one of its tries; a drained agent takes none. Picking **None** stops events
+already waiting. Picking another agent moves them to that agent, with their
+tries afresh, so moving a repository off an agent whose node is down keeps its
+waiting reviews; nothing is posted for a moved event by the agent before.
 
 Each time the node takes an event is a run, which the control service keeps
 for 30 days as metadata only: how it ended, and what was posted, never the
@@ -218,10 +228,10 @@ try already answered (`posted_earlier`), or a failure (`no_token`, `token`,
 runtime stopped on an error ends as `runtime_limit` when the runtime's account
 hit its usage limit or ran out of credits, and as `runtime` otherwise, such as
 an overloaded model API. A `runtime` run is taken again while tries remain. A
-`runtime_limit` run is not, because the limit can last hours or days: lift it
-with the runtime's provider, or move the agent to another runtime
-(`agent set -runtime`), then ask for the review again with
-`@agentiscale-net review`. The runtime's message is in the node's log, as
+`runtime_limit` run's event waits and is taken again every 30 minutes, without
+spending its tries, until it expires after 72 hours: lift the limit with the
+runtime's provider, or move the agent to another runtime
+(`agent set -runtime`). The runtime's message is in the node's log, as
 `task … of AGENT ended failed: …`. A run given back for
 later ends as deferred, and one whose node stopped answering, as lost.
 
