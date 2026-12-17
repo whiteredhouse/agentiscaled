@@ -270,6 +270,9 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 	if !data.answers() {
 		review = inboxRun{Kind: "review", Commit: pr.HeadSHA, Diff: diffKey(pr, ev.Agent), Comments: len(w.Comments)}
 	}
+	// The control service posts it, so the run's answer surely went out only
+	// if the service claimed its send.
+	review.Relayed = ev.GitHubPosts
 	state, err := t.inbox.post(ctx, ev.lease(), review)
 	if err != nil {
 		// A lost answer: the lease may ask again, and does on its next

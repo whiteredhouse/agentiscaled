@@ -293,7 +293,11 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "bad review"})
 			return
 		}
-		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-post\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), rv.Kind, rv.Commit, rv.Diff, rv.Comments)) {
+		payload := fmt.Sprintf("agentiscale-node-inbox-post\n%s\n%s\n%d\n%s\n%s\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), rv.Kind, rv.Commit, rv.Diff, rv.Comments)
+		if rv.Relayed {
+			payload += "\nrelayed"
+		}
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, payload) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}

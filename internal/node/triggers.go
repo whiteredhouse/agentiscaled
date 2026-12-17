@@ -390,6 +390,9 @@ type inboxRun struct {
 	Commit   string `json:"commit,omitempty"`
 	Diff     string `json:"diff,omitempty"`
 	Comments int    `json:"comments,omitempty"`
+	// Relayed says the control service posts the output for the node
+	// (inboxClient.githubPost), which posts nothing itself.
+	Relayed bool `json:"relayed,omitempty"`
 }
 
 // post records, with lease, the run whose output the node posts now,
@@ -402,8 +405,12 @@ func (c inboxClient) post(ctx context.Context, lease inboxLease, r inboxRun) (st
 	}
 	leases := []inboxLease{lease}
 	_, err := c.call(ctx, "/v1/node-inbox/post", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases),
+		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases),
 			"\n%s\n%s\n%s\n%d", r.Kind, r.Commit, r.Diff, r.Comments)
+		if r.Relayed {
+			b = append(b, "\nrelayed"...)
+		}
+		return b
 	}, map[string]any{"leases": leases, "run": r}, &out)
 	return out.State, err
 }

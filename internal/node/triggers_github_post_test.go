@@ -47,7 +47,7 @@ func TestReviewPostsThroughControl(t *testing.T) {
 	if !strings.HasPrefix(p.Body, "One finding.") || !reviewMark.MatchString(p.Body) || len(p.Comments) != 1 || p.Comments[0].Path != "main.go" || p.Comments[0].Line != 2 {
 		t.Fatalf("post %+v", p)
 	}
-	if len(h.inbox.recordedRuns) != 1 || h.inbox.recordedRuns[0].Comments != 1 || h.inbox.outcomes[1] != runPosted || len(h.inbox.ackedLeases()) != 1 {
+	if len(h.inbox.recordedRuns) != 1 || h.inbox.recordedRuns[0].Comments != 1 || !h.inbox.recordedRuns[0].Relayed || h.inbox.outcomes[1] != runPosted || len(h.inbox.ackedLeases()) != 1 {
 		t.Fatalf("recorded %+v outcomes %v acked %v", h.inbox.recordedRuns, h.inbox.outcomes, h.inbox.ackedLeases())
 	}
 
@@ -55,7 +55,7 @@ func TestReviewPostsThroughControl(t *testing.T) {
 	// for a token that may comment, and posts itself.
 	h = newWritesHarness(t, giveReview(t))
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if len(h.gh.reviews) != 1 || len(h.inbox.githubPosts) != 0 || slices.Contains(h.inbox.tokenAccess, tokenRead) {
+	if len(h.gh.reviews) != 1 || len(h.inbox.githubPosts) != 0 || slices.Contains(h.inbox.tokenAccess, tokenRead) || h.inbox.recordedRuns[0].Relayed {
 		t.Fatalf("before: reviews %d, posts %d, access %q", len(h.gh.reviews), len(h.inbox.githubPosts), h.inbox.tokenAccess)
 	}
 }
