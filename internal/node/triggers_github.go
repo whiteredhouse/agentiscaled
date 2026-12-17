@@ -201,6 +201,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	if t.grants != nil {
 		var err error
 		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr); err != nil {
+			if relayRefused(err) {
+				t.githubFailed(ctx, ev, "read", err)
+				return
+			}
 			t.fail(ctx, ev, "checkout")
 			t.retry(ctx, ev, err.Error())
 			return
@@ -457,9 +461,16 @@ func (t *triggerInbox) reviewedAlready(ctx context.Context, ev inboxEvent, tok *
 	return reviewed
 }
 
-// token gets the event's token: read-only when the control service posts
-// the event's answer.
+// token gets the event's access to GitHub: none of the node's own when
+// the control service reads and posts for it, only the event's lease
+// (githubRelay); otherwise a token, read-only when the control service
+// posts the event's answer.
 func (t *triggerInbox) token(ctx context.Context, ev inboxEvent) (githubToken, error) {
+	if ev.GitHubReads && ev.GitHubPosts {
+		var data githubEvent
+		_ = json.Unmarshal(ev.Data, &data)
+		return githubToken{Repository: data.Repository, relay: &githubRelay{inbox: t.inbox, lease: ev.lease()}}, nil
+	}
 	access := ""
 	if ev.GitHubPosts {
 		access = tokenRead
@@ -470,7 +481,8 @@ func (t *triggerInbox) token(ctx context.Context, ev inboxEvent) (githubToken, e
 // githubCall runs call with the event's token tok, after getting a new
 // token when tok expires within 5 minutes.
 func (t *triggerInbox) githubCall(ctx context.Context, ev inboxEvent, tok *githubToken, call func(githubToken) error) error {
-	if time.Until(tok.ExpiresAt) < 5*time.Minute {
+	// A lease expires with the event's, which the node keeps extending.
+	if tok.relay == nil && time.Until(tok.ExpiresAt) < 5*time.Minute {
 		fresh, err := t.token(ctx, ev)
 		if err != nil {
 			return err
@@ -602,7 +614,8 @@ func agentFor(ev inboxEvent, agents []triggerAgent) (triggerAgent, bool) {
 // githubFailed logs a failed GitHub call: it defers the event while
 // GitHub limits the App's calls (deferLimited), and acknowledges it when
 // GitHub refused it for good (the pull request or comment is gone, or the
-// App may not), so it is not taken again.
+// App may not), or the control service reads nothing for it, so it is not
+// taken again.
 func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what string, err error) {
 	if t.deferLimited(ctx, ev, err) {
 		return
@@ -611,6 +624,16 @@ func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what str
 	if errors.As(err, &status) && status.permanent() {
 		log.Printf("triggers: %s: GitHub refused the %s: %v; dropping the event", ev.Subject, what, err)
 		t.fail(ctx, ev, "github_refused")
+		t.ack(ctx, ev)
+		return
+	}
+	if relayRefused(err) {
+		// The control service reads nothing for the event: GitHub gives
+		// no token for it (the installation or repository is gone), or the
+		// lease is, which an acknowledgement leaves alone. As when the
+		// node got no token.
+		log.Printf("triggers: %s: the %s through the control service was refused: %v; dropping the event", ev.Subject, what, err)
+		t.fail(ctx, ev, "no_token")
 		t.ack(ctx, ev)
 		return
 	}
@@ -626,7 +649,8 @@ func (t *triggerInbox) ack(ctx context.Context, ev inboxEvent) {
 
 // --- GitHub ---
 
-// githubAPI reads pull requests and posts answers with an event's token.
+// githubAPI reads pull requests and posts answers with an event's access
+// (githubToken): its token, or through the control service.
 type githubAPI struct {
 	base string
 	http *http.Client
@@ -697,6 +721,34 @@ func githubRetryAfter(resp *http.Response, message string) time.Duration {
 }
 
 func (g githubAPI) do(ctx context.Context, tok githubToken, method, path, accept string, body any, limit int64) ([]byte, error) {
+	resp, err := g.send(ctx, tok, method, path, accept, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		var answer struct {
+			Message string            `json:"message"`
+			Errors  []json.RawMessage `json:"errors"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&answer)
+		message := answer.Message
+		for _, e := range answer.Errors {
+			message += "; " + string(e)
+		}
+		return nil, &githubStatusError{Status: resp.StatusCode, RetryAfter: githubRetryAfter(resp, answer.Message), Message: cut(message, 1<<10)}
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, limit))
+}
+
+// send makes the call of method, path and body (JSON, nil for none) with
+// accept, with tok, and returns GitHub's answer, whose body the caller
+// closes, whatever its status: with the event's token, or through the
+// control service when tok is its lease (relayed).
+func (g githubAPI) send(ctx context.Context, tok githubToken, method, path, accept string, body any) (*http.Response, error) {
+	if tok.relay != nil {
+		return g.relayed(ctx, tok, method, path, accept, body)
+	}
 	var r io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -715,24 +767,7 @@ func (g githubAPI) do(ctx context.Context, tok githubToken, method, path, accept
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := g.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		var answer struct {
-			Message string            `json:"message"`
-			Errors  []json.RawMessage `json:"errors"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&answer)
-		message := answer.Message
-		for _, e := range answer.Errors {
-			message += "; " + string(e)
-		}
-		return nil, &githubStatusError{Status: resp.StatusCode, RetryAfter: githubRetryAfter(resp, answer.Message), Message: cut(message, 1<<10)}
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, limit))
+	return g.http.Do(req)
 }
 
 // pullRequest is what a task gets of a pull request.
@@ -1330,6 +1365,11 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		r.dir, err = t.github.checkout(ctx, tok, pr.HeadSHA)
 		return err
 	})
+	if relayRefused(err) {
+		// The control service reads nothing more for the event: the node
+		// no longer holds it, and runs no task for it.
+		return nil, err
+	}
 	if err == nil {
 		r.copied = true
 	} else {
@@ -1342,11 +1382,23 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		r.instructions, err = t.github.instructions(ctx, tok, pr.BaseRef)
 		return err
 	})
+	if relayRefused(err) {
+		r.close()
+		return nil, err
+	}
 	if err != nil {
 		log.Printf("triggers: %s: the repository's instructions are not read: %v", ev.Subject, err)
 		r.instructions = repoInstructions{}
 	}
 	return r, nil
+}
+
+// relayRefused reports whether err is the control service's refusal to
+// read for the event (409): the node holds no live lease of it, or GitHub
+// gives no token for it.
+func relayRefused(err error) bool {
+	var refused *inboxError
+	return errors.As(err, &refused) && refused.Status == http.StatusConflict
 }
 
 // close removes the repository's copy.

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -123,6 +124,14 @@ type fakeInbox struct {
 	githubPosts        []githubPost
 	githubPostStatuses []int
 	githubRetryAfter   string
+	// githubURL is GitHub's API, which github/read reads for the node
+	// with its own token; githubReads are the reads, "METHOD path", in
+	// order; readStatus, when set, refuses them with it.
+	githubURL   string
+	githubReads []string
+	readStatus  int
+	// readRefused, when set, refuses with 409 the reads whose path holds it.
+	readRefused string
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
@@ -487,6 +496,59 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			answer["resolving"] = p.Resolve
 		}
 		writeTestJSON(w, http.StatusOK, answer)
+	})
+	mux.HandleFunc("POST /v1/node-inbox/github/read", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease    `json:"leases"`
+			Read   json.RawMessage `json:"read"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sum := sha256.Sum256(req.Read)
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-github-read\n%s\n%s\n%d\n%d:%d\n%x", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt, sum)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		var read struct {
+			Method string          `json:"method"`
+			Path   string          `json:"path"`
+			Accept string          `json:"accept"`
+			Body   json.RawMessage `json:"body"`
+		}
+		_ = json.Unmarshal(req.Read, &read)
+		f.mu.Lock()
+		f.githubReads = append(f.githubReads, read.Method+" "+read.Path)
+		status := f.readStatus
+		if f.readRefused != "" && strings.Contains(read.Path, f.readRefused) {
+			status = http.StatusConflict
+		}
+		f.mu.Unlock()
+		if status != 0 {
+			writeTestJSON(w, status, map[string]string{"error": "no live lease of that event"})
+			return
+		}
+		var body io.Reader
+		if len(read.Body) > 0 {
+			body = bytes.NewReader(read.Body)
+		}
+		up, _ := http.NewRequestWithContext(r.Context(), read.Method, f.githubURL+read.Path, body)
+		up.Header.Set("Authorization", "Bearer relay-token")
+		up.Header.Set("Accept", cmp.Or(read.Accept, "application/vnd.github+json"))
+		client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		resp, err := client.Do(up)
+		if err != nil {
+			writeTestJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		defer resp.Body.Close()
+		for _, k := range []string{"Content-Type", "Link", "Location", "Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset"} {
+			if v := resp.Header.Get(k); v != "" {
+				w.Header().Set(k, v)
+			}
+		}
+		w.Header().Set(githubRelayedHeader, "1")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
 	})
 	mux.HandleFunc("POST /v1/node-inbox/slack/thread", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
