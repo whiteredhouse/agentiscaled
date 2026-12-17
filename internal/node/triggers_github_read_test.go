@@ -129,6 +129,12 @@ func TestRelayedLink(t *testing.T) {
 		{"https://agentiscale.net/v1/node-inbox/ack", "https://agentiscale.net", false},
 		{"/relative", "https://agentiscale.net", false},
 		{"https://user:pw@codeload.github.com/x", "https://agentiscale.net", false},
+		{"https://AgentiScale.NET/v1/node-inbox/ack", "https://agentiscale.net", false},
+		{"https://agentiscale.net:443/v1/node-inbox/ack", "https://agentiscale.net", false},
+		{"https://agentiscale.net./v1/node-inbox/ack", "https://agentiscale.net", false},
+		{"https://agentiscale.net/v1/node-inbox/ack", "https://AGENTISCALE.net:443/", false},
+		{"http://127.0.0.1:80/a", "http://127.0.0.1", false},
+		{"https://agentiscale.net:8443/a", "https://agentiscale.net", true},
 	} {
 		if _, err := g.relayedLink(c.location, c.control); (err == nil) != c.ok {
 			t.Errorf("%s: %v", c.location, err)

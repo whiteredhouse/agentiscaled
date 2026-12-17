@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 )
 
 // githubRelay is the node's way to GitHub for one event when the control
@@ -105,8 +107,25 @@ func (g githubAPI) relayedLink(location, control string) (string, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && c != nil && c.Scheme == "http") {
 		return "", errors.New("GitHub redirected the read to a link that isn't HTTPS")
 	}
-	if c != nil && u.Host == c.Host {
+	if c != nil && origin(u) == origin(c) {
 		return "", errors.New("GitHub redirected the read to the control service")
 	}
 	return u.String(), nil
+}
+
+// origin is where u goes, compared as HTTP compares origins' hosts: its
+// host name in lower case, without a final dot, and its port, the scheme's
+// default when it names none.
+func origin(u *url.URL) string {
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
 }
