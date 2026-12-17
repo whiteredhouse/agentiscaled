@@ -99,7 +99,14 @@ type fakeInbox struct {
 	slackMore     bool
 	slackReads    []string
 	slackLimited  int
-	// slackLimitMention rate limits that many reads of the mention alone;
+	// slackRecent is what a recent read gets, the mention alone when
+	// unset, and slackRecentMore whether it ends before the mention;
+	// slackRecentStatus refuses recent reads with it, as a control
+	// service from before them does.
+	slackRecent       []map[string]any
+	slackRecentMore   bool
+	slackRecentStatus int
+	// slackLimitMention rate limits that many reads after the first page;
 	// slackRetryAfter, when set, is the wait its limits ask for, and
 	// replyRetryAfter that of rate limited replies.
 	slackLimitMention int
@@ -413,8 +420,9 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.slackLimited > 0 || (req.Part == "mention" && f.slackLimitMention > 0) {
-			if req.Part == "mention" && f.slackLimitMention > 0 {
+		later := req.Part == "mention" || req.Part == "recent"
+		if f.slackLimited > 0 || (later && f.slackLimitMention > 0) {
+			if later && f.slackLimitMention > 0 {
 				f.slackLimitMention--
 			} else {
 				f.slackLimited--
@@ -423,11 +431,18 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			writeTestJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Slack is rate limiting the app"})
 			return
 		}
+		if req.Part == "recent" && f.slackRecentStatus != 0 {
+			writeTestJSON(w, f.slackRecentStatus, map[string]string{"error": "part must be thread or mention"})
+			return
+		}
 		f.slackReads = append(f.slackReads, req.Part)
 		messages, more := f.slackMessages, f.slackMore
-		if req.Part == "mention" {
+		switch {
+		case req.Part == "recent" && f.slackRecent != nil:
+			messages, more = f.slackRecent, f.slackRecentMore
+		case later:
 			messages, more = messages[len(messages)-1:], false
-		} else if more {
+		case more:
 			messages = messages[:len(messages)-2]
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"messages": messages, "more": more})

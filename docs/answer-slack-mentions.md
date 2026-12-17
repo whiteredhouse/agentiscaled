@@ -47,8 +47,11 @@ mentions from people outside your linked workspaces start nothing.
 The node asks the control service for the thread, which reads it from Slack
 while the node holds the event and keeps none of it. The agent gets the
 thread's messages up to and including the mention, oldest first: up to 15
-messages, and when the thread is longer, the mention itself after a note that
-messages between them were left out. Messages appear by Slack user ID, such
+messages. When the thread is longer, it gets the first 15 and then what leads
+up to the mention: the messages since the app's latest answer in the thread,
+such as a question the agent asked that the mention answers, up to 15 of
+them, or the mention alone when the app hasn't answered there. A note marks
+where messages between may have been left out. Messages appear by Slack user ID, such
 as `<@U123>`, its own earlier answers are marked as its own, and the task
 marks it all as text written by others.
 
@@ -68,9 +71,10 @@ Slack lets an app that isn't listed in its Marketplace read a workspace's
 threads about once a minute. When Slack limits the app's reads or posts, the
 node gives the event back for later, which doesn't count as one of its tries,
 so mentions that come together are answered one after another. A thread
-longer than one page takes two reads: when Slack holds up the second,
-the node keeps the first page for the event's next try, which reads only
-the mention. An answer Slack holds up is kept the same way, and posted
+longer than one page takes two reads, or three when more than a page
+follows the app's latest answer: when Slack holds up a later read, the
+node keeps what it read for the event's next try, which goes on from
+there. An answer Slack holds up is kept the same way, and posted
 on the next try without running the task again, if the mention is still
 there. While the
 agent runs another task, its next mention waits in the same way.
