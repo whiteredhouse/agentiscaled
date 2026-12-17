@@ -386,6 +386,15 @@ func TestSkillStepWithPlugin(t *testing.T) {
 			t.Errorf("missing %v, output %q; want nothing to do", s.missing(), &out)
 		}
 	})
+	t.Run("synced from claude.ai", func(t *testing.T) {
+		// A plugin turned on for the claude.ai account loads in Claude
+		// Code as agentiscale@synced, with no install record.
+		withSkillHome(t)
+		withClaudePlugins(t, `[{"id":"agentiscale@synced","enabled":true}]`)
+		if s := (skillStep{targets: skillTargets()}); len(s.missing()) != 0 {
+			t.Errorf("missing %v; a synced plugin brings the skill", s.missing())
+		}
+	})
 	t.Run("copy kept current, owner told", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		withClaudePlugins(t, enabled)
@@ -403,6 +412,7 @@ func TestSkillStepWithPlugin(t *testing.T) {
 	for _, tc := range []struct{ name, plugins string }{
 		{"turned off", `[{"id":"agentiscale@whiteredhouse","scope":"user","enabled":false}]`},
 		{"project scope", `[{"id":"agentiscale@whiteredhouse","scope":"project","enabled":true}]`},
+		{"local scope", `[{"id":"agentiscale@whiteredhouse","scope":"local","enabled":true}]`},
 		{"another plugin", `[{"id":"agentiscale-extra@other","scope":"user","enabled":true}]`},
 		{"not JSON", `Unknown command: plugin`},
 	} {

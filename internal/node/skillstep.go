@@ -64,9 +64,11 @@ type claudePlugin struct {
 }
 
 // claudeHasPlugin tells whether Claude Code, run as command, has the
-// agentiscale plugin installed and turned on for the user, from whichever
-// marketplace. A CLI that cannot say counts as no plugin, so up goes on as
-// before.
+// agentiscale plugin turned on everywhere the user runs it: installed from
+// whichever marketplace at user scope, or synced from their claude.ai
+// account (id agentiscale@synced, with no install record). A plugin at
+// project or local scope reaches one directory only. A CLI that cannot say
+// counts as no plugin, so up goes on as before.
 func claudeHasPlugin(command string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -79,7 +81,7 @@ func claudeHasPlugin(command string) bool {
 		return false
 	}
 	return slices.ContainsFunc(plugins, func(p claudePlugin) bool {
-		return strings.HasPrefix(p.ID, skills.AgentiscaleName+"@") && p.Scope == "user" && p.Enabled
+		return strings.HasPrefix(p.ID, skills.AgentiscaleName+"@") && p.Enabled && p.Scope != "project" && p.Scope != "local"
 	})
 }
 

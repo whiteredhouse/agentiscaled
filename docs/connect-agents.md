@@ -320,7 +320,12 @@ marketplace to the `chat.plugins.marketplaces` setting instead:
 ```
 
 and install agentiscale from **Plugins** > **Browse Marketplace** in the same
-Customizations view. To try the plugin from a clone instead:
+Customizations view. In the Claude app, add `whiteredhouse/agent-plugins`
+under **Customize** > **Plugins** > **Add marketplace** and install agentiscale
+from it. That install belongs to your claude.ai account, and Claude Code on
+your machines syncs it as `agentiscale@synced`. Cowork tasks that run on your
+computer start the plugin's MCP server, but chat loads only its skill, so keep
+the Claude Desktop entry `up` adds for chat. To try the plugin from a clone instead:
 `claude --plugin-dir ~/src/agentiscaled`.
 
 The plugin's server and the one `up` adds to a client both run
@@ -334,8 +339,9 @@ client.
 The plugin brings the skill too. Remove a copy installed apart only once every
 client and hosted agent that reads it has the skill another way: Codex and
 other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
-and hosted agents read them as below. Where Claude Code has the plugin installed
-and turned on for your user, `up` neither offers nor installs the skill for it,
+and hosted agents read them as below. Where Claude Code has the plugin turned on
+for your user, installed with `claude plugin install` or synced from your
+claude.ai account, `up` neither offers nor installs the skill for it,
 and it says so when a copy in `~/.claude/skills` makes Claude Code load the
 skill twice. It still keeps a copy it installed current until you remove it.
 
