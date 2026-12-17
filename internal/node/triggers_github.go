@@ -282,7 +282,7 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		// was posted, so the run says it was refused, or a later lease
 		// would take the record for a post and skip the event.
 		t.finish(ctx, ev, inboxOutcome{State: runRefused})
-		t.retry(ctx, ev, fmt.Sprintf("the control service did not record the post of %s (%v)", what, err))
+		t.retryUnposted(ctx, ev, fmt.Sprintf("the control service did not record the post of %s (%v)", what, err))
 		return
 	case state == postEarlier:
 		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
@@ -374,9 +374,11 @@ func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, o inboxOutcome
 }
 
 // unpost handles a post GitHub surely didn't take, whose record the event
-// holds: it acknowledges the event when GitHub refuses it for good, and
-// otherwise defers it, as long as GitHub limits the App's calls, which
-// takes the record back, so a later attempt runs the task again.
+// holds: it acknowledges the event when GitHub refuses it for good, defers
+// it as long as GitHub limits the App's calls, and otherwise gives it back
+// to try again. A deferral or retry says GitHub refused the post, which
+// the control service records as it takes the lease back, even if it
+// never heard how the run ended, so a later attempt runs the task again.
 func (t *triggerInbox) unpost(ctx context.Context, ev inboxEvent, what string, err error) {
 	var status *githubStatusError
 	if errors.As(err, &status) && status.permanent() {
@@ -391,7 +393,20 @@ func (t *triggerInbox) unpost(ctx context.Context, ev inboxEvent, what string, e
 	// Anything else, such as a refused connection, spends the attempt,
 	// so a failure that lasts doesn't run the task again and again until
 	// the event expires.
-	t.retry(ctx, ev, fmt.Sprintf("%s was not posted (%v)", what, err))
+	t.retryUnposted(ctx, ev, fmt.Sprintf("%s was not posted (%v)", what, err))
+}
+
+// retryUnposted is retry for an event whose recorded post GitHub surely
+// didn't take: the retry says so, and the control service records it as
+// it takes the lease back, even if it never heard how the run ended, so a
+// later attempt posts. A control service that takes no retry, such as one
+// from before retries, gets a deferral, which says so too: the lease
+// ending on its own would leave the post as maybe sent, and no attempt
+// would post it again.
+func (t *triggerInbox) retryUnposted(ctx context.Context, ev inboxEvent, why string) {
+	if !t.giveBack(ctx, ev, why, true) && ctx.Err() == nil {
+		t.deferFor(ctx, ev, retryDelay(ev), why)
+	}
 }
 
 // reviewedAlready reports whether ev is a review the pull request has: a
@@ -496,21 +511,30 @@ func (t *triggerInbox) deferFor(ctx context.Context, ev inboxEvent, wait time.Du
 // out of reach, or the lease is gone), the event is taken again after its
 // lease, as before.
 func (t *triggerInbox) retry(ctx context.Context, ev inboxEvent, why string) {
+	t.giveBack(ctx, ev, why, false)
+}
+
+// giveBack is retry, saying whether GitHub refused the post the lease
+// recorded (inboxClient.retryLease); it reports whether the control
+// service took the lease back.
+func (t *triggerInbox) giveBack(ctx context.Context, ev inboxEvent, why string, refused bool) bool {
 	if ctx.Err() != nil {
 		// The lease was lost or the node is stopping.
 		log.Printf("triggers: %s: %s; the event is taken again after its lease", ev.Subject, why)
-		return
+		return false
 	}
 	wait := retryDelay(ev)
-	held, last, err := t.inbox.retryLease(ctx, ev.lease(), wait)
+	held, last, err := t.inbox.retryLease(ctx, ev.lease(), wait, refused)
 	switch {
 	case err != nil || !held:
 		log.Printf("triggers: %s: %s; the event is taken again after its lease (not given back: %v)", ev.Subject, why, err)
+		return false
 	case last:
 		log.Printf("triggers: %s: %s; that was the event's last try, and no node takes it again", ev.Subject, why)
 	default:
 		log.Printf("triggers: %s: %s; the event is taken again in %s", ev.Subject, why, wait)
 	}
+	return true
 }
 
 // retryDelay is how long ev waits after a failed attempt: triggerRetryFirst

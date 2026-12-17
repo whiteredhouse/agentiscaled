@@ -327,8 +327,10 @@ func (c inboxClient) deferLease(ctx context.Context, lease inboxLease, delay tim
 // attempts. It reports whether the node still held the lease to give
 // back, and whether that lease was the event's last try, after which no
 // node takes it again; a control service from before retries answers 404,
-// and the event waits for its lease to run out.
-func (c inboxClient) retryLease(ctx context.Context, lease inboxLease, delay time.Duration) (held, last bool, err error) {
+// and the event waits for its lease to run out. refused says GitHub surely
+// refused the post the lease recorded, which the control service records
+// with the retry, so a later attempt posts again.
+func (c inboxClient) retryLease(ctx context.Context, lease inboxLease, delay time.Duration, refused bool) (held, last bool, err error) {
 	var out struct {
 		Retried []struct {
 			inboxLease
@@ -337,9 +339,17 @@ func (c inboxClient) retryLease(ctx context.Context, lease inboxLease, delay tim
 	}
 	leases := []inboxLease{lease}
 	delayMs := max(delay.Milliseconds(), 1)
+	body := map[string]any{"leases": leases, "delay_ms": delayMs}
+	if refused {
+		body["refused"] = true
+	}
 	_, err = c.call(ctx, "/v1/node-inbox/retry", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-retry", c.network, pid, ts, leases), "\n%d", delayMs)
-	}, map[string]any{"leases": leases, "delay_ms": delayMs}, &out)
+		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-retry", c.network, pid, ts, leases), "\n%d", delayMs)
+		if refused {
+			b = append(b, "\nrefused"...)
+		}
+		return b
+	}, body, &out)
 	for _, r := range out.Retried {
 		if r.inboxLease == lease {
 			return true, r.Last, err

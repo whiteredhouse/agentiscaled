@@ -51,9 +51,12 @@ type fakeInbox struct {
 	deferDelays  []int64
 	// retried are the leases given back after a failure, with their
 	// delays; retryStatus, when set, refuses retries with it.
-	retried     []inboxLease
-	retryDelays []int64
-	retryStatus int
+	retried      []inboxLease
+	retryDelays  []int64
+	retryRefused []bool
+	retryStatus  int
+	// finishStatus, when set, refuses finishes with it.
+	finishStatus int
 	// retryLast says each retry was its event's last try.
 	retryLast bool
 	// sources are the sources each pull named.
@@ -229,13 +232,18 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			signedFields
 			Leases  []inboxLease `json:"leases"`
 			DelayMs int64        `json:"delay_ms"`
+			Refused bool         `json:"refused"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		s := make([]string, len(req.Leases))
 		for i, l := range req.Leases {
 			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
 		}
-		if !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-retry\n%s\n%s\n%d\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), req.DelayMs)) {
+		payload := fmt.Sprintf("agentiscale-node-inbox-retry\n%s\n%s\n%d\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), req.DelayMs)
+		if req.Refused {
+			payload += "\nrefused"
+		}
+		if !f.verify(req.signedFields, payload) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
@@ -247,6 +255,14 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.retried = append(f.retried, req.Leases...)
 		f.retryDelays = append(f.retryDelays, req.DelayMs)
+		f.retryRefused = append(f.retryRefused, req.Refused)
+		// The post the lease recorded ends refused when the node says
+		// GitHub refused it, and unknown otherwise, unless it ended.
+		for _, l := range req.Leases {
+			if _, done := f.outcomes[l.ID]; f.recorded[l.ID] == l.Attempt && !done {
+				f.outcomes[l.ID] = map[bool]string{true: "refused", false: "unknown"}[req.Refused]
+			}
+		}
 		out := []map[string]any{}
 		for _, l := range req.Leases {
 			out = append(out, map[string]any{"id": l.ID, "attempt": l.Attempt, "not_before": time.Now(), "last": f.retryLast})
@@ -336,6 +352,10 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.finishStatus != 0 {
+			writeTestJSON(w, f.finishStatus, map[string]string{"error": "unavailable"})
+			return
+		}
 		l := req.Leases[0]
 		if ended {
 			f.ended = append(f.ended, o.State+":"+o.Reason)
@@ -1209,7 +1229,7 @@ func TestTriggerRetriesBackOff(t *testing.T) {
 	for _, last := range []bool{false, true} {
 		h = newTriggerHarness(t)
 		h.inbox.retryLast = last
-		held, gotLast, err := h.t.inbox.retryLease(context.Background(), inboxLease{ID: 9, Attempt: 5}, time.Minute)
+		held, gotLast, err := h.t.inbox.retryLease(context.Background(), inboxLease{ID: 9, Attempt: 5}, time.Minute, false)
 		if err != nil || !held || gotLast != last {
 			t.Fatalf("retry, last %v: held %v last %v (%v)", last, held, gotLast, err)
 		}

@@ -340,7 +340,10 @@ func (f takenUnseen) RoundTrip(r *http.Request) (*http.Response, error) {
 // What becomes of an event after its post: one GitHub surely didn't take
 // is recorded as refused and given back, deferred while GitHub limits the
 // App's calls and retried, spending the attempt, otherwise, so a later
-// attempt posts; one
+// attempt posts; the retry itself says GitHub refused the post, so it
+// still holds when the control service never heard how the run ended,
+// and with a control service that takes no retry the event is deferred,
+// which says so too; one
 // GitHub may have taken (no answer once the whole request was written, or
 // GitHub's own failure) is recorded as unknown and counts as posted, so
 // the event is done and a later attempt posts nothing; one GitHub refuses
@@ -357,6 +360,14 @@ func TestEventAfterItsPost(t *testing.T) {
 		laterPosts bool
 	}{
 		{"not sent", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}} }, 0, 0, 1, true, runRefused, true},
+		{"not sent, its end unheard", func(h *triggerHarness) {
+			h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}}
+			h.inbox.finishStatus = http.StatusServiceUnavailable
+		}, 0, 0, 1, true, runRefused, true},
+		{"not sent, no retries", func(h *triggerHarness) {
+			h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}}
+			h.inbox.finishStatus, h.inbox.retryStatus = http.StatusServiceUnavailable, http.StatusNotFound
+		}, 0, 1, 0, false, "", true},
 		{"rate limited", func(h *triggerHarness) {
 			h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"7"}}
 		}, 0, 1, 0, false, runRefused, true},
@@ -385,10 +396,13 @@ func TestEventAfterItsPost(t *testing.T) {
 		if c.name == "rate limited" && (len(h.inbox.deferDelays) != 1 || h.inbox.deferDelays[0] != 7000) {
 			t.Fatalf("rate limited: delays %v", h.inbox.deferDelays)
 		}
+		if slices.Contains(h.inbox.retryRefused, false) {
+			t.Fatalf("%s: a retry didn't say GitHub refused the post", c.name)
+		}
 		// A later attempt posts only when the record was taken back.
 		h.t.github.http = githubHTTPClient
 		h.inbox.mu.Lock()
-		h.inbox.recordLost = false
+		h.inbox.recordLost, h.inbox.finishStatus = false, 0
 		h.inbox.mu.Unlock()
 		reviews := len(h.gh.reviews)
 		again := prEvent(1, nil)
