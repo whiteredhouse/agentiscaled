@@ -63,19 +63,16 @@ type config struct {
 	// It lives in memory for enrollment only and is never stored.
 	signInToken string
 
-	// What a node the control service launched (agentiscaled launched)
-	// runs with. idleExit stops the node once none of its agents has run a
-	// task, and the trigger inbox has held no event, for that long; 0
-	// never does. relayOnly takes GitHub events only when the control
-	// service reads and posts GitHub for the node (triggerInbox.relayOnly).
-	// haltExits ends the node when its network halts it, rather than
-	// waiting halted for its owner to reset it.
+	// Options of `agentiscaled run` for a node on a machine that runs it
+	// only while there is work. idleExit stops the node once none of its
+	// agents has run a task, and the trigger inbox has held no event, for
+	// that long; 0 never does. relayOnly takes GitHub events only when the
+	// control service reads and posts GitHub for the node
+	// (triggerInbox.relayOnly). haltExits ends the node when its network
+	// halts it, rather than waiting halted for its owner to reset it.
 	idleExit  time.Duration
 	relayOnly bool
 	haltExits bool
-	// joined is the control service's answer to a launch token, which
-	// enroll enrolls with.
-	joined *joinAnswer
 }
 
 // halt records h and, for a node that exits when halted (haltExits),
@@ -1024,10 +1021,6 @@ func enroll(ctx context.Context, c config, store *meshnode.Store, priv crypto.Pr
 		return "", errors.New("pass --join-code-path or --oidc-token-path, not both")
 	}
 	switch {
-	case c.joined != nil:
-		// The control service admitted the node already, for a launch
-		// token (enrollLaunch).
-		c.controlPlane, token, networkID = c.joined.MeshURL, c.joined.BootstrapToken, c.joined.NetworkID
 	case c.oidcTokenPath != "":
 		if c.control == "" || c.networkID == "" {
 			return "", errors.New("--oidc-token-path needs --network, the ID of the network that trusts the workflow or role, and --control")
@@ -1156,17 +1149,10 @@ func redeemJoinCode(ctx context.Context, control, code, peerID, machineName stri
 // network that is still starting (503) from a final answer.
 func postJoin(ctx context.Context, url, bearer string, body map[string]string) (joinAnswer, int, error) {
 	var answer joinAnswer
-	status, err := postJoinTo(ctx, url, bearer, body, &answer, &answer)
-	return answer, status, err
-}
-
-// postJoinTo is postJoin decoding the answer into out, of which joined is
-// the join answer, checked as postJoin checks it.
-func postJoinTo(ctx context.Context, url, bearer string, body map[string]string, out any, joined *joinAnswer) (int, error) {
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
-		return 0, err
+		return answer, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if bearer != "" {
@@ -1174,7 +1160,7 @@ func postJoinTo(ctx context.Context, url, bearer string, body map[string]string,
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("join: %w", err)
+		return answer, 0, fmt.Errorf("join: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -1182,15 +1168,15 @@ func postJoinTo(ctx context.Context, url, bearer string, body map[string]string,
 			Error string `json:"error"`
 		}
 		_ = json.NewDecoder(resp.Body).Decode(&e)
-		return resp.StatusCode, fmt.Errorf("join refused: %s (%s)", e.Error, resp.Status)
+		return answer, resp.StatusCode, fmt.Errorf("join refused: %s (%s)", e.Error, resp.Status)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return resp.StatusCode, fmt.Errorf("join: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		return answer, resp.StatusCode, fmt.Errorf("join: %w", err)
 	}
-	if joined.MeshURL == "" || joined.BootstrapToken == "" {
-		return resp.StatusCode, errors.New("join: the control service answered without a mesh URL or token")
+	if answer.MeshURL == "" || answer.BootstrapToken == "" {
+		return answer, resp.StatusCode, errors.New("join: the control service answered without a mesh URL or token")
 	}
-	return resp.StatusCode, nil
+	return answer, resp.StatusCode, nil
 }
 
 // httpClient bounds every call to the control service and the identity provider.

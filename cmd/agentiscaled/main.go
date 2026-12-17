@@ -42,7 +42,6 @@ Run this node:
   runtime  list runtimes and check an agent's runtime support
   client   connect or disconnect agent clients such as Claude Desktop and Codex CLI
   run      run the node in the foreground with its saved settings
-  launched run a node the control service started, until it has no work
   reset    drop the node's identity and keep its settings
   version  print the version
 
@@ -93,8 +92,6 @@ func main() {
 			return
 		case "run":
 			err = node.RunSaved(ctx, args)
-		case "launched":
-			err = node.RunLaunched(ctx, args)
 		case "network-bridge":
 			// Not listed: an agy, opencode or grok run starts it to reach the network.
 			err = node.RunNetworkBridge(ctx, args, os.Stdin, os.Stdout)

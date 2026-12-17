@@ -118,7 +118,7 @@ jobs:
             "$RUNNER_TEMP/runproc.test" -test.v -test.count=1
 
   test-agent-user:
-    # Agents that run as a user of their own (a launched node's
+    # Agents that run as a user of their own (agentiscaled run
     # -agent-user): only root can start them, so these tests run as root
     # here and are skipped by the main suite.
     runs-on: ubuntu-latest

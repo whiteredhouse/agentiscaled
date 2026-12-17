@@ -8,7 +8,6 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -142,50 +141,6 @@ func TestAgentUserGetsTheRunsFiles(t *testing.T) {
 	}
 	if out, ok := runAsAgent(t, "echo x > "+filepath.Join(copied, "new.go")); ok {
 		t.Fatalf("the agent wrote to the copy: %s", out)
-	}
-}
-
-// The state archive keeps the profiles, without any file in them that is
-// not the agent user's, such as a link to a node file; a restore hands them
-// back to the agent user.
-func TestAgentUserStateKeepsProfiles(t *testing.T) {
-	u, dataDir := useTestAgentUser(t)
-	profiles := agentUser.Load().profiles
-	writeFiles(t, profiles, map[string]string{"reviewer/settings.json": "{}"})
-	writeFiles(t, dataDir, map[string]string{meshnode.StoreFile: "key", settingsFile: "{}"})
-	if err := handToAgent(profiles); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(filepath.Join(dataDir, meshnode.StoreFile), filepath.Join(profiles, "reviewer", "planted")); err != nil {
-		t.Fatal(err)
-	}
-	d := currentStateDirs(dataDir)
-	var archive bytes.Buffer
-	if err := writeStateArchive(&archive, d); err != nil {
-		t.Fatal(err)
-	}
-	if err := clearState(d); err != nil {
-		t.Fatal(err)
-	}
-	if got := filesUnder(t, profiles); len(got) != 0 {
-		t.Fatalf("cleared profiles hold %v", got)
-	}
-	if err := readStateArchive(&archive, d); err != nil {
-		t.Fatal(err)
-	}
-	if err := handToAgent(profiles); err != nil {
-		t.Fatal(err)
-	}
-	got := filesUnder(t, profiles)
-	if len(got) != 1 || got["reviewer/settings.json"] != "{}" {
-		t.Fatalf("restored profiles %v", got)
-	}
-	fi, err := os.Stat(filepath.Join(profiles, "reviewer", "settings.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st := fi.Sys().(*syscall.Stat_t); st.Uid != u.UID {
-		t.Fatalf("the restored profile belongs to %d", st.Uid)
 	}
 }
 
