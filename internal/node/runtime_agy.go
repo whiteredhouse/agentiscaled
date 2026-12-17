@@ -458,7 +458,7 @@ func agyPermissions() (map[string]any, error) {
 // it cannot read or parse fails too: agy may read what this check cannot.
 func agyNetworkShadowed(dir string) error {
 	files := []string{filepath.Join(dir, ".agents", "mcp_config.json")}
-	home, err := os.UserHomeDir()
+	home, err := agentHomeDir()
 	if err != nil {
 		return fmt.Errorf("find agy's MCP configuration to check for a server named %s: %w", networkServerName, err)
 	}

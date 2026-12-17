@@ -545,7 +545,7 @@ cheap:
 | `-agent-user <user>` | Run every agent, and every check of an agent's runtime, as this user, with its group, no supplementary groups and its home as `HOME`. The node keeps its data directory to itself (mode 0700), so an agent cannot read the node's key, credential or API token. Each run's own temporary files are handed to the agent user, and a repository copy it reviews is opened to it read-only. Agents' profiles move from the data directory to `.agentiscale/profiles` in the agent user's home. The node must run as root; the user must not be root or the node's own, and its home must not overlap the data directory. |
 | `-idle-exit <duration>` | Stop once no agent has run a task, and no trigger event has been held, for this long. |
 | `-github-relay-only` | Take a GitHub event only when the control service reads GitHub and posts the answer for the node, which then never holds a GitHub token. Any other GitHub event is dropped with the reason `relay_required`. |
-| `-exit-on-halt` | Exit with an error when the network removes the node or no longer accepts its credential, instead of waiting for `agentiscaled reset`. |
+| `-exit-on-halt` | Exit with an error when the network removes the node or no longer accepts its credential, instead of waiting for `agentiscaled reset`, including at a start that finds such a halt from before. |
 
 All of a node's agents run as the same agent user, so they can read each other's
 profiles.

@@ -77,7 +77,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 			return nil, fmt.Errorf("your Codex is not signed in (CODEX_HOME %s): run\n  %s%s login", home, env.shown(), path)
 		}
 	} else {
-		if err := os.MkdirAll(filepath.Join(home, "home"), 0o700); err != nil {
+		if err := makeAgentDir(filepath.Join(home, "home")); err != nil {
 			return nil, err
 		}
 		if !codexSignedIn(path, profileDir, policy, env) {
@@ -93,6 +93,9 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 
 func (r *codexRuntime) setDefinition(d *agentDefinition) { r.def = d }
 func (r *codexRuntime) setModel(m string)                { r.model = m }
+
+// maxTurnMessage bounds the last message of a turn that the node reads.
+const maxTurnMessage = 16 << 20
 
 // codexHome is the run's CODEX_HOME: with policy.OwnerConfig the owner's,
 // as Codex finds it with the agent's configuration (env's CODEX_HOME, else
@@ -143,7 +146,7 @@ func codexLogin(ctx context.Context, command, profileDir string, policy agentPol
 	}
 	home, err := codexHome(profileDir, policy, env)
 	if err == nil {
-		err = os.MkdirAll(home, 0o700)
+		err = makeAgentDir(home)
 	}
 	if err != nil {
 		home = profileDir
@@ -560,7 +563,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		}
 		return turnResult{Usage: usage}, fmt.Errorf("codex exec: %v: %s", runErr, failureLines(stderr.String(), 3))
 	}
-	b, err := os.ReadFile(last)
+	// The agent user could have made the file a link to one of the node's:
+	// read it only as a regular file in tmp.
+	b, err := readRunFile(tmp, filepath.Base(last), maxTurnMessage)
 	if err != nil {
 		return turnResult{Usage: usage}, err
 	}

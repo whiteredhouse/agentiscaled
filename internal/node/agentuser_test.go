@@ -8,6 +8,7 @@ import (
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -97,10 +98,7 @@ func TestAgentUserCannotReadTheDataDir(t *testing.T) {
 	if within(profile, dataDir) || !within(profile, u.Home) {
 		t.Fatalf("the profile is at %s", profile)
 	}
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := handToAgent(profile); err != nil {
+	if err := makeAgentDir(profile); err != nil {
 		t.Fatal(err)
 	}
 	if out, ok := runAsAgent(t, "echo signed-in > "+filepath.Join(profile, "auth.json")+" && echo $HOME"); !ok || strings.TrimSpace(out) != u.Home {
@@ -171,5 +169,95 @@ func TestAgentUserRefusesASharedDataDir(t *testing.T) {
 	}
 	if agentUser.Load() != nil || runproc.RunUser() != nil {
 		t.Fatal("a refused agent user is in use")
+	}
+}
+
+// Setting up an agent's profile never follows a link the agent user made
+// in its home, and gives it only what the node made there: a link out of
+// the home, a directory reached through one, and a file linked twice stay
+// the node's.
+func TestAgentUserProfileSetupFollowsNoLink(t *testing.T) {
+	u, dataDir := useTestAgentUser(t)
+	outside := filepath.Join(filepath.Dir(u.Home), "outside")
+	writeFiles(t, outside, map[string]string{"sentinel": "node's"})
+	profiles := filepath.Join(u.Home, ".agentiscale", "profiles")
+	if err := os.Symlink(outside, filepath.Join(profiles, "evil")); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeAgentDir(filepath.Join(profiles, "evil", "sub")); err == nil {
+		t.Fatal("made a directory through a link")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "sub")); !os.IsNotExist(err) {
+		t.Fatalf("a directory was made outside the agent's home: %v", err)
+	}
+
+	profile := agentProfileDir(dataDir, "reviewer")
+	if err := makeAgentDir(profile); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, profile, map[string]string{"settings.json": "{}"})
+	if err := os.Symlink(filepath.Join(outside, "sentinel"), filepath.Join(profile, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(outside, "sentinel"), filepath.Join(profile, "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	if err := handAgentTree(profiles); err != nil {
+		t.Fatal(err)
+	}
+	owner := func(p string) uint32 {
+		t.Helper()
+		fi, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fi.Sys().(*syscall.Stat_t).Uid
+	}
+	if owner(filepath.Join(outside, "sentinel")) != 0 || owner(outside) != 0 {
+		t.Fatal("a file outside the agent's home was given to the agent")
+	}
+	if owner(profile) != u.UID || owner(filepath.Join(profile, "settings.json")) != u.UID {
+		t.Fatal("the agent did not get what the node made for it")
+	}
+}
+
+// With an agent user, the agents' default configuration directories are in
+// the agent user's home, which they run with.
+func TestConfigDirIsInTheAgentUsersHome(t *testing.T) {
+	u, _ := useTestAgentUser(t)
+	dir, err := ownerSettings{"CODEX_HOME": ""}.configDir("CODEX_HOME", ".codex")
+	if err != nil || dir != filepath.Join(u.Home, ".codex") {
+		t.Fatalf("CODEX_HOME = %s, %v", dir, err)
+	}
+	dir, err = ownerSettings{"CODEX_HOME": "/srv/codex"}.configDir("CODEX_HOME", ".codex")
+	if err != nil || dir != "/srv/codex" {
+		t.Fatalf("a set CODEX_HOME = %s, %v", dir, err)
+	}
+}
+
+// The node reads a run's file only as a regular file in the run's
+// directory, within a bound: not through a link the agent user made.
+func TestReadRunFileFollowsNoLink(t *testing.T) {
+	t.Parallel()
+	dir, outside := t.TempDir(), t.TempDir()
+	writeFiles(t, outside, map[string]string{"secret": "node's"})
+	writeFiles(t, dir, map[string]string{"last-message.txt": "done", "big": strings.Repeat("x", 11)})
+	if b, err := readRunFile(dir, "last-message.txt", 10); err != nil || string(b) != "done" {
+		t.Fatalf("read %q, %v", b, err)
+	}
+	if _, err := readRunFile(dir, "big", 10); err == nil {
+		t.Fatal("read past the bound")
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret"), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readRunFile(dir, "link", 10); err == nil {
+		t.Fatalf("read through a link: %q", b)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readRunFile(dir, "sub", 10); err == nil {
+		t.Fatal("read a directory")
 	}
 }

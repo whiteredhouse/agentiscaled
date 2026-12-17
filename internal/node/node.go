@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -565,16 +566,13 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	// runtime may add to it, which the agent then owns too.
 	profile := agentProfileDir(dataDir, a.stateKey())
 	if agentUser.Load() != nil {
-		if err := os.MkdirAll(profile, 0o700); err != nil {
-			return nil, err
-		}
-		if err := handToAgent(profile); err != nil {
+		if err := makeAgentDir(profile); err != nil {
 			return nil, err
 		}
 	}
 	rt, err := a.newRuntime(ctx, dataDir, a.ownerVars(pinned))
 	if err == nil {
-		err = handToAgent(profile)
+		err = handAgentTree(profile)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", a.Name, err)
@@ -660,6 +658,10 @@ func run(ctx context.Context, c config) error {
 	if h, err := loadHalt(c.dataDir); err != nil {
 		return err
 	} else if h != nil {
+		// A node that exits on a halt exits on one it saved before, too.
+		if c.haltExits {
+			return errors.New(h.Message)
+		}
 		return waitHalted(ctx, *h)
 	}
 	if err := runproc.Contain(); err != nil {
@@ -893,7 +895,7 @@ func run(ctx context.Context, c config) error {
 				return true
 			}
 			return host != nil && slices.ContainsFunc(host.services(), (*agentService).busy)
-		})
+		}, lastWorkEnded)
 	}
 	var halted *nodeHalt
 	select {
@@ -1291,10 +1293,28 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 // at whether it is busy.
 var idleCheckEvery = 10 * time.Second
 
-// watchIdle closes the channel it returns once busy has said false at every
-// look, one every check, for idle, counted from now and from the last look
-// that said true; or never, once ctx ends.
-func watchIdle(ctx context.Context, idle, check time.Duration, busy func() bool) <-chan struct{} {
+// workEnded is when a task or a held trigger last ended, in Unix
+// nanoseconds: one that starts and ends between two looks of watchIdle
+// still counts as work.
+var workEnded atomic.Int64
+
+// noteWorkEnded records that a task or a held trigger ended now.
+func noteWorkEnded() { workEnded.Store(time.Now().UnixNano()) }
+
+// lastWorkEnded is when a task or a held trigger last ended; zero if none
+// has.
+func lastWorkEnded() time.Time {
+	if n := workEnded.Load(); n != 0 {
+		return time.Unix(0, n)
+	}
+	return time.Time{}
+}
+
+// watchIdle closes the channel it returns once the node has been idle for
+// idle: busy has said false at every look, one every check, and no work has
+// ended (lastEnded) since, counted from now, from the last look that said
+// true, and from when work last ended; or never, once ctx ends.
+func watchIdle(ctx context.Context, idle, check time.Duration, busy func() bool, lastEnded func() time.Time) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		since := time.Now()
@@ -1305,6 +1325,9 @@ func watchIdle(ctx context.Context, idle, check time.Duration, busy func() bool)
 			case <-ctx.Done():
 				return
 			case now := <-tick.C:
+				if ended := lastEnded(); ended.After(since) {
+					since = ended
+				}
 				if busy() {
 					since = now
 				} else if now.Sub(since) >= idle {

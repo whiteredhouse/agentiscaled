@@ -3,11 +3,13 @@ package node
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 
@@ -88,14 +90,12 @@ func useAgentUser(u runproc.User, dataDir string) error {
 	if within(realAbs(u.Home), realAbs(dataDir)) || within(realAbs(dataDir), realAbs(u.Home)) {
 		return fmt.Errorf("-agent-user %s: its home %s and the data directory %s overlap: the agent could read the node's key", u.Name, u.Home, dataDir)
 	}
-	if err := os.MkdirAll(a.profiles, 0o700); err != nil {
-		return err
-	}
-	if err := giveTo(&a.User, filepath.Join(u.Home, ".agentiscale")); err != nil {
+	agentUser.Store(a)
+	if err := makeAgentDir(a.profiles); err != nil {
+		agentUser.Store(nil)
 		return err
 	}
 	runproc.RunAs(u)
-	agentUser.Store(a)
 	return nil
 }
 
@@ -164,4 +164,160 @@ func openToAgent(dir string) error {
 		return fmt.Errorf("open %s to the agent user: %w", dir, err)
 	}
 	return os.Chmod(dir, 0o750)
+}
+
+// The agent user owns its home, so the node never follows a path there as
+// root: a link the agent made could lead the node's writes, ownership
+// changes or reads to the node's own files. What the node does in the
+// agent user's home goes through an os.Root opened at that home, which
+// refuses any path that leaves it.
+
+// makeAgentDir makes dir and any missing parent, as directories the agent
+// user owns, when dir is in the agent user's home; a part of the path that
+// is a link, or not a directory, fails. A dir elsewhere, or with no agent
+// user, is made as the node's (os.MkdirAll).
+func makeAgentDir(dir string) error {
+	a := agentUser.Load()
+	rel, ok := inAgentHome(a, dir)
+	if !ok {
+		return os.MkdirAll(dir, 0o700)
+	}
+	root, err := os.OpenRoot(a.Home)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	parts := strings.Split(rel, string(filepath.Separator))
+	for i := range parts {
+		p := filepath.Join(parts[:i+1]...)
+		fi, err := root.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			if err := root.Mkdir(p, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if !fi.IsDir() {
+			return fmt.Errorf("%s in the agent user's home is not a directory", p)
+		}
+		if err := giveNodeMade(root, p, a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// handAgentTree gives the agent user what the node made under dir, in the
+// agent user's home: each directory and single-linked regular file there
+// that the node owns. A link is neither followed nor changed. With no
+// agent user, or a dir elsewhere, it does nothing.
+func handAgentTree(dir string) error {
+	a := agentUser.Load()
+	rel, ok := inAgentHome(a, dir)
+	if !ok {
+		return nil
+	}
+	root, err := os.OpenRoot(a.Home)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return fs.WalkDir(root.FS(), filepath.ToSlash(rel), func(p string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		return giveNodeMade(root, filepath.FromSlash(p), a)
+	})
+}
+
+// giveNodeMade gives the agent user name, in root, if the node owns it and
+// it is a directory or a regular file with no other link: it opens name
+// without following a link and changes the open file, so name cannot be
+// swapped between the check and the change.
+func giveNodeMade(root *os.Root, name string, a *agentAccount) error {
+	if fi, err := root.Lstat(name); err != nil {
+		return err
+	} else if !fi.IsDir() && !fi.Mode().IsRegular() {
+		return nil // a link, socket or the like
+	}
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil // a link
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Geteuid() {
+		return nil
+	}
+	if !fi.IsDir() && !(fi.Mode().IsRegular() && st.Nlink == 1) {
+		return nil
+	}
+	if err := f.Chown(int(a.UID), int(a.GID)); err != nil {
+		return fmt.Errorf("hand %s to the agent user: %w", name, err)
+	}
+	return nil
+}
+
+// inAgentHome is path relative to the agent user's home, if a is set and
+// path is inside that home (not the home itself).
+func inAgentHome(a *agentAccount, path string) (string, bool) {
+	if a == nil {
+		return "", false
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(a.Home, abs)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return rel, true
+}
+
+// readRunFile reads the regular file name in dir, a run's directory that
+// the agent user could write: it opens it without following a link out of
+// dir, or at name itself, and reads at most limit bytes.
+func readRunFile(dir, name string, limit int64) ([]byte, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Join(dir, name))
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s is larger than %d bytes", filepath.Join(dir, name), limit)
+	}
+	return b, nil
+}
+
+// agentHomeDir is the home directory the agents run with: the agent user's,
+// or the node's own.
+func agentHomeDir() (string, error) {
+	if a := agentUser.Load(); a != nil {
+		return a.Home, nil
+	}
+	return os.UserHomeDir()
 }

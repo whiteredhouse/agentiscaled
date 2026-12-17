@@ -237,7 +237,7 @@ func newACPRuntime(ctx context.Context, a agentConfig, dataDir, checkDir string,
 		return nil, err
 	}
 	if config != "" {
-		if err := os.MkdirAll(config, 0o700); err != nil {
+		if err := makeAgentDir(config); err != nil {
 			return nil, err
 		}
 	}

@@ -100,7 +100,7 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 			return nil, fmt.Errorf("your Claude Code is not signed in: run\n  %s%s auth login", env.shown(), path)
 		}
 	} else {
-		if err := os.MkdirAll(config, 0o700); err != nil {
+		if err := makeAgentDir(config); err != nil {
 			return nil, err
 		}
 		if !claudeSignedIn(path, profileDir, policy, env) {
@@ -184,7 +184,7 @@ func claudeLogin(ctx context.Context, command, profileDir string, policy agentPo
 	}
 	config, err := claudeConfigDir(profileDir, policy)
 	if err == nil {
-		err = os.MkdirAll(config, 0o700)
+		err = makeAgentDir(config)
 	}
 	if err != nil {
 		config = profileDir

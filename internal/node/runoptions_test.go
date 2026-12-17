@@ -33,7 +33,7 @@ func TestWatchIdle(t *testing.T) {
 	busy.Store(true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	idle := watchIdle(ctx, 50*time.Millisecond, 5*time.Millisecond, busy.Load)
+	idle := watchIdle(ctx, 50*time.Millisecond, 5*time.Millisecond, busy.Load, func() time.Time { return time.Time{} })
 	select {
 	case <-idle:
 		t.Fatal("stopped while busy")
@@ -51,12 +51,54 @@ func TestWatchIdle(t *testing.T) {
 	}
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	never := watchIdle(ctx2, time.Hour, time.Millisecond, func() bool { return false })
+	never := watchIdle(ctx2, time.Hour, time.Millisecond, func() bool { return false }, func() time.Time { return time.Time{} })
 	cancel2()
 	select {
 	case <-never:
 		t.Fatal("stopped before its idle time")
 	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+// Work that starts and ends between two looks still counts: the idle time
+// is counted from when it ended.
+func TestWatchIdleCountsWorkBetweenLooks(t *testing.T) {
+	t.Parallel()
+	var ended atomic.Int64
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	idle := watchIdle(ctx, 300*time.Millisecond, 100*time.Millisecond, func() bool { return false }, func() time.Time {
+		if n := ended.Load(); n != 0 {
+			return time.Unix(0, n)
+		}
+		return time.Time{}
+	})
+	time.Sleep(250 * time.Millisecond)
+	end := time.Now()
+	ended.Store(end.UnixNano())
+	select {
+	case <-idle:
+		if waited := time.Since(end); waited < 300*time.Millisecond {
+			t.Fatalf("stopped %s after work ended", waited)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an idle node did not stop")
+	}
+}
+
+// A node run with -exit-on-halt that finds a halt it saved before exits
+// with it, instead of waiting halted.
+func TestHaltExitsOnASavedHalt(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := saveHalt(dir, newHalt(haltRemoved, "n1", dir)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := run(ctx, config{dataDir: dir, haltExits: true, agentsFromSettings: true})
+	if err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "removed") {
+		t.Fatalf("run = %v (context %v)", err, ctx.Err())
 	}
 }
 

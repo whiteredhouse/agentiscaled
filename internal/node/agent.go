@@ -284,8 +284,17 @@ func (s ownerSettings) get(name string) string {
 
 // configDir is the owner's configuration directory that variable names,
 // else defaultDir in the home directory.
+// With an agent user, the home directory is the agent user's, which the
+// agents run with.
 func (s ownerSettings) configDir(variable, defaultDir string) (string, error) {
-	return nodestate.RuntimeConfigDirOf(s.get(variable), defaultDir)
+	if v := s.get(variable); v != "" || agentUser.Load() == nil {
+		return nodestate.RuntimeConfigDirOf(v, defaultDir)
+	}
+	home, err := agentHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, defaultDir), nil
 }
 
 // environ is environ with each of s's variables as s has it, and no other
@@ -1492,6 +1501,7 @@ func (s *agentService) finish(run *agentRun) {
 	defer s.mu.Unlock()
 	if s.current == run {
 		s.current = nil
+		noteWorkEnded()
 	}
 }
 

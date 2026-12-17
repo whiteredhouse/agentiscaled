@@ -763,6 +763,7 @@ func (t *triggerInbox) release(l inboxLease) {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
+		noteWorkEnded()
 	}
 	t.mu.Unlock()
 }
@@ -814,6 +815,7 @@ func (t *triggerInbox) extendHeld(ctx context.Context) bool {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
+		noteWorkEnded()
 	}
 	return true
 }
@@ -897,6 +899,7 @@ func (t *triggerInbox) take(id string) bool {
 func (t *triggerInbox) free(id string) {
 	t.mu.Lock()
 	delete(t.running, id)
+	noteWorkEnded()
 	t.mu.Unlock()
 }
 
