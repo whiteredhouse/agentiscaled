@@ -39,7 +39,7 @@ var agentFSExe = os.Executable
 
 // AgentFSHelperIfAsked is the first thing agentiscaled's main does: when
 // the node started it as the agent user's helper, it does the one thing
-// asked, mkdir or read, and exits; otherwise it returns. It refuses to run
+// asked, mkdir, check (that a regular file opens) or read, and exits; otherwise it returns. It refuses to run
 // as root, which would make it no helper.
 func AgentFSHelperIfAsked() {
 	op := os.Getenv(agentFSOpEnv)
@@ -55,6 +55,15 @@ func AgentFSHelperIfAsked() {
 	switch op {
 	case "mkdir":
 		err = os.MkdirAll(path, 0o700)
+	case "check":
+		var f *os.File
+		if f, err = os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
+			var fi os.FileInfo
+			if fi, err = f.Stat(); err == nil && !fi.Mode().IsRegular() {
+				err = fmt.Errorf("%s is not a regular file", path)
+			}
+			f.Close()
+		}
 	case "read":
 		limit, _ := strconv.ParseInt(os.Getenv(agentFSLimitEnv), 10, 64)
 		var b []byte
@@ -142,6 +151,18 @@ func readAgentFile(path string, limit int64) ([]byte, error) {
 		return b, err
 	}
 	return readRegular(path, limit)
+}
+
+// agentCanRead says whether the agents can read the regular file at path:
+// with an agent user, checked as that user, since a file only the node can
+// read is no use to an agent; else whether it is there.
+func agentCanRead(path string) bool {
+	if a := agentUser.Load(); a != nil {
+		_, err := asAgent(a, "check", path, 0)
+		return err == nil
+	}
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // readRegular reads path, which must be a regular file of at most limit

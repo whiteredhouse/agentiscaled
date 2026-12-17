@@ -117,8 +117,8 @@ func codexSignedIn(_, profileDir string, policy agentPolicy, env ownerSettings) 
 	if err != nil {
 		return false
 	}
-	_, err = os.Stat(filepath.Join(home, "auth.json"))
-	return err == nil
+	// The agents must be able to read it, not only the node.
+	return agentCanRead(filepath.Join(home, "auth.json"))
 }
 
 // codexEnvSignedIn says whether the owner's Codex has an API key in the

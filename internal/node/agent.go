@@ -1003,10 +1003,14 @@ func (s *agentService) endTaskLocked(id a2a.TaskID) {
 }
 
 func (s *agentService) removeWaitLocked(id a2a.TaskID) {
-	if w := s.waiting[id]; w != nil && w.timer != nil {
+	w, ok := s.waiting[id]
+	if w != nil && w.timer != nil {
 		w.timer.Stop()
 	}
 	delete(s.waiting, id)
+	if ok {
+		s.gate.end()
+	}
 }
 
 // expireLocked releases an unanswered task and publishes its timeout once
@@ -1163,6 +1167,11 @@ func (s *agentService) wait(turn context.Context, id a2a.TaskID, w waitingTask) 
 			s.expireLocked(id)
 		}
 	})
+	// A task waiting for an answer is work: the node does not stop idle
+	// while one can still resume.
+	if _, ok := s.waiting[id]; !ok {
+		s.gate.add()
+	}
 	s.waiting[id] = wp
 	return wp, ""
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -134,18 +135,30 @@ func handToAgent(paths ...string) error {
 	return nil
 }
 
-// giveTo makes u the owner of path and everything under it. Links are
-// changed, not followed.
+// giveTo makes u the owner of path and everything under it, a tree the
+// node made and the agent user cannot reach yet. Links are changed, not
+// followed. Each directory changes owner after everything in it, path
+// last: until a directory is the agent's, the agent cannot change what it
+// holds, so no path the node changes can have been swapped meanwhile.
 func giveTo(u *runproc.User, path string) error {
-	return filepath.WalkDir(path, func(p string, _ fs.DirEntry, err error) error {
+	var paths []string
+	err := filepath.WalkDir(path, func(p string, _ fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
+		paths = append(paths, p)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// WalkDir lists a directory before what it holds.
+	for _, p := range slices.Backward(paths) {
 		if err := os.Lchown(p, int(u.UID), int(u.GID)); err != nil {
 			return fmt.Errorf("hand %s to the agent user: %w", p, err)
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 // openToAgent lets the agent user, if any, read dir, which the node made

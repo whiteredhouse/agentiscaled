@@ -325,3 +325,28 @@ func copyExecutable(from, to string) error {
 	}
 	return out.Close()
 }
+
+// With an agent user, Codex counts as signed in only if the agent user can
+// read its auth.json: one only the node can read is no use to the agent.
+func TestAgentUserCodexSignInIsTheAgents(t *testing.T) {
+	u, _ := useTestAgentUser(t)
+	home := filepath.Join(u.Home, "codex")
+	if err := makeAgentDir(home); err != nil {
+		t.Fatal(err)
+	}
+	auth := filepath.Join(home, "auth.json")
+	if err := os.WriteFile(auth, []byte("{}"), 0o600); err != nil { // the node's
+		t.Fatal(err)
+	}
+	env := ownerSettings{"CODEX_HOME": home}
+	policy := agentPolicy{OwnerConfig: true}
+	if codexSignedIn("", "", policy, env) {
+		t.Fatal("a sign-in only the node can read counted")
+	}
+	if err := os.Lchown(auth, int(u.UID), int(u.GID)); err != nil {
+		t.Fatal(err)
+	}
+	if !codexSignedIn("", "", policy, env) {
+		t.Fatal("the agent's own sign-in did not count")
+	}
+}

@@ -686,7 +686,8 @@ func (t *triggerInbox) run(ctx context.Context) {
 		// pulled meanwhile: the events go back to the queue when their
 		// leases end.
 		if len(events) > 0 && !t.gate.begin() {
-			log.Printf("triggers: the node is stopping; leaving %d events", len(events))
+			log.Printf("triggers: the node is stopping; giving %d events back", len(events))
+			t.returnUnhandled(ctx, events)
 			giveBack(n)
 			return
 		}
@@ -715,6 +716,19 @@ func (t *triggerInbox) run(ctx context.Context) {
 			})
 		}
 		giveBack(max(0, n-len(events)))
+	}
+}
+
+// returnUnhandled defers the leases of events the node pulled but will not
+// handle, as it stops: the control service leases them again at once, to
+// another node or this one's next start, without spending an attempt.
+func (t *triggerInbox) returnUnhandled(ctx context.Context, events []inboxEvent) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for _, ev := range events {
+		if _, err := t.inbox.deferLease(ctx, ev.lease(), 0); err != nil {
+			log.Printf("triggers: event %d: give it back: %v; it waits for its lease to end", ev.ID, err)
+		}
 	}
 }
 
