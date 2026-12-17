@@ -78,6 +78,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// Its lease was lost while it waited its turn.
 		return
 	}
+	if ev.Source == triggerSlack {
+		t.handleSlack(ctx, ev)
+		return
+	}
 	if ev.Source != triggerGitHub {
 		// A control service from before pulls named their sources can
 		// hand out an event of a source this node doesn't read: it goes

@@ -9,11 +9,12 @@ import (
 )
 
 // agentName is a plain DNS name: labels of letters, digits, - and _, up to
-// 63 characters each, joined by dots, with an optional final dot (or _) as
-// the service registry takes. The registry takes more (a path after the
-// name, wildcards), but an agent's name is shown and pasted into commands,
-// so it is kept to what no common shell reads as syntax.
-var agentName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_-]{0,62}(\.[A-Za-z0-9_][A-Za-z0-9_-]{0,62})*[._]?$`)
+// 63 characters each, that neither start nor end with -, joined by dots,
+// as the service registry takes (Agent Mesh v0.4.0 refuses a final dot or
+// a label ending in -). The registry takes more (a path after the name,
+// wildcards), but an agent's name is shown and pasted into commands, so it
+// is kept to what no common shell reads as syntax.
+var agentName = regexp.MustCompile(`^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$`)
 
 // ValidAgentName tells whether name can be an agent's name in the network.
 // It is the one rule for agent names (AgentName).
@@ -34,7 +35,7 @@ type AgentName string
 // rule. The error shows name only escaped (ShownAgentName).
 func ParseAgentName(name string) (AgentName, error) {
 	if !ValidAgentName(name) {
-		return "", fmt.Errorf("agent name %s: the network takes a DNS name: letters, digits, - and _, in labels of up to 63 characters joined by dots", ShownAgentName(name))
+		return "", fmt.Errorf("agent name %s: the network takes a DNS name: letters, digits, - and _, in labels of up to 63 characters that do not end in -, joined by dots", ShownAgentName(name))
 	}
 	return AgentName(name), nil
 }
