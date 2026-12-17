@@ -153,3 +153,53 @@ func TestEarlierReviewsReadThroughControl(t *testing.T) {
 		t.Fatalf("posts %+v", h.inbox.githubPosts)
 	}
 }
+
+// The control service refusing a read after the first ones, as when the
+// event's lease was lost, stops the event before its task: the copy and
+// the instructions are no fallback then.
+func TestReadRefusedBeforeDispatch(t *testing.T) {
+	for _, path := range []string{"/tarball/", "/contents/"} {
+		h := newRelayHarness(t, nil)
+		h.inbox.readRefused = path
+		h.t.handleAll(context.Background(), []inboxEvent{readingEvent(1)})
+		if len(h.runner.tasks) != 0 || len(h.inbox.ackedLeases()) != 1 || !slices.Equal(h.inbox.endedRuns(), []string{"failed:no_token"}) {
+			t.Fatalf("%s: tasks %d acked %v ended %v", path, len(h.runner.tasks), h.inbox.ackedLeases(), h.inbox.endedRuns())
+		}
+	}
+}
+
+// Every hop of the archive's link is held to the first's rules: one back to
+// the control service is not followed.
+func TestRelayedLinkHops(t *testing.T) {
+	h := newRelayHarness(t, giveReview(t))
+	var back sync.Mutex
+	hits := 0
+	inbox := h.inbox.srv.Config.Handler
+	h.inbox.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			back.Lock()
+			hits++
+			back.Unlock()
+		}
+		inbox.ServeHTTP(w, r)
+	})
+	bounce := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, h.inbox.srv.URL+"/archive", http.StatusFound)
+	}))
+	t.Cleanup(bounce.Close)
+	fake := h.gh.srv.Config.Handler
+	h.gh.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/acme/app/tarball/abc123" {
+			http.Redirect(w, r, bounce.URL+"/legacy.tar.gz", http.StatusFound)
+			return
+		}
+		fake.ServeHTTP(w, r)
+	})
+	h.t.handleAll(context.Background(), []inboxEvent{readingEvent(1)})
+	if hits != 0 {
+		t.Fatalf("followed the link back to the control service %d times", hits)
+	}
+	if len(h.inbox.githubPosts) != 1 {
+		t.Fatalf("the review didn't go on without the copy: posts %d", len(h.inbox.githubPosts))
+	}
+}

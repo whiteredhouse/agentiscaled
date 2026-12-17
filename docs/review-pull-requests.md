@@ -134,10 +134,13 @@ skills or MCP servers, and signs in on its own, apart from you.
 The node holds no GitHub token. The control service, which keeps the App's
 key, reads GitHub for the node while it holds the event, only in the event's
 repository and never to change anything, with a read-only token that stays in
-the service. The pull request's text, diff and conversation pass through the
-service on the way, and it keeps none of them. The repository's code comes
-straight from GitHub: GitHub gives a link to the archive that works for a few
-minutes, and the node downloads it with no access of its own. Nothing on your
+the service. Everything the node and the agent read from GitHub passes
+through the service on the way, and it keeps none of it: the pull request's
+text, diff and conversation, the repository's instruction files, and any file
+the agent reads with `github_get` (all of the agent's file reads when the
+repository isn't copied). Only the copy of the repository skips the service:
+GitHub gives a link to its archive that works for a few minutes, and the node
+downloads it from GitHub with no access of its own. Nothing on your
 machine can write to GitHub either: the service posts each answer for the
 node, where the event says and only as a comment, and keeps no text of it.
 (With a control service from before that, the node gets a read-only token from

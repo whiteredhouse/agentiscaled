@@ -123,6 +123,8 @@ type fakeInbox struct {
 	githubURL   string
 	githubReads []string
 	readStatus  int
+	// readRefused, when set, refuses with 409 the reads whose path holds it.
+	readRefused string
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
@@ -510,6 +512,9 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		f.mu.Lock()
 		f.githubReads = append(f.githubReads, read.Method+" "+read.Path)
 		status := f.readStatus
+		if f.readRefused != "" && strings.Contains(read.Path, f.readRefused) {
+			status = http.StatusConflict
+		}
 		f.mu.Unlock()
 		if status != 0 {
 			writeTestJSON(w, status, map[string]string{"error": "no live lease of that event"})

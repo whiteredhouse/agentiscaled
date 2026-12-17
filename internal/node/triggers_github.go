@@ -197,6 +197,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	if t.grants != nil {
 		var err error
 		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr); err != nil {
+			if relayRefused(err) {
+				t.githubFailed(ctx, ev, "read", err)
+				return
+			}
 			t.fail(ctx, ev, "checkout")
 			t.retry(ctx, ev, err.Error())
 			return
@@ -612,8 +616,7 @@ func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what str
 		t.ack(ctx, ev)
 		return
 	}
-	var refused *inboxError
-	if errors.As(err, &refused) && refused.Status == http.StatusConflict {
+	if relayRefused(err) {
 		// The control service reads nothing for the event: GitHub gives
 		// no token for it (the installation or repository is gone), or the
 		// lease is, which an acknowledgement leaves alone. As when the
@@ -1333,6 +1336,11 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		r.dir, err = t.github.checkout(ctx, tok, pr.HeadSHA)
 		return err
 	})
+	if relayRefused(err) {
+		// The control service reads nothing more for the event: the node
+		// no longer holds it, and runs no task for it.
+		return nil, err
+	}
 	if err == nil {
 		r.copied = true
 	} else {
@@ -1345,11 +1353,23 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		r.instructions, err = t.github.instructions(ctx, tok, pr.BaseRef)
 		return err
 	})
+	if relayRefused(err) {
+		r.close()
+		return nil, err
+	}
 	if err != nil {
 		log.Printf("triggers: %s: the repository's instructions are not read: %v", ev.Subject, err)
 		r.instructions = repoInstructions{}
 	}
 	return r, nil
+}
+
+// relayRefused reports whether err is the control service's refusal to
+// read for the event (409): the node holds no live lease of it, or GitHub
+// gives no token for it.
+func relayRefused(err error) bool {
+	var refused *inboxError
+	return errors.As(err, &refused) && refused.Status == http.StatusConflict
 }
 
 // close removes the repository's copy.

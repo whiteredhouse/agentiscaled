@@ -76,8 +76,22 @@ func (g githubAPI) relayed(ctx context.Context, tok githubToken, method, path, a
 	if err != nil {
 		return nil, err
 	}
-	return g.http.Do(get)
+	// Each further hop is held to the same: HTTPS, away from the control
+	// service, a few at most.
+	follow := *g.http
+	follow.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if len(via) >= githubMaxLinkHops {
+			return errors.New("GitHub's link redirected too many times")
+		}
+		_, err := g.relayedLink(next.URL.String(), r.inbox.control)
+		return err
+	}
+	return follow.Do(get)
 }
+
+// githubMaxLinkHops bounds the requests made to follow a relayed read's
+// link, its own redirects included.
+const githubMaxLinkHops = 3
 
 // relayedLink checks location, where GitHub redirected a relayed read: an
 // absolute link over HTTPS, or HTTP when the control service is reached
