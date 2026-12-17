@@ -359,8 +359,8 @@ Code already has the plugin turned on for your user, installed with
 offers nor installs a copy, and says so when a copy in `~/.claude/skills` makes
 Claude Code load the skill twice. It keeps a copy it installed current until
 you remove it. A hosted Claude Code agent that runs with your configuration
-loads your plugins too, and with them your own agentiscale MCP server, as
-[Agents call other agents](#agents-call-other-agents) says.
+loads your plugins too; [Agents call other agents](#agents-call-other-agents)
+says what its run may do with your agentiscale MCP server.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.
