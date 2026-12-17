@@ -380,6 +380,44 @@ func TestGitHubTaskFrame(t *testing.T) {
 	if strings.Contains(p, "Another agent sent") || strings.Contains(p, testSender) {
 		t.Errorf("frame names another agent:\n%s", p)
 	}
+	// A mention's task may ask the person a question back.
+	p = taskPrompt(taskRequest{Sender: testSender, Text: "Answer the comment", GitHub: &githubAccess{Asks: true}})
+	if !strings.Contains(p, "it is posted as your reply") || strings.Contains(p, "No one can answer") {
+		t.Errorf("a mention's frame forbids questions:\n%s", p)
+	}
+}
+
+// A mention's task may ask a question back, which reaches the person; a
+// review's, even one asked for in a comment, may not.
+func TestTriggerTaskAsks(t *testing.T) {
+	for name, c := range map[string]struct {
+		data map[string]any
+		asks bool
+	}{
+		"review":         {nil, false},
+		"mention":        {map[string]any{"comment_id": 99}, true},
+		"review request": {map[string]any{"comment_id": 99, "command": "review"}, false},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		h := newTriggerHarness(t)
+		grants, err := serveGitHubGrants(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.t.grants = grants
+		var claimed *githubAccess
+		h.runner.onTask = func() {
+			h.runner.mu.Lock()
+			grant := h.runner.grants[len(h.runner.grants)-1]
+			h.runner.mu.Unlock()
+			claimed, _ = grants.claim(grant, "reviewer")
+		}
+		h.t.handleAll(ctx, []inboxEvent{prEvent(1, c.data)})
+		cancel()
+		if claimed == nil || claimed.Asks != c.asks {
+			t.Fatalf("%s: access %+v, want asks %v", name, claimed, c.asks)
+		}
+	}
 }
 
 // A Claude Code trigger run gets its GitHub reads as an MCP server, with

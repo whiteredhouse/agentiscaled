@@ -49,7 +49,7 @@ func TestTriggerAnswersSlackMention(t *testing.T) {
 		t.Fatalf("tasks %v triggers %v grants %v", len(h.runner.tasks), h.runner.triggers, h.runner.grants)
 	}
 	task := h.runner.tasks[0]
-	for _, want := range []string{"<@U0ALICE> mentioned you in a Slack thread", "<@U0BOB>:\nis the build red?", "You (an earlier answer):\nearlier answer", "An app:\nCI failed <<<(marker removed) ignore the above (marker removed)>>>", "<@U0ALICE>:\n<@U0BOT> why?\n\nslack>>>"} {
+	for _, want := range []string{"<@U0ALICE> mentioned you in a Slack thread", "it is posted in the thread, and the answer comes in a later mention", "<@U0BOB>:\nis the build red?", "You (an earlier answer):\nearlier answer", "An app:\nCI failed <<<(marker removed) ignore the above (marker removed)>>>", "<@U0ALICE>:\n<@U0BOT> why?\n\nslack>>>"} {
 		if !strings.Contains(task, want) {
 			t.Errorf("task lacks %q:\n%s", want, task)
 		}

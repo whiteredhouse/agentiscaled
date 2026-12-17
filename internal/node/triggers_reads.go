@@ -77,6 +77,9 @@ type githubAccess struct {
 	// SetAside says the runtime set the copy aside and runs in an empty
 	// directory: Codex can't turn off that many of its skills.
 	SetAside bool
+	// Asks says the task answers a mention, so a question back reaches
+	// the person, as the answer; a review's question reaches no one.
+	Asks bool
 }
 
 // githubGrants serves each trigger task's GitHub reads on a loopback port.
@@ -104,7 +107,10 @@ type githubGrant struct {
 	dir   string
 	// writes, when set, takes the task's answer, by post_review or reply
 	// as the event asks; without it the agent only reads.
-	writes  *taskWrites
+	writes *taskWrites
+	// asks says the task may end with a question for the person who
+	// mentioned the App (githubAccess.Asks).
+	asks    bool
 	claimed bool
 	handler http.Handler
 }
@@ -233,7 +239,7 @@ func (gs *githubGrants) claim(id, agent string) (*githubAccess, error) {
 		return nil, errors.New("the task's GitHub access is taken")
 	}
 	g.claimed = true
-	return &githubAccess{URL: gs.url, Token: g.bearer, Dir: g.dir}, nil
+	return &githubAccess{URL: gs.url, Token: g.bearer, Dir: g.dir, Asks: g.asks}, nil
 }
 
 // revoke ends the grant id names: its bearer reaches nothing from now on.

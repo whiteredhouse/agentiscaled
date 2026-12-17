@@ -1879,6 +1879,17 @@ func TestCallerRunnerQuestion(t *testing.T) {
 	}
 }
 
+// A task that failed on an empty question, as its runtime's parser
+// refuses one, ends without an answer: asking again would most likely end
+// the same, so it is not a runtime error to take again.
+func TestCallerRunnerEmptyQuestion(t *testing.T) {
+	client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: "failed", Terminal: "failed", Message: "task failed: codex: " + errEmptyQuestion.Error()}}
+	answer, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "say a number", "slack:C0GENERAL", "")
+	if answer != "" || done || err != nil {
+		t.Fatalf("answer %q done %v err %v", answer, done, err)
+	}
+}
+
 // A runtime's account limit is told from its other errors by what the
 // runtime says: the messages Codex, Claude Code and the model APIs give.
 func TestRuntimeErrorLimited(t *testing.T) {

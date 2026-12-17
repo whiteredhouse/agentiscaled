@@ -203,6 +203,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		}
 		defer reads.close()
 		reads.writes = newTaskWrites(data, pr)
+		reads.asks = data.answers()
 	}
 	agent, answer, done, err := t.dispatch(ctx, ev, data.Repository, pr.prompt(ev, data, reads), reads)
 	// The agent gives no answer from here on.
@@ -1254,6 +1255,9 @@ type taskReads struct {
 	instructions repoInstructions
 	// writes is the task's answer, which the agent posts itself.
 	writes *taskWrites
+	// asks says the agent may ask the person a question back, which is
+	// posted as its answer: a mention's task, not a review's.
+	asks bool
 }
 
 // prepareReads copies the repository at the pull request's head commit

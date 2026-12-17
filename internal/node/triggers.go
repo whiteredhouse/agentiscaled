@@ -790,7 +790,7 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text s
 	// task.
 	var grant string
 	if reads != nil && t.grants != nil {
-		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir, writes: reads.writes})
+		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir, writes: reads.writes, asks: reads.asks})
 		if err != nil {
 			return agent.Name, "", false, err
 		}
@@ -939,6 +939,11 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 		// Why it ended without an answer, such as a runtime that isn't
 		// signed in, which the event's log line alone doesn't say.
 		log.Printf("triggers: task %s of %s ended %s: %s", id, agent, task.Terminal, cut(task.Message, 500))
+	}
+	if task.Terminal == "failed" && strings.Contains(task.Message, errEmptyQuestion.Error()) {
+		// A question with nothing in it: no answer, as a task that
+		// completed with none.
+		return "", false, nil
 	}
 	if task.Terminal == "failed" || task.Terminal == "timeout" {
 		// The runtime stopped on an error, such as a usage limit or an
