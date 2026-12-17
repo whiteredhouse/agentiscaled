@@ -34,8 +34,9 @@ import (
 // event's pull request and its repository (githubReads.resolve), and
 // whose other tool takes the event's answer, which the node posts once the
 // task ends (taskWrites). The node keeps
-// the App's token: the server calls GitHub with it, and the agent holds
-// only a bearer for that server, good for its one task.
+// its access to GitHub (the App's token, or the event's lease when the
+// control service reads for it): the server reads GitHub with it, and the
+// agent holds only a bearer for that server, good for its one task.
 
 // githubServerName is the name under which a trigger task's run gets its
 // GitHub reads as an MCP server.
@@ -474,14 +475,7 @@ func (g githubAPI) fetch(ctx context.Context, tok githubToken, path, accept stri
 // get starts a GET of path with tok; the caller closes the body of an
 // answer in 2xx, the only one it returns.
 func (g githubAPI) get(ctx context.Context, tok githubToken, path, accept string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, g.url(path), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok.Token)
-	req.Header.Set("Accept", accept)
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	resp, err := g.http.Do(req)
+	resp, err := g.send(ctx, tok, http.MethodGet, path, accept, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -507,7 +501,8 @@ var errCheckoutTooLarge = errors.New("the repository is too large to copy")
 func (g githubAPI) checkout(ctx context.Context, tok githubToken, sha string) (string, error) {
 	// GitHub answers with a redirect to the archive, whose address holds
 	// its own short-lived access; the client drops the token on the way
-	// there, to another host.
+	// there, to another host. Through the control service, the node gets
+	// the redirect and follows it with no access of its own (relayed).
 	// A large archive takes longer than a call's usual limit.
 	client := *g.http
 	client.Timeout = checkoutTimeout

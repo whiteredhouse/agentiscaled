@@ -131,13 +131,19 @@ configuration (`-owner-config=false`) and no access to the network's other
 agents (`-network=false`). It runs read-only, without your sign-ins, tools,
 skills or MCP servers, and signs in on its own, apart from you.
 
-The node gets a read-only token from the App for the event's repository only,
-which GitHub expires within an hour, and keeps it: the agent never holds it.
-Nothing on your machine can write to GitHub: the control service, which keeps
-the App's key, posts each answer for the node, where the event says and only
-as a comment, and keeps no text of it. (With a control service from before
-that, the node gets a token that may also comment, and posts itself.) For each
-task the node:
+The node holds no GitHub token. The control service, which keeps the App's
+key, reads GitHub for the node while it holds the event, only in the event's
+repository and never to change anything, with a read-only token that stays in
+the service. The pull request's text, diff and conversation pass through the
+service on the way, and it keeps none of them. The repository's code comes
+straight from GitHub: GitHub gives a link to the archive that works for a few
+minutes, and the node downloads it with no access of its own. Nothing on your
+machine can write to GitHub either: the service posts each answer for the
+node, where the event says and only as a comment, and keeps no text of it.
+(With a control service from before that, the node gets a read-only token from
+the App for the event's repository only, which GitHub expires within an hour,
+and reads GitHub itself; with one from before posting, its token may also
+comment, and the node posts itself.) For each task the node:
 
 - copies the repository at the pull request's head commit into a new directory
   and runs the task there, read-only and confined to it, so the agent can read
@@ -148,8 +154,8 @@ task the node:
   directory and reads files through GitHub instead. A Codex agent does the same
   when the copy has more skills than Codex can turn off on its command line. The copy's own `CLAUDE.md`, `AGENTS.md` and
   skills came with the pull request, so the task loads none of them.
-- gives the agent an MCP server, `agentiscale-github`, which calls GitHub with
-  the node's token. Its bearer works only for that task, and ends with it.
+- gives the agent an MCP server, `agentiscale-github`, which reads GitHub with
+  the node's access. Its bearer works only for that task, and ends with it.
   - `github_get` reads the pull request, its files, commits, review comments,
     reviews and conversation, the issues it or the comment links, and the
     repository's files, commits and comparisons. It refuses every other pull

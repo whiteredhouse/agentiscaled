@@ -180,6 +180,10 @@ type inboxEvent struct {
 	// (inboxClient.githubPost): the node asks only for a read-only token
 	// and posts nothing to GitHub itself.
 	GitHubPosts bool `json:"github_posts,omitempty"`
+	// GitHubReads says the control service also reads GitHub for the node
+	// (githubRelay), the repository's archive by its short-lived link:
+	// the node holds no GitHub token at all.
+	GitHubReads bool `json:"github_reads,omitempty"`
 }
 
 func (e inboxEvent) lease() inboxLease { return inboxLease{ID: e.ID, Attempt: e.Attempt} }
@@ -221,25 +225,10 @@ func inboxLeasesPayload(kind, network, peerID string, unixMs int64, leases []inb
 // control service's clock is ahead of the node's, as the answer's Date
 // header says (0 without one), to read the times it gives.
 func (c inboxClient) call(ctx context.Context, path string, payload func(peerID string, unixMs int64) []byte, body map[string]any, out any) (time.Duration, error) {
-	pid, err := peer.IDFromPrivateKey(c.priv)
+	r, err := c.request(ctx, path, payload, body)
 	if err != nil {
 		return 0, err
 	}
-	ts := time.Now().UnixMilli()
-	sig, err := c.priv.Sign(payload(pid.String(), ts))
-	if err != nil {
-		return 0, err
-	}
-	req := map[string]any{"network_id": c.network, "peer_id": pid.String(), "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
-	for k, v := range body {
-		req[k] = v
-	}
-	b, _ := json.Marshal(req)
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.control, "/")+path, bytes.NewReader(b))
-	if err != nil {
-		return 0, err
-	}
-	r.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(r)
 	if err != nil {
 		return 0, err
@@ -250,18 +239,49 @@ func (c inboxClient) call(ctx context.Context, path string, payload func(peerID 
 		ahead = at.Sub(time.Now())
 	}
 	if resp.StatusCode != http.StatusOK {
-		var answer struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
-		}
-		_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&answer)
-		e := &inboxError{Status: resp.StatusCode, Code: answer.Code, Message: answer.Error}
-		if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
-			e.RetryAfter = time.Duration(secs) * time.Second
-		}
-		return 0, e
+		return 0, inboxErrorOf(resp)
 	}
 	return ahead, json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
+}
+
+// request is the request call sends: body, with the fields of the node's
+// signature of payload, posted to path.
+func (c inboxClient) request(ctx context.Context, path string, payload func(peerID string, unixMs int64) []byte, body map[string]any) (*http.Request, error) {
+	pid, err := peer.IDFromPrivateKey(c.priv)
+	if err != nil {
+		return nil, err
+	}
+	ts := time.Now().UnixMilli()
+	sig, err := c.priv.Sign(payload(pid.String(), ts))
+	if err != nil {
+		return nil, err
+	}
+	req := map[string]any{"network_id": c.network, "peer_id": pid.String(), "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
+	for k, v := range body {
+		req[k] = v
+	}
+	b, _ := json.Marshal(req)
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.control, "/")+path, bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	r.Header.Set("Content-Type", "application/json")
+	return r, nil
+}
+
+// inboxErrorOf reads the control service's refusal resp, whose body the
+// caller closes.
+func inboxErrorOf(resp *http.Response) *inboxError {
+	var answer struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&answer)
+	e := &inboxError{Status: resp.StatusCode, Code: answer.Code, Message: answer.Error}
+	if secs, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && secs > 0 {
+		e.RetryAfter = time.Duration(secs) * time.Second
+	}
+	return e
 }
 
 // pull leases at most most of the network's events for agents, waiting up
@@ -464,11 +484,14 @@ func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcom
 	return resolve, nil
 }
 
-// githubToken is an installation token for one event.
+// githubToken is the node's access to GitHub for one event: an
+// installation token, or, when the control service reads GitHub for the
+// node, its lease of the event (relay), and no token.
 type githubToken struct {
 	Token      string    `json:"token"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	Repository string    `json:"repository"`
+	relay      *githubRelay
 }
 
 // tokenRead is the access a node asks for to get a read-only token.
