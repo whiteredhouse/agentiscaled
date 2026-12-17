@@ -108,6 +108,14 @@ type fakeInbox struct {
 	slackReplies      []string
 	replyStatus       int
 	replyStatuses     []int
+	// tokenAccess is the access each token asked for. githubPosts are the
+	// answers the control service posted to GitHub for the node, in order;
+	// githubPostStatuses refuse posts with each status in turn (-1 drops
+	// the connection), and githubRetryAfter is the wait a 503 asks for.
+	tokenAccess        []string
+	githubPosts        []githubPost
+	githubPostStatuses []int
+	githubRetryAfter   string
 }
 
 func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
@@ -380,14 +388,27 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		writeTestJSON(w, http.StatusOK, answer)
 	})
 	mux.HandleFunc("POST /v1/node-inbox/token", func(w http.ResponseWriter, r *http.Request) {
-		l, ok := leases(r, "agentiscale-node-inbox-token")
-		if !ok || len(l) != 1 {
+		var req struct {
+			signedFields
+			Leases []inboxLease `json:"leases"`
+			Access string       `json:"access"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		payload := fmt.Sprintf("agentiscale-node-inbox-token\n%s\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs)
+		if len(req.Leases) == 1 {
+			payload += fmt.Sprintf("\n%d:%d", req.Leases[0].ID, req.Leases[0].Attempt)
+		}
+		if req.Access != "" {
+			payload += "\n" + req.Access
+		}
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, payload) {
 			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
 			return
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.tokens++
+		f.tokenAccess = append(f.tokenAccess, req.Access)
 		if f.tokenLimited > 0 {
 			f.tokenLimited--
 			w.Header().Set("Retry-After", "1")
@@ -399,6 +420,62 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			return
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"token": "ghs_event", "expires_at": time.Now().Add(time.Hour), "repository": "acme/app"})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/github/post", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease     `json:"leases"`
+			Post   json.RawMessage `json:"post"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sum := sha256.Sum256(req.Post)
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-github-post\n%s\n%s\n%d\n%d:%d\n%x", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt, sum)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		var p githubPost
+		if json.Unmarshal(req.Post, &p) != nil || strings.TrimSpace(p.Body) == "" {
+			writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "post must hold the answer"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		l := req.Leases[0]
+		if f.recorded[l.ID] != l.Attempt {
+			writeTestJSON(w, http.StatusConflict, map[string]string{"error": "record the run of this lease first"})
+			return
+		}
+		var status int
+		if len(f.githubPostStatuses) > 0 {
+			status, f.githubPostStatuses = f.githubPostStatuses[0], f.githubPostStatuses[1:]
+		}
+		switch status {
+		case 0:
+		case -1:
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				conn.Close()
+			}
+			return
+		case http.StatusServiceUnavailable:
+			w.Header().Set("Retry-After", cmp.Or(f.githubRetryAfter, "1"))
+			writeTestJSON(w, status, map[string]string{"error": "GitHub is rate limiting the App"})
+			return
+		case http.StatusConflict:
+			f.outcomes[l.ID] = "refused"
+			fallthrough
+		default:
+			writeTestJSON(w, status, map[string]string{"error": "GitHub refused"})
+			return
+		}
+		f.githubPosts = append(f.githubPosts, p)
+		id := fmt.Sprintf("%d", 7000+len(f.githubPosts))
+		f.outcomes[l.ID], f.postedIDs[l.ID], f.postedComments[l.ID] = "posted", id, len(p.Comments)
+		f.resolve[l.ID] = p.Resolve
+		answer := map[string]any{"id": id, "state": "posted"}
+		if len(p.Resolve) > 0 {
+			answer["resolving"] = p.Resolve
+		}
+		writeTestJSON(w, http.StatusOK, answer)
 	})
 	mux.HandleFunc("POST /v1/node-inbox/slack/thread", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

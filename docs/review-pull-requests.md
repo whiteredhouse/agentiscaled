@@ -66,8 +66,8 @@ On a pull request of a repository a rule covers:
 
 ## What a review posts
 
-The agent gives its answer through the node, which posts it as the App once
-the task ends: a review on the commit the agent read, with a summary and up to
+The agent gives its answer through the node, which has the control service
+post it as the App once the task ends: a review on the commit the agent read, with a summary and up to
 30 inline comments on lines of the diff, or a reply for a mention. It never
 approves or requests changes, and an event gets one answer. An agent that
 gives none gets its final answer posted instead, as a review without inline
@@ -131,8 +131,12 @@ configuration (`-owner-config=false`) and no access to the network's other
 agents (`-network=false`). It runs read-only, without your sign-ins, tools,
 skills or MCP servers, and signs in on its own, apart from you.
 
-The node gets a token from the App for the event's repository only, which
-GitHub expires within an hour, and keeps it: the agent never holds it. For each
+The node gets a read-only token from the App for the event's repository only,
+which GitHub expires within an hour, and keeps it: the agent never holds it.
+Nothing on your machine can write to GitHub: the control service, which keeps
+the App's key, posts each answer for the node, where the event says and only
+as a comment, and keeps no text of it. (With a control service from before
+that, the node gets a token that may also comment, and posts itself.) For each
 task the node:
 
 - copies the repository at the pull request's head commit into a new directory
@@ -151,8 +155,8 @@ task the node:
     repository's files, commits and comparisons. It refuses every other pull
     request and issue, and every other repository.
   - `post_review`, for a review, gives a summary and inline comments, each on
-    a file and line of the diff. The agent says only what to post: the node
-    posts it as a comment, never an approval or a request for changes, on the
+    a file and line of the diff. The agent says only what to post: it is
+    posted as a comment, never an approval or a request for changes, on the
     commit the agent read. It refuses more than 30 inline comments or 64 KB in
     all, and an inline comment on a line the diff doesn't show, saying why, so
     the agent can fix the review and give it again.
@@ -161,8 +165,8 @@ task the node:
   - `reply`, for a mention, gives a reply for the conversation, up to 64 KB.
 
   Nothing is posted while the task runs: the node keeps the last answer the
-  agent gave and posts it once the task ends, also when the task then fails.
-  Right before posting, the node records the post with the control service,
+  agent gave and has it posted once the task ends, also when the task then
+  fails. Right before posting, the node records the post with the control service,
   which grants it only while the node holds the event, and keeps it as
   metadata (a review or a reply, the commit, the inline comment count; never
   the text): afterwards the node says how the post went, with GitHub's ID for
@@ -176,7 +180,9 @@ task the node:
   connection to GitHub and then failed in a way that doesn't say whether
   GitHub took it (a server error, a timeout, or the connection lost before an
   answer) counts as posted, at the cost of a review lost on the rare post
-  GitHub didn't take; `@agentiscale-net review` asks for it again.
+  GitHub didn't take; `@agentiscale-net review` asks for it again. When the
+  control service posts, it records how the post went itself, and holds the
+  event while the post is out, so a later try learns whether it went out.
 - puts the pull request's title, description and diff in the task, marked as
   text written by others, and the repository's own instructions, read from the
   pull request's base branch: `REVIEW.md` for reviews, and the root `CLAUDE.md`

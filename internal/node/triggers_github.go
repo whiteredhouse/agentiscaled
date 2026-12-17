@@ -291,6 +291,10 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		log.Printf("triggers: %s: the node no longer holds the event; %s is not posted", ev.Subject, what)
 		return
 	}
+	if ev.GitHubPosts {
+		t.publishThroughControl(ctx, ev, data, pr, what, w)
+		return
+	}
 	// connected says the post got a connection to GitHub. Only a failure
 	// before that, such as a refused connection or a failed TLS handshake,
 	// surely sent nothing: once connected, GitHub may have the whole
@@ -439,9 +443,14 @@ func (t *triggerInbox) reviewedAlready(ctx context.Context, ev inboxEvent, tok *
 	return reviewed
 }
 
-// token gets the event's token.
+// token gets the event's token: read-only when the control service posts
+// the event's answer.
 func (t *triggerInbox) token(ctx context.Context, ev inboxEvent) (githubToken, error) {
-	return t.inbox.token(ctx, ev.lease())
+	access := ""
+	if ev.GitHubPosts {
+		access = tokenRead
+	}
+	return t.inbox.token(ctx, ev.lease(), access)
 }
 
 // githubCall runs call with the event's token tok, after getting a new
@@ -1052,25 +1061,45 @@ func unmarkAnswer(s string) string {
 // the App, a comment in the pull request's conversation.
 func (g githubAPI) post(ctx context.Context, tok githubToken, ev inboxEvent, data githubEvent, pr pullRequest, w githubWrite) (int64, error) {
 	repo := repoPath(tok.Repository)
+	p := postOf(ev, data, pr, w)
+	if data.answers() {
+		b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": p.Body}, 1<<20)
+		return postedID(b), err
+	}
+	review := map[string]any{"body": p.Body, "event": "COMMENT", "commit_id": pr.HeadSHA}
+	if len(p.Comments) > 0 {
+		review["comments"] = p.Comments
+	}
+	b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, data.Number), "application/vnd.github+json", review, 1<<20)
+	return postedID(b), err
+}
+
+// githubPost is an event's answer as GitHub gets it: the body, with the
+// node's mark at the end of a review's, its inline comments, and the
+// threads of the agent's earlier reviews it fixed, by GitHub's node IDs.
+type githubPost struct {
+	Body     string          `json:"body"`
+	Comments []reviewComment `json:"comments,omitempty"`
+	Resolve  []string        `json:"resolve,omitempty"`
+}
+
+// postOf is the answer w as GitHub gets it, for ev's pull request pr as
+// its task read it: the agent's text unmarked, a fallback answer cut to
+// fit, and a review's body ending with its diff's mark.
+func postOf(ev inboxEvent, data githubEvent, pr pullRequest, w githubWrite) githubPost {
 	answer := unmarkAnswer(w.Body)
 	if w.fallback {
 		answer = cut(answer, maxGitHubComment-200)
 	}
 	if data.answers() {
-		b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, data.Number), "application/vnd.github+json", map[string]string{"body": answer}, 1<<20)
-		return postedID(b), err
+		return githubPost{Body: answer}
 	}
-	review := map[string]any{"body": answer + "\n\n" + diffMark(pr, ev.Agent), "event": "COMMENT", "commit_id": pr.HeadSHA}
-	if len(w.Comments) > 0 {
-		comments := make([]reviewComment, len(w.Comments))
-		for i, c := range w.Comments {
-			c.Body = unmarkAnswer(c.Body)
-			comments[i] = c
-		}
-		review["comments"] = comments
+	p := githubPost{Body: answer + "\n\n" + diffMark(pr, ev.Agent), Resolve: w.resolve}
+	for _, c := range w.Comments {
+		c.Body = unmarkAnswer(c.Body)
+		p.Comments = append(p.Comments, c)
 	}
-	b, err := g.do(ctx, tok, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, data.Number), "application/vnd.github+json", review, 1<<20)
-	return postedID(b), err
+	return p
 }
 
 // postedID is GitHub's ID for what a post created, 0 if its answer names
