@@ -82,8 +82,17 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.handleSlack(ctx, ev)
 		return
 	}
+	if ev.Source != triggerGitHub {
+		// A control service from before pulls named their sources can
+		// hand out an event of a source this node doesn't read: it goes
+		// back, spending no attempt, for a node that reads it, rather
+		// than being dropped.
+		t.fail(ctx, ev, "unreadable")
+		t.deferFor(ctx, ev, triggerRetryMax, fmt.Sprintf("this node reads no %s events", ev.Source))
+		return
+	}
 	var data githubEvent
-	if ev.Source != triggerGitHub || json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
+	if json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
 		log.Printf("triggers: event %d: not a GitHub event this node reads", ev.ID)
 		t.fail(ctx, ev, "unreadable")
 		t.ack(ctx, ev)
@@ -106,7 +115,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// The control service sends an event only to the node that hosts
 		// its agent; one a reload took away, or drained, is left for later
 		// or to expire.
-		log.Printf("triggers: event %d: its agent takes no events here now", ev.ID)
+		t.retry(ctx, ev, "its agent takes no events here now")
 		return
 	}
 	if t.busyFor(ev) {
@@ -127,8 +136,8 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 			t.ack(ctx, ev)
 			return
 		}
-		log.Printf("triggers: %s: no token: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "token")
+		t.retry(ctx, ev, fmt.Sprintf("no token: %v", err))
 		return
 	}
 	var pr pullRequest
@@ -188,8 +197,8 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	if t.grants != nil {
 		var err error
 		if reads, err = t.prepareReads(ctx, ev, &tok, data, pr); err != nil {
-			log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 			t.fail(ctx, ev, "checkout")
+			t.retry(ctx, ev, err.Error())
 			return
 		}
 		defer reads.close()
@@ -214,19 +223,19 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s "+reads.writes.what(), given)
 	case errors.As(err, &stopped) && stopped.limited():
 		// The runtime's account hit its limit: the run says so, and the
-		// event is dropped, as running it again before the owner lifts
-		// the limit ends the same.
-		log.Printf("triggers: %s: agent %s's runtime hit its account's limit: %v; dropping the event", ev.Subject, agent, err)
+		// event waits, deferred, spending no attempt, until the limit may
+		// have lifted, at most until it expires: it is not lost to a limit
+		// that resets within hours.
 		t.fail(ctx, ev, "runtime_limit")
-		t.ack(ctx, ev)
+		t.deferFor(ctx, ev, triggerLimitDefer, fmt.Sprintf("agent %s's runtime hit its account's limit (%v)", agent, err))
 	case errors.As(err, &stopped):
 		// The runtime's own error, such as an overloaded model API: the
 		// run says so, not that the agent gave no answer.
-		log.Printf("triggers: %s: agent %s's runtime stopped: %v; the event is taken again later", ev.Subject, agent, err)
 		t.fail(ctx, ev, "runtime")
+		t.retry(ctx, ev, fmt.Sprintf("agent %s's runtime stopped: %v", agent, err))
 	case err != nil && !errors.As(err, &asked):
-		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")
+		t.retry(ctx, ev, err.Error())
 	case asked != nil && data.answers() && strings.TrimSpace(asked.question) != "":
 		// A mention's question back, such as which of two things was
 		// meant: posted as the reply, and answered in the next mention.
@@ -278,8 +287,8 @@ func (t *triggerInbox) publish(ctx context.Context, ev inboxEvent, tok *githubTo
 		// The record may have been made with both answers lost: nothing
 		// was posted, so the run says it was refused, or a later lease
 		// would take the record for a post and skip the event.
-		log.Printf("triggers: %s: the control service did not record the post of %s (%v); the event is taken again later", ev.Subject, what, err)
 		t.finish(ctx, ev, inboxOutcome{State: runRefused})
+		t.retryUnposted(ctx, ev, fmt.Sprintf("the control service did not record the post of %s (%v)", what, err))
 		return
 	case state == postEarlier:
 		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
@@ -371,9 +380,11 @@ func (t *triggerInbox) finish(ctx context.Context, ev inboxEvent, o inboxOutcome
 }
 
 // unpost handles a post GitHub surely didn't take, whose record the event
-// holds: it acknowledges the event when GitHub refuses it for good, and
-// otherwise defers it, as long as GitHub limits the App's calls, which
-// takes the record back, so a later attempt runs the task again.
+// holds: it acknowledges the event when GitHub refuses it for good, defers
+// it as long as GitHub limits the App's calls, and otherwise gives it back
+// to try again. A deferral or retry says GitHub refused the post, which
+// the control service records as it takes the lease back, even if it
+// never heard how the run ended, so a later attempt runs the task again.
 func (t *triggerInbox) unpost(ctx context.Context, ev inboxEvent, what string, err error) {
 	var status *githubStatusError
 	if errors.As(err, &status) && status.permanent() {
@@ -381,11 +392,27 @@ func (t *triggerInbox) unpost(ctx context.Context, ev inboxEvent, what string, e
 		t.ack(ctx, ev)
 		return
 	}
-	wait := rateLimited(err)
-	if wait <= 0 {
-		wait = triggerBusyDefer
+	if wait := rateLimited(err); wait > 0 {
+		t.deferFor(ctx, ev, wait, fmt.Sprintf("%s was not posted (%v)", what, err))
+		return
 	}
-	t.deferFor(ctx, ev, wait, fmt.Sprintf("%s was not posted (%v)", what, err))
+	// Anything else, such as a refused connection, spends the attempt,
+	// so a failure that lasts doesn't run the task again and again until
+	// the event expires.
+	t.retryUnposted(ctx, ev, fmt.Sprintf("%s was not posted (%v)", what, err))
+}
+
+// retryUnposted is retry for an event whose recorded post GitHub surely
+// didn't take: the retry says so, and the control service records it as
+// it takes the lease back, even if it never heard how the run ended, so a
+// later attempt posts. A control service that takes no retry, such as one
+// from before retries, gets a deferral, which says so too: the lease
+// ending on its own would leave the post as maybe sent, and no attempt
+// would post it again.
+func (t *triggerInbox) retryUnposted(ctx context.Context, ev inboxEvent, why string) {
+	if !t.giveBack(ctx, ev, why, true) && ctx.Err() == nil {
+		t.deferFor(ctx, ev, retryDelay(ev), why)
+	}
 }
 
 // reviewedAlready reports whether ev is a review the pull request has: a
@@ -483,6 +510,54 @@ func (t *triggerInbox) deferFor(ctx context.Context, ev inboxEvent, wait time.Du
 	log.Printf("triggers: %s: %s; the event waits %s", ev.Subject, why, wait)
 }
 
+// retry gives ev back to the control service after the node failed to
+// handle it, why, to be taken again after retryDelay: the lease spent an
+// attempt, and the agent's later events need not wait for it to run out.
+// When the control service doesn't take it back (one from before retries,
+// out of reach, or the lease is gone), the event is taken again after its
+// lease, as before.
+func (t *triggerInbox) retry(ctx context.Context, ev inboxEvent, why string) {
+	t.giveBack(ctx, ev, why, false)
+}
+
+// giveBack is retry, saying whether GitHub refused the post the lease
+// recorded (inboxClient.retryLease); it reports whether the control
+// service took the lease back.
+func (t *triggerInbox) giveBack(ctx context.Context, ev inboxEvent, why string, refused bool) bool {
+	if ctx.Err() != nil {
+		// The lease was lost or the node is stopping.
+		log.Printf("triggers: %s: %s; the event is taken again after its lease", ev.Subject, why)
+		return false
+	}
+	wait := retryDelay(ev)
+	held, last, err := t.inbox.retryLease(ctx, ev.lease(), wait, refused)
+	switch {
+	case err != nil || !held:
+		log.Printf("triggers: %s: %s; the event is taken again after its lease (not given back: %v)", ev.Subject, why, err)
+		return false
+	case last:
+		log.Printf("triggers: %s: %s; that was the event's last try, and no node takes it again", ev.Subject, why)
+	default:
+		log.Printf("triggers: %s: %s; the event is taken again in %s", ev.Subject, why, wait)
+	}
+	return true
+}
+
+// retryDelay is how long ev waits after a failed attempt: triggerRetryFirst
+// after its first, four times as long after each one since, at most
+// triggerRetryMax.
+func retryDelay(ev inboxEvent) time.Duration {
+	n := max(ev.Counted, 1)
+	d := triggerRetryFirst
+	for range n - 1 {
+		if d >= triggerRetryMax {
+			break
+		}
+		d *= 4
+	}
+	return min(d, triggerRetryMax)
+}
+
 // skip acknowledges an event that starts no task, saying why.
 func (t *triggerInbox) skip(ctx context.Context, ev inboxEvent, code, why string) {
 	log.Printf("triggers: %s %s: no task: %s", ev.Event, ev.Subject, why)
@@ -522,8 +597,8 @@ func (t *triggerInbox) githubFailed(ctx context.Context, ev inboxEvent, what str
 		t.ack(ctx, ev)
 		return
 	}
-	log.Printf("triggers: %s: GitHub %s failed: %v; the event is taken again later", ev.Subject, what, err)
 	t.fail(ctx, ev, "github")
+	t.retry(ctx, ev, fmt.Sprintf("GitHub %s failed: %v", what, err))
 }
 
 func (t *triggerInbox) ack(ctx context.Context, ev inboxEvent) {

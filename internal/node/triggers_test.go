@@ -49,6 +49,18 @@ type fakeInbox struct {
 	deferStatus  int
 	deferred     []inboxLease
 	deferDelays  []int64
+	// retried are the leases given back after a failure, with their
+	// delays; retryStatus, when set, refuses retries with it.
+	retried      []inboxLease
+	retryDelays  []int64
+	retryRefused []bool
+	retryStatus  int
+	// finishStatus, when set, refuses finishes with it.
+	finishStatus int
+	// retryLast says each retry was its event's last try.
+	retryLast bool
+	// sources are the sources each pull named.
+	sources      [][]string
 	pullStatus   int
 	extendStatus int
 	tokens       int
@@ -119,9 +131,10 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 	mux.HandleFunc("POST /v1/node-inbox", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			signedFields
-			Agents []string `json:"agents"`
-			WaitMs int64    `json:"wait_ms"`
-			Max    int      `json:"max"`
+			Agents  []string `json:"agents"`
+			WaitMs  int64    `json:"wait_ms"`
+			Max     int      `json:"max"`
+			Sources []string `json:"sources"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox\n%s\n%s\n%d\n%s", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(req.Agents, ","))) {
@@ -136,6 +149,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.pulls = append(f.pulls, req.Agents)
 		f.maxes = append(f.maxes, req.Max)
+		f.sources = append(f.sources, req.Sources)
 		events := f.events
 		f.events = nil
 		if req.Max > 0 && len(events) > req.Max {
@@ -212,6 +226,48 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			}
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"deferred": req.Leases})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/retry", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases  []inboxLease `json:"leases"`
+			DelayMs int64        `json:"delay_ms"`
+			Refused bool         `json:"refused"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		s := make([]string, len(req.Leases))
+		for i, l := range req.Leases {
+			s[i] = fmt.Sprintf("%d:%d", l.ID, l.Attempt)
+		}
+		payload := fmt.Sprintf("agentiscale-node-inbox-retry\n%s\n%s\n%d\n%s\n%d", req.NetworkID, req.PeerID, req.TimestampMs, strings.Join(s, ","), req.DelayMs)
+		if req.Refused {
+			payload += "\nrefused"
+		}
+		if !f.verify(req.signedFields, payload) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.retryStatus != 0 {
+			writeTestJSON(w, f.retryStatus, map[string]string{"error": "not found"})
+			return
+		}
+		f.retried = append(f.retried, req.Leases...)
+		f.retryDelays = append(f.retryDelays, req.DelayMs)
+		f.retryRefused = append(f.retryRefused, req.Refused)
+		// The post the lease recorded ends refused when the node says
+		// GitHub refused it, and unknown otherwise, unless it ended.
+		for _, l := range req.Leases {
+			if _, done := f.outcomes[l.ID]; f.recorded[l.ID] == l.Attempt && !done {
+				f.outcomes[l.ID] = map[bool]string{true: "refused", false: "unknown"}[req.Refused]
+			}
+		}
+		out := []map[string]any{}
+		for _, l := range req.Leases {
+			out = append(out, map[string]any{"id": l.ID, "attempt": l.Attempt, "not_before": time.Now(), "last": f.retryLast})
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"retried": out})
 	})
 	mux.HandleFunc("POST /v1/node-inbox/post", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -296,6 +352,10 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.finishStatus != 0 {
+			writeTestJSON(w, f.finishStatus, map[string]string{"error": "unavailable"})
+			return
+		}
 		l := req.Leases[0]
 		if ended {
 			f.ended = append(f.ended, o.State+":"+o.Reason)
@@ -1078,7 +1138,9 @@ func permissionStatus(next http.Handler, status int) http.Handler {
 }
 
 // What happens to an event when a step fails: refused for good, it is
-// acknowledged and dropped; out of reach, it stays for another lease.
+// acknowledged and dropped; out of reach, it is given back to be taken
+// again after a wait (retried), or deferred while the runtime's account is
+// out of its limit, which spends no attempt.
 func TestTriggerFailures(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -1087,31 +1149,36 @@ func TestTriggerFailures(t *testing.T) {
 		posts int
 		// ended is how the run ended when it posted nothing.
 		ended string
+		// back is how the event went back: "retried", "deferred" or "".
+		back string
 	}{
-		{"no token for the event", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusConflict }, true, 0, "failed:no_token"},
-		{"control service failing", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusBadGateway }, false, 0, "failed:token"},
-		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token"},
-		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task"},
-		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer"},
+		{"no token for the event", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusConflict }, true, 0, "failed:no_token", ""},
+		{"control service failing", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusBadGateway }, false, 0, "failed:token", "retried"},
+		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token", "retried"},
+		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task", "retried"},
+		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer", ""},
 		// A review that asks a question back has no one to answer it.
 		{"a question back", func(h *triggerHarness) {
 			h.runner.done, h.runner.err = false, &taskQuestion{task: "t", question: "Which file do you mean?"}
-		}, true, 0, "failed:no_answer"},
+		}, true, 0, "failed:no_answer", ""},
 		// A runtime that stopped on an error says so. Its account's limit
-		// lasts hours or days: the event is dropped. Any other error is
+		// lasts hours: the event waits, deferred. Any other error is
 		// taken again.
 		{"runtime out of usage", func(h *triggerHarness) {
 			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "codex exec: exit status 1: You’ve hit your usage limit. Upgrade to Pro"}
-		}, true, 0, "failed:runtime_limit"},
+		}, false, 0, "failed:runtime_limit", "deferred"},
 		{"runtime failing", func(h *triggerHarness) {
 			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "API Error: 529 Overloaded"}
-		}, false, 0, "failed:runtime"},
-		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, ""},
+		}, false, 0, "failed:runtime", "retried"},
+		{"GitHub failing on a read", func(h *triggerHarness) {
+			h.gh.srv.Config.Handler = permissionStatus(h.gh.srv.Config.Handler, http.StatusBadGateway)
+		}, false, 0, "failed:github", "retried"},
+		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, "", ""},
 		// GitHub may have taken a post it failed on: it counts as posted.
-		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0, ""},
+		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0, "", ""},
 		// Nothing is posted that the control service didn't record.
-		{"control service not recording the post", func(h *triggerHarness) { h.inbox.postStatus = http.StatusBadGateway }, false, 0, ""},
-		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0, ""},
+		{"control service not recording the post", func(h *triggerHarness) { h.inbox.postStatus = http.StatusBadGateway }, false, 0, "", "retried"},
+		{"GitHub forbids the App", func(h *triggerHarness) { h.gh.postStatus = http.StatusForbidden }, true, 0, "", ""},
 	} {
 		h := newTriggerHarness(t)
 		c.setup(h)
@@ -1122,6 +1189,78 @@ func TestTriggerFailures(t *testing.T) {
 		if got := strings.Join(h.inbox.endedRuns(), ","); got != c.ended {
 			t.Fatalf("%s: runs ended %q, want %q", c.name, got, c.ended)
 		}
+		back := ""
+		switch {
+		case len(h.inbox.retried) == 1 && len(h.inbox.deferred) == 0:
+			back = "retried"
+		case len(h.inbox.deferred) == 1 && len(h.inbox.retried) == 0:
+			back = "deferred"
+			if c.back == back && h.inbox.deferDelays[0] != triggerLimitDefer.Milliseconds() {
+				t.Fatalf("%s: deferred %dms", c.name, h.inbox.deferDelays[0])
+			}
+		case len(h.inbox.deferred)+len(h.inbox.retried) > 0:
+			back = fmt.Sprintf("retried %v, deferred %v", h.inbox.retried, h.inbox.deferred)
+		}
+		if back != c.back {
+			t.Fatalf("%s: went back %q, want %q", c.name, back, c.back)
+		}
+	}
+}
+
+// An event of a source the node doesn't read, which a control service from
+// before pulls named their sources can still hand out, goes back for a
+// node that reads it, spending no attempt, rather than being dropped; a
+// GitHub event the node can't make sense of is dropped.
+func TestTriggerGivesBackEventsOfOtherSources(t *testing.T) {
+	h := newTriggerHarness(t)
+	ev := prEvent(4, nil)
+	ev.Source = "jira"
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.inbox.ackedLeases()) != 0 || len(h.inbox.deferred) != 1 || h.inbox.deferDelays[0] != triggerRetryMax.Milliseconds() || len(h.runner.tasks) != 0 {
+		t.Fatalf("other source: acked %v deferred %v %v tasks %d", h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.deferDelays, len(h.runner.tasks))
+	}
+	h = newTriggerHarness(t)
+	bad := prEvent(5, nil)
+	bad.Data = json.RawMessage(`{"number": 0}`)
+	h.t.handleAll(context.Background(), []inboxEvent{bad})
+	if len(h.inbox.ackedLeases()) != 1 || len(h.inbox.deferred) != 0 || strings.Join(h.inbox.endedRuns(), ",") != "failed:unreadable" {
+		t.Fatalf("unreadable GitHub event: acked %v deferred %v runs %v", h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.endedRuns())
+	}
+}
+
+// An event the node failed to handle waits longer after each attempt it
+// spent: a minute after the first, four times as long after each since,
+// at most an hour; a control service from before retries leaves it to its
+// lease.
+func TestTriggerRetriesBackOff(t *testing.T) {
+	for counted, want := range map[int]time.Duration{0: time.Minute, 1: time.Minute, 2: 4 * time.Minute, 3: 16 * time.Minute, 4: time.Hour, 5: time.Hour, 50: time.Hour} {
+		if got := retryDelay(inboxEvent{Counted: counted}); got != want {
+			t.Errorf("after %d attempts: %s, want %s", counted, got, want)
+		}
+	}
+	h := newTriggerHarness(t)
+	h.runner.err = errors.New("unreachable")
+	ev := prEvent(4, nil)
+	ev.Counted = 3
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.inbox.retried) != 1 || h.inbox.retried[0] != ev.lease() || h.inbox.retryDelays[0] != (16*time.Minute).Milliseconds() {
+		t.Fatalf("retried %v %v", h.inbox.retried, h.inbox.retryDelays)
+	}
+	// The control service says when a retry was the event's last try.
+	for _, last := range []bool{false, true} {
+		h = newTriggerHarness(t)
+		h.inbox.retryLast = last
+		held, gotLast, err := h.t.inbox.retryLease(context.Background(), inboxLease{ID: 9, Attempt: 5}, time.Minute, false)
+		if err != nil || !held || gotLast != last {
+			t.Fatalf("retry, last %v: held %v last %v (%v)", last, held, gotLast, err)
+		}
+	}
+	h = newTriggerHarness(t)
+	h.runner.err = errors.New("unreachable")
+	h.inbox.retryStatus = http.StatusNotFound
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(4, nil)})
+	if len(h.inbox.ackedLeases()) != 0 || len(h.inbox.deferred) != 0 {
+		t.Fatalf("old control service: acked %v deferred %v", h.inbox.ackedLeases(), h.inbox.deferred)
 	}
 }
 
@@ -1239,9 +1378,9 @@ func TestTriggerInboxStopsTasksWhenGone(t *testing.T) {
 	}
 }
 
-// The node pulls whenever a worker is free, for as many events as are: a
-// long task holds up only its own worker, and an event for another agent
-// runs meanwhile.
+// The node pulls whenever a worker is free, for as many events as are, and
+// only for agents that run no task: a long task holds up only its own
+// worker and agent, and an event for another agent runs meanwhile.
 func TestTriggerInboxRefillsWorkers(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.t.agents = func() []triggerAgent {
@@ -1285,6 +1424,17 @@ func TestTriggerInboxRefillsWorkers(t *testing.T) {
 	defer h.inbox.mu.Unlock()
 	if h.inbox.maxes[0] != triggerWorkers || !slices.Contains(h.inbox.maxes, 1) || slices.Contains(h.inbox.maxes, 0) {
 		t.Fatalf("pulled for %v events", h.inbox.maxes)
+	}
+	// While the first agent runs its task, the node pulls only for the
+	// other: the busy agent's events wait in the control service's queue.
+	// Each pull names the sources the node reads.
+	if !slices.Equal(h.inbox.pulls[0], []string{"reviewer", "writer"}) || !slices.Equal(h.inbox.pulls[len(h.inbox.pulls)-1], []string{"writer"}) {
+		t.Fatalf("pulled for %v", h.inbox.pulls)
+	}
+	for _, src := range h.inbox.sources {
+		if !slices.Equal(src, triggerSources) {
+			t.Fatalf("pulls named sources %v", h.inbox.sources)
+		}
 	}
 }
 

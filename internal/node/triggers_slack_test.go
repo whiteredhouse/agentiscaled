@@ -215,7 +215,7 @@ func TestTriggerSlackMentionRead(t *testing.T) {
 		!strings.Contains(h.runner.tasks[0], "is the build red?") || !strings.Contains(h.runner.tasks[0], "<@U0BOT> why?") {
 		t.Fatalf("resumed: reads %v tasks %d", h.inbox.slackReads, len(h.runner.tasks))
 	}
-	if h.t.slackKept(1).page != nil {
+	if h.t.slackKept(slackEventOf(1, nil)).page != nil {
 		t.Fatal("the first page is still kept after the answer")
 	}
 }
@@ -260,7 +260,7 @@ func TestTriggerSlackAnswerKept(t *testing.T) {
 			!slices.Equal(h.inbox.slackReads, []string{"thread", "mention"}) {
 			t.Fatalf("%s, next attempt: tasks %d replies %v outcome %q reads %v", c.name, len(h.runner.tasks), h.inbox.slackReplies, h.inbox.outcomes[1], h.inbox.slackReads)
 		}
-		if h.t.slackKept(1).answer != "" {
+		if h.t.slackKept(slackEventOf(1, nil)).answer != "" {
 			t.Fatalf("%s: the answer is still kept", c.name)
 		}
 	}
@@ -274,8 +274,8 @@ func TestTriggerSlackKeptAnswerMentionGone(t *testing.T) {
 	h.inbox.replyStatus = http.StatusServiceUnavailable
 	h.inbox.replyRetryAfter = "30"
 	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
-	if len(h.inbox.deferred) != 1 || h.t.slackKept(1).answer == "" {
-		t.Fatalf("deferred %v kept %q", h.inbox.deferred, h.t.slackKept(1).answer)
+	if len(h.inbox.deferred) != 1 || h.t.slackKept(slackEventOf(1, nil)).answer == "" {
+		t.Fatalf("deferred %v kept %q", h.inbox.deferred, h.t.slackKept(slackEventOf(1, nil)).answer)
 	}
 	h.inbox.mu.Lock()
 	h.inbox.replyStatus = 0
@@ -284,8 +284,46 @@ func TestTriggerSlackKeptAnswerMentionGone(t *testing.T) {
 	again := slackEventOf(1, nil)
 	again.Attempt = 2
 	h.t.handleAll(context.Background(), []inboxEvent{again})
-	if len(h.inbox.slackReplies) != 0 || len(h.runner.tasks) != 1 || h.t.slackKept(1).answer != "" ||
+	if len(h.inbox.slackReplies) != 0 || len(h.runner.tasks) != 1 || h.t.slackKept(slackEventOf(1, nil)).answer != "" ||
 		!slices.Contains(h.inbox.endedRuns(), "skipped:gone") {
 		t.Fatalf("replies %v tasks %d ended %v", h.inbox.slackReplies, len(h.runner.tasks), h.inbox.endedRuns())
+	}
+}
+
+// A kept answer is the agent's that gave it: an event a rule change moved
+// to another agent on the node runs that agent's task, rather than post
+// the first agent's answer. It is kept through the longest wait before
+// the next attempt.
+func TestTriggerSlackKeptAnswerIsTheAgents(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.t.agents = func() []triggerAgent {
+		return []triggerAgent{{ID: "reviewer", Name: "reviewer"}, {ID: "writer", Name: "writer"}}
+	}
+	slackThreadOf(h)
+	h.inbox.replyStatus = http.StatusServiceUnavailable
+	h.inbox.replyRetryAfter = "30"
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if len(h.inbox.deferred) != 1 || h.t.slackKept(slackEventOf(1, nil)).answer == "" {
+		t.Fatalf("deferred %v kept %q", h.inbox.deferred, h.t.slackKept(slackEventOf(1, nil)).answer)
+	}
+	h.t.mu.Lock()
+	k := h.t.slackKeeps[1]
+	k.at = k.at.Add(-triggerRetryMax)
+	h.t.slackKeeps[1] = k
+	h.t.mu.Unlock()
+	if h.t.slackKept(slackEventOf(1, nil)).answer == "" {
+		t.Fatal("the answer was not kept through the longest retry wait")
+	}
+	h.inbox.mu.Lock()
+	h.inbox.replyStatus = 0
+	h.inbox.mu.Unlock()
+	moved := slackEventOf(1, nil)
+	moved.Agent, moved.Attempt = "writer", 2
+	if h.t.slackKept(moved).answer != "" {
+		t.Fatal("the moved event sees the first agent's answer")
+	}
+	h.t.handleAll(context.Background(), []inboxEvent{moved})
+	if len(h.runner.tasks) != 2 || h.runner.agentIDs[1] != "writer" || len(h.inbox.slackReplies) != 1 || h.inbox.outcomes[1] != "posted" {
+		t.Fatalf("moved: tasks %d agents %v replies %v outcome %q", len(h.runner.tasks), h.runner.agentIDs, h.inbox.slackReplies, h.inbox.outcomes[1])
 	}
 }
