@@ -259,7 +259,8 @@ network and how: which tools to use, what to put in the request, how to follow
 the task and answer its questions, and what to do when it fails. It covers the
 `agentiscale` MCP server, the `agentiscale-network` server of a hosted agent and
 `agentiscaled task send` in a shell. `agentiscaled up` offers to install it in a
-terminal (`up -skill` without asking). To install it yourself:
+terminal (`up -skill` without asking); Claude Code gets it in the agentiscale
+plugin described below. To install it yourself:
 
 ```sh
 agentiscaled skill install          # the shared ~/.agents/skills (Codex and others)
@@ -340,11 +341,22 @@ client.
 The plugin brings the skill too. Remove a copy installed apart only once every
 client and hosted agent that reads it has the skill another way: Codex and
 other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
-and hosted agents read them as below. Where Claude Code has the plugin turned on
-for your user, installed with `claude plugin install` or synced from your
-claude.ai account, `up` neither offers nor installs the skill for it,
-and it says so when a copy in `~/.claude/skills` makes Claude Code load the
-skill twice. It still keeps a copy it installed current until you remove it.
+and hosted agents read them as below.
+
+`up` installs the plugin for Claude Code when it installs the skill (`up
+-skill`, or yes to its question) and your node uses the default data directory,
+which the plugin's server reaches: it adds the `whiteredhouse` marketplace and
+runs `claude plugin install agentiscale@whiteredhouse --scope user`. If that
+fails, or your node uses another data directory, Claude Code gets a copy of the
+skill in `~/.claude/skills` as before. Each later `up` brings a plugin from a
+marketplace up to its own version once the marketplace has it. Where Claude
+Code already has the plugin turned on for your user, installed with
+`claude plugin install` or synced from your claude.ai account, `up` neither
+offers nor installs a copy, and says so when a copy in `~/.claude/skills` makes
+Claude Code load the skill twice. It keeps a copy it installed current until
+you remove it. A hosted Claude Code agent that runs with your configuration
+loads your plugins too, and with them your own agentiscale MCP server, as
+[Agents call other agents](#agents-call-other-agents) says.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.

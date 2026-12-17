@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -426,6 +427,162 @@ func TestSkillStepWithPlugin(t *testing.T) {
 			s.run(io.Discard)
 			if !currentSkill(t, claudeDir) {
 				t.Error("-skill did not install the copy")
+			}
+		})
+	}
+}
+
+// claudeWithPlugins puts a claude on PATH whose plugin list prints the plugins it
+// has, list at first. Its plugin install and plugin update run install and
+// update, shell lines that may write the new list with have '<json>' or
+// fail. It returns the file each call's arguments are written to.
+func claudeWithPlugins(t *testing.T, list, install, update string) string {
+	t.Helper()
+	dir := t.TempDir()
+	state, calls := filepath.Join(dir, "plugins"), filepath.Join(dir, "calls")
+	if list != "" {
+		write(t, state, list+"\n")
+	}
+	// Builtins only: PATH holds nothing else.
+	script := "#!/bin/sh\n" +
+		"have() { printf '%s\\n' \"$1\" > '" + state + "'; }\n" +
+		"printf '%s\\n' \"$*\" >> '" + calls + "'\n" +
+		"case \"$*\" in\n" +
+		"'plugin list --json') if [ -f '" + state + "' ]; then read -r l < '" + state + "'; printf '%s\\n' \"$l\"; else printf '[]\\n'; fi ;;\n" +
+		"'plugin install agentiscale@whiteredhouse --scope user') " + install + " ;;\n" +
+		"'plugin update agentiscale@whiteredhouse --scope user') " + update + " ;;\n" +
+		"esac\n"
+	bin := filepath.SplitList(os.Getenv("PATH"))[0]
+	write(t, filepath.Join(bin, "claude"), script)
+	if err := os.Chmod(filepath.Join(bin, "claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return calls
+}
+
+func claudeCalls(t *testing.T, calls string) string {
+	t.Helper()
+	b, _ := os.ReadFile(calls)
+	return string(b)
+}
+
+// With the node in the default data directory, up installs the plugin for
+// Claude Code in place of a copy of the skill.
+func TestSkillStepInstallsPlugin(t *testing.T) {
+	const installed = `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"user","enabled":true}]`
+	t.Run("plugin", func(t *testing.T) {
+		claudeDir, codexDir := withSkillHome(t, "codex")
+		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
+		var out bytes.Buffer
+		s.run(&out)
+		if currentSkill(t, claudeDir) || !currentSkill(t, codexDir) {
+			t.Errorf("claude copy %v, codex copy %v; want the plugin for Claude Code and a copy for Codex\n%s", currentSkill(t, claudeDir), currentSkill(t, codexDir), &out)
+		}
+		if got := claudeCalls(t, calls); !strings.Contains(got, "plugin marketplace add whiteredhouse/agent-plugins\nplugin install agentiscale@whiteredhouse --scope user\n") {
+			t.Errorf("claude calls:\n%s", got)
+		}
+		if !strings.Contains(out.String(), "Claude Code: installed the agentiscale plugin") {
+			t.Errorf("output %q", &out)
+		}
+	})
+	t.Run("install fails", func(t *testing.T) {
+		claudeDir, _ := withSkillHome(t)
+		claudeWithPlugins(t, "", "printf 'no network\\n' >&2; exit 1", "")
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
+		var out bytes.Buffer
+		s.run(&out)
+		if !currentSkill(t, claudeDir) {
+			t.Errorf("no copy after the plugin failed:\n%s", &out)
+		}
+		if !strings.Contains(out.String(), "did not install") || !strings.Contains(out.String(), "no network") {
+			t.Errorf("did not say why the plugin did not install: %q", &out)
+		}
+	})
+	t.Run("installed but not listed", func(t *testing.T) {
+		claudeDir, _ := withSkillHome(t)
+		claudeWithPlugins(t, "", ":", "")
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
+		s.run(io.Discard)
+		if !currentSkill(t, claudeDir) {
+			t.Error("no copy when the plugin does not show up")
+		}
+	})
+	t.Run("node in another data directory", func(t *testing.T) {
+		claudeDir, _ := withSkillHome(t)
+		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
+		s := skillStep{targets: skillTargets(), install: true}
+		s.run(io.Discard)
+		if !currentSkill(t, claudeDir) || strings.Contains(claudeCalls(t, calls), "install") {
+			t.Errorf("the plugin's server would reach another node; calls:\n%s", claudeCalls(t, calls))
+		}
+	})
+	t.Run("copy already there", func(t *testing.T) {
+		claudeDir, _ := withSkillHome(t)
+		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
+		staleSkill(t, claudeDir)
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
+		s.run(io.Discard)
+		if !currentSkill(t, claudeDir) || strings.Contains(claudeCalls(t, calls), "install") {
+			t.Errorf("an owner with a copy keeps it, current; calls:\n%s", claudeCalls(t, calls))
+		}
+	})
+	t.Run("offer", func(t *testing.T) {
+		withSkillHome(t, "codex")
+		claudeWithPlugins(t, "", "", "")
+		for _, plugin := range []bool{false, true} {
+			s := skillStep{targets: skillTargets(), plugin: plugin}
+			var out bytes.Buffer
+			yes, err := s.offer(&wizard{in: bufio.NewReader(strings.NewReader("\n")), out: &out})
+			if err != nil || !yes {
+				t.Fatalf("offer: %v, %v", yes, err)
+			}
+			if !strings.Contains(out.String(), "Install the agentiscale skill for Claude Code and Codex") {
+				t.Errorf("plugin=%v: %q", plugin, &out)
+			}
+			if strings.Contains(out.String(), "agentiscale MCP server") != plugin {
+				t.Errorf("plugin=%v: the offer should name the plugin's MCP server only when it installs the plugin: %q", plugin, &out)
+			}
+		}
+	})
+}
+
+// up keeps the plugin at its own version, as it keeps its copies of the
+// skill.
+func TestSkillStepUpdatesPlugin(t *testing.T) {
+	plugin := func(id, version string) string {
+		return `[{"id":"` + id + `","version":"` + version + `","scope":"user","enabled":true}]`
+	}
+	old := ReleaseVersion
+	t.Cleanup(func() { ReleaseVersion = old })
+	for _, tc := range []struct {
+		name, release, list, update string
+		wantCalls, wantOut          string
+	}{
+		{"older", "0.34.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "have '" + plugin("agentiscale@whiteredhouse", "0.34.0") + "'",
+			"plugin marketplace update whiteredhouse\nplugin update agentiscale@whiteredhouse --scope user\n", "updated the agentiscale plugin to 0.34.0"},
+		{"not in the marketplace yet", "0.34.0", plugin("agentiscale@whiteredhouse", "0.33.0"), ":",
+			"plugin update", "does not offer a newer one yet"},
+		{"update fails", "0.34.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "exit 1",
+			"plugin update", "did not update"},
+		{"current", "0.33.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
+		{"newer", "0.32.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
+		{"dev build", "dev", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
+		{"synced", "0.34.0", plugin("agentiscale@synced", "0.33.0"), "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withSkillHome(t)
+			calls := claudeWithPlugins(t, tc.list, "", tc.update)
+			ReleaseVersion = tc.release
+			s := skillStep{targets: skillTargets(), plugin: true}
+			var out bytes.Buffer
+			s.run(&out)
+			got := strings.TrimPrefix(claudeCalls(t, calls), "plugin list --json\n")
+			if tc.wantCalls == "" && strings.Contains(got, "update") || !strings.Contains(got, tc.wantCalls) {
+				t.Errorf("claude calls:\n%s\nwant %q", got, tc.wantCalls)
+			}
+			if !strings.Contains(out.String(), tc.wantOut) || tc.wantOut == "" && out.Len() != 0 {
+				t.Errorf("output %q, want %q", &out, tc.wantOut)
 			}
 		})
 	}
