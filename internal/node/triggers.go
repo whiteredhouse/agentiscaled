@@ -176,6 +176,10 @@ type inboxEvent struct {
 	// (inboxOutcome.Threads and Resolve): the node reports them when it
 	// finishes the run, and the control service resolves them.
 	KeepsThreads bool `json:"keeps_threads,omitempty"`
+	// GitHubPosts says the control service posts a GitHub event's answer
+	// (inboxClient.githubPost): the node asks only for a read-only token
+	// and posts nothing to GitHub itself.
+	GitHubPosts bool `json:"github_posts,omitempty"`
 }
 
 func (e inboxEvent) lease() inboxLease { return inboxLease{ID: e.ID, Attempt: e.Attempt} }
@@ -386,6 +390,9 @@ type inboxRun struct {
 	Commit   string `json:"commit,omitempty"`
 	Diff     string `json:"diff,omitempty"`
 	Comments int    `json:"comments,omitempty"`
+	// Relayed says the control service posts the output for the node
+	// (inboxClient.githubPost), which posts nothing itself.
+	Relayed bool `json:"relayed,omitempty"`
 }
 
 // post records, with lease, the run whose output the node posts now,
@@ -398,8 +405,12 @@ func (c inboxClient) post(ctx context.Context, lease inboxLease, r inboxRun) (st
 	}
 	leases := []inboxLease{lease}
 	_, err := c.call(ctx, "/v1/node-inbox/post", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases),
+		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases),
 			"\n%s\n%s\n%s\n%d", r.Kind, r.Commit, r.Diff, r.Comments)
+		if r.Relayed {
+			b = append(b, "\nrelayed"...)
+		}
+		return b
 	}, map[string]any{"leases": leases, "run": r}, &out)
 	return out.State, err
 }
@@ -460,13 +471,25 @@ type githubToken struct {
 	Repository string    `json:"repository"`
 }
 
-// token gets a token for the event of lease.
-func (c inboxClient) token(ctx context.Context, lease inboxLease) (githubToken, error) {
+// tokenRead is the access a node asks for to get a read-only token.
+const tokenRead = "read"
+
+// token gets a token for the event of lease: read-only for access
+// tokenRead, or, for "", one that may also comment on pull requests.
+func (c inboxClient) token(ctx context.Context, lease inboxLease, access string) (githubToken, error) {
 	var out githubToken
 	leases := []inboxLease{lease}
+	body := map[string]any{"leases": leases}
+	if access != "" {
+		body["access"] = access
+	}
 	_, err := c.call(ctx, "/v1/node-inbox/token", func(pid string, ts int64) []byte {
-		return inboxLeasesPayload("agentiscale-node-inbox-token", c.network, pid, ts, leases)
-	}, map[string]any{"leases": leases}, &out)
+		b := inboxLeasesPayload("agentiscale-node-inbox-token", c.network, pid, ts, leases)
+		if access != "" {
+			b = fmt.Appendf(b, "\n%s", access)
+		}
+		return b
+	}, body, &out)
 	if err == nil && (out.Token == "" || out.Repository == "") {
 		err = errors.New("control service: token answer without a token")
 	}
