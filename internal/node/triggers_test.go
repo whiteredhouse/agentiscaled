@@ -550,6 +550,8 @@ type fakeGitHub struct {
 	pulls  int
 	onPull func(n int)
 	posts  int
+	// commentPages counts the reads of the conversation's pages.
+	commentPages int
 	// limited posts are refused as rate limited, with limit's headers.
 	limited int
 	limit   http.Header
@@ -851,7 +853,13 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": nodes}}}}})
 	})
 	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews", list(&f.reviews))
-	mux.HandleFunc("GET /repos/acme/app/issues/7/comments", list(&f.comments))
+	listComments := list(&f.comments)
+	mux.HandleFunc("GET /repos/acme/app/issues/7/comments", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.commentPages++
+		f.mu.Unlock()
+		listComments(w, r)
+	})
 	mux.HandleFunc("GET /repos/acme/app/issues/7", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -1043,27 +1051,35 @@ func TestTriggerCommentReadsConversation(t *testing.T) {
 // back: the comments right before the mention, however many came before
 // them.
 func TestTriggerCommentReadsLongConversation(t *testing.T) {
-	h := newTriggerHarness(t)
-	// The mention is comment 99, the 1,050th of 1,100.
-	for i := 1; i <= 1100; i++ {
-		id := 2000 + i
-		if i == 1050 {
-			id = 99
-		} else if i < 1050 {
-			id = i - 1050 + 99
+	for _, c := range []struct{ total, at int }{
+		{1100, 1050}, {2100, 1050}, {2100, 30}, {2100, 2100}, {100000, 50000}, {100000, 21}, {250, 5},
+	} {
+		h := newTriggerHarness(t)
+		// The mention is comment 99, the at-th of total, IDs rising.
+		for i := 1; i <= c.total; i++ {
+			id := i - c.at + 99
+			if i > c.at {
+				id += 1000000
+			}
+			h.gh.comments = append(h.gh.comments, map[string]string{"id": strconv.Itoa(id), "body": fmt.Sprintf("Comment %06d", i), "login": "octocat", "user_type": "User"})
 		}
-		h.gh.comments = append(h.gh.comments, map[string]string{"id": strconv.Itoa(id), "body": fmt.Sprintf("Comment %04d", i), "login": "octocat", "user_type": "User"})
-	}
-	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
-	ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
-	h.t.handleAll(context.Background(), []inboxEvent{ev})
-	if len(h.runner.tasks) != 1 {
-		t.Fatalf("tasks %d", len(h.runner.tasks))
-	}
-	task := h.runner.tasks[0]
-	if !strings.Contains(task, "the latest 20 comments") || !strings.Contains(task, "Comment 1030") || !strings.Contains(task, "Comment 1049") ||
-		strings.Contains(task, "Comment 1029") || strings.Contains(task, "Comment 1050") || strings.Contains(task, "Comment 1000\n") {
-		t.Fatalf("task:\n%s", task)
+		b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+		ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+		h.t.handleAll(context.Background(), []inboxEvent{ev})
+		if len(h.runner.tasks) != 1 {
+			t.Fatalf("%v: tasks %d", c, len(h.runner.tasks))
+		}
+		task := h.runner.tasks[0]
+		first := max(1, c.at-20)
+		want := c.at - first
+		if !strings.Contains(task, fmt.Sprintf("the latest %d comments", want)) ||
+			!strings.Contains(task, fmt.Sprintf("Comment %06d\n", first)) || !strings.Contains(task, fmt.Sprintf("Comment %06d\n", c.at-1)) ||
+			strings.Contains(task, fmt.Sprintf("Comment %06d\n", first-1)) || strings.Contains(task, fmt.Sprintf("Comment %06d\n", c.at)) {
+			t.Fatalf("%v: task:\n%s", c, task)
+		}
+		if h.gh.commentPages > maxConversationSearch {
+			t.Fatalf("%v: %d pages read", c, h.gh.commentPages)
+		}
 	}
 }
 
