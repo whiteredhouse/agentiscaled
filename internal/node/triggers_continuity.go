@@ -446,14 +446,27 @@ func (t *triggerInbox) conversation(ctx context.Context, ev inboxEvent, tok *git
 
 // conversationBefore reads the latest maxConversation comments of pull
 // request number's conversation before comment id, oldest first, the
-// App's own and other apps' among them.
+// App's own and other apps' among them. GitHub lists the comments oldest
+// first, so it reads the pages from the last back, as the conversation's
+// count gives them, until it has the comments before the mention or has
+// read maxConversationPages: however long the conversation, it reads
+// around the mention, not from the start.
 func (g githubAPI) conversationBefore(ctx context.Context, tok githubToken, number int, id int64) ([]earlierComment, error) {
-	// GitHub lists the comments oldest first, so the pages up to the
-	// comment are read to keep the latest before it; a conversation past
-	// maxConversationPages pages keeps the latest of those.
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/%d", repoPath(tok.Repository), number), "application/vnd.github+json", nil, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	var issue struct {
+		Comments *int `json:"comments"`
+	}
+	if err := json.Unmarshal(b, &issue); err != nil || issue.Comments == nil || *issue.Comments < 0 {
+		return nil, errors.New("unreadable pull request")
+	}
 	const perPage = 100
+	// A comment written since the count was read starts a page past it.
+	last := *issue.Comments/perPage + 1
 	var out []earlierComment
-	for page := 1; page <= maxConversationPages; page++ {
+	for page, read := last, 0; page >= 1 && read < maxConversationPages && len(out) < maxConversation; page, read = page-1, read+1 {
 		q := url.Values{"per_page": {strconv.Itoa(perPage)}, "page": {strconv.Itoa(page)}}
 		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/%d/comments?%s", repoPath(tok.Repository), number, q.Encode()), "application/vnd.github+json", nil, 16<<20)
 		if err != nil {
@@ -470,24 +483,20 @@ func (g githubAPI) conversationBefore(ctx context.Context, tok githubToken, numb
 		if err := json.Unmarshal(b, &items); err != nil {
 			return nil, fmt.Errorf("unreadable comments: %w", err)
 		}
+		var before []earlierComment
 		for _, it := range items {
 			if it.ID >= id {
-				return out, nil
+				break
 			}
 			c := earlierComment{Author: "ghost", Body: cut(unmarkAnswer(it.Body), maxEarlierComment)}
 			if it.User != nil {
 				c.Author, c.Bot = it.User.Login, it.User.Type == "Bot"
 			}
-			out = append(out, c)
-			if len(out) > maxConversation {
-				out = out[len(out)-maxConversation:]
-			}
+			before = append(before, c)
 		}
-		if len(items) < perPage {
-			break
-		}
+		out = append(before, out...)
 	}
-	return out, nil
+	return out[max(0, len(out)-maxConversation):], nil
 }
 
 // conversationSince reads what people, not bots, wrote in pull request

@@ -852,6 +852,11 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 	})
 	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews", list(&f.reviews))
 	mux.HandleFunc("GET /repos/acme/app/issues/7/comments", list(&f.comments))
+	mux.HandleFunc("GET /repos/acme/app/issues/7", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, map[string]any{"number": 7, "comments": len(f.comments)})
+	})
 	mux.HandleFunc("POST /repos/acme/app/pulls/7/reviews", post(&f.reviews))
 	mux.HandleFunc("POST /repos/acme/app/issues/7/comments", post(&f.comments))
 	f.srv = httptest.NewServer(mux)
@@ -1030,6 +1035,34 @@ func TestTriggerCommentReadsConversation(t *testing.T) {
 	asked, comment := strings.Index(task, "@agentiscale-net[bot] (an app):\nWhich retry do you mean?"), strings.Index(task, "Comment by @hubot")
 	if !strings.Contains(task, "the latest 2 comments") || !strings.Contains(task, "@octocat:\nCan you check the retry?") || asked < 0 || asked > comment ||
 		strings.Contains(task, "written after the mention") || !strings.Contains(task, "it may answer a question you asked there") {
+		t.Fatalf("task:\n%s", task)
+	}
+}
+
+// A long conversation is read around the mention, from its newest pages
+// back: the comments right before the mention, however many came before
+// them.
+func TestTriggerCommentReadsLongConversation(t *testing.T) {
+	h := newTriggerHarness(t)
+	// The mention is comment 99, the 1,050th of 1,100.
+	for i := 1; i <= 1100; i++ {
+		id := 2000 + i
+		if i == 1050 {
+			id = 99
+		} else if i < 1050 {
+			id = i - 1050 + 99
+		}
+		h.gh.comments = append(h.gh.comments, map[string]string{"id": strconv.Itoa(id), "body": fmt.Sprintf("Comment %04d", i), "login": "octocat", "user_type": "User"})
+	}
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+	ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.runner.tasks) != 1 {
+		t.Fatalf("tasks %d", len(h.runner.tasks))
+	}
+	task := h.runner.tasks[0]
+	if !strings.Contains(task, "the latest 20 comments") || !strings.Contains(task, "Comment 1030") || !strings.Contains(task, "Comment 1049") ||
+		strings.Contains(task, "Comment 1029") || strings.Contains(task, "Comment 1050") || strings.Contains(task, "Comment 1000\n") {
 		t.Fatalf("task:\n%s", task)
 	}
 }
