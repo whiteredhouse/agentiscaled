@@ -155,7 +155,7 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 		t.retry(ctx, ev, "its agent takes no events here now")
 		return
 	}
-	if kept := t.slackKept(ev.ID); kept.answer != "" {
+	if kept := t.slackKept(ev); kept.answer != "" {
 		// An earlier attempt's answer Slack held up: post it, if the
 		// mention is still there to answer.
 		mention, _, err := t.inbox.slackThread(ctx, ev.lease(), slackReadMention)
@@ -218,7 +218,7 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 // other events isn't held, and the first page is kept (slackKept) for the
 // event's next attempt, which reads only the mention.
 func (t *triggerInbox) slackRead(ctx context.Context, ev inboxEvent) ([]slackMessage, bool, error) {
-	page := t.slackKept(ev.ID).page
+	page := t.slackKept(ev).page
 	if page == nil {
 		var more bool
 		var err error
@@ -226,7 +226,7 @@ func (t *triggerInbox) slackRead(ctx context.Context, ev inboxEvent) ([]slackMes
 		if err != nil || !more {
 			return page, false, err
 		}
-		t.keepSlack(ev.ID, func(k *slackKept) { k.page = page })
+		t.keepSlack(ev, func(k *slackKept) { k.page = page })
 	}
 	for try := 1; ; try++ {
 		mention, _, err := t.inbox.slackThread(ctx, ev.lease(), slackReadMention)
@@ -256,29 +256,37 @@ func slackLimited(err error) (time.Duration, bool) {
 // slackKept is what an attempt at a Slack event got that the event's next
 // attempt on this node starts from, rather than asking Slack or the agent
 // again: the thread's first page while the mention read is held up, and
-// the agent's answer while its post is.
+// the agent's answer while its post is. It is the agent's that the event
+// was for: an event a rule change moved to another agent starts afresh.
 type slackKept struct {
+	agent  string
 	page   []slackMessage
 	answer string
 	what   string
 	at     time.Time
 }
 
-// slackKeep is how long what an attempt got is kept: about as long as an
-// event waits for Slack.
-const slackKeep = 15 * time.Minute
+// slackKeep is how long what an attempt got is kept: past the longest
+// wait before the event's next attempt (triggerRetryMax, or a deferral
+// for Slack, which is shorter), with that attempt's lease, so the answer
+// an agent gave is the one posted.
+var slackKeep = triggerRetryMax + 15*time.Minute
 
-func (t *triggerInbox) slackKept(id int64) slackKept {
+// slackKept is what an earlier attempt at ev on this node kept, if it was
+// for ev's agent.
+func (t *triggerInbox) slackKept(ev inboxEvent) slackKept {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	k, ok := t.slackKeeps[id]
-	if !ok || time.Since(k.at) > slackKeep {
+	k, ok := t.slackKeeps[ev.ID]
+	if !ok || time.Since(k.at) > slackKeep || k.agent != ev.Agent {
 		return slackKept{}
 	}
 	return k
 }
 
-func (t *triggerInbox) keepSlack(id int64, change func(*slackKept)) {
+// keepSlack changes what is kept for ev, starting afresh when what is
+// kept was for another agent.
+func (t *triggerInbox) keepSlack(ev inboxEvent, change func(*slackKept)) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.slackKeeps == nil {
@@ -289,10 +297,13 @@ func (t *triggerInbox) keepSlack(id int64, change func(*slackKept)) {
 			delete(t.slackKeeps, k)
 		}
 	}
-	k := t.slackKeeps[id]
+	k := t.slackKeeps[ev.ID]
+	if k.agent != ev.Agent {
+		k = slackKept{agent: ev.Agent}
+	}
 	change(&k)
 	k.at = time.Now()
-	t.slackKeeps[id] = k
+	t.slackKeeps[ev.ID] = k
 }
 
 func (t *triggerInbox) dropSlack(id int64) {
@@ -347,7 +358,7 @@ func (t *triggerInbox) slackFailed(ctx context.Context, ev inboxEvent, what stri
 // (slackKept), so a later attempt on the node posts it without running
 // the task again, once it reads that the mention is still there.
 func (t *triggerInbox) publishSlack(ctx context.Context, ev inboxEvent, what, text string) {
-	t.keepSlack(ev.ID, func(k *slackKept) { k.answer, k.what, k.page = text, what, nil })
+	t.keepSlack(ev, func(k *slackKept) { k.answer, k.what, k.page = text, what, nil })
 	reply := inboxRun{Kind: "reply"}
 	state, err := t.inbox.post(ctx, ev.lease(), reply)
 	if err != nil {
