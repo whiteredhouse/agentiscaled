@@ -333,10 +333,13 @@ the Claude Desktop entry `up` adds for chat. To try the plugin from a clone inst
 The plugin's server and the one `up` adds to a client both run
 `agentiscaled mcp`, and each reaches its node the same way: the `-data-dir` its
 entry names, or else the `AGENTISCALE_DATA_DIR` the client passes on, or else
-your default data directory. The plugin's entry names none. If both reach the
-same data directory, remove the entry `up` added, or the client runs that
-server twice. If not, keep the entry and turn the plugin's server off in that
-client.
+your default data directory. The plugin's entry names none. In Claude Code the
+plugin has a `data_dir` setting that names the node instead, which comes first
+when set: `claude plugin install agentiscale@whiteredhouse --config
+data_dir=<dir>`, or later `/plugin configure agentiscale@whiteredhouse` in a
+session. If both reach the same data directory, remove the entry `up` added, or
+the client runs that server twice. If not, keep the entry and turn the plugin's
+server off in that client.
 
 The plugin brings the skill too. Remove a copy installed apart only once every
 client and hosted agent that reads it has the skill another way: Codex and
@@ -344,11 +347,12 @@ other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
 and hosted agents read them as below.
 
 `up` installs the plugin for Claude Code when it installs the skill (`up
--skill`, or yes to its question) and your node uses the default data directory,
-which the plugin's server reaches: it adds the `whiteredhouse` marketplace and
-runs `claude plugin install agentiscale@whiteredhouse --scope user`. If that
-fails, or your node uses another data directory, Claude Code gets a copy of the
-skill in `~/.claude/skills` as before. Each later `up` brings a plugin from a
+-skill`, or yes to its question): it adds the `whiteredhouse` marketplace and
+runs `claude plugin install agentiscale@whiteredhouse --scope user`, with
+`--config data_dir=<dir>` for a node outside the default data directory. If that
+fails, or the plugin version the marketplace serves has no `data_dir` setting
+for such a node, Claude Code gets a copy of the skill in `~/.claude/skills` as
+before. Each later `up` brings a plugin from a
 marketplace up to its own version once the marketplace has it. Where Claude
 Code already has the plugin turned on for your user, installed with
 `claude plugin install` or synced from your claude.ai account, `up` neither

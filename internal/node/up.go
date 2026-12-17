@@ -393,7 +393,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	var skill *skillStep
 	noSkill := saved.NoSkill
 	if opts.skill {
-		skill = &skillStep{targets: skillTargets(), plugin: filepath.Clean(c.dataDir) == filepath.Clean(defaultDataDir())}
+		skill = &skillStep{targets: skillTargets(), dataDir: c.dataDir}
 		switch {
 		case set["skill"]:
 			// -skill=false is for this run only; -skill also

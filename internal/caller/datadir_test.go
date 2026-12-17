@@ -26,10 +26,12 @@ func TestClientDataDirPrecedence(t *testing.T) {
 	platformDir := nodestate.DefaultDataDir()
 	envDir := filepath.Join(home, "environment node")
 	flagDir := filepath.Join(home, "explicit node")
+	pluginDir := filepath.Join(home, "plugin node")
 	for dir, message := range map[string]string{
 		platformDir: "platform node",
 		envDir:      "environment node",
 		flagDir:     "explicit node",
+		pluginDir:   "plugin node",
 	} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
@@ -65,17 +67,22 @@ func TestClientDataDirPrecedence(t *testing.T) {
 	} {
 		t.Run(command.name, func(t *testing.T) {
 			for _, tc := range []struct {
-				name  string
-				env   string
-				flags []string
-				want  string
+				name   string
+				env    string
+				plugin string // the Claude Code plugin's data_dir setting
+				flags  []string
+				want   string
 			}{
-				{"platform default", "", nil, "platform node"},
-				{"environment", envDir, nil, "environment node"},
-				{"explicit flag", envDir, []string{"-data-dir", flagDir}, "explicit node"},
+				{"platform default", "", "", nil, "platform node"},
+				{"environment", envDir, "", nil, "environment node"},
+				{"explicit flag", envDir, "", []string{"-data-dir", flagDir}, "explicit node"},
+				// Only the plugin's MCP server gets the setting.
+				{"plugin setting", envDir, pluginDir, nil, map[bool]string{true: "plugin node", false: "environment node"}[command.name == "mcp"]},
+				{"explicit flag and plugin setting", envDir, pluginDir, []string{"-data-dir", flagDir}, "explicit node"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Setenv("AGENTISCALE_DATA_DIR", tc.env)
+					t.Setenv(nodestate.PluginDataDirEnv, tc.plugin)
 					args := slices.Concat(command.subcommand, tc.flags, command.positionals)
 					if err := command.run(t.Context(), args); err == nil || err.Error() != tc.want {
 						t.Fatalf("selected node: got %v, want %q", err, tc.want)
