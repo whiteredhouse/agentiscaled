@@ -320,9 +320,10 @@ marketplace to the `chat.plugins.marketplaces` setting instead:
 ```
 
 and install agentiscale from **Plugins** > **Browse Marketplace** in the same
-Customizations view. In the Claude app, add `whiteredhouse/agent-plugins`
-under **Customize** > **Plugins** > **Add marketplace** and install agentiscale
-from it. That install belongs to your claude.ai account, and Claude Code on
+Customizations view. In the Claude app, open
+[the plugins page](https://claude.ai/customize/plugins) (**Plugins** in the
+sidebar, or **Customize** > **Plugins**), select **Add** > **Add marketplace**,
+enter `whiteredhouse/agent-plugins`, and add agentiscale from it. That install belongs to your claude.ai account, and Claude Code on
 your machines syncs it as `agentiscale@synced`. Cowork tasks that run on your
 computer start the plugin's MCP server, but chat loads only its skill, so keep
 the Claude Desktop entry `up` adds for chat. To try the plugin from a clone instead:
