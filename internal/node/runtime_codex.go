@@ -16,7 +16,6 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
-	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // codexRuntime does tasks with the Codex CLI in the agent's directory, one
@@ -542,7 +541,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
 	// Codex starts helpers; end the whole process group with it.
-	runErr := runproc.New(cmd, runStopGrace).Run()
+	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
 	if runErr != nil {
 		if ctx.Err() != nil {

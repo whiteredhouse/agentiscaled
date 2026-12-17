@@ -22,6 +22,9 @@ func TestTurnCommand(t *testing.T) {
 		{"task", "wait", "PEER/helper/1"},
 		{"task", "cancel", "PEER/helper/1"},
 		{"version"},
+		// A runtime starts it in the run with the run's ticket: it
+		// holds no credential of the owner's.
+		{"network-bridge", "-url", "x"},
 		{"help"},
 	} {
 		if err := TurnCommand(args); err != nil {
@@ -44,7 +47,6 @@ func TestTurnCommand(t *testing.T) {
 		{"status"},
 		{"runtime", "list"},
 		{"network", "tool", "call", "x"},
-		{"network-bridge", "-url", "x"},
 		{"task", "status", "x"},
 		{"task"},
 		{"network"},
@@ -79,5 +81,24 @@ func TestCommandsReportAHaltedNode(t *testing.T) {
 		if err := run(); err == nil || err.Error() != nodestate.HaltMessage("credential_refused", "", dir) {
 			t.Errorf("%s on a halted node: %v", name, err)
 		}
+	}
+}
+
+// A hosted agent's run is marked whether or not it may call the network:
+// agentiscaled keeps to the turn there, so it serves no MCP server of the
+// owner's (TurnCommand refuses mcp) and never opens the node's socket.
+func TestAgentRunWithoutNetwork(t *testing.T) {
+	t.Setenv(NetworkURLEnv, "")
+	t.Setenv(NetworkTokenEnv, "")
+	t.Setenv(AgentRunEnv, "1")
+	if !InTurn() {
+		t.Fatal("a marked run is not in a turn")
+	}
+	err := RunNetwork(context.Background(), []string{"agent", "list", "-data-dir", t.TempDir()}, strings.NewReader(""), io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "no network of its own") {
+		t.Errorf("network agent list in a marked run without the network: %v", err)
+	}
+	if err := RunTaskSend(context.Background(), []string{"-data-dir", t.TempDir(), "helper", "hi"}, nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "no network of its own") {
+		t.Errorf("task send in a marked run without the network: %v", err)
 	}
 }

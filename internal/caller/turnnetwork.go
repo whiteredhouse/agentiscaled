@@ -30,6 +30,16 @@ const (
 	NetworkTokenEnv = "AGENTISCALE_NETWORK_TOKEN"
 )
 
+// AgentRunEnv marks every process a hosted agent's run starts, whether or
+// not the run may call the network, so that agentiscaled run there keeps
+// to the turn: it never serves the owner's MCP server (such as the one an
+// agentiscale plugin of the owner's configuration starts), nor acts on the
+// node with the owner's credential. With the owner's configuration a run
+// can still reach the node's socket by other means: this keeps the owner's
+// own tools from doing it on a task's behalf, and is no boundary against an
+// agent that sets out to; -owner-config=false is.
+const AgentRunEnv = "AGENTISCALE_AGENT_RUN"
+
 // agentNetwork is how the network and task commands reach the network: the
 // node's socket (Client), or a hosted agent's turn (turnNetwork).
 type agentNetwork interface {
@@ -65,6 +75,9 @@ func (t *Client) Close() error { return nil }
 func openNetwork(ctx context.Context, dataDir string) (agentNetwork, error) {
 	endpoint, token := os.Getenv(NetworkURLEnv), os.Getenv(NetworkTokenEnv)
 	if endpoint == "" && token == "" {
+		if os.Getenv(AgentRunEnv) != "" {
+			return nil, errors.New("this agent's run has no network of its own here: call other agents with the agentiscale-network MCP server's tools, where the run has them")
+		}
 		return openClient(ctx, dataDir)
 	}
 	if endpoint == "" || token == "" {
@@ -75,16 +88,18 @@ func openNetwork(ctx context.Context, dataDir string) (agentNetwork, error) {
 
 // inTurn says whether the commands run in a hosted agent's turn.
 func inTurn() bool {
-	return os.Getenv(NetworkURLEnv) != "" || os.Getenv(NetworkTokenEnv) != ""
+	return os.Getenv(NetworkURLEnv) != "" || os.Getenv(NetworkTokenEnv) != "" || os.Getenv(AgentRunEnv) != ""
 }
 
 // InTurn says whether agentiscaled runs in a hosted agent's turn
-// (NetworkURLEnv, NetworkTokenEnv), whose commands must keep to the turn.
+// (AgentRunEnv, NetworkURLEnv, NetworkTokenEnv), whose commands must keep
+// to the turn.
 func InTurn() bool { return inTurn() }
 
 // TurnCommand checks that args, agentiscaled's arguments, are a command a
 // hosted agent's turn may run: one that calls the network through the
-// turn (network agent list|card, task send|wait|cancel), or version or
+// turn (network agent list|card, task send|wait|cancel, and the
+// network-bridge a runtime starts with the run's ticket), or version or
 // help. Every other command acts on this machine's node with its owner's
 // credential, such as agent, client, up, down or reset, or serves it (mcp,
 // a node run without a command), which a turn must not do even when a
@@ -97,7 +112,7 @@ func TurnCommand(args []string) error {
 		return ""
 	}
 	switch {
-	case at(0) == "version", at(0) == "help":
+	case at(0) == "version", at(0) == "help", at(0) == "network-bridge":
 		return nil
 	case at(0) == "network" && at(1) == "agent" && (at(2) == "list" || at(2) == "card"):
 		return nil

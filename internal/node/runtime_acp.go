@@ -924,7 +924,7 @@ func (r *acpRuntime) start(ctx context.Context, dir string, progress func(string
 	cmd.Dir = dir
 	cmd.Env = r.env()
 	s := &acpSession{
-		owner: r, cmd: cmd, run: runproc.New(cmd, acpCancelGrace), progress: progress,
+		owner: r, cmd: cmd, run: newAgentRun(cmd, acpCancelGrace), progress: progress,
 		pending:       make(map[int64]chan acpResponse),
 		configReplies: map[int64]string{},
 		out:           make(chan acpWrite),

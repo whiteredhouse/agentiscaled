@@ -20,7 +20,6 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
-	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // grokRuntime does tasks with xAI's Grok Build CLI (grok) in the agent's
@@ -299,7 +298,7 @@ func (r *grokRuntime) run(ctx context.Context, dir, work, prompt string, args []
 	// them itself when it is asked to stop (SIGTERM). runproc asks grok and
 	// its tools first, and kills whatever is left after runStopGrace, its
 	// tools also when grok itself hangs.
-	runErr := runproc.New(cmd, runStopGrace).Run()
+	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
