@@ -446,7 +446,8 @@ func claudeWithPlugins(t *testing.T, list, install, update string) string {
 	// Builtins only: PATH holds nothing else.
 	script := "#!/bin/sh\n" +
 		"have() { printf '%s\\n' \"$1\" > '" + state + "'; }\n" +
-		"configured() { printf '{\"inputs\":{\"data_dir\":\"%s\"}}\\n' \"${*#*--config data_dir=}\" > '" + config + "'; }\n" +
+		// Join the arguments first: bash applies ${*#...} to each one.
+		"configured() { a=\"$*\"; printf '{\"inputs\":{\"data_dir\":\"%s\"}}\\n' \"${a#*--config data_dir=}\" > '" + config + "'; }\n" +
 		"printf '%s\\n' \"$*\" >> '" + calls + "'\n" +
 		"case \"$*\" in\n" +
 		"'plugin list --json') if [ -f '" + state + "' ]; then read -r l < '" + state + "'; printf '%s\\n' \"$l\"; else printf '[]\\n'; fi ;;\n" +
