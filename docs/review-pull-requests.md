@@ -71,7 +71,10 @@ the task ends: a review on the commit the agent read, with a summary and up to
 30 inline comments on lines of the diff, or a reply for a mention. It never
 approves or requests changes, and an event gets one answer. An agent that
 gives none gets its final answer posted instead, as a review without inline
-comments or as the reply.
+comments or as the reply. When the agent asks a question back about a
+mention, such as which function you meant, the question is posted as the
+reply; answer it by mentioning `@agentiscale-net` again. A review that asks
+a question posts nothing, as no one is there to answer it.
 
 A pull request's events for one agent run one at a time, oldest first, so two
 reviews of one pull request never run at once. A review is posted on the

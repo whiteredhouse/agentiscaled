@@ -934,6 +934,23 @@ func TestTriggerAnswersComment(t *testing.T) {
 	}
 }
 
+// A mention whose agent asks a question back gets the question as its
+// reply, answered in the next mention.
+func TestTriggerCommentQuestionPosted(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.runner.answer, h.runner.done = "", false
+	h.runner.err = &taskQuestion{task: "t", question: "Which function do you mean?"}
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+	ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.gh.comments) != 1 || len(h.gh.reviews) != 0 || h.gh.comments[0]["body"] != "Which function do you mean?" {
+		t.Fatalf("comments %v reviews %v", h.gh.comments, h.gh.reviews)
+	}
+	if len(h.inbox.ackedLeases()) != 1 || len(h.inbox.endedRuns()) != 0 {
+		t.Fatalf("acked %v runs ended %v", h.inbox.ackedLeases(), h.inbox.endedRuns())
+	}
+}
+
 // A comment that starts "@App review" gets a review of the pull request
 // as it is now, posted on its head commit, whatever push started the last.
 func TestTriggerReviewsOnRequest(t *testing.T) {

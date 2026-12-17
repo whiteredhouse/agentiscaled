@@ -442,9 +442,9 @@ var errTaskRefused = errors.New("the agent refused the task")
 
 // taskQuestion is a task that ended asking a question, such as which of two
 // things was meant: no one is there to answer it, so the task was
-// cancelled. A channel where people talk to the agent (Slack) posts the
-// question as its answer, so the person can answer it in their next
-// mention; a review counts it as no answer.
+// cancelled. A mention, on Slack or GitHub, posts the question as its
+// answer, so the person can answer it in their next mention; a review
+// counts it as no answer.
 type taskQuestion struct{ task, question string }
 
 func (q *taskQuestion) Error() string {

@@ -227,10 +227,14 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	case err != nil && !errors.As(err, &asked):
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")
+	case asked != nil && data.answers() && strings.TrimSpace(asked.question) != "":
+		// A mention's question back, such as which of two things was
+		// meant: posted as the reply, and answered in the next mention.
+		t.publish(ctx, ev, &tok, data, pr, "agent "+agent+"'s question", githubWrite{Body: asked.question, fallback: true})
 	case asked != nil || !done || strings.TrimSpace(answer) == "":
-		// The task ran and ended without an answer, or asked a question
-		// no one is there to answer: running it again would most likely
-		// end the same.
+		// The task ran and ended without an answer, or a review asked a
+		// question no one is there to answer: running it again would most
+		// likely end the same.
 		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
 		t.fail(ctx, ev, "no_answer")
 		t.ack(ctx, ev)
