@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -337,4 +338,85 @@ func staleSkillAs(t *testing.T, dir, text string) {
 	t.Helper()
 	write(t, skillFile(dir), text)
 	write(t, filepath.Join(dir, ".agentiscaled"), "")
+}
+
+// withClaudePlugins puts a claude on PATH whose `plugin list --json`
+// prints plugins.
+func withClaudePlugins(t *testing.T, plugins string) {
+	t.Helper()
+	bin := filepath.SplitList(os.Getenv("PATH"))[0]
+	// Builtins only: PATH holds nothing else.
+	script := "#!/bin/sh\nif [ \"$*\" = 'plugin list --json' ]; then printf '%s\\n' '" + plugins + "'; fi\n"
+	write(t, filepath.Join(bin, "claude"), script)
+	if err := os.Chmod(filepath.Join(bin, "claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Where Claude Code has the agentiscale plugin, the plugin brings the
+// skill: up neither offers nor installs a copy for it.
+func TestSkillStepWithPlugin(t *testing.T) {
+	const enabled = `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"user","enabled":true}]`
+	t.Run("no copy offered or installed", func(t *testing.T) {
+		claudeDir, codexDir := withSkillHome(t, "codex")
+		withClaudePlugins(t, enabled)
+		s := skillStep{targets: skillTargets()}
+		if got := s.missing(); !slices.Equal(got, []string{"Codex"}) {
+			t.Errorf("missing %v, want only Codex", got)
+		}
+		var out bytes.Buffer
+		s.run(&out)
+		if !strings.Contains(out.String(), "'agentiscaled skill install codex'") || strings.Contains(out.String(), "Claude Code") {
+			t.Errorf("hint should name Codex only: %q", &out)
+		}
+		s.install = true
+		out.Reset()
+		s.run(&out)
+		if currentSkill(t, claudeDir) || !currentSkill(t, codexDir) {
+			t.Errorf("-skill with the plugin: claude current %v, codex current %v\n%s", currentSkill(t, claudeDir), currentSkill(t, codexDir), &out)
+		}
+	})
+	t.Run("plugin only", func(t *testing.T) {
+		withSkillHome(t)
+		withClaudePlugins(t, enabled)
+		s := skillStep{targets: skillTargets()}
+		var out bytes.Buffer
+		s.run(&out)
+		if len(s.missing()) != 0 || out.Len() != 0 {
+			t.Errorf("missing %v, output %q; want nothing to do", s.missing(), &out)
+		}
+	})
+	t.Run("copy kept current, owner told", func(t *testing.T) {
+		claudeDir, _ := withSkillHome(t)
+		withClaudePlugins(t, enabled)
+		staleSkill(t, claudeDir)
+		s := skillStep{targets: skillTargets()}
+		var out bytes.Buffer
+		s.run(&out)
+		if !currentSkill(t, claudeDir) {
+			t.Errorf("the copy agentiscaled installed was not updated:\n%s", &out)
+		}
+		if !strings.Contains(out.String(), "Claude Code also has the agentiscale plugin") || !strings.Contains(out.String(), "Remove ~/.claude/skills/agentiscale") {
+			t.Errorf("did not say the skill loads twice: %q", &out)
+		}
+	})
+	for _, tc := range []struct{ name, plugins string }{
+		{"turned off", `[{"id":"agentiscale@whiteredhouse","scope":"user","enabled":false}]`},
+		{"project scope", `[{"id":"agentiscale@whiteredhouse","scope":"project","enabled":true}]`},
+		{"another plugin", `[{"id":"agentiscale-extra@other","scope":"user","enabled":true}]`},
+		{"not JSON", `Unknown command: plugin`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claudeDir, _ := withSkillHome(t)
+			withClaudePlugins(t, tc.plugins)
+			s := skillStep{targets: skillTargets(), install: true}
+			if got := s.missing(); !slices.Equal(got, []string{"Claude Code"}) {
+				t.Errorf("missing %v, want Claude Code", got)
+			}
+			s.run(io.Discard)
+			if !currentSkill(t, claudeDir) {
+				t.Error("-skill did not install the copy")
+			}
+		})
+	}
 }

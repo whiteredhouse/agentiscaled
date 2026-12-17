@@ -1,6 +1,8 @@
 package node
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	iofs "io/fs"
@@ -9,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
@@ -23,6 +26,9 @@ type skillTarget struct {
 	installed bool
 	// cli is whether the runtime's command is on PATH.
 	cli bool
+	// plugin is whether the runtime has the agentiscale plugin, which
+	// brings the skill: up then neither offers nor installs a copy.
+	plugin bool
 }
 
 // skillRuntimeNames name the skill's runtimes as the owner knows them.
@@ -40,13 +46,41 @@ func findSkillTargets() []skillTarget {
 		if err != nil {
 			continue
 		}
-		_, err = exec.LookPath(runtimes[rt].defaultCommand)
+		command, err := exec.LookPath(runtimes[rt].defaultCommand)
 		t := skillTarget{runtime: rt, dir: dir, installed: caller.SkillInstalled(dir), cli: err == nil}
+		t.plugin = rt == "claude" && t.cli && claudeHasPlugin(command)
 		if t.installed || t.cli {
 			targets = append(targets, t)
 		}
 	}
 	return targets
+}
+
+// claudePlugin is a plugin as `claude plugin list --json` lists it.
+type claudePlugin struct {
+	ID      string `json:"id"`
+	Scope   string `json:"scope"`
+	Enabled bool   `json:"enabled"`
+}
+
+// claudeHasPlugin tells whether Claude Code, run as command, has the
+// agentiscale plugin installed and turned on for the user, from whichever
+// marketplace. A CLI that cannot say counts as no plugin, so up goes on as
+// before.
+func claudeHasPlugin(command string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, command, "plugin", "list", "--json").Output()
+	if err != nil {
+		return false
+	}
+	var plugins []claudePlugin
+	if json.Unmarshal(b, &plugins) != nil {
+		return false
+	}
+	return slices.ContainsFunc(plugins, func(p claudePlugin) bool {
+		return strings.HasPrefix(p.ID, skills.AgentiscaleName+"@") && p.Scope == "user" && p.Enabled
+	})
 }
 
 // skillStep is what `up` does with the agentiscale skill: install it into
@@ -63,7 +97,7 @@ type skillStep struct {
 func (s *skillStep) missing() []string {
 	var names []string
 	for _, t := range s.targets {
-		if !t.installed {
+		if !t.installed && !t.plugin {
 			names = append(names, skillRuntimeNames[t.runtime])
 		}
 	}
@@ -101,12 +135,13 @@ func (s *skillStep) run(out io.Writer) {
 		}
 	}
 	printed, have := false, false
+	var twice []skillTarget
 	for _, t := range targets {
 		// Look again now: the sign-in and setup since the targets were
 		// found take time, in which another installer may have written
 		// a copy.
 		installed := caller.SkillInstalled(t.dir)
-		if !installed && !s.install {
+		if !installed && (!s.install || t.plugin) {
 			continue
 		}
 		if !printed {
@@ -114,6 +149,13 @@ func (s *skillStep) run(out io.Writer) {
 			printed = true
 		}
 		name, shown := skillRuntimeNames[t.runtime], cli.HomeRelative(t.dir)
+		if t.plugin {
+			// The plugin brings the skill too. The copy is kept as up
+			// keeps any other, current if it is agentiscaled's, since
+			// something that does not load the owner's plugins may read
+			// it; the owner is told it loads twice.
+			twice = append(twice, t)
+		}
 		if link := skillLink(t.dir); link != "" {
 			// Something else manages the skill there, such as a skill
 			// installer or the owner's dotfiles: writing would follow
@@ -137,10 +179,13 @@ func (s *skillStep) run(out io.Writer) {
 		have = true
 		fmt.Fprintf(out, "  %s: %s %s\n", skillRuntimeNames[t.runtime], did, cli.HomeRelative(filepath.Join(t.dir, "SKILL.md")))
 	}
+	for _, t := range twice {
+		fmt.Fprintf(out, "  %s also has the agentiscale plugin, which brings the skill, so it loads the skill twice. Remove %s unless something that does not load your plugins reads it.\n", skillRuntimeNames[t.runtime], cli.HomeRelative(t.dir))
+	}
 	if !have && len(s.missing()) > 0 {
 		var runtimes []string
 		for _, t := range s.targets {
-			if !t.installed {
+			if !t.installed && !t.plugin {
 				runtimes = append(runtimes, t.runtime)
 			}
 		}

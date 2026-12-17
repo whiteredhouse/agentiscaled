@@ -334,7 +334,10 @@ client.
 The plugin brings the skill too. Remove a copy installed apart only once every
 client and hosted agent that reads it has the skill another way: Codex and
 other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
-and hosted agents read them as below.
+and hosted agents read them as below. Where Claude Code has the plugin installed
+and turned on for your user, `up` neither offers nor installs the skill for it,
+and it says so when a copy in `~/.claude/skills` makes Claude Code load the
+skill twice. It still keeps a copy it installed current until you remove it.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.
