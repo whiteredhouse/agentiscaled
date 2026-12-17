@@ -428,7 +428,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 	mux.HandleFunc("POST /v1/node-inbox/github/post", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			signedFields
-			Leases []inboxLease     `json:"leases"`
+			Leases []inboxLease    `json:"leases"`
 			Post   json.RawMessage `json:"post"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
