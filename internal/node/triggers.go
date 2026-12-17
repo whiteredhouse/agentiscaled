@@ -527,6 +527,8 @@ func (t *triggerInbox) sleep(ctx context.Context, d time.Duration) bool {
 // clock, at which timer cancels the event's handling, since another node
 // may take the event from then on.
 type heldLease struct {
+	// agent is the ID of the agent the event is for.
+	agent  string
 	cancel context.CancelFunc
 	until  time.Time
 	timer  *time.Timer
@@ -652,7 +654,7 @@ func takeFree(ctx context.Context, free chan struct{}) int {
 // ends when the lease does unextended.
 func (t *triggerInbox) hold(ctx context.Context, ev inboxEvent) context.Context {
 	evCtx, cancel := context.WithCancel(ctx)
-	h := &heldLease{cancel: cancel, until: ev.LeasedUntil}
+	h := &heldLease{agent: ev.Agent, cancel: cancel, until: ev.LeasedUntil}
 	h.timer = time.AfterFunc(time.Until(ev.LeasedUntil)-leaseMargin, func() {
 		log.Printf("triggers: event %d: lease ended; leaving the event", ev.ID)
 		cancel()
@@ -817,13 +819,19 @@ func (t *triggerInbox) free(id string) {
 	t.mu.Unlock()
 }
 
-// idle are the IDs of agents that run no task now, theirs or a trigger's.
+// idle are the IDs of agents that run no task now, theirs or a trigger's,
+// and hold no event the node is about to handle: an event's agent counts
+// as busy from its lease, before its task starts.
 func (t *triggerInbox) idle(agents []triggerAgent) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	holding := make(map[string]bool, len(t.held))
+	for _, h := range t.held {
+		holding[h.agent] = true
+	}
 	ids := make([]string, 0, len(agents))
 	for _, a := range agents {
-		if !a.Busy && !t.running[a.ID] {
+		if !a.Busy && !t.running[a.ID] && !holding[a.ID] {
 			ids = append(ids, a.ID)
 		}
 	}
