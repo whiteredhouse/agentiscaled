@@ -199,6 +199,7 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 	// The agent gives no answer from here on.
 	given, ok := reads.closeWrites()
 	var stopped *runtimeError
+	var asked *taskQuestion
 	switch {
 	case ctx.Err() != nil:
 		// The lease was lost or the node is stopping: nothing is posted.
@@ -223,12 +224,13 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// run says so, not that the agent gave no answer.
 		log.Printf("triggers: %s: agent %s's runtime stopped: %v; the event is taken again later", ev.Subject, agent, err)
 		t.fail(ctx, ev, "runtime")
-	case err != nil:
+	case err != nil && !errors.As(err, &asked):
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")
-	case !done || strings.TrimSpace(answer) == "":
-		// The task ran and ended without an answer: running it again
-		// would most likely end the same.
+	case asked != nil || !done || strings.TrimSpace(answer) == "":
+		// The task ran and ended without an answer, or asked a question
+		// no one is there to answer: running it again would most likely
+		// end the same.
 		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
 		t.fail(ctx, ev, "no_answer")
 		t.ack(ctx, ev)

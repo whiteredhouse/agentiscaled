@@ -68,6 +68,30 @@ func TestTriggerAnswersSlackMention(t *testing.T) {
 	}
 }
 
+// An agent that asks a question back, such as which of two things was
+// meant, has its question posted in the thread, so the person can answer
+// it in their next mention; a task that asked nothing it could post ends
+// without an answer.
+func TestTriggerSlackQuestionPosted(t *testing.T) {
+	h := newTriggerHarness(t)
+	slackThreadOf(h)
+	h.runner.answer, h.runner.done = "", false
+	h.runner.err = &taskQuestion{task: "t", question: "Which number do you mean?"}
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if !slices.Equal(h.inbox.slackReplies, []string{"Which number do you mean?"}) || h.inbox.outcomes[1] != "posted" || len(h.inbox.ackedLeases()) != 1 {
+		t.Fatalf("replies %q outcome %q acked %v", h.inbox.slackReplies, h.inbox.outcomes[1], h.inbox.ackedLeases())
+	}
+
+	h = newTriggerHarness(t)
+	slackThreadOf(h)
+	h.runner.answer, h.runner.done = "", false
+	h.runner.err = &taskQuestion{task: "t", question: "  "}
+	h.t.handleAll(context.Background(), []inboxEvent{slackEventOf(1, nil)})
+	if len(h.inbox.slackReplies) != 0 || len(h.inbox.ackedLeases()) != 1 || strings.Join(h.inbox.endedRuns(), ",") != "failed:no_answer" {
+		t.Fatalf("empty question: replies %q acked %v runs %v", h.inbox.slackReplies, h.inbox.ackedLeases(), h.inbox.endedRuns())
+	}
+}
+
 // A thread longer than a page: the node reads the mention alone after the
 // page, and the task says messages were left out between them.
 func TestTriggerSlackLongThread(t *testing.T) {

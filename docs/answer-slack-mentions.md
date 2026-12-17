@@ -57,6 +57,11 @@ mention's thread, in Slack's mrkdwn, without link previews. The node records
 the post with the control service before it posts, as for reviews, so a
 later try at the event posts nothing.
 
+When the agent asks a question back instead of answering, such as which of
+two things you meant, the question is posted in the thread the same way and
+the task ends. Answer it by mentioning the app again in the thread: the
+next task reads the thread with the question in it.
+
 ## How events reach your node
 
 Slack lets an app that isn't listed in its Marketplace read a workspace's

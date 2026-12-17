@@ -1076,6 +1076,10 @@ func TestTriggerFailures(t *testing.T) {
 		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token"},
 		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task"},
 		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer"},
+		// A review that asks a question back has no one to answer it.
+		{"a question back", func(h *triggerHarness) {
+			h.runner.done, h.runner.err = false, &taskQuestion{task: "t", question: "Which file do you mean?"}
+		}, true, 0, "failed:no_answer"},
 		// A runtime that stopped on an error says so. Its account's limit
 		// lasts hours or days: the event is dropped. Any other error is
 		// taken again.
@@ -1691,6 +1695,20 @@ func TestCallerRunnerFailedTaskIsAnError(t *testing.T) {
 		if c.fails && (!errors.As(err, &stopped) || !strings.Contains(err.Error(), "529 overloaded") || stopped.limited()) {
 			t.Fatalf("%s: err %v leaves out why", c.terminal, err)
 		}
+	}
+}
+
+// A task that asks a question no one is there to answer is cancelled, and
+// its question comes back for the event's channel to use.
+func TestCallerRunnerQuestion(t *testing.T) {
+	client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: caller.StateName(a2a.TaskStateInputRequired), Message: "Which number do you mean?"}}
+	answer, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "say a number", "slack:C0GENERAL", "")
+	var asked *taskQuestion
+	if answer != "" || done || !errors.As(err, &asked) || asked.question != "Which number do you mean?" {
+		t.Fatalf("answer %q done %v err %v", answer, done, err)
+	}
+	if !slices.Equal(client.cancelled, []string{"task-1"}) {
+		t.Fatalf("cancelled %v", client.cancelled)
 	}
 }
 

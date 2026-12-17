@@ -185,11 +185,16 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 	}
 	agent, answer, done, err := t.dispatch(ctx, ev, data.Channel, slackPrompt(data, messages, more), nil)
 	var stopped *runtimeError
+	var asked *taskQuestion
 	switch {
 	case ctx.Err() != nil:
 		return
 	case errors.Is(err, errAgentBusy):
 		t.deferBusy(ctx, ev)
+	case errors.As(err, &asked) && strings.TrimSpace(asked.question) != "":
+		// A question back, such as which of two things was meant: the
+		// person answers it in the thread, mentioning the app again.
+		t.publishSlack(ctx, ev, "agent "+agent+"'s question", slackAnswer(asked.question))
 	case errors.As(err, &stopped) && stopped.limited():
 		log.Printf("triggers: %s: agent %s's runtime hit its account's limit: %v; dropping the event", ev.Subject, agent, err)
 		t.fail(ctx, ev, "runtime_limit")
@@ -197,10 +202,10 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 	case errors.As(err, &stopped):
 		log.Printf("triggers: %s: agent %s's runtime stopped: %v; the event is taken again later", ev.Subject, agent, err)
 		t.fail(ctx, ev, "runtime")
-	case err != nil:
+	case err != nil && !errors.As(err, &asked):
 		log.Printf("triggers: %s: %v; the event is taken again later", ev.Subject, err)
 		t.fail(ctx, ev, "task")
-	case !done || strings.TrimSpace(answer) == "":
+	case asked != nil || !done || strings.TrimSpace(answer) == "":
 		log.Printf("triggers: %s: agent %s gave no answer; nothing posted", ev.Subject, agent)
 		t.fail(ctx, ev, "no_answer")
 		t.ack(ctx, ev)
