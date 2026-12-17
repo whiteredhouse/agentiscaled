@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -203,8 +204,14 @@ func TestRuntimeConformance(t *testing.T) {
 			} {
 				t.Run("RT-TURN-4/"+name, func(t *testing.T) {
 					f := c.fake(t, final)
-					if out, err := conformanceTurn(t, f, "Check main.go", ""); err == nil {
+					out, err := conformanceTurn(t, f, "Check main.go", "")
+					if err == nil {
 						t.Fatalf("turn: %+v; want an error", out)
+					}
+					// A trigger task tells an empty question by its
+					// message, which the task's failure carries.
+					if name == "empty question" && !errors.Is(err, errEmptyQuestion) {
+						t.Fatalf("turn: %v; want errEmptyQuestion", err)
 					}
 				})
 			}

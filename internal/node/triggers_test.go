@@ -99,7 +99,14 @@ type fakeInbox struct {
 	slackMore     bool
 	slackReads    []string
 	slackLimited  int
-	// slackLimitMention rate limits that many reads of the mention alone;
+	// slackRecent is what a recent read gets, the mention alone when
+	// unset, and slackRecentMore whether it ends before the mention;
+	// slackRecentStatus refuses recent reads with it, as a control
+	// service from before them does.
+	slackRecent       []map[string]any
+	slackRecentMore   bool
+	slackRecentStatus int
+	// slackLimitMention rate limits that many reads after the first page;
 	// slackRetryAfter, when set, is the wait its limits ask for, and
 	// replyRetryAfter that of rate limited replies.
 	slackLimitMention int
@@ -494,8 +501,9 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.slackLimited > 0 || (req.Part == "mention" && f.slackLimitMention > 0) {
-			if req.Part == "mention" && f.slackLimitMention > 0 {
+		later := req.Part == "mention" || req.Part == "recent"
+		if f.slackLimited > 0 || (later && f.slackLimitMention > 0) {
+			if later && f.slackLimitMention > 0 {
 				f.slackLimitMention--
 			} else {
 				f.slackLimited--
@@ -504,11 +512,18 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			writeTestJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Slack is rate limiting the app"})
 			return
 		}
+		if req.Part == "recent" && f.slackRecentStatus != 0 {
+			writeTestJSON(w, f.slackRecentStatus, map[string]string{"error": "part must be thread or mention"})
+			return
+		}
 		f.slackReads = append(f.slackReads, req.Part)
 		messages, more := f.slackMessages, f.slackMore
-		if req.Part == "mention" {
+		switch {
+		case req.Part == "recent" && f.slackRecent != nil:
+			messages, more = f.slackRecent, f.slackRecentMore
+		case later:
 			messages, more = messages[len(messages)-1:], false
-		} else if more {
+		case more:
 			messages = messages[:len(messages)-2]
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"messages": messages, "more": more})
@@ -616,6 +631,8 @@ type fakeGitHub struct {
 	pulls  int
 	onPull func(n int)
 	posts  int
+	// commentPages counts the reads of the conversation's pages.
+	commentPages int
 	// limited posts are refused as rate limited, with limit's headers.
 	limited int
 	limit   http.Header
@@ -917,7 +934,18 @@ func newFakeGitHub(t *testing.T) *fakeGitHub {
 			"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}, "nodes": nodes}}}}})
 	})
 	mux.HandleFunc("GET /repos/acme/app/pulls/7/reviews", list(&f.reviews))
-	mux.HandleFunc("GET /repos/acme/app/issues/7/comments", list(&f.comments))
+	listComments := list(&f.comments)
+	mux.HandleFunc("GET /repos/acme/app/issues/7/comments", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.commentPages++
+		f.mu.Unlock()
+		listComments(w, r)
+	})
+	mux.HandleFunc("GET /repos/acme/app/issues/7", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, map[string]any{"number": 7, "comments": len(f.comments)})
+	})
 	mux.HandleFunc("POST /repos/acme/app/pulls/7/reviews", post(&f.reviews))
 	mux.HandleFunc("POST /repos/acme/app/issues/7/comments", post(&f.comments))
 	f.srv = httptest.NewServer(mux)
@@ -1075,6 +1103,84 @@ func TestTriggerAnswersComment(t *testing.T) {
 	}
 }
 
+// A mention's task reads the conversation before its comment, the App's
+// earlier answers among them, so a short comment such as the answer to
+// the agent's question keeps what it answers; comments after it are left
+// out.
+func TestTriggerCommentReadsConversation(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.comments = []map[string]string{
+		{"id": "90", "body": "Can you check the retry?", "login": "octocat", "user_type": "User"},
+		{"id": "95", "body": "Which retry do you mean?", "login": "agentiscale-net[bot]", "user_type": "Bot"},
+		{"id": "120", "body": "written after the mention", "login": "octocat", "user_type": "User"},
+	}
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+	ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.runner.tasks) != 1 {
+		t.Fatalf("tasks %d", len(h.runner.tasks))
+	}
+	task := h.runner.tasks[0]
+	asked, comment := strings.Index(task, "@agentiscale-net[bot] (an app):\nWhich retry do you mean?"), strings.Index(task, "Comment by @hubot")
+	if !strings.Contains(task, "the latest 2 comments") || !strings.Contains(task, "@octocat:\nCan you check the retry?") || asked < 0 || asked > comment ||
+		strings.Contains(task, "written after the mention") || !strings.Contains(task, "it may answer a question you asked there") {
+		t.Fatalf("task:\n%s", task)
+	}
+}
+
+// A long conversation is read around the mention, from its newest pages
+// back: the comments right before the mention, however many came before
+// them.
+func TestTriggerCommentReadsLongConversation(t *testing.T) {
+	for _, c := range []struct{ total, at int }{
+		{1100, 1050}, {2100, 1050}, {2100, 30}, {2100, 2100}, {100000, 50000}, {100000, 21}, {250, 5},
+	} {
+		h := newTriggerHarness(t)
+		// The mention is comment 99, the at-th of total, IDs rising.
+		for i := 1; i <= c.total; i++ {
+			id := i - c.at + 99
+			if i > c.at {
+				id += 1000000
+			}
+			h.gh.comments = append(h.gh.comments, map[string]string{"id": strconv.Itoa(id), "body": fmt.Sprintf("Comment %06d", i), "login": "octocat", "user_type": "User"})
+		}
+		b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+		ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+		h.t.handleAll(context.Background(), []inboxEvent{ev})
+		if len(h.runner.tasks) != 1 {
+			t.Fatalf("%v: tasks %d", c, len(h.runner.tasks))
+		}
+		task := h.runner.tasks[0]
+		first := max(1, c.at-20)
+		want := c.at - first
+		if !strings.Contains(task, fmt.Sprintf("the latest %d comments", want)) ||
+			!strings.Contains(task, fmt.Sprintf("Comment %06d\n", first)) || !strings.Contains(task, fmt.Sprintf("Comment %06d\n", c.at-1)) ||
+			strings.Contains(task, fmt.Sprintf("Comment %06d\n", first-1)) || strings.Contains(task, fmt.Sprintf("Comment %06d\n", c.at)) {
+			t.Fatalf("%v: task:\n%s", c, task)
+		}
+		if h.gh.commentPages > maxConversationSearch {
+			t.Fatalf("%v: %d pages read", c, h.gh.commentPages)
+		}
+	}
+}
+
+// A mention whose agent asks a question back gets the question as its
+// reply, answered in the next mention.
+func TestTriggerCommentQuestionPosted(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.runner.answer, h.runner.done = "", false
+	h.runner.err = &taskQuestion{task: "t", question: "Which function do you mean?"}
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+	ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.gh.comments) != 1 || len(h.gh.reviews) != 0 || h.gh.comments[0]["body"] != "Which function do you mean?" {
+		t.Fatalf("comments %v reviews %v", h.gh.comments, h.gh.reviews)
+	}
+	if len(h.inbox.ackedLeases()) != 1 || len(h.inbox.endedRuns()) != 0 {
+		t.Fatalf("acked %v runs ended %v", h.inbox.ackedLeases(), h.inbox.endedRuns())
+	}
+}
+
 // A comment that starts "@App review" gets a review of the pull request
 // as it is now, posted on its head commit, whatever push started the last.
 func TestTriggerReviewsOnRequest(t *testing.T) {
@@ -1221,6 +1327,10 @@ func TestTriggerFailures(t *testing.T) {
 		{"GitHub rate limited", func(h *triggerHarness) { h.inbox.tokenStatus = http.StatusServiceUnavailable }, false, 0, "failed:token", "retried"},
 		{"agent unreachable", func(h *triggerHarness) { h.runner.err = errors.New("unreachable") }, false, 0, "failed:task", "retried"},
 		{"no answer", func(h *triggerHarness) { h.runner.done = false }, true, 0, "failed:no_answer", ""},
+		// A review that asks a question back has no one to answer it.
+		{"a question back", func(h *triggerHarness) {
+			h.runner.done, h.runner.err = false, &taskQuestion{task: "t", question: "Which file do you mean?"}
+		}, true, 0, "failed:no_answer", ""},
 		// A runtime that stopped on an error says so. Its account's limit
 		// lasts hours: the event waits, deferred. Any other error is
 		// taken again.
@@ -1922,6 +2032,37 @@ func TestCallerRunnerFailedTaskIsAnError(t *testing.T) {
 		if c.fails && (!errors.As(err, &stopped) || !strings.Contains(err.Error(), "529 overloaded") || stopped.limited()) {
 			t.Fatalf("%s: err %v leaves out why", c.terminal, err)
 		}
+	}
+}
+
+// A task that asks a question no one is there to answer is cancelled, and
+// its question comes back for the event's channel to use.
+func TestCallerRunnerQuestion(t *testing.T) {
+	client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: caller.StateName(a2a.TaskStateInputRequired), Message: "Which number do you mean?"}}
+	answer, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "say a number", "slack:C0GENERAL", "")
+	var asked *taskQuestion
+	if answer != "" || done || !errors.As(err, &asked) || asked.question != "Which number do you mean?" {
+		t.Fatalf("answer %q done %v err %v", answer, done, err)
+	}
+	if !slices.Equal(client.cancelled, []string{"task-1"}) {
+		t.Fatalf("cancelled %v", client.cancelled)
+	}
+}
+
+// A task that failed on an empty question, as its runtime's parser
+// refuses one, ends without an answer: asking again would most likely end
+// the same, so it is not a runtime error to take again.
+func TestCallerRunnerEmptyQuestion(t *testing.T) {
+	client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: "failed", Terminal: "failed", Failure: caller.FailureEmptyQuestion, Message: "task failed: " + errEmptyQuestion.Error()}}
+	answer, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "say a number", "slack:C0GENERAL", "")
+	if answer != "" || done || err != nil {
+		t.Fatalf("answer %q done %v err %v", answer, done, err)
+	}
+	// Another failure whose message quotes the same words is still a
+	// runtime error, taken again: only the task's failure code counts.
+	client.ended = caller.Task{TaskID: "task-1", State: "failed", Terminal: "failed", Message: "task failed: the agent's answer has status \"the agent asked an empty question\", not done or needs_input"}
+	if _, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "say a number", "slack:C0GENERAL", ""); done || err == nil {
+		t.Fatalf("a quoted phrase: done %v err %v", done, err)
 	}
 }
 

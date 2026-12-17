@@ -47,6 +47,10 @@ var (
 	// maxConversationPages bounds the pages of the conversation since
 	// read, 100 comments each.
 	maxConversationPages = 10
+	// maxConversationSearch bounds the pages read to find a mention in
+	// the conversation and the comments before it: halving finds it in
+	// any conversation of up to 2^18 pages of 100 comments.
+	maxConversationSearch = 20
 	// maxSinceDiffBytes bounds the diff of the changes since the latest
 	// review.
 	maxSinceDiffBytes = 100 << 10
@@ -124,6 +128,8 @@ type threadComments struct {
 type earlierComment struct {
 	Author string
 	Body   string
+	// Bot says an app wrote it, such as the App's own earlier answers.
+	Bot bool
 }
 
 // earlier reads what ev's review builds on (continuity), nil when it
@@ -420,6 +426,119 @@ func (g githubAPI) reviewThreads(ctx context.Context, tok githubToken, number in
 		after = &threads.PageInfo.EndCursor
 	}
 	return out, nil
+}
+
+// conversation reads, for a comment event, the conversation before the
+// comment (conversationBefore). An error is returned only while GitHub
+// limits the App's calls, which defers the event; any other failure is
+// logged, and the task goes without it.
+func (t *triggerInbox) conversation(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent) ([]earlierComment, error) {
+	if !data.answers() {
+		return nil, nil
+	}
+	var out []earlierComment
+	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+		out, err = t.github.conversationBefore(ctx, tok, data.Number, data.CommentID)
+		return err
+	})
+	if err != nil {
+		log.Printf("triggers: %s: the conversation before the comment is not read: %v", ev.Subject, err)
+		return nil, limitedOnly(err)
+	}
+	return out, nil
+}
+
+// errConversationPages is returned when finding a mention would read more
+// than maxConversationSearch pages.
+var errConversationPages = errors.New("the conversation has too many pages to read")
+
+// conversationBefore reads the latest maxConversation comments of pull
+// request number's conversation before comment id, oldest first, the
+// App's own and other apps' among them. GitHub lists the comments oldest
+// first, by rising ID, with no way to start at a comment, so it finds the
+// page holding the mention by halving the pages the conversation's count
+// gives, then reads back from it until it has the comments before the
+// mention: however long the conversation and wherever the mention is in
+// it, it reads about log2 of its pages, at most maxConversationSearch.
+func (g githubAPI) conversationBefore(ctx context.Context, tok githubToken, number int, id int64) ([]earlierComment, error) {
+	b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/%d", repoPath(tok.Repository), number), "application/vnd.github+json", nil, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	var issue struct {
+		Comments *int `json:"comments"`
+	}
+	if err := json.Unmarshal(b, &issue); err != nil || issue.Comments == nil || *issue.Comments < 0 {
+		return nil, errors.New("unreadable pull request")
+	}
+	const perPage = 100
+	type comment struct {
+		ID   int64  `json:"id"`
+		Body string `json:"body"`
+		User *struct {
+			Login string `json:"login"`
+			Type  string `json:"type"`
+		} `json:"user"`
+	}
+	pages := map[int][]comment{}
+	read := func(page int) ([]comment, error) {
+		if items, ok := pages[page]; ok {
+			return items, nil
+		}
+		if len(pages) >= maxConversationSearch {
+			return nil, errConversationPages
+		}
+		q := url.Values{"per_page": {strconv.Itoa(perPage)}, "page": {strconv.Itoa(page)}}
+		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/%d/comments?%s", repoPath(tok.Repository), number, q.Encode()), "application/vnd.github+json", nil, 16<<20)
+		if err != nil {
+			return nil, err
+		}
+		var items []comment
+		if err := json.Unmarshal(b, &items); err != nil {
+			return nil, fmt.Errorf("unreadable comments: %w", err)
+		}
+		pages[page] = items
+		return items, nil
+	}
+	// A comment written since the count was read starts a page past it.
+	// The mention is on the first page whose last comment is not before
+	// it, or past the last page when none is.
+	at := *issue.Comments/perPage + 1
+	for lo, hi := 1, at; lo <= hi; {
+		mid := (lo + hi) / 2
+		items, err := read(mid)
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 0 || items[len(items)-1].ID >= id {
+			at, hi = mid, mid-1
+		} else {
+			lo = mid + 1
+		}
+	}
+	var out []earlierComment
+	for page := at; page >= 1 && len(out) < maxConversation; page-- {
+		items, err := read(page)
+		if errors.Is(err, errConversationPages) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		var before []earlierComment
+		for _, it := range items {
+			if it.ID >= id {
+				break
+			}
+			c := earlierComment{Author: "ghost", Body: cut(unmarkAnswer(it.Body), maxEarlierComment)}
+			if it.User != nil {
+				c.Author, c.Bot = it.User.Login, it.User.Type == "Bot"
+			}
+			before = append(before, c)
+		}
+		out = append(before, out...)
+	}
+	return out[max(0, len(out)-maxConversation):], nil
 }
 
 // conversationSince reads what people, not bots, wrote in pull request

@@ -500,8 +500,9 @@ func (c inboxClient) token(ctx context.Context, lease inboxLease, access string)
 
 // taskRunner runs a task with one of the node's agents and returns its
 // answer: done is false when the task ended without one (it failed, timed
-// out, was cancelled or asked a question no one answers). A task the agent
-// refused to start returns errTaskRefused. trigger is the source and
+// out or was cancelled). A task that asked a question, which no one is
+// there to answer, is cancelled and returns a *taskQuestion with it. A
+// task the agent refused to start returns errTaskRefused. trigger is the source and
 // repository the task comes from (source:owner/name), which the agent
 // itself checks it takes before it starts the task (caller.TriggerMetadataKey).
 // grant, when set, names the task's GitHub access (githubGrants), which the
@@ -514,6 +515,17 @@ type taskRunner interface {
 // drained or being changed, or its node is stopping. None of it is the
 // event's doing, so the event is tried again.
 var errTaskRefused = errors.New("the agent refused the task")
+
+// taskQuestion is a task that ended asking a question, such as which of two
+// things was meant: no one is there to answer it, so the task was
+// cancelled. A mention, on Slack or GitHub, posts the question as its
+// answer, so the person can answer it in their next mention; a review
+// counts it as no answer.
+type taskQuestion struct{ task, question string }
+
+func (q *taskQuestion) Error() string {
+	return fmt.Sprintf("task %s asked a question no one can answer: %s", q.task, cut(q.question, 500))
+}
 
 // triggerInbox takes the node's events and hands each to its agent.
 type triggerInbox struct {
@@ -801,7 +813,7 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text s
 	// task.
 	var grant string
 	if reads != nil && t.grants != nil {
-		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir, writes: reads.writes})
+		id, err := t.grants.add(&githubGrant{agent: agent.ID, reads: reads.reads, api: t.github, token: reads.token, dir: reads.dir, writes: reads.writes, asks: reads.asks})
 		if err != nil {
 			return agent.Name, "", false, err
 		}
@@ -932,10 +944,11 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 	case err == nil && task.State == caller.StateName(a2a.TaskStateRejected):
 		return "", false, fmt.Errorf("%w: %s", errTaskRefused, task.Message)
 	case err == nil && task.State == caller.StateName(a2a.TaskStateInputRequired):
-		// A question no one is there to answer: the task ends without one.
+		// A question no one is there to answer: the task ends, and its
+		// event's channel decides what becomes of the question.
 		log.Printf("triggers: task %s of %s asked a question no one can answer: %s", id, agent, cut(task.Message, 500))
 		r.cancel(ctx, target, id)
-		return "", false, nil
+		return "", false, &taskQuestion{task: id, question: task.Message}
 	case err != nil || task.Terminal == "":
 		// The lease was lost, the node is stopping, or the task outran its
 		// wait: it would answer no one.
@@ -949,6 +962,11 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 		// Why it ended without an answer, such as a runtime that isn't
 		// signed in, which the event's log line alone doesn't say.
 		log.Printf("triggers: task %s of %s ended %s: %s", id, agent, task.Terminal, cut(task.Message, 500))
+	}
+	if task.Terminal == "failed" && task.Failure == caller.FailureEmptyQuestion {
+		// A question with nothing in it: no answer, as a task that
+		// completed with none.
+		return "", false, nil
 	}
 	if task.Terminal == "failed" || task.Terminal == "timeout" {
 		// The runtime stopped on an error, such as a usage limit or an

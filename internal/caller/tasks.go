@@ -24,7 +24,14 @@ const agentCardTimeout = 30 * time.Second
 const (
 	MetaTerminal       = "agentiscale.terminal"
 	MetaExecutionBegun = "agentiscale.execution_begun"
+	// MetaFailure names, as a code, what a failed task failed on when the
+	// node tells it apart: FailureEmptyQuestion.
+	MetaFailure = "agentiscale.failure"
 )
+
+// FailureEmptyQuestion is a task that failed because its agent asked a
+// question with no text.
+const FailureEmptyQuestion = "empty_question"
 
 const DefaultLocalInfoTimeout = 2 * time.Second
 
@@ -75,7 +82,10 @@ type Task struct {
 	State  string `json:"state"`
 	// Terminal is set once the task has ended: completed, rejected,
 	// cancelled, timeout or failed.
-	Terminal       string `json:"terminal,omitempty"`
+	Terminal string `json:"terminal,omitempty"`
+	// Failure is what a failed task failed on, as a code, when the node
+	// tells it apart (MetaFailure).
+	Failure        string `json:"failure,omitempty"`
 	Message        string `json:"message,omitempty"`
 	Result         string `json:"result,omitempty"`
 	ExecutionBegun *bool  `json:"execution_begun,omitempty"`
@@ -488,6 +498,9 @@ func DescribeTask(task *a2a.Task) Task {
 		out.Terminal = out.State
 		if v, ok := task.Metadata[MetaTerminal].(string); ok {
 			out.Terminal = v
+		}
+		if v, ok := task.Metadata[MetaFailure].(string); ok {
+			out.Failure = v
 		}
 	}
 	if m := task.Status.Message; m != nil {

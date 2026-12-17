@@ -220,6 +220,27 @@ func TestRuntimeFailureIsATerminalState(t *testing.T) {
 	}
 }
 
+// A task that fails on an empty question says so by a code, which a
+// caller tells apart from any other failure, whatever its message quotes.
+func TestEmptyQuestionFailureCode(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		err  error
+		want string
+	}{
+		"empty question":     {fmt.Errorf("codex: %w", errEmptyQuestion), caller.FailureEmptyQuestion},
+		"quoting the phrase": {fmt.Errorf("status %q", errEmptyQuestion.Error()), ""},
+	} {
+		h := newAgentHarness(t, testSender)
+		h.fix.err = c.err
+		task := h.send(t, "", "review", nil)
+		done := h.await(t, task.ID, a2a.TaskStateFailed)
+		if got := caller.DescribeTask(done).Failure; got != c.want {
+			t.Fatalf("%s: failure %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 func TestTaskTimesOut(t *testing.T) {
 	t.Parallel()
 	h := newAgentHarness(t, testSender)
