@@ -322,18 +322,27 @@ func (c inboxClient) deferLease(ctx context.Context, lease inboxLease, delay tim
 // leases it again no sooner than delay from now, after the node failed to
 // handle it: unlike a deferral, the lease spent one of the event's
 // attempts. It reports whether the node still held the lease to give
-// back; a control service from before retries answers 404, and the event
-// waits for its lease to run out.
-func (c inboxClient) retryLease(ctx context.Context, lease inboxLease, delay time.Duration) (bool, error) {
+// back, and whether that lease was the event's last try, after which no
+// node takes it again; a control service from before retries answers 404,
+// and the event waits for its lease to run out.
+func (c inboxClient) retryLease(ctx context.Context, lease inboxLease, delay time.Duration) (held, last bool, err error) {
 	var out struct {
-		Retried []inboxLease `json:"retried"`
+		Retried []struct {
+			inboxLease
+			Last bool `json:"last"`
+		} `json:"retried"`
 	}
 	leases := []inboxLease{lease}
 	delayMs := max(delay.Milliseconds(), 1)
-	_, err := c.call(ctx, "/v1/node-inbox/retry", func(pid string, ts int64) []byte {
+	_, err = c.call(ctx, "/v1/node-inbox/retry", func(pid string, ts int64) []byte {
 		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-retry", c.network, pid, ts, leases), "\n%d", delayMs)
 	}, map[string]any{"leases": leases, "delay_ms": delayMs}, &out)
-	return slices.Contains(out.Retried, lease), err
+	for _, r := range out.Retried {
+		if r.inboxLease == lease {
+			return true, r.Last, err
+		}
+	}
+	return false, false, err
 }
 
 // The states of a run's record (inboxClient.post).

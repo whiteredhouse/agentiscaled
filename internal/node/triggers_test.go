@@ -49,11 +49,13 @@ type fakeInbox struct {
 	deferDelays  []int64
 	// retried are the leases given back after a failure, with their
 	// delays; retryStatus, when set, refuses retries with it.
-	retried      []inboxLease
-	retryDelays  []int64
-	retryStatus  int
+	retried     []inboxLease
+	retryDelays []int64
+	retryStatus int
+	// retryLast says each retry was its event's last try.
+	retryLast bool
 	// sources are the sources each pull named.
-	sources [][]string
+	sources      [][]string
 	pullStatus   int
 	extendStatus int
 	tokens       int
@@ -225,7 +227,11 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.retried = append(f.retried, req.Leases...)
 		f.retryDelays = append(f.retryDelays, req.DelayMs)
-		writeTestJSON(w, http.StatusOK, map[string]any{"retried": req.Leases})
+		out := []map[string]any{}
+		for _, l := range req.Leases {
+			out = append(out, map[string]any{"id": l.ID, "attempt": l.Attempt, "not_before": time.Now(), "last": f.retryLast})
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"retried": out})
 	})
 	mux.HandleFunc("POST /v1/node-inbox/post", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1026,7 +1032,9 @@ func TestTriggerFailures(t *testing.T) {
 		{"runtime failing", func(h *triggerHarness) {
 			h.runner.err = &runtimeError{task: "t", terminal: "failed", message: "API Error: 529 Overloaded"}
 		}, false, 0, "failed:runtime", "retried"},
-		{"GitHub failing on a read", func(h *triggerHarness) { h.gh.srv.Config.Handler = permissionStatus(h.gh.srv.Config.Handler, http.StatusBadGateway) }, false, 0, "failed:github", "retried"},
+		{"GitHub failing on a read", func(h *triggerHarness) {
+			h.gh.srv.Config.Handler = permissionStatus(h.gh.srv.Config.Handler, http.StatusBadGateway)
+		}, false, 0, "failed:github", "retried"},
 		{"pull request gone", func(h *triggerHarness) { h.gh.postStatus = http.StatusUnprocessableEntity }, true, 0, "", ""},
 		// GitHub may have taken a post it failed on: it counts as posted.
 		{"GitHub failing on the post", func(h *triggerHarness) { h.gh.postStatus = http.StatusInternalServerError }, true, 0, "", ""},
@@ -1061,6 +1069,27 @@ func TestTriggerFailures(t *testing.T) {
 	}
 }
 
+// An event of a source the node doesn't read, which a control service from
+// before pulls named their sources can still hand out, goes back for a
+// node that reads it, spending no attempt, rather than being dropped; a
+// GitHub event the node can't make sense of is dropped.
+func TestTriggerGivesBackEventsOfOtherSources(t *testing.T) {
+	h := newTriggerHarness(t)
+	ev := prEvent(4, nil)
+	ev.Source = "slack"
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.inbox.ackedLeases()) != 0 || len(h.inbox.deferred) != 1 || h.inbox.deferDelays[0] != triggerRetryMax.Milliseconds() || len(h.runner.tasks) != 0 {
+		t.Fatalf("other source: acked %v deferred %v %v tasks %d", h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.deferDelays, len(h.runner.tasks))
+	}
+	h = newTriggerHarness(t)
+	bad := prEvent(5, nil)
+	bad.Data = json.RawMessage(`{"number": 0}`)
+	h.t.handleAll(context.Background(), []inboxEvent{bad})
+	if len(h.inbox.ackedLeases()) != 1 || len(h.inbox.deferred) != 0 || strings.Join(h.inbox.endedRuns(), ",") != "failed:unreadable" {
+		t.Fatalf("unreadable GitHub event: acked %v deferred %v runs %v", h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.endedRuns())
+	}
+}
+
 // An event the node failed to handle waits longer after each attempt it
 // spent: a minute after the first, four times as long after each since,
 // at most an hour; a control service from before retries leaves it to its
@@ -1078,6 +1107,15 @@ func TestTriggerRetriesBackOff(t *testing.T) {
 	h.t.handleAll(context.Background(), []inboxEvent{ev})
 	if len(h.inbox.retried) != 1 || h.inbox.retried[0] != ev.lease() || h.inbox.retryDelays[0] != (16*time.Minute).Milliseconds() {
 		t.Fatalf("retried %v %v", h.inbox.retried, h.inbox.retryDelays)
+	}
+	// The control service says when a retry was the event's last try.
+	for _, last := range []bool{false, true} {
+		h = newTriggerHarness(t)
+		h.inbox.retryLast = last
+		held, gotLast, err := h.t.inbox.retryLease(context.Background(), inboxLease{ID: 9, Attempt: 5}, time.Minute)
+		if err != nil || !held || gotLast != last {
+			t.Fatalf("retry, last %v: held %v last %v (%v)", last, held, gotLast, err)
+		}
 	}
 	h = newTriggerHarness(t)
 	h.runner.err = errors.New("unreachable")

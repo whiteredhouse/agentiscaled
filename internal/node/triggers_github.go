@@ -78,8 +78,17 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		// Its lease was lost while it waited its turn.
 		return
 	}
+	if ev.Source != triggerGitHub {
+		// A control service from before pulls named their sources can
+		// hand out an event of a source this node doesn't read: it goes
+		// back, spending no attempt, for a node that reads it, rather
+		// than being dropped.
+		t.fail(ctx, ev, "unreadable")
+		t.deferFor(ctx, ev, triggerRetryMax, fmt.Sprintf("this node reads no %s events", ev.Source))
+		return
+	}
 	var data githubEvent
-	if ev.Source != triggerGitHub || json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
+	if json.Unmarshal(ev.Data, &data) != nil || data.Number <= 0 || data.Repository == "" {
 		log.Printf("triggers: event %d: not a GitHub event this node reads", ev.ID)
 		t.fail(ctx, ev, "unreadable")
 		t.ack(ctx, ev)
@@ -371,11 +380,14 @@ func (t *triggerInbox) unpost(ctx context.Context, ev inboxEvent, what string, e
 		t.ack(ctx, ev)
 		return
 	}
-	wait := rateLimited(err)
-	if wait <= 0 {
-		wait = triggerBusyDefer
+	if wait := rateLimited(err); wait > 0 {
+		t.deferFor(ctx, ev, wait, fmt.Sprintf("%s was not posted (%v)", what, err))
+		return
 	}
-	t.deferFor(ctx, ev, wait, fmt.Sprintf("%s was not posted (%v)", what, err))
+	// Anything else, such as a refused connection, spends the attempt,
+	// so a failure that lasts doesn't run the task again and again until
+	// the event expires.
+	t.retry(ctx, ev, fmt.Sprintf("%s was not posted (%v)", what, err))
 }
 
 // reviewedAlready reports whether ev is a review the pull request has: a
@@ -486,11 +498,15 @@ func (t *triggerInbox) retry(ctx context.Context, ev inboxEvent, why string) {
 		return
 	}
 	wait := retryDelay(ev)
-	if held, err := t.inbox.retryLease(ctx, ev.lease(), wait); err != nil || !held {
+	held, last, err := t.inbox.retryLease(ctx, ev.lease(), wait)
+	switch {
+	case err != nil || !held:
 		log.Printf("triggers: %s: %s; the event is taken again after its lease (not given back: %v)", ev.Subject, why, err)
-		return
+	case last:
+		log.Printf("triggers: %s: %s; that was the event's last try, and no node takes it again", ev.Subject, why)
+	default:
+		log.Printf("triggers: %s: %s; the event is taken again in %s", ev.Subject, why, wait)
 	}
-	log.Printf("triggers: %s: %s; the event is taken again in %s", ev.Subject, why, wait)
 }
 
 // retryDelay is how long ev waits after a failed attempt: triggerRetryFirst

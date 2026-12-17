@@ -200,12 +200,16 @@ task the node:
 ## How events reach your node
 
 Only the node that hosts an agent a rule names takes the events for that agent.
-Like a CI runner with its queue, an agent takes one event at a time, oldest
-first: while it runs a task, its other events wait in the control service's
-queue, and the node takes them once the agent is free. An event the node could
+Like a CI runner with its queue, an agent takes one event at a time, the
+oldest that is ready: while it runs a task, its other events wait in the
+control service's queue, and the node takes them once the agent is free. An
+event waiting out a retry, or given back for later, isn't ready, so a newer
+event of another pull request can go first; the events of one pull request
+always go in order. An event the node could
 not handle, such as when GitHub or the model's API is unreachable, goes back
 to the queue and is taken again after a wait that grows with each try: a
 minute, then 4, then 16, then an hour, so its 5 tries span more than an hour.
+After the last, no node takes it again.
 While GitHub limits the App's calls, or the agent's runtime account is out of
 its usage limit, the node gives the event back for later, which doesn't count
 as one of its tries; a drained agent takes none. Picking **None** stops events

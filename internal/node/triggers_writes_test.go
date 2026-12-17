@@ -338,7 +338,9 @@ func (f takenUnseen) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // What becomes of an event after its post: one GitHub surely didn't take
-// is recorded as refused and deferred, so a later attempt posts; one
+// is recorded as refused and given back, deferred while GitHub limits the
+// App's calls and retried, spending the attempt, otherwise, so a later
+// attempt posts; one
 // GitHub may have taken (no answer once the whole request was written, or
 // GitHub's own failure) is recorded as unknown and counts as posted, so
 // the event is done and a later attempt posts nothing; one GitHub refuses
@@ -349,29 +351,30 @@ func TestEventAfterItsPost(t *testing.T) {
 		set        func(h *triggerHarness)
 		acked      int
 		deferred   int
+		retried    int
 		recorded   bool
 		outcome    string
 		laterPosts bool
 	}{
-		{"not sent", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}} }, 0, 1, false, runRefused, true},
+		{"not sent", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: failPost{http.DefaultTransport}} }, 0, 0, 1, true, runRefused, true},
 		{"rate limited", func(h *triggerHarness) {
 			h.gh.limited, h.gh.limit = 1, http.Header{"Retry-After": {"7"}}
-		}, 0, 1, false, runRefused, true},
+		}, 0, 1, 0, false, runRefused, true},
 		// The record was made but its answers were lost: nothing was
 		// posted, and the run says so.
-		{"record made, its answers lost", func(h *triggerHarness) { h.inbox.recordLost = true }, 0, 0, true, runRefused, true},
-		{"connection dropped after the request", func(h *triggerHarness) { h.gh.dropAfterPost = true }, 1, 0, true, runUnknown, false},
-		{"taken before the transport said it wrote it", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: takenUnseen{http.DefaultTransport}} }, 1, 0, true, runUnknown, false},
-		{"GitHub failed", func(h *triggerHarness) { h.gh.failAfterPost = 1 }, 1, 0, true, runUnknown, false},
-		{"refused for good", func(h *triggerHarness) { h.gh.postStatusOnce = http.StatusNotFound }, 1, 0, true, runRefused, true},
-		{"posted", func(h *triggerHarness) {}, 1, 0, true, runPosted, false},
+		{"record made, its answers lost", func(h *triggerHarness) { h.inbox.recordLost = true }, 0, 0, 1, true, runRefused, true},
+		{"connection dropped after the request", func(h *triggerHarness) { h.gh.dropAfterPost = true }, 1, 0, 0, true, runUnknown, false},
+		{"taken before the transport said it wrote it", func(h *triggerHarness) { h.t.github.http = &http.Client{Transport: takenUnseen{http.DefaultTransport}} }, 1, 0, 0, true, runUnknown, false},
+		{"GitHub failed", func(h *triggerHarness) { h.gh.failAfterPost = 1 }, 1, 0, 0, true, runUnknown, false},
+		{"refused for good", func(h *triggerHarness) { h.gh.postStatusOnce = http.StatusNotFound }, 1, 0, 0, true, runRefused, true},
+		{"posted", func(h *triggerHarness) {}, 1, 0, 0, true, runPosted, false},
 	} {
 		h := newTriggerHarness(t)
 		c.set(h)
 		h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 		_, recorded := h.inbox.recorded[1]
-		if len(h.inbox.ackedLeases()) != c.acked || len(h.inbox.deferred) != c.deferred || recorded != c.recorded {
-			t.Fatalf("%s: acked %v deferred %v recorded %v", c.name, h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.recorded)
+		if len(h.inbox.ackedLeases()) != c.acked || len(h.inbox.deferred) != c.deferred || len(h.inbox.retried) != c.retried || recorded != c.recorded {
+			t.Fatalf("%s: acked %v deferred %v retried %v recorded %v", c.name, h.inbox.ackedLeases(), h.inbox.deferred, h.inbox.retried, h.inbox.recorded)
 		}
 		h.inbox.mu.Lock()
 		outcome, id := h.inbox.outcomes[1], h.inbox.postedIDs[1]
