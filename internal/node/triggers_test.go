@@ -1009,6 +1009,31 @@ func TestTriggerAnswersComment(t *testing.T) {
 	}
 }
 
+// A mention's task reads the conversation before its comment, the App's
+// earlier answers among them, so a short comment such as the answer to
+// the agent's question keeps what it answers; comments after it are left
+// out.
+func TestTriggerCommentReadsConversation(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.gh.comments = []map[string]string{
+		{"id": "90", "body": "Can you check the retry?", "login": "octocat", "user_type": "User"},
+		{"id": "95", "body": "Which retry do you mean?", "login": "agentiscale-net[bot]", "user_type": "Bot"},
+		{"id": "120", "body": "written after the mention", "login": "octocat", "user_type": "User"},
+	}
+	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99})
+	ev := inboxEvent{ID: 2, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
+	h.t.handleAll(context.Background(), []inboxEvent{ev})
+	if len(h.runner.tasks) != 1 {
+		t.Fatalf("tasks %d", len(h.runner.tasks))
+	}
+	task := h.runner.tasks[0]
+	asked, comment := strings.Index(task, "@agentiscale-net[bot] (an app):\nWhich retry do you mean?"), strings.Index(task, "Comment by @hubot")
+	if !strings.Contains(task, "the latest 2 comments") || !strings.Contains(task, "@octocat:\nCan you check the retry?") || asked < 0 || asked > comment ||
+		strings.Contains(task, "written after the mention") || !strings.Contains(task, "it may answer a question you asked there") {
+		t.Fatalf("task:\n%s", task)
+	}
+}
+
 // A mention whose agent asks a question back gets the question as its
 // reply, answered in the next mention.
 func TestTriggerCommentQuestionPosted(t *testing.T) {
@@ -1898,10 +1923,16 @@ func TestCallerRunnerQuestion(t *testing.T) {
 // refuses one, ends without an answer: asking again would most likely end
 // the same, so it is not a runtime error to take again.
 func TestCallerRunnerEmptyQuestion(t *testing.T) {
-	client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: "failed", Terminal: "failed", Message: "task failed: codex: " + errEmptyQuestion.Error()}}
+	client := &endedTaskClient{ended: caller.Task{TaskID: "task-1", State: "failed", Terminal: "failed", Failure: caller.FailureEmptyQuestion, Message: "task failed: " + errEmptyQuestion.Error()}}
 	answer, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "say a number", "slack:C0GENERAL", "")
 	if answer != "" || done || err != nil {
 		t.Fatalf("answer %q done %v err %v", answer, done, err)
+	}
+	// Another failure whose message quotes the same words is still a
+	// runtime error, taken again: only the task's failure code counts.
+	client.ended = caller.Task{TaskID: "task-1", State: "failed", Terminal: "failed", Message: "task failed: the agent's answer has status \"the agent asked an empty question\", not done or needs_input"}
+	if _, done, err := (callerRunner{client: client}).runTask(context.Background(), "reviewer", "uid-1", "say a number", "slack:C0GENERAL", ""); done || err == nil {
+		t.Fatalf("a quoted phrase: done %v err %v", done, err)
 	}
 }
 

@@ -73,7 +73,9 @@ approves or requests changes, and an event gets one answer. An agent that
 gives none gets its final answer posted instead, as a review without inline
 comments or as the reply. When the agent asks a question back about a
 mention, such as which function you meant, the question is posted as the
-reply; answer it by mentioning `@agentiscale-net` again. A review that asks
+reply; answer it by mentioning `@agentiscale-net` again. The task for a mention
+gets the latest 20 comments of the conversation before it, the App's earlier
+replies among them, so a short answer keeps the question it answers. A review that asks
 a question posts nothing, as no one is there to answer it.
 
 A pull request's events for one agent run one at a time, oldest first, so two

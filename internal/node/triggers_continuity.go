@@ -124,6 +124,8 @@ type threadComments struct {
 type earlierComment struct {
 	Author string
 	Body   string
+	// Bot says an app wrote it, such as the App's own earlier answers.
+	Bot bool
 }
 
 // earlier reads what ev's review builds on (continuity), nil when it
@@ -418,6 +420,72 @@ func (g githubAPI) reviewThreads(ctx context.Context, tok githubToken, number in
 			break
 		}
 		after = &threads.PageInfo.EndCursor
+	}
+	return out, nil
+}
+
+// conversation reads, for a comment event, the conversation before the
+// comment (conversationBefore). An error is returned only while GitHub
+// limits the App's calls, which defers the event; any other failure is
+// logged, and the task goes without it.
+func (t *triggerInbox) conversation(ctx context.Context, ev inboxEvent, tok *githubToken, data githubEvent) ([]earlierComment, error) {
+	if !data.answers() {
+		return nil, nil
+	}
+	var out []earlierComment
+	err := t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {
+		out, err = t.github.conversationBefore(ctx, tok, data.Number, data.CommentID)
+		return err
+	})
+	if err != nil {
+		log.Printf("triggers: %s: the conversation before the comment is not read: %v", ev.Subject, err)
+		return nil, limitedOnly(err)
+	}
+	return out, nil
+}
+
+// conversationBefore reads the latest maxConversation comments of pull
+// request number's conversation before comment id, oldest first, the
+// App's own and other apps' among them.
+func (g githubAPI) conversationBefore(ctx context.Context, tok githubToken, number int, id int64) ([]earlierComment, error) {
+	// GitHub lists the comments oldest first, so the pages up to the
+	// comment are read to keep the latest before it; a conversation past
+	// maxConversationPages pages keeps the latest of those.
+	const perPage = 100
+	var out []earlierComment
+	for page := 1; page <= maxConversationPages; page++ {
+		q := url.Values{"per_page": {strconv.Itoa(perPage)}, "page": {strconv.Itoa(page)}}
+		b, err := g.do(ctx, tok, http.MethodGet, fmt.Sprintf("/repos/%s/issues/%d/comments?%s", repoPath(tok.Repository), number, q.Encode()), "application/vnd.github+json", nil, 16<<20)
+		if err != nil {
+			return nil, err
+		}
+		var items []struct {
+			ID   int64  `json:"id"`
+			Body string `json:"body"`
+			User *struct {
+				Login string `json:"login"`
+				Type  string `json:"type"`
+			} `json:"user"`
+		}
+		if err := json.Unmarshal(b, &items); err != nil {
+			return nil, fmt.Errorf("unreadable comments: %w", err)
+		}
+		for _, it := range items {
+			if it.ID >= id {
+				return out, nil
+			}
+			c := earlierComment{Author: "ghost", Body: cut(unmarkAnswer(it.Body), maxEarlierComment)}
+			if it.User != nil {
+				c.Author, c.Bot = it.User.Login, it.User.Type == "Bot"
+			}
+			out = append(out, c)
+			if len(out) > maxConversation {
+				out = out[len(out)-maxConversation:]
+			}
+		}
+		if len(items) < perPage {
+			break
+		}
 	}
 	return out, nil
 }

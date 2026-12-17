@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -209,8 +210,8 @@ func TestRuntimeConformance(t *testing.T) {
 					}
 					// A trigger task tells an empty question by its
 					// message, which the task's failure carries.
-					if name == "empty question" && !strings.Contains(err.Error(), errEmptyQuestion.Error()) {
-						t.Fatalf("turn: %v; want it to say %q", err, errEmptyQuestion)
+					if name == "empty question" && !errors.Is(err, errEmptyQuestion) {
+						t.Fatalf("turn: %v; want errEmptyQuestion", err)
 					}
 				})
 			}

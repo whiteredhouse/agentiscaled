@@ -940,7 +940,7 @@ func (r callerRunner) runTask(ctx context.Context, agent, agentID, text, trigger
 		// signed in, which the event's log line alone doesn't say.
 		log.Printf("triggers: task %s of %s ended %s: %s", id, agent, task.Terminal, cut(task.Message, 500))
 	}
-	if task.Terminal == "failed" && strings.Contains(task.Message, errEmptyQuestion.Error()) {
+	if task.Terminal == "failed" && task.Failure == caller.FailureEmptyQuestion {
 		// A question with nothing in it: no answer, as a task that
 		// completed with none.
 		return "", false, nil

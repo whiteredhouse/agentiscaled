@@ -35,8 +35,9 @@ func (a turnAnswer) result(session string) (turnResult, error) {
 }
 
 // errEmptyQuestion is a turn that ended asking a question with no text. It
-// fails the task; a trigger task counts it as no answer (runTask), as
-// asking again would most likely end the same.
+// fails the task, which says so (caller.FailureEmptyQuestion); a trigger
+// task counts it as no answer (runTask), as asking again would most
+// likely end the same.
 var errEmptyQuestion = errors.New("the agent asked an empty question")
 
 // errNoAnswer is a turn that ended with no answer at all: no status and no

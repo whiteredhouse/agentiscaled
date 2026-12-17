@@ -848,7 +848,11 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			return
 		}
 		if err != nil {
-			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), spent(nil))
+			var meta map[string]any
+			if errors.Is(err, errEmptyQuestion) {
+				meta = map[string]any{caller.MetaFailure: caller.FailureEmptyQuestion}
+			}
+			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), spent(meta))
 			return
 		}
 		if out.Question {
