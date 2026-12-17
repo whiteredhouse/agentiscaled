@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -25,21 +24,21 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
-// An idle node stops after its idle time with no task, counted from its
-// last busy look; a busy one doesn't.
+// An idle node stops after its idle time with no work, counted from when
+// its work last ended; a busy one doesn't.
 func TestWatchIdle(t *testing.T) {
 	t.Parallel()
-	var busy atomic.Bool
-	busy.Store(true)
+	gate := newWorkGate(time.Now())
+	gate.begin()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	idle := watchIdle(ctx, 50*time.Millisecond, 5*time.Millisecond, busy.Load, func() time.Time { return time.Time{} })
+	idle := watchIdle(ctx, gate, 50*time.Millisecond, 5*time.Millisecond)
 	select {
 	case <-idle:
 		t.Fatal("stopped while busy")
 	case <-time.After(150 * time.Millisecond):
 	}
-	busy.Store(false)
+	gate.end()
 	start := time.Now()
 	select {
 	case <-idle:
@@ -49,9 +48,12 @@ func TestWatchIdle(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("an idle node did not stop")
 	}
+	if gate.begin() {
+		t.Fatal("a stopping node took new work")
+	}
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	never := watchIdle(ctx2, time.Hour, time.Millisecond, func() bool { return false }, func() time.Time { return time.Time{} })
+	never := watchIdle(ctx2, newWorkGate(time.Now()), time.Hour, time.Millisecond)
 	cancel2()
 	select {
 	case <-never:
@@ -64,18 +66,14 @@ func TestWatchIdle(t *testing.T) {
 // is counted from when it ended.
 func TestWatchIdleCountsWorkBetweenLooks(t *testing.T) {
 	t.Parallel()
-	var ended atomic.Int64
+	gate := newWorkGate(time.Now())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	idle := watchIdle(ctx, 300*time.Millisecond, 100*time.Millisecond, func() bool { return false }, func() time.Time {
-		if n := ended.Load(); n != 0 {
-			return time.Unix(0, n)
-		}
-		return time.Time{}
-	})
+	idle := watchIdle(ctx, gate, 300*time.Millisecond, 100*time.Millisecond)
 	time.Sleep(250 * time.Millisecond)
+	gate.begin()
+	gate.end()
 	end := time.Now()
-	ended.Store(end.UnixNano())
 	select {
 	case <-idle:
 		if waited := time.Since(end); waited < 300*time.Millisecond {
@@ -84,6 +82,32 @@ func TestWatchIdleCountsWorkBetweenLooks(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("an idle node did not stop")
 	}
+}
+
+// The idle decision and new work exclude each other: work begun before the
+// decision keeps the node running, and none begins after it.
+func TestWorkGateDecidesUnderOneLock(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	gate := newWorkGate(start)
+	if !gate.begin() {
+		t.Fatal("refused work before the decision")
+	}
+	if gate.stopIfIdle(time.Millisecond, start.Add(time.Hour)) {
+		t.Fatal("stopped with work running")
+	}
+	gate.end()
+	if gate.stopIfIdle(time.Hour, time.Now()) {
+		t.Fatal("stopped right after work ended")
+	}
+	if !gate.stopIfIdle(time.Millisecond, time.Now().Add(time.Second)) || gate.begin() {
+		t.Fatal("an idle node did not stop, or took work after deciding to")
+	}
+	var none *workGate
+	if !none.begin() {
+		t.Fatal("a node without an idle stop refused work")
+	}
+	none.end()
 }
 
 // A node run with -exit-on-halt that finds a halt it saved before exits

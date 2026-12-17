@@ -563,9 +563,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		}
 		return turnResult{Usage: usage}, fmt.Errorf("codex exec: %v: %s", runErr, failureLines(stderr.String(), 3))
 	}
-	// The agent user could have made the file a link to one of the node's:
-	// read it only as a regular file in tmp.
-	b, err := readRunFile(tmp, filepath.Base(last), maxTurnMessage)
+	// Codex wrote it as the agent user, if it runs as one, which could make
+	// it lead anywhere: read it as that user, as a regular file.
+	b, err := readAgentFile(last, maxTurnMessage)
 	if err != nil {
 		return turnResult{Usage: usage}, err
 	}

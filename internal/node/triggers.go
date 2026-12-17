@@ -552,6 +552,9 @@ func (q *taskQuestion) Error() string {
 
 // triggerInbox takes the node's events and hands each to its agent.
 type triggerInbox struct {
+	// gate counts the events the node holds for its idle stop; once it is
+	// closed, the inbox takes no more.
+	gate  *workGate
 	inbox inboxClient
 	// agents are the agents that take triggers, as the node hosts them
 	// now: it is read again for each event before its task.
@@ -679,9 +682,20 @@ func (t *triggerInbox) run(ctx context.Context) {
 			continue
 		}
 		backoff = time.Second
+		// A node that has decided to stop for being idle leaves what it
+		// pulled meanwhile: the events go back to the queue when their
+		// leases end.
+		if len(events) > 0 && !t.gate.begin() {
+			log.Printf("triggers: the node is stopping; leaving %d events", len(events))
+			giveBack(n)
+			return
+		}
 		contexts := make([]context.Context, len(events))
 		for i, ev := range events {
 			contexts[i] = t.hold(handling, ev)
+		}
+		if len(events) > 0 {
+			t.gate.end()
 		}
 		for i, ev := range events {
 			if i >= n {
@@ -736,6 +750,9 @@ func (t *triggerInbox) hold(ctx context.Context, ev inboxEvent) context.Context 
 	if t.held == nil {
 		t.held = make(map[inboxLease]*heldLease)
 	}
+	if _, ok := t.held[ev.lease()]; !ok {
+		t.gate.add()
+	}
 	t.held[ev.lease()] = h
 	t.mu.Unlock()
 	return evCtx
@@ -763,7 +780,7 @@ func (t *triggerInbox) release(l inboxLease) {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
-		noteWorkEnded()
+		t.gate.end()
 	}
 	t.mu.Unlock()
 }
@@ -815,7 +832,7 @@ func (t *triggerInbox) extendHeld(ctx context.Context) bool {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
-		noteWorkEnded()
+		t.gate.end()
 	}
 	return true
 }
@@ -899,7 +916,6 @@ func (t *triggerInbox) take(id string) bool {
 func (t *triggerInbox) free(id string) {
 	t.mu.Lock()
 	delete(t.running, id)
-	noteWorkEnded()
 	t.mu.Unlock()
 }
 

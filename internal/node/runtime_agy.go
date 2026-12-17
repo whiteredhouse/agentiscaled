@@ -36,12 +36,15 @@ func (r *agyRuntime) setDefinition(d *agentDefinition) { r.def = d }
 
 // agyOwnerConfigDir is where agy keeps the owner's settings.
 func agyOwnerConfigDir() (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := agentHomeDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(home, ".gemini", "antigravity-cli"), nil
 }
+
+// maxAgyConfig bounds an agy configuration file that the node reads.
+const maxAgyConfig = 1 << 20
 
 // agyNetworkTools are the tools of the network server (newGrant) that a run
 // may call without asking: the token is what bounds them.
@@ -433,7 +436,7 @@ func agyPermissions() (map[string]any, error) {
 		return nil, err
 	}
 	file := filepath.Join(dir, "settings.json")
-	b, err := os.ReadFile(file)
+	b, err := readAgentFile(file, maxAgyConfig)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]any{}, nil
 	}
@@ -464,7 +467,7 @@ func agyNetworkShadowed(dir string) error {
 	}
 	files = append(files, filepath.Join(home, ".gemini", "config", "mcp_config.json"))
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		b, err := readAgentFile(f, maxAgyConfig)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

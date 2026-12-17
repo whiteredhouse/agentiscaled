@@ -50,6 +50,7 @@ flags given (see agentiscaled -h).
 `
 
 func main() {
+	node.AgentFSHelperIfAsked()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	node.ReleaseVersion = version

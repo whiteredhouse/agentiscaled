@@ -2,12 +2,16 @@ package node
 
 import (
 	"bytes"
+	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -51,6 +55,7 @@ func useTestAgentUser(t *testing.T) (u runproc.User, dataDir string) {
 		t.Fatal(err)
 	}
 	u = runproc.User{Name: "nobody", UID: 65534, GID: 65534, Home: filepath.Join(root, "home")}
+	useAgentFSCopy(t)
 	dataDir = filepath.Join(root, "data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -172,52 +177,63 @@ func TestAgentUserRefusesASharedDataDir(t *testing.T) {
 	}
 }
 
-// Setting up an agent's profile never follows a link the agent user made
-// in its home, and gives it only what the node made there: a link out of
-// the home, a directory reached through one, and a file linked twice stay
-// the node's.
+// The node makes the agent's profile as the agent user, so a link the
+// agent user left there leads the node nowhere the agent could not go
+// itself: a directory through a link to the node's place is not made, and
+// what the node made is the agent's without any change of owner.
 func TestAgentUserProfileSetupFollowsNoLink(t *testing.T) {
 	u, dataDir := useTestAgentUser(t)
 	outside := filepath.Join(filepath.Dir(u.Home), "outside")
 	writeFiles(t, outside, map[string]string{"sentinel": "node's"})
+	if err := os.Chmod(outside, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	profiles := filepath.Join(u.Home, ".agentiscale", "profiles")
 	if err := os.Symlink(outside, filepath.Join(profiles, "evil")); err != nil {
 		t.Fatal(err)
 	}
 	if err := makeAgentDir(filepath.Join(profiles, "evil", "sub")); err == nil {
-		t.Fatal("made a directory through a link")
+		t.Fatal("made a directory through a link to the node's place")
 	}
 	if _, err := os.Stat(filepath.Join(outside, "sub")); !os.IsNotExist(err) {
-		t.Fatalf("a directory was made outside the agent's home: %v", err)
+		t.Fatalf("a directory was made in the node's place: %v", err)
 	}
-
 	profile := agentProfileDir(dataDir, "reviewer")
 	if err := makeAgentDir(profile); err != nil {
 		t.Fatal(err)
 	}
-	writeFiles(t, profile, map[string]string{"settings.json": "{}"})
-	if err := os.Symlink(filepath.Join(outside, "sentinel"), filepath.Join(profile, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(filepath.Join(outside, "sentinel"), filepath.Join(profile, "hardlink")); err != nil {
-		t.Fatal(err)
-	}
-	if err := handAgentTree(profiles); err != nil {
-		t.Fatal(err)
-	}
-	owner := func(p string) uint32 {
-		t.Helper()
+	for _, p := range []string{filepath.Dir(profiles), profiles, profile} {
 		fi, err := os.Lstat(p)
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || fi.Sys().(*syscall.Stat_t).Uid != u.UID {
+			t.Fatalf("%s is not the agent's: %v", p, err)
 		}
-		return fi.Sys().(*syscall.Stat_t).Uid
 	}
-	if owner(filepath.Join(outside, "sentinel")) != 0 || owner(outside) != 0 {
-		t.Fatal("a file outside the agent's home was given to the agent")
+}
+
+// With an agent user, the node reads a file the agent could change as the
+// agent user: a link to the node's own file reads nothing, and a file over
+// the bound fails.
+func TestAgentUserReadsFilesAsTheAgent(t *testing.T) {
+	u, dataDir := useTestAgentUser(t)
+	writeFiles(t, dataDir, map[string]string{"api-token": "secret"})
+	run := filepath.Join(u.Home, "run")
+	if err := makeAgentDir(run); err != nil {
+		t.Fatal(err)
 	}
-	if owner(profile) != u.UID || owner(filepath.Join(profile, "settings.json")) != u.UID {
-		t.Fatal("the agent did not get what the node made for it")
+	if out, ok := runAsAgent(t, "echo done > "+filepath.Join(run, "last-message.txt")+" && ln -s "+filepath.Join(dataDir, "api-token")+" "+filepath.Join(run, "link")); !ok {
+		t.Fatalf("the agent could not write its run's files: %s", out)
+	}
+	if b, err := readAgentFile(filepath.Join(run, "last-message.txt"), 100); err != nil || string(b) != "done\n" {
+		t.Fatalf("read %q, %v", b, err)
+	}
+	if b, err := readAgentFile(filepath.Join(run, "link"), 100); err == nil || strings.Contains(string(b), "secret") {
+		t.Fatalf("read the node's file through a link: %q, %v", b, err)
+	}
+	if _, err := readAgentFile(filepath.Join(run, "last-message.txt"), 2); err == nil {
+		t.Fatal("read past the bound")
+	}
+	if _, err := readAgentFile(filepath.Join(run, "missing"), 100); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a missing file: %v", err)
 	}
 }
 
@@ -233,31 +249,79 @@ func TestConfigDirIsInTheAgentUsersHome(t *testing.T) {
 	if err != nil || dir != "/srv/codex" {
 		t.Fatalf("a set CODEX_HOME = %s, %v", dir, err)
 	}
+	if dir, err := agyOwnerConfigDir(); err != nil || dir != filepath.Join(u.Home, ".gemini", "antigravity-cli") {
+		t.Fatalf("agy's settings = %s, %v", dir, err)
+	}
 }
 
-// The node reads a run's file only as a regular file in the run's
-// directory, within a bound: not through a link the agent user made.
-func TestReadRunFileFollowsNoLink(t *testing.T) {
+// Without an agent user, the node reads only a regular file within a
+// bound; a FIFO does not hold it.
+func TestReadRegular(t *testing.T) {
 	t.Parallel()
-	dir, outside := t.TempDir(), t.TempDir()
-	writeFiles(t, outside, map[string]string{"secret": "node's"})
-	writeFiles(t, dir, map[string]string{"last-message.txt": "done", "big": strings.Repeat("x", 11)})
-	if b, err := readRunFile(dir, "last-message.txt", 10); err != nil || string(b) != "done" {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"f": "done", "big": strings.Repeat("x", 11)})
+	if b, err := readRegular(filepath.Join(dir, "f"), 10); err != nil || string(b) != "done" {
 		t.Fatalf("read %q, %v", b, err)
 	}
-	if _, err := readRunFile(dir, "big", 10); err == nil {
+	if _, err := readRegular(filepath.Join(dir, "big"), 10); err == nil {
 		t.Fatal("read past the bound")
 	}
-	if err := os.Symlink(filepath.Join(outside, "secret"), filepath.Join(dir, "link")); err != nil {
+	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if b, err := readRunFile(dir, "link", 10); err == nil {
-		t.Fatalf("read through a link: %q", b)
+	if _, err := readRegular(filepath.Join(dir, "fifo"), 10); err == nil {
+		t.Fatal("read a FIFO")
 	}
-	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
-		t.Fatal(err)
+}
+
+var (
+	agentFSCopy     string
+	agentFSCopyErr  error
+	agentFSCopyOnce sync.Once
+)
+
+// useAgentFSCopy has the agent user's helper run a copy of the test
+// binary that the agent user can reach: the test binary's own directory is
+// root's alone.
+func useAgentFSCopy(t *testing.T) {
+	t.Helper()
+	agentFSCopyOnce.Do(func() {
+		self, err := os.Executable()
+		if err != nil {
+			agentFSCopyErr = err
+			return
+		}
+		dir, err := os.MkdirTemp("", "agentiscaled-helper-")
+		if err == nil {
+			err = os.Chmod(dir, 0o755)
+		}
+		if err != nil {
+			agentFSCopyErr = err
+			return
+		}
+		agentFSCopy = filepath.Join(dir, "agentiscaled")
+		agentFSCopyErr = copyExecutable(self, agentFSCopy)
+	})
+	if agentFSCopyErr != nil {
+		t.Fatal(agentFSCopyErr)
 	}
-	if _, err := readRunFile(dir, "sub", 10); err == nil {
-		t.Fatal("read a directory")
+	agentFSExe = func() (string, error) { return agentFSCopy, nil }
+	t.Cleanup(func() { agentFSExe = os.Executable })
+}
+
+func copyExecutable(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
 	}
+	defer in.Close()
+	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }

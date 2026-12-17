@@ -36,6 +36,8 @@ import (
 // TestMain lets a test start the node as its own process, the way the
 // background service does, with its output in a log file.
 func TestMain(m *testing.M) {
+	// The agent user's helper (agentfs.go), run as this test binary.
+	AgentFSHelperIfAsked()
 	// Tests see only Codex installed, whatever this machine has.
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this

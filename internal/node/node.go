@@ -18,7 +18,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/agentmesh/api"
@@ -562,8 +561,8 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	}
 	a.Dir = dir
 	// An agent that runs as a user of its own keeps its profile in that
-	// user's home, and owns it, before its runtime first runs there; the
-	// runtime may add to it, which the agent then owns too.
+	// user's home, made by that user (makeAgentDir) before its runtime
+	// first runs there.
 	profile := agentProfileDir(dataDir, a.stateKey())
 	if agentUser.Load() != nil {
 		if err := makeAgentDir(profile); err != nil {
@@ -571,9 +570,6 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		}
 	}
 	rt, err := a.newRuntime(ctx, dataDir, a.ownerVars(pinned))
-	if err == nil {
-		err = handAgentTree(profile)
-	}
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", a.Name, err)
 	}
@@ -757,6 +753,11 @@ func run(ctx context.Context, c config) error {
 		}
 	}
 	var host *agentHost
+	// gate counts the node's work for its idle stop, if it has one.
+	var gate *workGate
+	if c.idleExit > 0 {
+		gate = newWorkGate(time.Now())
+	}
 	// stopAgents stops the hosted agents, and lets the tasks they sent be
 	// cancelled while the node can still reach them.
 	stopAgents := func() {}
@@ -792,7 +793,7 @@ func run(ctx context.Context, c config) error {
 		if err != nil {
 			return fmt.Errorf("start the agents' GitHub reads API: %w", err)
 		}
-		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, github: github, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
+		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, github: github, gate: gate, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
 		host.started = func(ctx context.Context, a *hostedAgent) {
 			// Each agent's skills are read on their own, first right
 			// away, so that a slow directory never holds up the node or
@@ -877,6 +878,7 @@ func run(ctx context.Context, c config) error {
 				github:    githubAPI{http: githubHTTPClient},
 				grants:    host.github,
 				relayOnly: c.relayOnly,
+				gate:      gate,
 			}
 			inboxDone = make(chan struct{})
 			go func() {
@@ -890,12 +892,7 @@ func run(ctx context.Context, c config) error {
 	// idle closes once the node has been idle for c.idleExit, if set.
 	var idle <-chan struct{}
 	if c.idleExit > 0 {
-		idle = watchIdle(nodeCtx, c.idleExit, idleCheckEvery, func() bool {
-			if inbox != nil && inbox.active() {
-				return true
-			}
-			return host != nil && slices.ContainsFunc(host.services(), (*agentService).busy)
-		}, lastWorkEnded)
+		idle = watchIdle(nodeCtx, gate, c.idleExit, idleCheckEvery)
 	}
 	var halted *nodeHalt
 	select {
@@ -1293,31 +1290,13 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 // at whether it is busy.
 var idleCheckEvery = 10 * time.Second
 
-// workEnded is when a task or a held trigger last ended, in Unix
-// nanoseconds: one that starts and ends between two looks of watchIdle
-// still counts as work.
-var workEnded atomic.Int64
-
-// noteWorkEnded records that a task or a held trigger ended now.
-func noteWorkEnded() { workEnded.Store(time.Now().UnixNano()) }
-
-// lastWorkEnded is when a task or a held trigger last ended; zero if none
-// has.
-func lastWorkEnded() time.Time {
-	if n := workEnded.Load(); n != 0 {
-		return time.Unix(0, n)
-	}
-	return time.Time{}
-}
-
-// watchIdle closes the channel it returns once the node has been idle for
-// idle: busy has said false at every look, one every check, and no work has
-// ended (lastEnded) since, counted from now, from the last look that said
-// true, and from when work last ended; or never, once ctx ends.
-func watchIdle(ctx context.Context, idle, check time.Duration, busy func() bool, lastEnded func() time.Time) <-chan struct{} {
+// watchIdle closes the channel it returns once gate has had no work for
+// idle, looking every check, and closes gate to new work then; or never,
+// once ctx ends.
+func watchIdle(ctx context.Context, gate *workGate, idle, check time.Duration) <-chan struct{} {
 	done := make(chan struct{})
+	gate.restart(time.Now())
 	go func() {
-		since := time.Now()
 		tick := time.NewTicker(check)
 		defer tick.Stop()
 		for {
@@ -1325,12 +1304,7 @@ func watchIdle(ctx context.Context, idle, check time.Duration, busy func() bool,
 			case <-ctx.Done():
 				return
 			case now := <-tick.C:
-				if ended := lastEnded(); ended.After(since) {
-					since = ended
-				}
-				if busy() {
-					since = now
-				} else if now.Sub(since) >= idle {
+				if gate.stopIfIdle(idle, now) {
 					close(done)
 					return
 				}
