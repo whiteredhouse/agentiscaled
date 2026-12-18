@@ -101,11 +101,16 @@ with `-acp` included.
 ## Features that need rules
 
 Some features of the node work only on runtimes that meet a set of these
-rules, at least in part (Yes or Partly in the status table). A test
-(`internal/node/standard_test.go`) keeps each list in step with the code
-that turns the feature on.
+rules, at least in part (Yes or Partly in the status table). The code keeps
+one record of the rules each runtime meets (`runtimeRules` in
+`internal/node/runtime_rules.go`) and of the rules each feature needs
+(`channelRules`), and turns a feature on from them, never from a runtime's
+name. A test (`internal/node/standard_test.go`) checks that record against
+the status table, and the lists below against the code. A runtime that
+comes to meet a feature's rules gets the feature by updating its row and
+its entry, with nothing else to change.
 
-Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below (`triggersOf` in `internal/node/triggers.go`): the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
+Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
 
 - **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
 - **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.

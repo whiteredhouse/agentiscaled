@@ -125,7 +125,8 @@ func TestStandardRulesTestsCite(t *testing.T) {
 }
 
 // featureRules reads the rules a feature of "Features that need rules"
-// needs: the rule IDs of the list item that starts with its name in bold.
+// needs: the rule IDs of the first sentence after its name, in bold, that
+// starts the feature's list item. The rest of the item explains.
 func featureRules(t *testing.T, feature string) []string {
 	t.Helper()
 	b, err := os.ReadFile(standardDoc)
@@ -133,44 +134,57 @@ func featureRules(t *testing.T, feature string) []string {
 		t.Fatal(err)
 	}
 	for line := range strings.SplitSeq(string(b), "\n") {
-		if strings.HasPrefix(line, "- **"+feature+".**") {
-			return ruleID.FindAllString(line, -1)
+		if rest, ok := strings.CutPrefix(line, "- **"+feature+".**"); ok {
+			first, _, _ := strings.Cut(rest, ". ")
+			return ruleID.FindAllString(first, -1)
 		}
 	}
 	t.Fatalf("%s lists no feature %q", standardDoc, feature)
 	return nil
 }
 
-// TestStandardChannelEvents keeps the trigger sources the node lets each
-// runtime's agents take (triggersOf) in step with the standard: a runtime
-// whose agents take a channel's events meets every rule the channel lists,
-// at least in part, and a runtime that does is one whose agents take them.
+// TestStandardRuntimeRules keeps runtimeRules, the node's one record of
+// which rules each runtime meets, in step with the standard's status table:
+// for every rule a feature needs, a runtime lists it exactly when the
+// table marks it Yes or Partly for that runtime. Every runtime has an entry.
+func TestStandardRuntimeRules(t *testing.T) {
+	_, status := readStandard(t)
+	if got, want := slices.Sorted(maps.Keys(runtimeRules)), slices.Sorted(maps.Keys(runtimes)); !slices.Equal(got, want) {
+		t.Errorf("runtimeRules has %q, want an entry for each runtime %q", got, want)
+	}
+	var tracked []string
+	for _, rules := range channelRules {
+		for _, id := range rules {
+			if !slices.Contains(tracked, id) {
+				tracked = append(tracked, id)
+			}
+		}
+	}
+	slices.Sort(tracked)
+	for i, rt := range status.runtimes {
+		for _, id := range tracked {
+			row, ok := status.rows[id]
+			if !ok {
+				t.Fatalf("a feature needs %s, which the status table has no row for", id)
+			}
+			v := row[i]
+			met := v == "Yes" || strings.HasPrefix(v, "Partly")
+			if listed := slices.Contains(runtimeRules[rt], id); listed != met {
+				t.Errorf("%s: runtimeRules lists %s %v, but the status table says %q", rt, id, listed, v)
+			}
+		}
+	}
+}
+
+// TestStandardChannelEvents checks that the standard lists, for each
+// channel, the rules the node holds a runtime to (channelRules).
 func TestStandardChannelEvents(t *testing.T) {
-	rules, status := readStandard(t)
 	for feature, source := range map[string]string{"GitHub events": triggerGitHub, "Slack events": triggerSlack} {
-		needs := featureRules(t, feature)
-		if len(needs) == 0 {
-			t.Fatalf("%s lists no rules", feature)
+		if got, want := slices.Sorted(slices.Values(featureRules(t, feature))), slices.Sorted(slices.Values(channelRules[source])); !slices.Equal(got, want) {
+			t.Errorf("the standard says %s need %q; the node holds runtimes to %q (channelRules)", feature, got, want)
 		}
-		for _, id := range needs {
-			if !slices.Contains(rules, id) {
-				t.Fatalf("%s needs %s, which %s does not define", feature, id, standardDoc)
-			}
-		}
-		for i, rt := range status.runtimes {
-			var gaps []string
-			for _, id := range needs {
-				if v := status.rows[id][i]; v != "Yes" && !strings.HasPrefix(v, "Partly") {
-					gaps = append(gaps, id)
-				}
-			}
-			takes := slices.Contains(triggersOf(agentConfig{Runtime: rt, OwnConfig: true, NoNetwork: true, UID: "agent-1"}), source)
-			switch {
-			case takes && len(gaps) > 0:
-				t.Errorf("the node lets %s agents take %s, but the status table says %s doesn't meet %s", rt, feature, rt, strings.Join(gaps, ", "))
-			case !takes && len(gaps) == 0:
-				t.Errorf("the status table says %s meets every rule %s need, but the node lets no %s agent take them (triggersOf)", rt, feature, rt)
-			}
-		}
+	}
+	if len(channelRules) != len(triggerSources) {
+		t.Errorf("channelRules has %d sources, the node reads %d", len(channelRules), len(triggerSources))
 	}
 }

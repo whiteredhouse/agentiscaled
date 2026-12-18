@@ -114,31 +114,22 @@ type triggerAgent struct {
 // triggersOf are the trigger sources whose events the node lets agent a
 // take, which the owner routes to it from the console (Channels), or none.
 // A trigger's task is written by people outside the node and its answer is
-// posted unattended, so only an agent that runs it read-only and confined
-// to its own directory, with none of the owner's tools, MCP servers or
-// sign-ins, and that calls no other agent, takes them: an agent with its own
-// configuration (-owner-config=false), not over ACP, without the network
-// (-network=false), on a runtime whose own configuration is read-only.
-// Slack events need only that: the task runs in the agent's own directory
-// and the node reads the thread and posts the answer. GitHub events also
-// need a runtime that starts none of the MCP servers, hooks or plugins of
-// the pull request's repository, which the task runs in, and that takes the
-// node's GitHub tools for the run. The runtime standard lists the rules
-// each needs (docs/runtime-standard.md, Features that need rules), and
-// TestStandardChannelEvents keeps these lists and its status table in step.
-// The console names the agent by its ID in the network, so an agent saved
-// before IDs takes none until it has one.
+// posted unattended, so only an agent with its own configuration
+// (-owner-config=false), not over ACP and without the network
+// (-network=false), takes any, and only the sources whose rules its runtime
+// meets (channelRules, runtimeRules). The console names the agent by its ID
+// in the network, so an agent saved before IDs takes none until it has one.
 func triggersOf(a agentConfig) []string {
 	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" {
 		return nil
 	}
-	switch a.Runtime {
-	case "codex", "claude":
-		return []string{triggerGitHub, triggerSlack}
-	case "agy":
-		return []string{triggerSlack}
+	var sources []string
+	for _, source := range triggerSources {
+		if runtimeMeets(a.Runtime, channelRules[source]) {
+			sources = append(sources, source)
+		}
 	}
-	return nil
+	return sources
 }
 
 // takesTriggers reports whether the node lets agent a take the events of

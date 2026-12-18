@@ -16,9 +16,10 @@ agentiscaled agent add claude -name helper -dir ~/slack/helper \
   -owner-config=false -network=false
 ```
 
-A codex, claude or agy agent can answer mentions; reviews take only codex and
-claude, since an agy agent would start the MCP servers, hooks and plugins of
-the pull request's repository.
+The runtime must support Slack mentions: the [runtime standard](runtime-standard.md#features-that-need-rules)
+lists the rules it needs, and its status table which runtimes meet them.
+Slack needs fewer than reviews do, so some runtimes answer mentions but
+don't review.
 
 Unlike a review, a Slack task runs in the agent's own directory, read-only, so
 put there what the agent should answer from: notes, docs, or a `CLAUDE.md` or
