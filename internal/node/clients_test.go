@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -341,16 +342,65 @@ func TestOldEntriesStartAgentiscale(t *testing.T) {
 		}
 	})
 	t.Run("Codex", func(t *testing.T) {
-		c, log := fakeCodexClient(t, `[{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp","-data-dir",`+strconvQuote(def)+`],"env":{"B":"2","A":"1"}}}]`)
-		out := connect(t, c, def)
+		// A stand-in codex that lists the server as config.toml has it.
+		dir := t.TempDir()
+		home := filepath.Join(dir, "home")
+		if err := os.Mkdir(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		entry := func(cmd string) string {
+			return `[{"name":"agentiscale","enabled":true,"transport":{"type":"stdio","command":"` + cmd + `","args":["mcp","-data-dir",` + strconvQuote(def) + `],"env":{"A":"1"}}}]`
+		}
+		for name, body := range map[string]string{"old.json": entry("/x/agentiscaled"), "new.json": entry("/opt/homebrew/bin/agentiscale")} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfg := filepath.Join(home, "config.toml")
+		script := "#!/bin/sh\nif grep -q /opt/homebrew/bin/agentiscale " + shellQuote(cfg) + "; then cat " + shellQuote(filepath.Join(dir, "new.json")) + "; else cat " + shellQuote(filepath.Join(dir, "old.json")) + "; fi\n"
+		cmd := filepath.Join(dir, "codex")
+		if err := writeExecutable(cmd, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		before := "model = \"gpt-5\"\n\n[mcp_servers.agentiscale] # mine\ncommand = \"/x/agentiscaled\" # old\nargs = [\"mcp\", \"-data-dir\", " + strconvQuote(def) + "]\nstartup_timeout_sec = 30\nenabled_tools = [\"send_task\"]\n\n[mcp_servers.agentiscale.env]\nA = \"1\"\n\n[mcp_servers.other]\ncommand = \"/x/agentiscaled\"\n"
+		if err := os.WriteFile(cfg, []byte(before), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := connect(t, &codexClient{command: cmd, home: home}, def)
 		if !strings.Contains(out, `"agentiscale" starts /opt/homebrew/bin/agentiscale now`) {
 			t.Errorf("output:\n%s", out)
 		}
-		want := "remove agentiscale\nagentiscale --env A=1 --env B=2 -- /opt/homebrew/bin/agentiscale mcp -data-dir " + def + "\n"
-		if b, _ := os.ReadFile(log); string(b) != want {
-			t.Errorf("codex ran %q, want %q", b, want)
+		want := strings.Replace(before, `command = "/x/agentiscaled" # old`, `command = "/opt/homebrew/bin/agentiscale" # old`, 1)
+		if b, _ := os.ReadFile(cfg); string(b) != want {
+			t.Errorf("config.toml:\n%s\nwant\n%s", b, want)
 		}
 	})
+}
+
+// replaceCodexCommand changes one command line, in the server's own table,
+// and nothing else; it refuses what it cannot change so.
+func TestReplaceCodexCommand(t *testing.T) {
+	for _, tc := range []struct{ name, in, want, err string }{
+		{"plain", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n", "[mcp_servers.a]\ncommand = \"/y/agentiscale\"\nargs = [\"mcp\"]\n", ""},
+		{"quoted key, literal string, CRLF", "[ mcp_servers . \"a\" ]\r\ncommand='/x/agentiscaled'\r\n", "[ mcp_servers . \"a\" ]\r\ncommand=\"/y/agentiscale\"\r\n", ""},
+		{"other server first", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\n[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\n", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\n[mcp_servers.a]\ncommand = \"/y/agentiscale\"\n", ""},
+		{"inline table", "mcp_servers.a = { command = \"/x/agentiscaled\" }\n", "", "no [mcp_servers.a] table"},
+		{"another command", "[mcp_servers.a]\ncommand = \"/z/agentiscaled\"\n", "", "does not start /x/agentiscaled"},
+		{"no server", "model = \"x\"\n", "", "does not start"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := replaceCodexCommand([]byte(tc.in), "a", "/x/agentiscaled", "/y/agentiscale")
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Errorf("err %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil || string(got) != tc.want {
+				t.Errorf("got %q, %v\nwant %q", got, err, tc.want)
+			}
+		})
+	}
 }
 
 func strconvQuote(s string) string {
@@ -403,6 +453,16 @@ func TestCodexWithTheRealCLI(t *testing.T) {
 	if _, err := c.run(context.Background(), "mcp", "add", "old", "--env", "LOG=1", "--", "/x/agentiscaled", "mcp", "-data-dir", oldDir); err != nil {
 		t.Fatal(err)
 	}
+	// and a setting codex mcp add cannot give, which must stay.
+	cfg := filepath.Join(home, "config.toml")
+	b, _ = os.ReadFile(cfg)
+	withTimeout := strings.Replace(string(b), "[mcp_servers.old]\n", "[mcp_servers.old]\ntool_timeout_sec = 9\n", 1)
+	if withTimeout == string(b) {
+		t.Fatalf("no [mcp_servers.old] table in\n%s", b)
+	}
+	if err := os.WriteFile(cfg, []byte(withTimeout), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if out := connect(t, c, oldDir); !strings.Contains(out, `"old" starts /opt/homebrew/bin/agentiscale now`) {
 		t.Fatalf("old entry:\n%s", out)
 	}
@@ -411,6 +471,9 @@ func TestCodexWithTheRealCLI(t *testing.T) {
 	}
 	if e := have["old"]; e.Command != "/opt/homebrew/bin/agentiscale" || !servesNode(e, oldDir) || e.Env["LOG"] != "1" {
 		t.Errorf("old entry now %+v", e)
+	}
+	if got, err := c.run(context.Background(), "mcp", "get", "old", "--json"); err != nil || !regexp.MustCompile(`"tool_timeout_sec":\s*9`).Match(got) {
+		t.Errorf("codex mcp get old: %v\n%s", err, got)
 	}
 }
 
@@ -491,5 +554,23 @@ func TestClaudeDesktopStepOrder(t *testing.T) {
 	quit, file := strings.Index(step, "Quit Claude Desktop"), strings.Index(step, "claude_desktop_config.json")
 	if quit < 0 || file < quit || strings.Contains(step, "Settings") {
 		t.Errorf("step:\n%s", step)
+	}
+}
+
+// A Claude Desktop configuration that changed since it was read, such as
+// while waiting for the app to quit, is not changed: the server of that
+// name may be another one now.
+func TestClaudeDesktopReplaceOnlyTheEntryRead(t *testing.T) {
+	c := testClaudeDesktop(t)
+	before := `{"mcpServers":{"mesh":{"command":"/x/other-tool","args":["serve"]}}}`
+	if err := os.WriteFile(c.path, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read := mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}}
+	if _, err := c.replace(context.Background(), "mesh", read, mcpEntry{Command: "/y/agentiscale", Args: []string{"mcp"}}); err == nil || !strings.Contains(err.Error(), "not the one read before") {
+		t.Errorf("err %v", err)
+	}
+	if b, _ := os.ReadFile(c.path); string(b) != before {
+		t.Errorf("file changed to %s", b)
 	}
 }

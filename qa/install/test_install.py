@@ -144,6 +144,16 @@ class InstallTest(Base):
         self.assertTrue(os.access(self.tmp / "bin" / "agentiscale", os.X_OK))
         self.assertIn(f"Installed agentiscaled 9.8.7 (commit test, fake) to {self.tmp / 'bin' / 'agentiscaled'}", result.stdout)
 
+    def test_a_client_that_does_not_run_replaces_nothing(self):
+        self.publish(VERSION, FAKE_BINARY, client=b"#!/bin/sh\nexit 1\n")
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin" / "agentiscaled").write_text("old")
+        result = self.install("-dir", str(self.tmp / "bin"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the downloaded agentiscale doesn't run here", result.stderr)
+        self.assertEqual(sorted(os.listdir(self.tmp / "bin")), ["agentiscaled"])
+        self.assertEqual((self.tmp / "bin" / "agentiscaled").read_text(), "old")
+
     def test_version_and_dir_from_environment(self):
         self.publish("v1.2.3", FAKE_BINARY)
         bin_dir = self.tmp / "envbin"

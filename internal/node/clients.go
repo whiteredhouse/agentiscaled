@@ -9,14 +9,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	goruntime "runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
@@ -531,7 +535,7 @@ func (c *claudeDesktop) remove(_ context.Context, name string) (string, error) {
 	return fmt.Sprintf("removed %q from %s (the file before: %s). Quit Claude Desktop (Cmd+Q) and open it again.", name, c.path, backup), nil
 }
 
-func (c *claudeDesktop) replace(_ context.Context, name string, _, e mcpEntry) (string, error) {
+func (c *claudeDesktop) replace(_ context.Context, name string, old, e mcpEntry) (string, error) {
 	top, servers, err := c.read()
 	if err != nil {
 		return "", err
@@ -539,6 +543,12 @@ func (c *claudeDesktop) replace(_ context.Context, name string, _, e mcpEntry) (
 	raw, ok := lookup(servers, name)
 	if !ok {
 		return "", fmt.Errorf("%s changed: it has no server named %q now", c.path, name)
+	}
+	// The file may have changed since it was read, such as while the app
+	// was open: change only the entry that was read.
+	var cur mcpEntry
+	if json.Unmarshal(raw, &cur) != nil || cur.Command != old.Command || !slices.Equal(cur.Args, old.Args) || !maps.Equal(cur.Env, old.Env) {
+		return "", fmt.Errorf("%s changed: its server %q is not the one read before", c.path, name)
 	}
 	entry, err := parseObject(raw)
 	if err != nil {
@@ -715,39 +725,133 @@ func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 	return did + ".", nil
 }
 
-// replace adds the server again under its name with e's command, and the
-// arguments and variables it had: Codex's CLI changes a server only by
-// removing and adding it. A server that forwards variables from Codex's
-// environment (env_vars) cannot be added again so, and is left as it is.
+// replace changes only the command of the server named name in Codex's
+// config.toml, in place, and keeps every other setting of it, such as its
+// tool lists, timeouts and variables, which `codex mcp add` would drop.
+// It changes the file only where the server's own table,
+// [mcp_servers.NAME], has one command line that still starts old's
+// command, and checks with Codex afterwards that the server is old with
+// e's command; otherwise it puts the file back.
 func (c *codexClient) replace(ctx context.Context, name string, old, e mcpEntry) (string, error) {
-	if len(old.Forwarded) > 0 {
-		return "", fmt.Errorf("%q passes on variables from Codex's environment (env_vars), which codex mcp add cannot give it again", name)
+	if c.home == "" {
+		return "", errors.New("Codex's config.toml was not found")
+	}
+	path := filepath.Join(c.home, "config.toml")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	after, err := replaceCodexCommand(before, name, old.Command, e.Command)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", err
 	}
 	backup, err := c.backup()
 	if err != nil {
 		return "", err
 	}
-	args := []string{"mcp", "add", name}
-	keys := make([]string, 0, len(old.Env))
-	for k := range old.Env {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		args = append(args, "--env", k+"="+old.Env[k])
-	}
-	args = append(append(args, "--", e.Command), old.Args...)
-	if _, err := c.run(ctx, "mcp", "remove", name); err != nil {
+	tmp := path + ".agentiscaled.tmp"
+	if err := os.WriteFile(tmp, after, fi.Mode().Perm()); err != nil {
 		return "", err
 	}
-	if _, err := c.run(ctx, args...); err != nil {
-		return "", fmt.Errorf("%w; %q is removed: add it again with %s", err, name, strings.TrimSpace(c.step(name, mcpEntry{Command: e.Command, Args: old.Args})))
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return "", err
 	}
-	did := fmt.Sprintf("%q starts %s now", name, e.Command)
-	if backup != "" {
-		did += fmt.Sprintf(" (config.toml before: %s)", backup)
+	want := old
+	want.Command = e.Command
+	have, err := c.entries(ctx)
+	if got, ok := have[name]; err != nil || !ok || got.Command != want.Command || !slices.Equal(got.Args, want.Args) || !maps.Equal(got.Env, want.Env) {
+		if werr := os.WriteFile(path, before, fi.Mode().Perm()); werr != nil {
+			return "", fmt.Errorf("Codex did not read %q back as changed, and putting %s back failed: %w (the file before: %s)", name, path, werr, backup)
+		}
+		return "", fmt.Errorf("Codex did not read %q back as changed (%v), so %s is as it was", name, err, path)
 	}
-	return did + "; new Codex sessions have it.", nil
+	return fmt.Sprintf("%q starts %s now (config.toml before: %s); new Codex sessions have it.", name, e.Command, backup), nil
+}
+
+// codexTable matches a TOML table header, or an array of tables', and
+// captures its key.
+var codexTable = regexp.MustCompile(`^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(#.*)?$`)
+
+// codexCommand matches a command = "..." line and captures its value.
+var codexCommand = regexp.MustCompile(`^(\s*command\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')(\s*(#.*)?)$`)
+
+// replaceCodexCommand gives the server name in config.toml the command
+// to in place of from: in its table, [mcp_servers.NAME], it replaces the
+// value of the one command line, which must be from, and leaves every other
+// byte as it is. A server written another way, such as an inline table,
+// is an error, as is a file that would not read the same afterwards apart
+// from that command.
+func replaceCodexCommand(b []byte, name, from, to string) ([]byte, error) {
+	var cfg struct {
+		Servers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(string(b), &cfg); err != nil {
+		return nil, err
+	}
+	if cmd, _ := cfg.Servers[name]["command"].(string); cmd != from {
+		return nil, fmt.Errorf("its server %q does not start %s", name, from)
+	}
+	lines := strings.SplitAfter(string(b), "\n")
+	in, found := false, -1
+	for i, line := range lines {
+		if m := codexTable.FindStringSubmatch(strings.TrimRight(line, "\r\n")); m != nil {
+			in = codexTableKey(m[1]) == "mcp_servers\x00"+name
+			continue
+		}
+		if !in || codexCommand.FindStringSubmatch(strings.TrimRight(line, "\r\n")) == nil {
+			continue
+		}
+		if found >= 0 {
+			return nil, fmt.Errorf("[mcp_servers.%s] has more than one command line", name)
+		}
+		found = i
+	}
+	if found < 0 {
+		return nil, fmt.Errorf("no [mcp_servers.%s] table with a command line", name)
+	}
+	line := lines[found]
+	eol := line[len(strings.TrimRight(line, "\r\n")):]
+	m := codexCommand.FindStringSubmatch(strings.TrimRight(line, "\r\n"))
+	quoted, _ := json.Marshal(to)
+	lines[found] = m[1] + string(quoted) + m[3] + eol
+	out := []byte(strings.Join(lines, ""))
+	var check struct {
+		Servers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(string(out), &check); err != nil {
+		return nil, err
+	}
+	cfg.Servers[name]["command"] = to
+	if !reflect.DeepEqual(cfg.Servers, check.Servers) {
+		return nil, fmt.Errorf("changing [mcp_servers.%s]'s command line would change more than its command", name)
+	}
+	return out, nil
+}
+
+// codexTableKey is a table header's dotted key with its parts unquoted
+// and joined by NUL, or "" for a key it does not read.
+func codexTableKey(key string) string {
+	var parts []string
+	for _, part := range strings.Split(key, ".") {
+		part = strings.TrimSpace(part)
+		switch {
+		case len(part) >= 2 && part[0] == '"' && part[len(part)-1] == '"':
+			var v map[string]string
+			if _, err := toml.Decode("k = "+part, &v); err != nil {
+				return ""
+			}
+			part = v["k"]
+		case len(part) >= 2 && part[0] == '\'' && part[len(part)-1] == '\'':
+			part = part[1 : len(part)-1]
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, "\x00")
 }
 
 // backup copies config.toml before a change, if there is one.

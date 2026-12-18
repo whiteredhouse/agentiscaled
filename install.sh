@@ -357,10 +357,17 @@ agentiscale
 	done
 	# shellcheck disable=SC2086 # names are words
 	tar -xzf "$tmp/$archive" -C "$tmp" $names || fail "couldn't unpack $names from $archive"
-	# The client goes first: once agentiscaled is replaced, the agentiscale
-	# next to it is the one of its release.
+	# Stage and check every binary before replacing any, so that a binary
+	# that doesn't run leaves the client and the node as they were, at the
+	# same release.
 	for name in $names; do
-		place "$name"
+		stage "$name"
+	done
+	for name in $names; do
+		mv -f "$dir/.$name.new.$$" "$dir/$name" || {
+			unstage
+			fail "couldn't replace $dir/$name"
+		}
 	done
 	report "$dir/agentiscaled"
 	if [ "$os" = darwin ] && command -v brew >/dev/null 2>&1; then
@@ -369,23 +376,28 @@ agentiscale
 	fi
 }
 
-# place NAME puts the unpacked binary NAME in dir.
-place() {
+# stage NAME copies the unpacked binary NAME next to its target in dir
+# and checks that the copy runs there, so that a binary that doesn't run
+# never replaces a working one, a running node keeps its old binary, and
+# nothing ever sees a half-written file. On a failure it removes every
+# staged copy.
+stage() {
 	chmod 755 "$tmp/$1"
-	# Copy next to the target, check that the copy runs there, then rename
-	# it over the target: a binary that doesn't run never replaces a working
-	# one, a running node keeps its old binary, and nothing ever sees a
-	# half-written file.
-	staged="$dir/.$1.new.$$"
-	cp "$tmp/$1" "$staged" || fail "couldn't write to $dir"
-	if ! out=$("$staged" version 2>&1); then
-		rm -f "$staged"
+	cp "$tmp/$1" "$dir/.$1.new.$$" || {
+		unstage
+		fail "couldn't write to $dir"
+	}
+	if ! out=$("$dir/.$1.new.$$" version 2>&1); then
+		unstage
 		fail "the downloaded $1 doesn't run here, so $dir/$1 is unchanged: $(printf '%s\n' "$out" | head -n 1)"
 	fi
-	mv -f "$staged" "$dir/$1" || {
-		rm -f "$staged"
-		fail "couldn't replace $dir/$1"
-	}
+}
+
+# unstage removes the staged copies that are still there.
+unstage() {
+	for n in $names; do
+		rm -f "$dir/.$n.new.$$"
+	done
 }
 
 # report BINARY says what was installed and whether `agentiscaled` runs it.
