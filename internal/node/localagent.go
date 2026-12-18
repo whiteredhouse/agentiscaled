@@ -64,13 +64,13 @@ func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mes
 	if drains != nil {
 		src.drains = func() []*agentService { return drains }
 	}
-	return serveLocalAgentFrom(ctx, node, cfg, src, dataDir)
+	return serveLocalAgentFrom(ctx, node.Host.ID().String(), nodeAuthorizer(ctx, node, cfg, dataDir), src, dataDir)
 }
 
 // serveLocalHost serves the local agent API for the agents host serves,
 // which a reload changes (POST reloadPath).
 func serveLocalHost(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, host *agentHost, dataDir string) (*http.Server, error) {
-	return serveLocalAgentFrom(ctx, node, cfg, localAgentSource{
+	return serveLocalAgentFrom(ctx, node.Host.ID().String(), nodeAuthorizer(ctx, node, cfg, dataDir), localAgentSource{
 		proxy:    host.proxy,
 		names:    host.names,
 		activity: func() []agentActivity { return agentsActivity(host.services()) },
@@ -108,18 +108,34 @@ type reloadRequest struct {
 	Force bool `json:"force,omitempty"`
 }
 
-func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, src localAgentSource, dataDir string) (*http.Server, error) {
-	activity := src.activity
+// localAuthorizer decides whether the local agent API lets a call to the
+// agent name (method and path, as the agent serves them) through: with the
+// node's own credential, or with callerToken, a task's token, when set. It
+// returns the name of the task callerToken is for.
+type localAuthorizer func(ctx context.Context, name, method, path, callerToken string) (task string, err error)
+
+// nodeAuthorizer authorizes local agent calls with the node's identity and
+// policy (authorizeLocalAgent).
+func nodeAuthorizer(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, dataDir string) localAuthorizer {
 	authorization := nodeclient.SocketClient(filepath.Join(dataDir, nodeclient.MeshSocketName))
 	authorization.Timeout = 5 * time.Second
 	authorization.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	go func() { <-ctx.Done(); authorization.CloseIdleConnections() }()
+	return func(ctx context.Context, name, method, path, callerToken string) (string, error) {
+		return authorizeLocalAgent(ctx, node, cfg, name, method, path, authorization, callerToken)
+	}
+}
+
+// serveLocalAgentFrom serves the local agent API of the node peerID, for
+// the agents src names, letting through the calls authorize allows.
+func serveLocalAgentFrom(ctx context.Context, peerID string, authorize localAuthorizer, src localAgentSource, dataDir string) (*http.Server, error) {
+	activity := src.activity
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if local, _ := r.Context().Value(agentSocketContextKey{}).(bool); !local {
 			http.Error(w, "Unix socket required", http.StatusForbidden)
 			return
 		}
-		info := localAgentInfo{PeerID: node.Host.ID().String(), Services: src.names()}
+		info := localAgentInfo{PeerID: peerID, Services: src.names()}
 		if r.Method == http.MethodGet && r.URL.Path == "/info" {
 			if activity != nil {
 				for _, a := range activity() {
@@ -200,7 +216,7 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 			}
 			callerToken = strings.TrimSpace(bearer)
 		}
-		task, err := authorizeLocalAgent(r.Context(), node, cfg, name.String(), r.Method, backendPath, authorization, callerToken)
+		task, err := authorize(r.Context(), name.String(), r.Method, backendPath, callerToken)
 		if err != nil {
 			log.Printf("local agent %s refused: %v", name, err)
 			http.Error(w, "local agent authorization failed", http.StatusForbidden)

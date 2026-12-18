@@ -128,3 +128,9 @@ func readDiscovery(ctx context.Context, client *http.Client, base, name string) 
 	}
 	return providers, nil
 }
+
+// Discover lists the A2A agents of the network that the node API at base
+// knows, named name ("" for all), as one snapshot.
+func Discover(ctx context.Context, client *http.Client, base, name string) ([]*api.DiscoveredProvider, error) {
+	return readDiscovery(ctx, client, base, name)
+}
