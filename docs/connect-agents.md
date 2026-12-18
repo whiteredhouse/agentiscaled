@@ -523,11 +523,14 @@ agy finds elsewhere, such as yours in the Keychain, is not the agent's. The node
 excludes credential and configuration variables such as `GEMINI_API_KEY`,
 `GOOGLE_APPLICATION_CREDENTIALS` and the `XDG_` directories. The run is read-only:
 its settings deny writes and edits, commands and scripts, fetching web pages and the
-browser, and reads of the node's data directory and of the temporary directory, and
-agy reads nothing else outside the agent's directory without asking, which a headless
-run cannot. agy's web search has no rule to deny it, so the agent can still search
-the web: Google runs the search, and the query can carry what the agent read. A task that leaves the agent with no answer fails, saying which kind of step
-was denied. agy would still start what the directory configures, whatever those
+browser, and reads of the node's data directory and of everything outside the
+agent's directory. agy's Auto mode, the default for a personal Google account, reads
+files outside the workspace without asking, so the settings deny, one by one, each
+file and folder beside the path to the agent's directory, as they are when the turn
+starts: one created later in a folder above it is not denied. agy's web search has
+no rule to deny it, so the agent can still search the web: Google runs the search,
+and the query can carry what the agent read. A task that leaves the agent with no
+answer fails, saying which kind of step was denied. agy would still start what the directory configures, whatever those
 rules say, so the run refuses to start while the directory's `.agents` folder (or
 `.agent`, `_agents`, `_agent`) has MCP servers, hooks or plugins. The directory's
 `AGENTS.md` and skills load as with your configuration.

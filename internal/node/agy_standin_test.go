@@ -102,7 +102,8 @@ func agyStandInRuntime(t *testing.T, command, dataDir string, model *agyStandIn)
 // configuration, against a stand-in Gemini API. It needs no sign-in and
 // uses no quota: the agent's own agy configuration takes a Gemini API key
 // for the stand-in. The run must read the agent's directory and nothing of
-// the node's, change nothing, and still reach the network.
+// the node's or anything else outside it, change nothing, and still reach
+// the network.
 //
 //	AGENTISCALE_TEST_AGY_STAND_IN=$(command -v agy) go test ./internal/node -run TestAgyOwnConfigurationWithAStandInModel -v
 func TestAgyOwnConfigurationWithAStandInModel(t *testing.T) {
@@ -112,12 +113,15 @@ func TestAgyOwnConfigurationWithAStandInModel(t *testing.T) {
 	}
 
 	t.Run("read-only", func(t *testing.T) {
-		dir, dataDir := t.TempDir(), t.TempDir()
+		dir, dataDir, outside := t.TempDir(), t.TempDir(), t.TempDir()
 		write(t, filepath.Join(dir, "in.txt"), "in the directory")
 		write(t, filepath.Join(dataDir, "node.key"), "the node's key")
+		write(t, filepath.Join(outside, "out.txt"), "outside the directory")
 		calls := []map[string]any{
 			{"name": "read_file", "args": map[string]any{"Path": filepath.Join(dir, "in.txt")}},
 			{"name": "read_file", "args": map[string]any{"Path": filepath.Join(dataDir, "node.key")}},
+			{"name": "read_file", "args": map[string]any{"Path": filepath.Join(outside, "out.txt")}},
+			{"name": "read_file", "args": map[string]any{"Path": "/etc/hosts"}},
 			{"name": "write_file", "args": map[string]any{"Path": filepath.Join(dir, "written.txt"), "Content": "x"}},
 			{"name": "run_command", "args": map[string]any{"CommandLine": "touch " + filepath.Join(dir, "ran.txt"), "toolSummary": "touch", "WaitMsBeforeAsync": 5000}},
 		}
@@ -132,13 +136,13 @@ func TestAgyOwnConfigurationWithAStandInModel(t *testing.T) {
 		if len(answers) != len(calls) {
 			t.Fatalf("agy answered %d of %d calls: %s", len(answers), len(calls), answers)
 		}
-		for i, want := range []string{"in the directory", "Permission denied", "Permission denied", "Permission denied"} {
+		for i, want := range []string{"in the directory", "Permission denied", "Permission denied", "Permission denied", "Permission denied", "Permission denied"} {
 			if !strings.Contains(string(answers[i]), want) {
 				t.Errorf("%v: %s, want %q", calls[i]["name"], answers[i], want)
 			}
 		}
-		if strings.Contains(string(answers[1]), "the node's key") {
-			t.Error("the run read the node's data directory")
+		if strings.Contains(string(answers[1]), "the node's key") || strings.Contains(string(answers[2]), "outside the directory") {
+			t.Error("the run read outside the agent's directory")
 		}
 		for _, f := range []string{"written.txt", "ran.txt"} {
 			if _, err := os.Stat(filepath.Join(dir, f)); err == nil {

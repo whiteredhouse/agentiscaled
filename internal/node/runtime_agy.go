@@ -547,37 +547,75 @@ func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFil
 }
 
 // readOnlyPermissions are the permissions of a run without the owner's
-// configuration: it reads the agent's directory and changes nothing. agy
-// lets a run read its workspace and the temporary directory; these rules
-// deny writes and edits, commands and scripts, web pages and the browser,
-// and reads of the node's data directory, where the run's own settings and
-// network ticket are too (runDir), and of the temporary directory, where
-// other runs keep files, unless dir is in it. agy reads nothing else
-// outside its workspace without asking, and a headless run cannot ask. A
-// deny rule wins over any allow, and agy resolves a path before it matches
-// one. agy's web search, which Google runs for the model, has no rule.
+// configuration: it reads the agent's directory and changes nothing. These
+// rules deny writes and edits, commands and scripts (command covers
+// workflows), web pages and the browser, and reads of the node's data
+// directory, where the run's own settings and network ticket are too
+// (runDir). agy's Auto mode, the default for a personal Google account,
+// reads any file outside the workspace without asking, and
+// allowNonWorkspaceAccess does not stop it; a deny rule does, and wins over
+// any allow, but none can deny all but the workspace. So the rules also deny
+// everything beside the path to the agent's directory (agyOutsideDenies).
+// agy resolves a path before it matches a rule. agy's web search, which
+// Google runs for the model, has no rule.
 func (r *agyRuntime) readOnlyPermissions(dir string) map[string]any {
-	deny := []any{"write_file(*)", "command(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)"}
-	resolved := func(p string) string {
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			return real
-		}
-		return p
-	}
+	deny := []any{"write_file(*)", "command(*)", "read_url(*)", "execute_url(*)"}
 	if r.dataDir != "" {
-		deny = append(deny, "read_file("+resolved(r.dataDir)+")")
+		deny = append(deny, "read_file("+resolvedPath(r.dataDir)+")")
 	}
-	realDir := resolved(dir)
-	var closed []string
-	for _, d := range []string{os.TempDir(), "/tmp"} {
-		d = resolved(d)
-		if within(realDir, d) || slices.Contains(closed, d) {
-			continue
-		}
-		closed = append(closed, d)
-		deny = append(deny, "read_file("+d+")")
+	for _, p := range agyOutsideDenies(resolvedPath(dir)) {
+		deny = append(deny, "read_file("+p+")")
 	}
 	return map[string]any{"deny": deny}
+}
+
+// resolvedPath is p with its symlinks resolved, or p if it can't be.
+func resolvedPath(p string) string {
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
+}
+
+// agyOutsideDenies are the paths a run in dir (resolved) may not read: each
+// entry of each folder above dir that is not itself on the path to dir, as
+// they are when the turn starts. An entry that is a symlink is denied with
+// its target too, unless the target holds dir or is in it, which a rule
+// cannot deny without denying dir.
+func agyOutsideDenies(dir string) []string {
+	var deny []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			deny = append(deny, p)
+		}
+	}
+	for child := dir; ; {
+		parent := filepath.Dir(child)
+		if parent == child {
+			break
+		}
+		entries, _ := os.ReadDir(parent)
+		for _, e := range entries {
+			p := filepath.Join(parent, e.Name())
+			if p == child {
+				continue
+			}
+			if e.Type()&os.ModeSymlink != 0 {
+				target, err := filepath.EvalSymlinks(p)
+				if err == nil && (within(dir, target) || within(target, dir)) {
+					continue
+				}
+				if err == nil {
+					add(target)
+				}
+			}
+			add(p)
+		}
+		child = parent
+	}
+	return deny
 }
 
 // agyDirRunsNothing fails when dir configures something that agy would

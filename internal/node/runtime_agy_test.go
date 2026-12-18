@@ -461,7 +461,7 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 	}
 	deny, allow, nonWorkspace := settings()
 	realData, _ := filepath.EvalSymlinks(dataDir)
-	for _, want := range []string{"write_file(*)", "command(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)", "read_file(" + realData + ")"} {
+	for _, want := range []string{"write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "read_file(" + realData + ")"} {
 		if !slices.Contains(deny, want) {
 			t.Errorf("deny %q lacks %q", deny, want)
 		}
@@ -469,6 +469,9 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 	realTmp, _ := filepath.EvalSymlinks(tmp)
 	if !slices.Contains(deny, "read_file("+realTmp+")") {
 		t.Errorf("deny %q lets the run read the temporary directory", deny)
+	}
+	if slices.Contains(deny, "unsandboxed(*)") {
+		t.Errorf("deny %q has a rule agy ignores as invalid", deny)
 	}
 	// The run's settings are in the agent's profile, which the run may not
 	// read, not in the temporary directory.
@@ -852,5 +855,46 @@ func TestNetworkBridgeTicketFromTheEnvironment(t *testing.T) {
 	}
 	if v, ok := os.LookupEnv(networkTicketEnv); ok {
 		t.Errorf("%s stayed set to %q", networkTicketEnv, v)
+	}
+}
+
+func TestAgyOutsideDenies(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, dir := filepath.Join(root, "a"), filepath.Join(root, "a", "dir")
+	for _, d := range []string{dir, filepath.Join(dir, "sub"), filepath.Join(a, "sib"), filepath.Join(root, "b")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(root, "key"), "secret")
+	for link, target := range map[string]string{
+		"tob":   filepath.Join(root, "b"),
+		"toa":   a,
+		"a/in":  filepath.Join(dir, "sub"),
+		"a/out": filepath.Join(root, "key"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deny := agyOutsideDenies(dir)
+	for _, want := range []string{"a/sib", "b", "key", "tob", "a/out"} {
+		if !slices.Contains(deny, filepath.Join(root, want)) {
+			t.Errorf("deny lacks %s: %q", want, deny)
+		}
+	}
+	// A link to a folder above the agent's directory, or into it, can't be
+	// denied without denying the directory; the folders on the path to it
+	// are not denied.
+	for _, open := range []string{"a", "a/dir", "a/dir/sub", "toa", "a/in"} {
+		if slices.Contains(deny, filepath.Join(root, open)) {
+			t.Errorf("deny has %s: %q", open, deny)
+		}
+	}
+	if slices.Contains(deny, filepath.Dir(root)) || slices.Contains(deny, root) {
+		t.Errorf("deny has a folder above the agent's directory: %q", deny)
 	}
 }
