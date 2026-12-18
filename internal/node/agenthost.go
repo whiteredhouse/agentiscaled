@@ -36,6 +36,8 @@ type agentHost struct {
 	dataDir  string
 	registry serviceRegistry
 	network  *taskNetwork
+	// github serves trigger tasks' GitHub reads to the agents.
+	github *githubGrants
 	// started runs for each agent once it is served: its skills, the
 	// check for another node offering its name, the log line.
 	started func(ctx context.Context, a *hostedAgent)
@@ -101,6 +103,7 @@ func (h *agentHost) serve(a *hostedAgent, saved agentConfig, register bool) (*ru
 	if !a.NoNetwork {
 		a.svc.network = h.network
 	}
+	a.svc.github = h.github
 	target, done, err := serveAgent(ctx, a.svc, a.Name)
 	if err != nil {
 		cancel()
@@ -178,6 +181,21 @@ func (h *agentHost) services() []*agentService {
 		svcs = append(svcs, r.svc)
 	}
 	return svcs
+}
+
+// whileServed runs write while the node serves s, and reports whether it
+// did. It holds the lock a reload takes to change the agents it serves,
+// and a reload offers an agent in place of another of the same name only
+// once that one left them, so what write publishes under s's name is
+// never about an agent a reload replaced.
+func (h *agentHost) whileServed(s *agentService, write func()) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if !slices.ContainsFunc(h.running, func(r *runningAgent) bool { return r.svc == s }) {
+		return false
+	}
+	write()
+	return true
 }
 
 // proxy is how the local agent API reaches the agent named name, nil when

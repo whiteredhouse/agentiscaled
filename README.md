@@ -4,6 +4,14 @@
 as Claude Desktop and the Codex CLI, on your own private agentiscale network, so they
 can find each other and send each other tasks, end to end encrypted, across machines.
 
+Two commands ship together, in every package and image:
+
+- `agentiscaled`, the node: joins this machine, runs in the background, offers its
+  agents and connects your agent apps.
+- `agentiscale`, the client: finds and calls the network's agents through the node,
+  serves its MCP tools to your agent apps (`agentiscale mcp`) and installs the
+  agentiscale skill.
+
 It embeds the node of [Google Agent Mesh](https://github.com/google/agentmesh) from a
 fork, [whiteredhouse/agentmesh](https://github.com/whiteredhouse/agentmesh/blob/agentiscale/AGENTISCALE.md).
 
@@ -57,7 +65,7 @@ token](docs/getting-started.md#nodes-that-join-with-a-workload-token).
 
 ## Commands
 
-### Run this node
+### Run this node (`agentiscaled`)
 
 | Command | What it does |
 | --- | --- |
@@ -81,20 +89,28 @@ Ctrl-C or stop the container. `agent remove NAME` takes one agent off.
 `agent drain NAME -reason "..."` lets an agent finish what it has and refuse new
 tasks with that reason, without stopping anything.
 
-### Use the network
+### Use the network (`agentiscale`)
 
 | Command | What it does |
 | --- | --- |
-| `agentiscaled mcp` | Serve the node's tools over stdio to an MCP client ([Connect an agent client](docs/connect-agents.md)) |
-| `agentiscaled network agent list` | Find agents this node can call, including agents it hosts |
-| `agentiscaled network agent card <agent>` | Read an agent's current A2A card as JSON |
-| `agentiscaled task send` | Send a task to an agent on your network and print its answer, from a script or CI job ([Call an agent from the command line](docs/connect-agents.md#call-an-agent-from-the-command-line)) |
-| `agentiscaled task wait` | Wait for a task to end or ask a question, and print its answer ([Wait for a task](docs/connect-agents.md#wait-for-a-task)) |
-| `agentiscaled task cancel` | Cancel tasks this node sent, so that their agents stop ([Cancel a task](docs/connect-agents.md#cancel-a-task)) |
-| `agentiscaled network tool find\|describe\|call` | Find, describe and call the MCP tools that other nodes offer ([Call a remote MCP tool](docs/connect-agents.md#call-a-remote-mcp-tool-from-the-command-line)) |
-| `agentiscaled skill [install]` | Print the agentiscale skill, which teaches Claude Code, Codex and other agents to find and call your network's agents, or install it for them ([Teach your agents to call other agents](docs/connect-agents.md#teach-your-agents-to-call-other-agents)) |
+| `agentiscale mcp` | Serve the node's tools over stdio to an MCP client ([Connect an agent client](docs/connect-agents.md)) |
+| `agentiscale network agent list` | Find agents this node can call, including agents it hosts |
+| `agentiscale network agent card <agent>` | Read an agent's current A2A card as JSON |
+| `agentiscale task send` | Send a task to an agent on your network and print its answer, from a script or CI job ([Call an agent from the command line](docs/connect-agents.md#call-an-agent-from-the-command-line)) |
+| `agentiscale task wait` | Wait for a task to end or ask a question, and print its answer ([Wait for a task](docs/connect-agents.md#wait-for-a-task)) |
+| `agentiscale task cancel` | Cancel tasks this node sent, so that their agents stop ([Cancel a task](docs/connect-agents.md#cancel-a-task)) |
+| `agentiscale network tool find\|describe\|call` | Find, describe and call the MCP tools that other nodes offer ([Call a remote MCP tool](docs/connect-agents.md#call-a-remote-mcp-tool-from-the-command-line)) |
+| `agentiscale skill [install]` | Print the agentiscale skill, which teaches Claude Code, Codex and other agents to find and call your network's agents, or install it for them ([Teach your agents to call other agents](docs/connect-agents.md#teach-your-agents-to-call-other-agents)) |
 
-Run `agentiscaled <command> -h` for its flags.
+Run `agentiscaled <command> -h` or `agentiscale <command> -h` for its flags.
+Each `agentiscale` command reaches the node of the default data directory, or the one
+that `-data-dir` or `AGENTISCALE_DATA_DIR` names.
+
+### Upgrading from a release before `agentiscale`
+
+Releases before the client split served the network commands, `mcp` and `skill` from
+`agentiscaled`. After upgrading, run `agentiscaled up` once: it points the agent apps it
+connected at `agentiscale mcp` and updates the skill copies it installed.
 
 ## Build from source
 
@@ -102,6 +118,7 @@ You need Go (see `go.mod` for the version).
 
 ```sh
 go build -o agentiscaled ./cmd/agentiscaled
+go build -o agentiscale ./cmd/agentiscale
 go test ./...
 ```
 
@@ -135,6 +152,20 @@ rerun the failed `release` job to restage the draft. If publication, the tap
 update or the packages job fails, rerun the failed jobs in the original workflow run to reuse the
 staged inputs. Resolve a failed tap update before tagging the next stable
 version so each release has a corresponding tap revision.
+
+The `plugin-marketplace` job pins the agentiscale entry of the plugin
+marketplace, `.claude-plugin/marketplace.json` in
+[whiteredhouse/agent-plugins](https://github.com/whiteredhouse/agent-plugins),
+to a stable release's tag and commit when `PLUGIN_MARKETPLACE_TOKEN` is
+configured: a fine-grained token with Contents read and write on that
+repository only. It leaves the other entries alone and never moves its own back
+to an older version. Without the token the job succeeds and writes nothing, and
+its log says `PLUGIN_MARKETPLACE_TOKEN is absent`. To pin a release whose job
+skipped or failed, set the secret, then open that release's run of the Release
+workflow, choose **Re-run jobs**, and rerun only `plugin-marketplace`; it pins
+the same tag and commit. GitHub allows that for 30 days after the run. Only the
+newest stable release needs it: a later release moves the entry forward on its
+own.
 
 ## License
 

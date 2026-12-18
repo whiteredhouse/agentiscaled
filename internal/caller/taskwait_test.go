@@ -47,7 +47,7 @@ func TestTaskWaitReportsTheTaskWhenItsStateCannotBeRead(t *testing.T) {
 	defer cancel()
 	var out strings.Builder
 	err := waitForTask(ctx, deadline, &Client{Mesh: server.Client(), BaseURL: server.URL}, ref, o, &out, io.Discard)
-	if ExitCode(err) != exitTimeout || !strings.Contains(err.Error(), "task "+id+" has not settled") || !strings.Contains(err.Error(), "wait again with: agentiscaled task wait -data-dir ") || !strings.Contains(err.Error(), " "+ref.String()+"\nor cancel it with: agentiscaled task cancel -data-dir ") {
+	if ExitCode(err) != exitTimeout || !strings.Contains(err.Error(), "task "+id+" has not settled") || !strings.Contains(err.Error(), "wait again with: agentiscale task wait -data-dir ") || !strings.Contains(err.Error(), " "+ref.String()+"\nor cancel it with: agentiscale task cancel -data-dir ") {
 		t.Fatalf("got %v (exit %d)", err, ExitCode(err))
 	}
 	var shown Task

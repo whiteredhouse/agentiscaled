@@ -13,7 +13,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
-// startTaskWait runs `agentiscaled task wait args...` in the background.
+// startTaskWait runs `agentiscale task wait args...` in the background.
 func startTaskWait(args ...string) *sendRun {
 	r := &sendRun{out: &syncBuffer{}, errOut: &syncBuffer{}, done: make(chan error, 1)}
 	go func() {
@@ -35,7 +35,7 @@ func sendNoWait(t *testing.T, args ...string) (string, string) {
 	if err != nil || ref.Service != "helper" || uuid.Validate(ref.ID) != nil {
 		t.Fatalf("task send -no-wait printed %q, want the task's reference alone: %v", run.out.String(), err)
 	}
-	if !strings.Contains(run.errOut.String(), "follow it with: agentiscaled task wait ") || !strings.HasSuffix(run.errOut.String(), " "+s+"\n") {
+	if !strings.Contains(run.errOut.String(), "follow it with: agentiscale task wait ") || !strings.HasSuffix(run.errOut.String(), " "+s+"\n") {
 		t.Fatalf("stderr: %s", run.errOut)
 	}
 	return s, ref.ID
@@ -106,7 +106,7 @@ func TestTaskWaitTimesOutWithoutStoppingTheTask(t *testing.T) {
 	<-fix.prompts
 	run := startTaskWait("-data-dir", dir, "-timeout", "1s", "-json", ref)
 	err := run.wait(t)
-	if caller.ExitCode(err) != 4 || !strings.Contains(err.Error(), "is still working: no answer within 1s; it goes on, wait again with: agentiscaled task wait ") {
+	if caller.ExitCode(err) != 4 || !strings.Contains(err.Error(), "is still working: no answer within 1s; it goes on, wait again with: agentiscale task wait ") {
 		t.Fatalf("got %v (exit %d)", err, caller.ExitCode(err))
 	}
 	var shown caller.Task
@@ -215,7 +215,7 @@ func TestTaskWaitReportsTheTaskWhenTimingOutEarly(t *testing.T) {
 	<-fix.prompts
 	run := startTaskWait("-data-dir", dir, "-timeout", "50ms", "-json", ref)
 	err := run.wait(t)
-	if caller.ExitCode(err) != 4 || !strings.Contains(err.Error(), "wait again with: agentiscaled task wait ") {
+	if caller.ExitCode(err) != 4 || !strings.Contains(err.Error(), "wait again with: agentiscale task wait ") {
 		t.Fatalf("got %v (exit %d)", err, caller.ExitCode(err))
 	}
 	var shown caller.Task

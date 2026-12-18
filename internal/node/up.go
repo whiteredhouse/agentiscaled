@@ -182,7 +182,58 @@ func RunSaved(ctx context.Context, args []string) error {
 	} else if err != nil {
 		return err
 	}
+	if s, err = saveAgentUIDs(*dataDir, s); err != nil {
+		return err
+	}
 	return run(ctx, s.config(*dataDir))
+}
+
+// saveAgentUIDs gives each of the saved agents that has no ID in the
+// network (agentConfig.UID), saved before UIDs, a new one and saves it,
+// so that an updated node names all its agents to the network without an
+// `agent set` for each. It returns the settings as the node then serves
+// them. While a command changes the settings, which may wait for this
+// node to start, it changes nothing: those agents get their IDs at a
+// later start.
+func saveAgentUIDs(dataDir string, s settings) (settings, error) {
+	if !slices.ContainsFunc(s.Agents, func(a agentConfig) bool { return a.UID == "" }) {
+		return s, nil
+	}
+	unlock, ok, err := tryLockSettings(dataDir)
+	if err != nil {
+		return s, err
+	}
+	if !ok {
+		log.Printf("agents without an ID in the network get one at the node's next start: another agentiscaled command is changing the settings")
+		return s, nil
+	}
+	defer unlock()
+	now, err := loadSettings(dataDir)
+	if err != nil {
+		return s, err
+	}
+	if !giveAgentUIDs(now.Agents) {
+		return now, nil
+	}
+	// An ID the node did not save would change at every start.
+	if err := saveSettings(dataDir, now); err != nil {
+		log.Printf("agents without an ID in the network keep none for now: save settings: %v", err)
+		return s, nil
+	}
+	return now, nil
+}
+
+// giveAgentUIDs gives each agent of agents without a UID a new one, and
+// reports whether any had none.
+func giveAgentUIDs(agents []agentConfig) bool {
+	gave := false
+	for i := range agents {
+		if agents[i].UID == "" {
+			agents[i].UID = newAgentUID()
+			gave = true
+		}
+	}
+	return gave
 }
 
 // RunUp is `agentiscaled up`: it signs the owner in through the
@@ -298,7 +349,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		// way, so `up` turns it off unless asked for it again.
 		if saved.BindAddr == legacyBindAddr && !saved.BindAddrChosen && !set["bind-addr"] {
 			c.bindAddr = ""
-			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run %s.\n", legacyBindAddr, quoteCommand(upCommand(c.dataDir)+" -bind-addr "+legacyBindAddr))
+			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscale mcp and the CLI use the node's Unix socket. To turn it back on, run %s.\n", legacyBindAddr, quoteCommand(upCommand(c.dataDir)+" -bind-addr "+legacyBindAddr))
 		}
 	}
 	// A second node on the machine must not take the first one's ports, so
@@ -453,6 +504,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		NetworkID:      joined.networkID,
 		MeshURL:        joined.meshURL,
 	}
+	giveAgentUIDs(s.Agents)
 	if err := saveSettings(c.dataDir, s); err != nil {
 		return fmt.Errorf("save settings: %w", err)
 	}
@@ -466,7 +518,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
 		nodeUp = true
 		if opts.askClients || *clients != "none" {
-			return nextSteps(ctx, out, ask, *clients, c, exe, skill)
+			return nextSteps(ctx, out, ask, *clients, c, skill)
 		}
 		return nil
 	}
@@ -487,7 +539,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
 	if opts.askClients || *clients != "none" {
-		return nextSteps(ctx, out, ask, *clients, c, exe, skill)
+		return nextSteps(ctx, out, ask, *clients, c, skill)
 	}
 	return nil
 }
@@ -517,6 +569,11 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	}
 	if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
 		return err
+	}
+	// A new agent, or one set up anew, gets an ID in the network no agent
+	// had; a changed one keeps its own, and one saved before UIDs gets one.
+	if a.UID == "" {
+		a.UID = newAgentUID()
 	}
 	if a.ID == "" {
 		if i := slices.IndexFunc(c.agents, func(o agentConfig) bool { return o.Name == a.Name }); i >= 0 {
@@ -552,11 +609,15 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	return nil
 }
 
-// nextSteps connects the chosen agent clients to the node, or prints how
-// to, and takes the skill step, if any. It answers ctx's error when it was
-// stopped, as with Ctrl-C, while waiting for the owner.
-func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, exe string, skill *skillStep) error {
+// nextSteps connects the chosen agent clients to the node with the
+// agentiscale next to this agentiscaled, or prints how to, and takes the
+// skill step, if any. It answers ctx's error when it was stopped, as with
+// Ctrl-C, while waiting for the owner.
+func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, skill *skillStep) error {
+	exe, err := clientExecutable()
 	switch {
+	case err != nil:
+		fmt.Fprintf(out, "\nAgent clients: %v. Then connect them with 'agentiscaled client connect%s'.\n", err, dataDirFlag(c.dataDir))
 	case clients == "none":
 		printNextSteps(out, exe, c.dataDir)
 	default:

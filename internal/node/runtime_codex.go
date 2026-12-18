@@ -5,16 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/BurntSushi/toml"
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
-	"github.com/whiteredhouse/agentiscaled/internal/runproc"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // codexRuntime does tasks with the Codex CLI in the agent's directory, one
@@ -55,6 +57,11 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	path, err := exec.LookPath(command)
 	if err != nil {
 		return nil, fmt.Errorf("the Codex CLI %q was not found: %w", command, err)
+	}
+	// A command such as ./codex names the same program for every run, which
+	// runs in the agent's directory, not this one.
+	if path, err = absCommand(path); err != nil {
+		return nil, err
 	}
 	out, err := probe(env, path, "--version")
 	if err != nil {
@@ -375,6 +382,22 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		return turnResult{}, err
 	}
 	defer os.RemoveAll(tmp)
+	// Codex turns off a trigger task's skills by name on its command
+	// line, which holds only so much: with more, the run sets the
+	// repository's copy aside and works in an empty directory, reading
+	// files through GitHub. Deciding here, where the runtime is known,
+	// leaves nothing to change between the copy and the run.
+	if req.GitHub != nil {
+		if skills, err := checkoutSkills(dir); err != nil || len(disabledSkills(skills)) > maxSkillsArg {
+			empty := filepath.Join(tmp, "empty")
+			if err := os.Mkdir(empty, 0o700); err != nil {
+				return turnResult{}, err
+			}
+			gh := *req.GitHub
+			gh.Dir, gh.SetAside = empty, true
+			req.GitHub, dir = &gh, empty
+		}
+	}
 	last, schema := filepath.Join(tmp, "last-message.txt"), filepath.Join(tmp, "turn-schema.json")
 	if err := os.WriteFile(schema, []byte(turnSchema), 0o600); err != nil {
 		return turnResult{}, err
@@ -382,6 +405,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	// A new task starts a session (codex exec); the caller's answer to the
 	// agent's question resumes it (codex exec resume), which takes the same
 	// options except -C, -s and --color.
+	exe, installDir := r.executable()
 	args := []string{"exec"}
 	if req.Session != "" {
 		if err := uuid.Validate(req.Session); err != nil {
@@ -402,25 +426,40 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	if !r.policy.OwnerConfig {
 		args = append(args, "-c", `approval_policy="never"`)
 	}
-	if !r.policy.DirInstructions {
+	// A trigger task runs in a copy of the pull request's repository,
+	// whose instruction files and skills came with the pull request.
+	if !r.policy.DirInstructions || req.GitHub != nil {
 		args = append(args, "-c", "project_doc_max_bytes=0")
 	}
-	if !r.policy.DirSkills {
+	if !r.policy.DirSkills || req.GitHub != nil {
 		skills, err := checkoutSkills(dir)
 		if err != nil {
 			return turnResult{}, fmt.Errorf("look for skills in %s: %w", dir, err)
 		}
 		// No skill list in the instructions, and the checkout's own skills
-		// cannot be loaded, even when the request names one.
+		// cannot be loaded, even when the request names one. One argument
+		// holds only so much, and a run that can't turn them all off
+		// doesn't start.
+		disabled := disabledSkills(skills)
+		if len(disabled) > maxSkillsArg {
+			return turnResult{}, fmt.Errorf("%s has too many skills to turn off (%d)", dir, len(skills))
+		}
 		args = append(args,
 			"-c", "skills.include_instructions=false",
 			"-c", "skills.bundled.enabled=false",
-			"-c", "skills.config="+disabledSkills(skills))
+			"-c", "skills.config="+disabled)
 	}
-	args = append(args, "-c", `shell_environment_policy.inherit="core"`)
+	// The commands Codex runs get the core variables only, and the run's
+	// marker, which inherit="core" would drop, so that agentiscale run
+	// there keeps to the run. The owner's own filters stay: an allowlist of
+	// theirs (include_only, or include filters) that leaves the marker out
+	// drops it again, and agentiscale then finds it in the processes it
+	// descends from where it can see them.
+	args = append(args, "-c", `shell_environment_policy.inherit="core"`,
+		"-c", "shell_environment_policy.set."+caller.AgentRunEnv+`="1"`)
 	if !r.policy.OwnerConfig {
 		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
-			"-c", "permissions.agentiscale-read-only="+r.permissions())
+			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir))
 	}
 	if d := r.def; d != nil {
 		args = append(args, "-c", "developer_instructions="+tomlString(d.Instructions))
@@ -453,13 +492,25 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 			"-c", server+".bearer_token_env_var="+tomlString(networkTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
+	if gh := req.GitHub; gh != nil {
+		// Its tools read, and give the answer the node posts once the task
+		// ends, within what the node allows the task, which checks every
+		// call.
+		server := "mcp_servers." + githubServerName
+		args = append(args, "-c", server+".url="+tomlString(gh.URL),
+			"-c", server+".bearer_token_env_var="+tomlString(githubTokenEnv),
+			"-c", server+`.default_tools_approval_mode="approve"`)
+	}
 	args = append(args, "--json", "--output-schema", schema, "--output-last-message", last)
 	args = append(args, r.extra...)
 	if req.Session != "" {
 		args = append(args, req.Session)
 	}
 	args = append(args, "-")
-	cmd := exec.CommandContext(ctx, r.command, args...)
+	cmd := exec.CommandContext(ctx, exe, args...)
+	// The name the owner's command has, for a launcher that picks the
+	// program by it, such as a version manager's shim.
+	cmd.Args[0] = r.command
 	cmd.Dir = dir
 	if r.policy.OwnerConfig {
 		// The owner's Codex as they run it, whose MCP servers may need
@@ -467,6 +518,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		cmd.Env = r.env.environ(os.Environ())
 	} else {
 		cmd.Env = codexEnv(os.Environ(), r.home)
+	}
+	if req.GitHub != nil {
+		cmd.Env = append(withoutEnv(cmd.Env, []string{githubTokenEnv}), githubTokenEnv+"="+req.GitHub.Token)
 	}
 	if req.Network != nil {
 		bearer, revoke, err := req.Network.runBearer()
@@ -495,7 +549,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
 	// Codex starts helpers; end the whole process group with it.
-	runErr := runproc.New(cmd, runStopGrace).Run()
+	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
 	if runErr != nil {
 		if ctx.Err() != nil {
@@ -674,6 +728,10 @@ func checkoutSkills(dir string) ([]string, error) {
 }
 
 // disabledSkills is the skills.config value that turns off each skill file.
+// maxSkillsArg bounds the skills.config argument, well under Linux's
+// limit on one argument (MAX_ARG_STRLEN, 128 KiB).
+const maxSkillsArg = 100 << 10
+
 func disabledSkills(paths []string) string {
 	entries := make([]string, len(paths))
 	for i, p := range paths {
@@ -682,13 +740,79 @@ func disabledSkills(paths []string) string {
 	return "[" + strings.Join(entries, ", ") + "]"
 }
 
+// executable is the program a run starts and the install directory its
+// isolated run may read. With the owner's configuration it is the command
+// as found. Isolated, it is the command's real path, resolved again for
+// each run: Codex starts itself again inside its sandbox by the path it
+// was started with (to load AGENTS.md, for one), and a symlink on the way,
+// such as ~/.local/bin/codex to a standalone install's current release,
+// lies outside what the sandbox may read. Resolving each run follows an
+// update that moves the link to a new release.
+//
+// A script is still started by the command: the kernel gives its
+// interpreter the path it was started by, whatever argv[0] says, and a
+// launcher script may pick what to run by that name. A script launcher
+// (npm's codex.js) starts the native binary by that binary's own path.
+func (r *codexRuntime) executable() (path, installDir string) {
+	if r.policy.OwnerConfig {
+		return r.command, r.installDir
+	}
+	command, err := absCommand(r.command)
+	if err != nil {
+		return r.command, r.installDir
+	}
+	real, err := filepath.EvalSymlinks(command)
+	if err != nil {
+		return command, r.installDir
+	}
+	if isScript(real) {
+		return command, codexInstallDir(real)
+	}
+	return real, codexInstallDir(real)
+}
+
+// absCommand is path made absolute against the working directory, with
+// its elements as they are: unlike filepath.Abs, it doesn't clean the
+// path, since cleaning drops a ".." before the symlink ahead of it is
+// resolved, as /tools/current/../codex, where the kernel goes up from
+// where current points.
+func absCommand(path string) (string, error) {
+	if filepath.IsAbs(path) {
+		return path, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return wd + string(filepath.Separator) + path, nil
+}
+
+// isScript says whether the file at path starts with "#!", which the
+// kernel runs with the interpreter it names.
+// It opens the file without blocking and reads only a regular file, so
+// that a launcher retargeted to a named pipe or device can't hold the run
+// before its context-aware process starts.
+func isScript(path string) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	b := make([]byte, 2)
+	n, _ := io.ReadFull(f, b)
+	return n == 2 && string(b) == "#!"
+}
+
 // permissions is the run's permission profile, a TOML inline table. It
 // extends Codex's read-only profile, which writes nothing, and takes away
-// reads outside the agent's directory.
-func (r *codexRuntime) permissions() string {
+// reads outside the agent's directory and installDir, Codex's install.
+func (r *codexRuntime) permissions(installDir string) string {
 	fs := `":root"="deny", ":minimal"="read", ":workspace_roots"="read"`
-	if r.installDir != "" {
-		fs += ", " + tomlString(r.installDir) + `="read"`
+	if installDir != "" {
+		fs += ", " + tomlString(installDir) + `="read"`
 	}
 	// The agent's sign-in stays out of reach even if a granted directory
 	// contains it; the node also refuses an agent directory that overlaps

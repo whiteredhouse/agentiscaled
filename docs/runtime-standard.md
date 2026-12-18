@@ -51,7 +51,7 @@ with `-acp` included.
 | --- | --- |
 | RT-NET-1 | A run reaches the network's other agents with a bearer minted for that run and revoked when the run ends, never with the task's own bearer. |
 | RT-NET-2 | The bearer stays out of what the agent's tools can read where the CLI allows it: a one-time ticket, a file outside the agent's reach, or a variable kept out of the environment of the commands it runs. Where it has to be in that environment, it is the run's own bearer. |
-| RT-NET-3 | In a run, the `agentiscaled` CLI allows only the run's own network commands, and allow rules name exact commands. On their own these limits are advisory; RT-ISO-1 to RT-ISO-3 enforce them. |
+| RT-NET-3 | In a run, the `agentiscale` and `agentiscaled` CLIs allow only the run's own network commands (and `agentiscaled` its network bridge), and allow rules name exact commands. On their own these limits are advisory; RT-ISO-1 to RT-ISO-3 enforce them. |
 | RT-NET-4 | The network's tools are ready before the agent's first model request: the CLI waits for its MCP servers, the bridge lists its tools at once, an ACP agent's readiness signal is awaited, or the network comes through the CLI. This is checked with the real CLI and a slow server. |
 
 ## Node isolation
@@ -141,11 +141,11 @@ it.
 | RT-TURN-5 | No | No | Yes | No | Yes | No |
 | RT-NET-1 | Yes | Yes | Yes | Yes | Yes | No: kept processes reuse the task's bearer |
 | RT-NET-2 | Not checked | Partly: a 0600 file the agent's shell can read | Yes | Yes | Partly: the run's bearer, in the environment by design | Partly: the agent's process holds it |
-| RT-NET-3 | Not checked | No | No | No | Yes | No |
+| RT-NET-3 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-NET-4 | Yes | Yes | Not checked | Not checked | Yes | No |
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
-| RT-ISO-3 | No | No | Not checked | Not checked | Not checked | Up to the agent |
+| RT-ISO-3 | No | No | Partly: only with `-owner-config=false`, whose settings deny reads of the data folder | Not checked | Not checked | Up to the agent |
 | RT-LVL-1 | No | No | No | No | No | No |
 | RT-LVL-2 | No | No | No | No | No | Up to the agent |
 | RT-LVL-3 | No | No | No | No | No | Up to the agent |
@@ -157,9 +157,9 @@ it.
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
 | RT-CFG-1 | Yes | Yes | Not checked | Not checked | Yes | Up to the agent |
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
-| RT-CFG-3 | Yes | Yes | No | No | No | Up to the agent |
+| RT-CFG-3 | Yes | Yes | Partly: only with `-owner-config=false` | No | No | Up to the agent |
 | RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused in headless runs; with -acp, as acp | Yes |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
-| RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | No: by hand | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
+| RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | Partly: pinned, with a stand-in model, only with `-owner-config=false`; with your configuration by hand; no scheduled run or canary | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |
 | RT-DOC-1 | Partly | Partly | Partly | Partly | Partly | Partly |

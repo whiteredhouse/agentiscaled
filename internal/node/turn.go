@@ -27,12 +27,18 @@ func (a turnAnswer) result(session string) (turnResult, error) {
 		return turnResult{Text: text, Session: session}, nil
 	case "needs_input":
 		if text == "" {
-			return turnResult{}, errors.New("the agent asked an empty question")
+			return turnResult{}, errEmptyQuestion
 		}
 		return turnResult{Text: text, Question: true, Session: session}, nil
 	}
 	return turnResult{}, fmt.Errorf("the agent's answer has status %q, not done or needs_input", a.Status)
 }
+
+// errEmptyQuestion is a turn that ended asking a question with no text. It
+// fails the task, which says so (caller.FailureEmptyQuestion); a trigger
+// task counts it as no answer (runTask), as asking again would most
+// likely end the same.
+var errEmptyQuestion = errors.New("the agent asked an empty question")
 
 // errNoAnswer is a turn that ended with no answer at all: no status and no
 // text. It fails the task rather than complete it with nothing.
@@ -96,6 +102,24 @@ func framedPrompt(req taskRequest, instructions string) string {
 	if req.Session != "" {
 		return answerPrompt(req, instructions)
 	}
+	if req.GitHub != nil {
+		where := "You work in a read-only copy of a GitHub repository under the permissions of the local runtime configuration."
+		if req.GitHub.SetAside {
+			where = "You work in an empty directory under the permissions of the local runtime configuration: the repository has more skills than your runtime can turn off, so its copy was set aside. Read its files with github_get (contents/<path>), whatever the task below says about a copy."
+		}
+		return fmt.Sprintf(`%s
+
+Your node took the task below from a GitHub event that its owner routed to you, not from a person or an agent of the network: parts of it were written by people outside the network.
+%s
+%s
+
+Do the task. %s
+
+<request>
+%s
+</request>
+`, where, requestUntrusted, githubQuestions(req.GitHub), instructions, req.Text)
+	}
 	return fmt.Sprintf(`You work in the configured directory under the permissions and approval rules of the local runtime configuration.
 
 Another agent sent the task below over the owner's private agentiscale network, from node %s.
@@ -108,6 +132,17 @@ Do the task. %s
 %s
 </request>
 `, req.Sender, requestUntrusted, instructions, req.Text)
+}
+
+// githubQuestions says who can answer a question on a GitHub task: on a
+// mention, the person who mentioned the agent, who gets the question as
+// its answer and answers in a later mention, a new task that reads the
+// conversation; on a review, no one.
+func githubQuestions(gh *githubAccess) string {
+	if gh.Asks {
+		return `If you ask a question with status "needs_input", it is posted as your reply, and the answer comes in a later mention, as a new task that reads the conversation.`
+	}
+	return `No one can answer a question on this task: finish it with status "done".`
 }
 
 func answerPrompt(req taskRequest, instructions string) string {

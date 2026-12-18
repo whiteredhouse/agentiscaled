@@ -37,7 +37,7 @@ import (
 // -agent-network (an agent given on the node's command line), whose
 // command calls the owner-config flag ownerConfigFlag.
 func networkFlagUsage(ownerConfigFlag string) string {
-	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy, opencode and grok cannot"
+	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude, codex and agy agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and opencode and grok cannot"
 }
 
 // The bounds on hosted agents' tasks.
@@ -129,6 +129,11 @@ type taskRequest struct {
 	// which the runtime offers the agent as an MCP server. It works only
 	// while the turn runs.
 	Network *networkAccess
+	// GitHub, if set, is a trigger task's reads of GitHub, which the
+	// runtime offers the agent as an MCP server, and the run's directory
+	// is the repository's copy it names: one whose instruction files and
+	// skills came with the pull request, so the run loads none of them.
+	GitHub *githubAccess
 }
 
 func (r taskRequest) progress(line string) {
@@ -185,6 +190,12 @@ func agentProfileDir(dataDir, key string) string {
 	return filepath.Join(agentStateDir(dataDir, key), "profile")
 }
 
+// profileDataDir is the node's data directory of an agent's profile
+// directory (agentProfileDir).
+func profileDataDir(profileDir string) string {
+	return filepath.Dir(filepath.Dir(filepath.Dir(profileDir)))
+}
+
 // agentIDError tells why a saved ID cannot key an agent's state; none
 // (empty) can. An ID follows the rule for names (caller.ValidAgentName),
 // which the names that keyed agents saved before IDs follow too.
@@ -227,20 +238,24 @@ var runtimes = map[string]struct {
 	// ownerPolicyOnly is for a runtime that runs only as the owner's own
 	// would (agentPolicy all true), so that `agent add` does not ask.
 	ownerPolicyOnly bool
+	// dirPolicyOnly is for a runtime that always takes the directory's
+	// instruction files and skills, so that `agent add` asks only about the
+	// owner's configuration.
+	dirPolicyOnly bool
 	// acpCommand is the command line that starts the runtime's CLI as an
 	// ACP agent on stdio, for an agent that runs it so (agentConfig.ACP,
 	// -acp); "" for a runtime whose CLI has none.
 	acpCommand string
 }{
-	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false, ""},
+	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false, false, ""},
 	// acp agents are made from their command and arguments
 	// (agentConfig.newRuntime).
 	"acp": {},
-	// agy keeps its sign-in and settings where it alone finds them, and runs
-	// only with the owner's configuration (newAgyRuntime).
-	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, ownerPolicyOnly: true},
-	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false, ""},
-	// opencode, like agy, runs only with the owner's configuration. It is
+	// agy runs with the owner's configuration or the agent's own, always
+	// with the directory's instruction files and skills (newAgyRuntime).
+	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, signedIn: agySignedIn, login: agyLogin, dirPolicyOnly: true},
+	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false, false, ""},
+	// opencode runs only with the owner's configuration. It is
 	// checked in the agent's directory (agentConfig.newRuntime).
 	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
 	// grok, like opencode, runs only with the owner's configuration and is
@@ -364,6 +379,9 @@ type agentService struct {
 	// network to each turn of its tasks that may delegate.
 	name    caller.AgentName
 	network *taskNetwork
+	// github serves trigger tasks' GitHub reads, which a task the node's
+	// trigger inbox sent claims (caller.TriggerGrantMetadataKey).
+	github *githubGrants
 
 	mu      sync.Mutex
 	current *agentRun
@@ -399,6 +417,13 @@ type agentService struct {
 	// skills names the skills the agent's card listed when the node last
 	// looked (refreshSkills), for its service metadata.
 	skills []string
+	// id is the agent's ID in the network (agentConfig.UID), which a
+	// rename keeps, for its service metadata; "" for none.
+	id string
+	// takesTriggers says the node lets the agent take trigger events
+	// (takesTriggers): it starts a task that says it comes from a trigger
+	// (caller.TriggerMetadataKey) only then.
+	takesTriggers bool
 }
 
 type agentRun struct {
@@ -411,6 +436,9 @@ type agentRun struct {
 	started                     time.Time
 	// release ends the network's count of the turn (holdRun).
 	release func()
+	// github is the trigger task's GitHub access, claimed when it was
+	// admitted.
+	github *githubAccess
 	// clock is the task's time up to this turn, which began at started.
 	clock taskClock
 }
@@ -482,6 +510,25 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 		return nil, err
 	}
 	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
+}
+
+// takesTriggerOf reports whether the agent may start a task whose message
+// has metadata md: one that says it comes from a trigger only when the
+// agent takes trigger events and is the agent the task names by its ID,
+// not another that took its name in a reload.
+func (s *agentService) takesTriggerOf(md map[string]any) bool {
+	if _, ok := md[caller.TriggerMetadataKey]; !ok {
+		return true
+	}
+	id, _ := md[caller.TriggerAgentMetadataKey].(string)
+	return s.takesTriggers && s.id != "" && id == s.id
+}
+
+// busy reports whether the agent runs a task, so it refuses a new one.
+func (s *agentService) busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current != nil
 }
 
 // drain is the owner's drain of the agent, or nil while it takes new tasks.
@@ -738,7 +785,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 		release := func() {}
 		if s.network != nil && depth < maxDelegationDepth {
 			left := s.deadline - run.clock.active
-			access, revoke, err := s.network.grant(runCtx, s.name, execCtx.TaskID, left, depth+1)
+			access, revoke, err := s.network.grant(runCtx, s.name, s.id, execCtx.TaskID, left, depth+1)
 			if err != nil {
 				log.Printf("agent %s: this turn of task %s runs without the network: %v", s.name, execCtx.TaskID, err)
 			}
@@ -746,8 +793,13 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 				req.Network, release = access, revoke
 			}
 		}
+		dir := s.dir
+		if run.github != nil {
+			// Never the agent's own directory: the grant has one.
+			req.GitHub, dir = run.github, run.github.Dir
+		}
 		go func() {
-			out, err := s.rt.Run(runCtx, s.dir, req)
+			out, err := s.rt.Run(runCtx, dir, req)
 			release()
 			done <- runOutcome{out, err}
 		}()
@@ -806,7 +858,11 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			return
 		}
 		if err != nil {
-			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), spent(nil))
+			var meta map[string]any
+			if errors.Is(err, errEmptyQuestion) {
+				meta = map[string]any{caller.MetaFailure: caller.FailureEmptyQuestion}
+			}
+			end(a2a.TaskStateFailed, "failed", "task failed: "+err.Error(), spent(meta))
 			return
 		}
 		if out.Question {
@@ -1137,6 +1193,8 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 		return nil, prior, why, meta
 	case strings.TrimSpace(request) == "":
 		return nil, prior, "refused: the request has no text", nil
+	case prior == nil && !s.takesTriggerOf(execCtx.Message.Metadata):
+		return nil, prior, "refused: " + s.name.String() + " takes no trigger events, or is not the agent the task names", nil
 	}
 	if first, ok := s.delivered.first(sender, execCtx.Message.ID); ok {
 		return nil, prior, fmt.Sprintf("refused: message %s was already delivered as task %s", execCtx.Message.ID, first), map[string]any{metaDuplicateOf: string(first)}
@@ -1146,6 +1204,18 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	}
 	if s.current != nil {
 		return nil, prior, "refused: a task is already running; try again when it ends", nil
+	}
+	// A trigger task runs with the GitHub access its node made for it, or
+	// not at all: never in the agent's own directory instead of the
+	// repository's copy.
+	var github *githubAccess
+	if id, ok := execCtx.Message.Metadata[caller.TriggerGrantMetadataKey]; ok && prior == nil {
+		grant, _ := id.(string)
+		access, err := s.github.claim(grant, s.id)
+		if err != nil {
+			return nil, prior, "refused: " + err.Error(), nil
+		}
+		github = access
 	}
 	// Without the record a retry after a restart could run the task again,
 	// so a task that cannot be recorded does not start.
@@ -1160,7 +1230,7 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	// The node waits for the turn until its task lets go of what it holds
 	// over its turns (endTask), which cancels what the task sent.
 	now := time.Now()
-	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now), release: s.network.holdRun()}
+	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now), release: s.network.holdRun(), github: github}
 	return s.current, prior, "", nil
 }
 
@@ -1204,6 +1274,12 @@ type agentActivity struct {
 	// Skills names the skills the agent loads, as the node last looked
 	// (refreshSkills). Only the service metadata carries them.
 	Skills []string `json:"-"`
+	// ID is the node's ID for the agent, which a rename keeps. Only the
+	// service metadata carries it.
+	ID string `json:"-"`
+	// Triggers says the agent takes trigger events. Only the service
+	// metadata carries it, for the owner's console to offer the agent.
+	Triggers bool `json:"-"`
 }
 
 const (
@@ -1248,7 +1324,7 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.takesTriggers}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1295,14 +1371,20 @@ func (a agentActivity) serviceStatus() *api.ServiceStatus {
 var activityEvery = time.Second
 
 // serviceMetadata is the agent's service metadata, which callers see when
-// they discover it and the owner's console with its catalog: its runtime,
-// its model, its drain and its skills. A runtime or model that is not a
-// valid one is left out, and the skills list as many names as the room the
-// rest leaves allows.
+// they discover it and the owner's console with its catalog: its ID and
+// whether it calls as itself, its runtime, its model, its drain and its skills. An ID, runtime or model
+// that is not a valid one is left out, and the skills list as many names
+// as the room the rest leaves allows.
 func (a agentActivity) serviceMetadata() map[string]string {
 	md := map[string]string{}
+	if caller.ValidAgentID(a.ID) {
+		md[caller.AgentIDMetadataKey] = a.ID
+	}
 	if caller.ValidRuntime(a.Runtime) {
 		md[caller.RuntimeMetadataKey] = a.Runtime
+	}
+	if a.Triggers {
+		md[caller.TriggersMetadataKey] = caller.TriggerSourceGitHub + "," + caller.TriggerSourceSlack
 	}
 	// "" says the agent runs its runtime's default model, so the key is
 	// there even then: only a node too old to say leaves it out, and so
@@ -1368,8 +1450,11 @@ func refreshSkillsEvery(ctx context.Context, agents []*agentService) {
 }
 
 // reportActivity hands each agent's activity to setStatus, and its
-// metadata to setMetadata when it changes, until ctx ends.
-func reportActivity(ctx context.Context, agents func() []*agentService, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
+// metadata to setMetadata when it changes, until ctx ends. It writes for
+// an agent only through whileServed, which writes only while the node
+// still serves that agent: an agent a reload replaced never writes over
+// the one now offered under its name, whose metadata names another agent.
+func reportActivity(ctx context.Context, agents func() []*agentService, whileServed func(s *agentService, write func()) bool, setStatus func(name string, status *api.ServiceStatus), setMetadata func(name string, metadata map[string]string)) {
 	ticker := time.NewTicker(activityEvery)
 	defer ticker.Stop()
 	reported := map[*agentService]map[string]string{}
@@ -1382,12 +1467,15 @@ func reportActivity(ctx context.Context, agents func() []*agentService, setStatu
 		}
 		for _, s := range now {
 			a := s.activity()
-			setStatus(s.name.String(), a.serviceStatus())
 			md := a.serviceMetadata()
-			if last, ok := reported[s]; !ok || !maps.Equal(last, md) {
-				setMetadata(s.name.String(), md)
-				reported[s] = md
-			}
+			last, ok := reported[s]
+			whileServed(s, func() {
+				setStatus(s.name.String(), a.serviceStatus())
+				if !ok || !maps.Equal(last, md) {
+					setMetadata(s.name.String(), md)
+					reported[s] = md
+				}
+			})
 		}
 		select {
 		case <-ctx.Done():

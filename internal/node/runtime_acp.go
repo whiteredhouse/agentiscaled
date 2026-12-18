@@ -540,7 +540,11 @@ func (r *acpRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 		// What the agent sent may hold anything: the caller gets a
 		// fixed reason, the node's log the agent's.
 		s.logFailure(r, err)
-		return turnResult{}, errors.New("the agent ended the turn with an answer that is not done or needs_input, or an empty question")
+		if errors.Is(err, errEmptyQuestion) {
+			// A fixed reason too, which a trigger task tells apart.
+			return turnResult{}, errEmptyQuestion
+		}
+		return turnResult{}, errors.New("the agent ended the turn with an answer that is not done or needs_input")
 	}
 	if result.Question {
 		// End this turn's watchdog before transferring the process to
@@ -920,7 +924,7 @@ func (r *acpRuntime) start(ctx context.Context, dir string, progress func(string
 	cmd.Dir = dir
 	cmd.Env = r.env()
 	s := &acpSession{
-		owner: r, cmd: cmd, run: runproc.New(cmd, acpCancelGrace), progress: progress,
+		owner: r, cmd: cmd, run: newAgentRun(cmd, acpCancelGrace), progress: progress,
 		pending:       make(map[int64]chan acpResponse),
 		configReplies: map[int64]string{},
 		out:           make(chan acpWrite),

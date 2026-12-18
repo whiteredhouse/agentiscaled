@@ -72,7 +72,14 @@ func fakeACPAgent(args []string) {
 	finalFile := fs.String("final-file", "", "end every turn with this file's text as the agent's last message, as it stands")
 	record := fs.String("record", "", "append each prompt's process ID and session to this file")
 	lastPrompt := fs.String("last-prompt", "", "write each prompt's text to this file")
+	envFile := fs.String("env-file", "", "write the agent's environment to this file, one variable a line")
 	fs.Parse(args)
+	if *envFile != "" {
+		if err := os.WriteFile(*envFile, []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 
 	// model is the session's model; a new process starts at the first.
 	var values []string

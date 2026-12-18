@@ -108,7 +108,7 @@ func TestReportActivity(t *testing.T) {
 	statuses := make(chan *api.ServiceStatus, 64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go reportActivity(ctx, func() []*agentService { return []*agentService{h.svc} }, func(name string, st *api.ServiceStatus) {
+	go reportActivity(ctx, func() []*agentService { return []*agentService{h.svc} }, func(_ *agentService, write func()) bool { write(); return true }, func(name string, st *api.ServiceStatus) {
 		if name != "helper" {
 			t.Errorf("status for %q", name)
 		}
@@ -269,7 +269,7 @@ func TestSavedAgentNamesShownSafely(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSpace(got), "\n")
 	want := []struct{ prefix, state string }{
-		{"codex ", ""}, {"my-agent ", ""}, {"release.bot. ", ""}, {encoded + " ", "invalid"},
+		{"codex ", ""}, {"my-agent ", ""}, {"release.bot. ", "invalid"}, {encoded + " ", "invalid"},
 		{"botx2fx24x28idx29x0ax27xx27 ", ""}, {"bot%252F%2524%2528id%2529%250A%2527x%2527 ", "invalid"},
 	}
 	if len(lines) != len(want)+1 || strings.Contains(got, "$(id)") {

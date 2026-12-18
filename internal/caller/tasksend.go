@@ -19,14 +19,14 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-const taskSendUsage = `usage: agentiscaled task send [flags] AGENT [MESSAGE]
-       agentiscaled task send [flags] -task TASK [MESSAGE]
+const taskSendUsage = `usage: agentiscale task send [flags] AGENT [MESSAGE]
+       agentiscale task send [flags] -task TASK [MESSAGE]
 
 Sends MESSAGE to AGENT on your network through this machine's running node,
 prints the agent's steps on standard error while it works, and prints its
 answer on standard output. Without MESSAGE, or with -, the message is read
 from standard input. With -no-wait it prints the task's reference and
-returns at once; agentiscaled task wait follows the task from there.
+returns at once; agentiscale task wait follows the task from there.
 
 AGENT is an agent this node hosts, or one another node of your network
 offers; give -peer when several nodes offer an agent of that name. A new
@@ -71,7 +71,7 @@ type taskSendOptions struct {
 	ref string
 }
 
-// RunTaskSend is `agentiscaled task send`: it calls an agent from a script or
+// RunTaskSend is `agentiscale task send`: it calls an agent from a script or
 // a CI job and prints the answer.
 func RunTaskSend(ctx context.Context, args []string, stdin io.Reader, out, errOut io.Writer) error {
 	var o taskSendOptions
@@ -87,7 +87,7 @@ func RunTaskSend(ctx context.Context, args []string, stdin io.Reader, out, errOu
 	fs.DurationVar(&o.timeout, "timeout", DefaultTaskDeadline, "Give up and cancel the task after this long")
 	fs.DurationVar(&o.waitAgent, "wait-agent", 0, "Keep looking this long for a remote AGENT that is not on the network yet, such as one that is joining")
 	fs.BoolVar(&o.json, "json", false, "Print the task's reference, ID, state and result as JSON instead of the answer alone")
-	fs.BoolVar(&o.noWait, "no-wait", false, "Print the task's reference once the agent has it and return, leaving the task to run; follow it with agentiscaled task wait")
+	fs.BoolVar(&o.noWait, "no-wait", false, "Print the task's reference once the agent has it and return, leaving the task to run; follow it with agentiscale task wait")
 	pos, err := cli.ParseInterleaved(fs, args)
 	if err != nil {
 		return err

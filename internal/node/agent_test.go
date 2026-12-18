@@ -220,6 +220,27 @@ func TestRuntimeFailureIsATerminalState(t *testing.T) {
 	}
 }
 
+// A task that fails on an empty question says so by a code, which a
+// caller tells apart from any other failure, whatever its message quotes.
+func TestEmptyQuestionFailureCode(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		err  error
+		want string
+	}{
+		"empty question":     {fmt.Errorf("codex: %w", errEmptyQuestion), caller.FailureEmptyQuestion},
+		"quoting the phrase": {fmt.Errorf("status %q", errEmptyQuestion.Error()), ""},
+	} {
+		h := newAgentHarness(t, testSender)
+		h.fix.err = c.err
+		task := h.send(t, "", "review", nil)
+		done := h.await(t, task.ID, a2a.TaskStateFailed)
+		if got := caller.DescribeTask(done).Failure; got != c.want {
+			t.Fatalf("%s: failure %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 func TestTaskTimesOut(t *testing.T) {
 	t.Parallel()
 	h := newAgentHarness(t, testSender)
@@ -514,7 +535,8 @@ func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 		" project_doc_max_bytes=0 ", ` shell_environment_policy.inherit="core" `,
 		" skills.include_instructions=false ", " skills.bundled.enabled=false ", ` skills.config=[{path="` + skill + `", enabled=false}`,
 		` default_permissions="agentiscale-read-only" `,
-		` permissions.agentiscale-read-only={extends=":read-only", filesystem={":root"="deny", ":minimal"="read", ":workspace_roots"="read", "` + filepath.Join(dir, "agent-codex") + `"="deny"}} `,
+		// The fake Codex is installed in dir, which it may read.
+		` permissions.agentiscale-read-only={extends=":read-only", filesystem={":root"="deny", ":minimal"="read", ":workspace_roots"="read", ` + tomlString(codexInstallDir(codex)) + `="read", "` + filepath.Join(dir, "agent-codex") + `"="deny"}} `,
 		" -C " + dir + " "} {
 		if !strings.Contains(args, want) {
 			t.Errorf("codex arguments %q lack %q", args, want)
@@ -842,14 +864,40 @@ func TestAgentsKeepDeliveriesApart(t *testing.T) {
 // syntax when the name is pasted into a command.
 func TestAgentNameRule(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"codex", "release.bot", "x_y", "Reviewer", "a-1.b-2", "release.bot.", "a_", strings.Repeat("a", 63)} {
+	for _, name := range []string{"codex", "release.bot", "x_y", "Reviewer", "a-1.b-2", "a_", strings.Repeat("a", 63)} {
 		if err := agentNameError(name); err != nil {
 			t.Errorf("%q refused: %v", name, err)
 		}
 	}
-	for _, name := range []string{"", "bot/x", "bot/$(id)", `a/b\'c`, "*", "*.x", "x.*", "a b", "a;b", "-a", ".a", "a..b", "a.._", strings.Repeat("a", 64), strings.Repeat("a.", 127) + "a"} {
+	for _, name := range []string{"", "release.bot.", "bot-", "bot-.x", "bot/x", "bot/$(id)", `a/b\'c`, "*", "*.x", "x.*", "a b", "a;b", "-a", ".a", "a..b", "a.._", strings.Repeat("a", 64), strings.Repeat("a.", 127) + "a"} {
 		if err := agentNameError(name); err == nil {
 			t.Errorf("%q taken", name)
 		}
 	}
+}
+
+// A task that says it comes from a trigger starts only on an agent its
+// node lets take trigger events, and only when it names that agent's ID:
+// the agent itself checks, so no task reaches an agent that took the name
+// of the one it was sent to.
+func TestTriggerTasksNeedTheAgentToTakeThem(t *testing.T) {
+	t.Parallel()
+	h := newAgentHarness(t, testSender)
+	h.svc.id = "uid-1"
+	trigger := func(id any) map[string]any {
+		return map[string]any{caller.TriggerMetadataKey: "github:acme/app", caller.TriggerAgentMetadataKey: id}
+	}
+	task := h.send(t, "", "review", trigger("uid-1"))
+	if refused := h.await(t, task.ID, a2a.TaskStateRejected); !strings.Contains(statusText(refused), "takes no trigger events") {
+		t.Fatalf("%q", statusText(refused))
+	}
+	h.svc.takesTriggers = true
+	for _, id := range []any{"uid-2", "", nil, 7} {
+		task := h.send(t, "", "review", trigger(id))
+		h.await(t, task.ID, a2a.TaskStateRejected)
+	}
+	task = h.send(t, "", "review", trigger("uid-1"))
+	<-h.fix.prompts
+	h.fix.release <- "No findings"
+	h.await(t, task.ID, a2a.TaskStateCompleted)
 }

@@ -187,13 +187,14 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	activityEvery = 5 * time.Millisecond
 	h := newAgentHarness(t, testSender)
 	h.svc.runtimeName = "codex"
-	// Every report says what runs the agent, drained or not, and that it
-	// runs its runtime's default model.
-	facts := map[string]string{caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: ""}
+	h.svc.id = "helper"
+	// Every report names the agent and says what runs it, drained or not,
+	// and that it runs its runtime's default model.
+	facts := map[string]string{caller.AgentIDMetadataKey: "helper", caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: ""}
 	published := make(chan map[string]string, 64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go reportActivity(ctx, func() []*agentService { return []*agentService{h.svc} }, func(string, *api.ServiceStatus) {}, func(name string, md map[string]string) {
+	go reportActivity(ctx, func() []*agentService { return []*agentService{h.svc} }, func(_ *agentService, write func()) bool { write(); return true }, func(string, *api.ServiceStatus) {}, func(name string, md map[string]string) {
 		if name != "helper" {
 			t.Errorf("metadata for %q", name)
 		}
@@ -420,7 +421,12 @@ func TestAgentDrainWait(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		time.Sleep(time.Duration(slow.Load()))
+		// A slow answer ends early when the command stops asking.
+		select {
+		case <-time.After(time.Duration(slow.Load())):
+		case <-r.Context().Done():
+			return
+		}
 		if failing.Add(-1) >= 0 {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
@@ -468,13 +474,17 @@ func TestAgentDrainWait(t *testing.T) {
 	failing.Store(0)
 
 	// An answer that comes in after -timeout does not count as success.
-	slow.Store(int64(time.Second))
+	// The node takes a minute to answer, so a command that waits for the
+	// answer instead of its -timeout takes a minute too, and one that waits
+	// for the question's own time limit takes over two seconds. The limit
+	// leaves a slow machine (-race, a loaded CI runner) a second to give up.
+	slow.Store(int64(time.Minute))
 	start := time.Now()
 	out, err = run("drain", "codex", "-wait", "-timeout", "50ms")
 	if err == nil || !strings.Contains(err.Error(), "the node did not say within 50ms") {
 		t.Fatalf("late answer: %q %v", out, err)
 	}
-	if took := time.Since(start); took > 150*time.Millisecond {
+	if took := time.Since(start); took > time.Second {
 		t.Fatalf("-timeout 50ms took %s: the question outlived it", took)
 	}
 	slow.Store(0)

@@ -18,8 +18,8 @@ import (
 	"github.com/whiteredhouse/agentiscaled/skills"
 )
 
-const skillUsage = `usage: agentiscaled skill [print [FILE]]
-       agentiscaled skill install [-dir DIR] [RUNTIME...]
+const skillUsage = `usage: agentiscale skill [print [FILE]]
+       agentiscale skill install [-dir DIR] [RUNTIME...]
 
 The agentiscale skill teaches an agent when and how to find and call the other
 agents of your network. print (the default) writes its SKILL.md to standard
@@ -34,13 +34,13 @@ codex or universal; universal when none is named) loads skills:
 
 With -dir, it installs into that project instead: DIR/.claude/skills/agentiscale
 for claude, DIR/.agents/skills/agentiscale for codex and universal. Running install again updates the skill to
-this agentiscaled's version. agentiscaled up offers to install the skill for
+this agentiscale's version. agentiscaled up offers to install the skill for
 the runtimes it finds, and updates the copies in your user skills.
 
 Flags:
 `
 
-// RunSkill is `agentiscaled skill`: it prints the agentiscale skill, or
+// RunSkill is `agentiscale skill`: it prints the agentiscale skill, or
 // installs it for agent runtimes.
 func RunSkill(args []string, out, errOut io.Writer) error {
 	sub := "print"
@@ -104,12 +104,14 @@ func SkillInstalled(dir string) bool {
 }
 
 // skillMarker is the file that marks a copy of the skill as one
-// agentiscaled installed, which `up` may update on its own.
+// agentiscale skill install (or agentiscaled up) installed, which `up` may
+// update on its own. It keeps its old name, so that copies installed before
+// agentiscale had the skill command stay current.
 const skillMarker = ".agentiscaled"
 
-const skillMarkerText = "Installed by agentiscaled skill install. agentiscaled up keeps this skill current; remove this file to keep it as it is.\n"
+const skillMarkerText = "Installed by agentiscale skill install. agentiscaled up keeps this skill current; remove this file to keep it as it is.\n"
 
-// SkillManaged tells whether agentiscaled installed the skill in dir, so
+// SkillManaged tells whether agentiscale installed the skill in dir, so
 // that it may replace it: dir has the marker install writes.
 func SkillManaged(dir string) bool {
 	fi, err := os.Lstat(filepath.Join(dir, skillMarker))

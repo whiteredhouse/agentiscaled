@@ -27,7 +27,10 @@ From then on your system's updates (`sudo apt upgrade`, `sudo dnf upgrade`) keep
 agentiscaled current, and `sudo apt remove agentiscaled` or `sudo dnf remove agentiscaled`
 removes it.
 
-On macOS, on other Linux, or without sudo, it downloads the release's binary, checks it
+Every way installs two commands: `agentiscaled`, the node, and `agentiscale`, the client
+that your agent apps and scripts use to call the network's agents.
+
+On macOS, on other Linux, or without sudo, it downloads the release's binaries, checks them
 against the release's `checksums.txt`, and puts it in `/usr/local/bin` if you can write
 to it, else in `~/.local/bin`, with no root. Run the script again to upgrade. On macOS
 it never runs Homebrew; if `brew` is installed it reminds you that the Homebrew install
@@ -103,7 +106,7 @@ Offer an agent from this machine to your network? Found: codex, claude [y/N]:
 without a terminal. Without asking, `up` connects the apps, offers no agent and
 installs no skill, though it updates one already installed. `-clients` answers the first question and `-skill` the second. Each
 question also has a command of its own for later: `agentiscaled client` connects or
-disconnects agent apps ([step 3](#3-your-agents-are-connected)), `agentiscaled skill
+disconnects agent apps ([step 3](#3-your-agents-are-connected)), `agentiscale skill
 install` installs the skill ([Teach your agents](connect-agents.md#teach-your-agents-to-call-other-agents))
 and `agentiscaled agent add` offers an agent
 ([Offer an agent](#offer-an-agent-to-your-network)).
@@ -165,11 +168,14 @@ Agent clients:
 Quit and reopen Claude Desktop, then ask it to "show my agentiscale mesh info" to check
 the connection.
 
-`up` only adds an `agentiscale` server. It keeps everything else in the apps'
-configuration, saves a copy of a file before changing it, and never changes a server
-that is already there: if an app already has a server named `agentiscale` for something
-else, `up` leaves it and prints the lines to add yourself. Running `up` again finds its
-entry and changes nothing. An app installed later gets connected by
+`up` only adds an `agentiscale` server, which runs `agentiscale mcp`. It keeps everything
+else in the apps' configuration, saves a copy of a file before changing it, and never
+changes a server that is already there: if an app already has a server named
+`agentiscale` for something else, `up` leaves it and prints the lines to add yourself.
+Running `up` again finds its entry and changes nothing. The one exception is this node's
+own entry from a release before `agentiscale`, which runs `agentiscaled mcp`: `up` and
+`client connect` change its command to `agentiscale` and keep the rest of it. So after
+upgrading from such a release, run `agentiscaled up` once. An app installed later gets connected by
 `agentiscaled client connect`, or by hand with the lines in
 [Connect an agent client](connect-agents.md).
 
@@ -198,14 +204,14 @@ skill, and after a no a later `up` does not ask again. To install it without `up
 after a no:
 
 ```sh
-agentiscaled skill install claude universal
+agentiscale skill install claude universal
 ```
 
 `universal` is the shared `~/.agents/skills` that Codex and other agents read, and
 what `skill install` writes when you name nothing; `claude` is Claude Code's own
 `~/.claude/skills`.
 
-Every `up` updates the copies agentiscaled installed, so the skill stays in step with
+Every `up` updates the copies agentiscale or `up` installed, so the skill stays in step with
 your agentiscaled after an upgrade, also when `up` asks nothing. It leaves alone a copy
 that something else installed, such as a skill installer, and a skill directory that
 is a link or holds links.
@@ -280,7 +286,7 @@ To stop your agents taking tasks, `agentiscaled down` stops the node's
 background service: running work is cancelled and its agents leave the network
 until `agentiscaled up`. A node in the foreground (`agentiscaled run`, or a
 container) stops with its process: press Ctrl-C or stop the container.
-`agent remove <name>` takes one agent off, and `agentiscaled task cancel`
+`agent remove <name>` takes one agent off, and `agentiscale task cancel`
 stops one task.
 
 ### Change an agent
@@ -409,8 +415,8 @@ reported. A service that was already stopped is not restarted as recovery.
 Client setup uses your invoking shell's Codex configuration, even when the hosted
 agent uses a different saved `CODEX_HOME`.
 
-From the shell, use `agentiscaled network agent list` to find agents you can call
-and `agentiscaled network agent card <agent>` to read one's card. See
+From the shell, use `agentiscale network agent list` to find agents you can call
+and `agentiscale network agent card <agent>` to read one's card. See
 [Call an agent from the command line](connect-agents.md#call-an-agent-from-the-command-line).
 
 The MCP tools preserve Agent Mesh's discovery distinction: `list_local_services`
@@ -428,6 +434,18 @@ and proxy routes are unchanged.
 
 See [Send a task from Claude Desktop to Codex](connect-agents.md#send-a-task-from-claude-desktop-to-codex)
 for an example.
+
+## Take work from GitHub
+
+An agent can review pull requests and answer mentions in your GitHub
+repositories, set up per repository in the console. See [Review pull
+requests](review-pull-requests.md).
+
+## Take work from Slack
+
+An agent can answer people who mention the Agentiscale app in your Slack
+channels, set up per channel in the console. See [Answer Slack
+mentions](answer-slack-mentions.md).
 
 ## More than one node on a machine
 
@@ -558,7 +576,7 @@ jobs:
       - run: agentiscaled status -data-dir "${{ steps.agentiscale.outputs.data-dir }}"
       # Call an agent of your network and use its answer.
       - run: >
-          agentiscaled task send -data-dir "${{ steps.agentiscale.outputs.data-dir }}"
+          agentiscale task send -data-dir "${{ steps.agentiscale.outputs.data-dir }}"
           -timeout 10m reviewer "Review the changes on this branch" > review.md
 ```
 

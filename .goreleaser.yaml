@@ -1,7 +1,8 @@
 # Release build for agentiscaled: a v* tag builds macOS and Linux
-# binaries, .deb and .rpm packages, checksums, a Homebrew cask, and a
-# Linux container image (ghcr.io/whiteredhouse/agentiscaled) for amd64 and
-# arm64. The image is pushed under its version only; the release workflow
+# binaries of the node (agentiscaled) and the client (agentiscale), which
+# every archive, package, cask and image below ships together, .deb and
+# .rpm packages, checksums, a Homebrew cask, and a Linux container image
+# (ghcr.io/whiteredhouse/agentiscaled) for amd64 and arm64. The image is pushed under its version only; the release workflow
 # moves the latest and X.Y tags once the release is published.
 # The release workflow publishes the draft and updates the tap after attestation.
 version: 2
@@ -19,9 +20,21 @@ builds:
     ldflags:
       - -s -w -X main.version={{ .Version }} -X main.commit={{ .FullCommit }}
     mod_timestamp: "{{ .CommitTimestamp }}"
+  - id: agentiscale
+    main: ./cmd/agentiscale
+    binary: agentiscale
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .FullCommit }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
   - id: agentiscaled
+    ids: [agentiscaled, agentiscale]
     formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
@@ -34,6 +47,7 @@ checksum:
 
 nfpms:
   - id: packages
+    ids: [agentiscaled, agentiscale]
     package_name: agentiscaled
     # GitHub renames tildes in asset names. Normalize prerelease filenames
     # before GoReleaser writes the checksum manifest.
@@ -41,7 +55,7 @@ nfpms:
     vendor: agentiscale
     homepage: https://github.com/whiteredhouse/agentiscaled
     maintainer: agentiscale <noreply@agentiscale.net>
-    description: The agentiscale node. Joins your machine's agents to your private agentiscale network.
+    description: The agentiscale node (agentiscaled) and client (agentiscale). Joins your machine's agents to your private agentiscale network.
     license: Apache-2.0
     formats: [deb, rpm]
     bindir: /usr/bin
@@ -53,7 +67,7 @@ nfpms:
 
 dockers_v2:
   - id: agentiscaled
-    ids: [agentiscaled]
+    ids: [agentiscaled, agentiscale]
     dockerfile: Dockerfile
     images: [ghcr.io/whiteredhouse/agentiscaled]
     tags: ["{{ .Version }}"]
@@ -83,7 +97,7 @@ homebrew_casks:
     homepage: https://github.com/whiteredhouse/agentiscaled
     description: The agentiscale node. Joins your machine's agents to your private agentiscale network.
     license: Apache-2.0
-    binaries: [agentiscaled]
+    binaries: [agentiscaled, agentiscale]
     skip_upload: true
     hooks:
       post:
@@ -93,7 +107,7 @@ homebrew_casks:
         # Homebrew deprecated.
         install_steps: |
           on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/agentiscaled"]
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/agentiscaled", "{{ .StagedPath }}/agentiscale"]
           end
 
 release:

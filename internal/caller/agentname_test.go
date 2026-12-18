@@ -19,8 +19,8 @@ import (
 // serves, and no name a shell reads as syntax.
 func TestValidAgentName(t *testing.T) {
 	t.Parallel()
-	taken := []string{"codex", "release.bot", "release.bot.", "_bot", "x_y", "Reviewer", "a-1.b-2", strings.Repeat("a", 63)}
-	refused := []string{"", "bot/x", "bot/$(id)", `a/b\'c`, "*", "*.x", "x.*", "a b", "a;b", "-a", ".a", "a..b", "a%2F", strings.Repeat("a", 64), strings.Repeat("a.", 127) + "a"}
+	taken := []string{"codex", "release.bot", "_bot", "bot_", "x_y", "Reviewer", "a-1.b-2", strings.Repeat("a", 63)}
+	refused := []string{"", "release.bot.", "bot-", "a-.b", "bot/x", "bot/$(id)", `a/b\'c`, "*", "*.x", "x.*", "a b", "a;b", "-a", ".a", "a..b", "a%2F", strings.Repeat("a", 64), strings.Repeat("a.", 127) + "a"}
 	for _, name := range taken {
 		if !ValidAgentName(name) {
 			t.Errorf("%q refused", name)

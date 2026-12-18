@@ -1,4 +1,4 @@
-"""Publish an attested draft and update its Homebrew cask."""
+"""Publish an attested draft and update its Homebrew cask and plugin marketplace."""
 import argparse
 import base64
 import hashlib
@@ -11,6 +11,15 @@ import sys
 
 
 TAP_FILE = "repos/whiteredhouse/homebrew-tap/contents/Casks/agentiscaled.rb"
+# whiteredhouse's plugin marketplace, which Claude Code and GitHub Copilot
+# read. Each product's release keeps its own entry pinned to its newest
+# stable release and leaves the other entries alone.
+MARKETPLACE_FILE = "repos/whiteredhouse/agent-plugins/contents/.claude-plugin/marketplace.json"
+MARKETPLACE = {
+    "name": "whiteredhouse",
+    "description": "Plugins for whiteredhouse's products, such as agentiscale.",
+    "owner": {"name": "whiteredhouse"},
+}
 
 
 def gh(*args, token=None):
@@ -96,9 +105,7 @@ def update_tap(repo, tag, cask):
     if not token:
         print("HOMEBREW_TAP_TOKEN is absent. Skipping Homebrew.")
         return
-    release = gh("api", f"repos/{repo}/releases/tags/{tag}")
-    if release["draft"] or release["prerelease"] or release["tag_name"] != tag:
-        raise ValueError(f"Expected a published stable release for {tag}")
+    stable_release(repo, tag)
 
     content = cask.read_bytes()
     version = cask_version(content)
@@ -124,6 +131,99 @@ def update_tap(repo, tag, cask):
     print(f"Updated Homebrew to {tag}")
 
 
+def stable_release(repo, tag):
+    release = gh("api", f"repos/{repo}/releases/tags/{tag}")
+    if release["draft"] or release["prerelease"] or release["tag_name"] != tag:
+        raise ValueError(f"Expected a published stable release for {tag}")
+
+
+def tag_version(tag):
+    match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+    if not match:
+        raise ValueError(f"Expected a stable version tag, got {tag}")
+    return tuple(map(int, match.groups()))
+
+
+def marketplace_entry(repo, tag, commit, plugin):
+    """The marketplace entry that serves plugin, as released at tag."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError(f"Expected the full commit SHA of {tag}, got {commit}")
+    entry = {"name": plugin["name"], "version": tag.removeprefix("v")}
+    for field in ("description", "author", "homepage", "repository", "license", "keywords"):
+        if field in plugin:
+            entry[field] = plugin[field]
+    # The tag says which release; the commit keeps a moved tag from changing it.
+    entry["source"] = {"source": "github", "repo": repo, "ref": tag, "sha": commit}
+    return entry
+
+
+def with_entry(marketplace, entry):
+    """marketplace with entry in place of the plugin of its name, or added."""
+    plugins = list(marketplace.get("plugins", []))
+    names = [p.get("name") for p in plugins]
+    if entry["name"] in names:
+        plugins[names.index(entry["name"])] = entry
+    else:
+        plugins.append(entry)
+    return {**marketplace, "plugins": plugins}
+
+
+def gh_file(path, token):
+    """A repository file from the contents API, or None if there is none."""
+    env = dict(os.environ, GH_TOKEN=token)
+    result = subprocess.run(["gh", "api", path], env=env, timeout=60, capture_output=True)
+    if result.returncode == 0:
+        return json.loads(result.stdout)
+    try:
+        if json.loads(result.stdout).get("status") == "404":
+            return None
+    except ValueError:
+        pass
+    sys.stderr.buffer.write(result.stderr)
+    raise subprocess.CalledProcessError(result.returncode, "gh")
+
+
+def update_marketplace(repo, tag, plugin_path):
+    token = os.environ.get("PLUGIN_MARKETPLACE_TOKEN")
+    if not token:
+        print("PLUGIN_MARKETPLACE_TOKEN is absent. Skipping the plugin marketplace.")
+        return
+    stable_release(repo, tag)
+    version = tag_version(tag)
+    plugin = json.loads(plugin_path.read_text())
+    entry = marketplace_entry(repo, tag, os.environ["GITHUB_SHA"], plugin)
+
+    existing = gh_file(MARKETPLACE_FILE, token)
+    put = ["api", MARKETPLACE_FILE, "--method", "PUT"]
+    if existing:
+        previous = base64.b64decode(existing["content"])
+        marketplace = json.loads(previous)
+        served = [p for p in marketplace.get("plugins", []) if p.get("name") == plugin["name"]]
+        if served and served[0] != entry and tag_version("v" + served[0].get("version", "")) >= version:
+            raise ValueError(f"The plugin marketplace already has {plugin['name']} {tag} "
+                             "or a newer version with a different entry")
+        # The blob SHA prevents a concurrent update from being silently overwritten.
+        put += ["-f", f"sha={existing['sha']}"]
+    else:
+        previous, marketplace = None, {**MARKETPLACE, "plugins": []}
+    updated = with_entry(marketplace, entry)
+    # Compare documents, not bytes, so that a retry leaves a catalog that
+    # already pins this release alone, however it is formatted.
+    if previous is not None and updated == marketplace:
+        print(f"The plugin marketplace already serves {plugin['name']} {tag}")
+        return
+    content = (json.dumps(updated, indent=2) + "\n").encode()
+    gh(
+        *put,
+        "-f", f"content={base64.b64encode(content).decode('ascii')}",
+        "-f", f"message={plugin['name']} plugin version {tag}",
+        "-f", "committer[name]=agentiscale release",
+        "-f", "committer[email]=noreply@agentiscale.net",
+        token=token,
+    )
+    print(f"Updated {plugin['name']} in the plugin marketplace to {tag}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -133,6 +233,8 @@ def main():
     publication.add_argument("bundle", type=Path)
     tap = commands.add_parser("tap")
     tap.add_argument("cask", type=Path)
+    marketplace = commands.add_parser("marketplace")
+    marketplace.add_argument("plugin", type=Path)
     args = parser.parse_args()
     repo = os.environ["GITHUB_REPOSITORY"]
     tag = os.environ["GITHUB_REF_NAME"]
@@ -143,8 +245,10 @@ def main():
             raise ValueError(f"{tag} is already public. Rerun only the failed publication or Homebrew job.")
     elif args.command == "publish":
         publish(repo, tag, args.manifest, args.bundle)
-    else:
+    elif args.command == "tap":
         update_tap(repo, tag, args.cask)
+    else:
+        update_marketplace(repo, tag, args.plugin)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,50 @@ import (
 	"regexp"
 )
 
+// AgentIDMetadataKey is the service metadata key under which a node says
+// its ID for one of its agents: random, made when the agent was added and
+// never given to another agent, even one added later under the same name,
+// and kept across renames. With the node's peer ID it names the agent
+// across renames, as the owner's console does to group agents and access
+// rules do to name it. The node writes it for itself; it names an agent of
+// that node only.
+const AgentIDMetadataKey = "agentiscale.agent_id"
+
+var agentIDWord = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ValidAgentID reports whether id can be an agent's ID as callers see it:
+// up to 128 letters, digits and ._- starting with a letter or digit.
+func ValidAgentID(id string) bool { return agentIDWord.MatchString(id) }
+
+// TriggerMetadataKey is the message metadata key under which a node's
+// trigger task says where it comes from: the source and repository, such
+// as github:owner/name. The agent starts such a task only when its node
+// lets it take trigger events, so the task never reaches an agent that
+// may not, whatever answers to the name it was sent to.
+const TriggerMetadataKey = "agentiscale.trigger"
+
+// TriggerAgentMetadataKey is the message metadata key under which a
+// node's trigger task names the agent it is for, by its ID in the network:
+// an agent that answers to the name but has another ID refuses it.
+const TriggerAgentMetadataKey = "agentiscale.trigger_agent"
+
+// TriggerGrantMetadataKey is the message metadata key under which a node's
+// trigger task names the GitHub access the node made for it: the agent
+// claims it when it starts the task, and only the agent the task names
+// can.
+const TriggerGrantMetadataKey = "agentiscale.trigger_grant"
+
+// TriggersMetadataKey is the service metadata key under which a node lists
+// the trigger sources whose events it lets an agent take, separated by
+// commas, so the owner's console offers the agent for them.
+const TriggersMetadataKey = "agentiscale.triggers"
+
+// The trigger sources: the Agentiscale GitHub App and Slack app.
+const (
+	TriggerSourceGitHub = "github"
+	TriggerSourceSlack  = "slack"
+)
+
 // RuntimeMetadataKey is the service metadata key under which a node says
 // what runs one of its agents (codex, claude, acp). The node writes it for
 // itself, so it informs what callers and the owner's console show; nothing

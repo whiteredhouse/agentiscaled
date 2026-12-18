@@ -1,6 +1,7 @@
 # A v* tag stages a draft and publishes it after verifying build provenance.
-# The stable Homebrew cask is published by a separate, retryable job, and
-# another starts the publish to pkgs.agentiscale.net's apt and yum repository.
+# The stable Homebrew cask and the plugin marketplace's pin are published by
+# separate, retryable jobs, and another starts the publish to
+# pkgs.agentiscale.net's apt and yum repository.
 # The container image is pushed under its version while staging; the latest
 # and X.Y tags move to it only after a stable release is published.
 name: Release
@@ -131,6 +132,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: python3 .github/scripts/publish-release.py tap release-inputs/homebrew/Casks/agentiscaled.rb
+
+  plugin-marketplace:
+    # Pins the plugin marketplace's agentiscale entry to this release.
+    needs: [release, publish]
+    if: needs.publish.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update the plugin marketplace
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN_MARKETPLACE_TOKEN: ${{ secrets.PLUGIN_MARKETPLACE_TOKEN }}
+        run: python3 .github/scripts/publish-release.py marketplace plugin.json
 
   image-tags:
     needs: [release, publish]

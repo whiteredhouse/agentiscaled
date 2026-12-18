@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -122,6 +123,16 @@ type agentConfig struct {
 	// and its name for key (stateKey) until `agent set` saves that as its
 	// ID.
 	ID string `json:"id,omitempty"`
+	// UID is the agent's ID in the network, which the node publishes with
+	// it (caller.AgentIDMetadataKey) and the network's access rules name:
+	// random, made when `agent add` adds the agent or sets it up anew
+	// (-replace), and kept by `agent set` and renames. Unlike ID, which an
+	// agent added later under the same name takes again so that it finds
+	// that name's state, no other agent ever gets it, so access given to
+	// this agent never passes to another. An agent saved before UIDs gets
+	// one when the node next starts (saveAgentUIDs) or `up` or `agent set`
+	// saves it.
+	UID string `json:"uid,omitempty"`
 	// Dir is the directory the agent works in.
 	Dir string `json:"dir"`
 	// Command is the agent CLI, as an absolute path once checked.
@@ -263,6 +274,42 @@ func (a agentConfig) stateKey() string {
 	return a.effectiveName()
 }
 
+// keptAgentUID is the ID in the network of the agent a node run in the
+// foreground without `up` serves (agentFlags), which has no settings to
+// keep one in: kept in the agent's state directory, made at its first run,
+// so that the agent keeps its ID, and its credentials and projects with it,
+// over restarts.
+func keptAgentUID(dataDir, key string) (string, error) {
+	dir := agentStateDir(dataDir, key)
+	path := filepath.Join(dir, "uid")
+	if b, err := os.ReadFile(path); err == nil {
+		if uid := strings.TrimSpace(string(b)); caller.ValidAgentID(uid) {
+			return uid, nil
+		}
+		return "", fmt.Errorf("%s holds no agent ID; remove it for a new one", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	uid := newAgentUID()
+	if err := os.WriteFile(path, []byte(uid+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("keep the agent's ID in the network: %w", err)
+	}
+	return uid, nil
+}
+
+// newAgentUID is a new agent's ID in the network (agentConfig.UID): 128
+// random bits in hex.
+func newAgentUID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err) // crypto/rand.Read never fails
+	}
+	return hex.EncodeToString(b)
+}
+
 // newAgentID is the ID of a new agent named name next to agents: the name
 // itself, so that its state reads as it did before IDs and an add retried
 // after a sign-in finds the profile it signed in, unless another agent's
@@ -395,6 +442,7 @@ type hostedAgent struct {
 func agentsTogether(agents []agentConfig, dataDir string) error {
 	names := map[string]bool{}
 	keys := map[string]bool{}
+	uids := map[string]bool{}
 	for _, a := range agents {
 		name := a.effectiveName()
 		if names[name] {
@@ -408,6 +456,16 @@ func agentsTogether(agents []agentConfig, dataDir string) error {
 			return fmt.Errorf("two agents have the id %s; each agent needs an id of its own: %s", caller.ShownAgentName(a.stateKey()), fixInSettings(dataDir))
 		}
 		keys[a.stateKey()] = true
+		if a.UID == "" {
+			continue
+		}
+		if !caller.ValidAgentID(a.UID) {
+			return fmt.Errorf("agent %s: uid %q is not 1 to 128 letters, digits and ._- starting with a letter or digit; %s", caller.ShownAgentName(name), a.UID, fixInSettings(dataDir))
+		}
+		if uids[a.UID] {
+			return fmt.Errorf("two agents have the uid %s; each agent needs a uid of its own: %s", a.UID, fixInSettings(dataDir))
+		}
+		uids[a.UID] = true
 	}
 	if slices.ContainsFunc(agents, func(a agentConfig) bool { return a.policy().OwnerConfig }) {
 		if _, err := pinnedOwnerVars(dataDir); err != nil {
@@ -503,6 +561,8 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	if err != nil {
 		return nil, err
 	}
+	s.id = a.UID
+	s.takesTriggers = takesTriggers(*a)
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description
@@ -534,11 +594,30 @@ func flagDataDir() string {
 	return nodestate.SelectedDataDir()
 }
 
+// loggingSetup serializes meshnode.SetupLogging: it reads and writes
+// go-log's process-wide config without a lock, and tests run nodes in
+// parallel in one process.
+var loggingSetup sync.Mutex
+
 func run(ctx context.Context, c config) error {
+	loggingSetup.Lock()
 	meshnode.SetupLogging(meshnode.LoggingOptions{Level: c.logLevel, Format: "text", RingBuffer: true})
+	loggingSetup.Unlock()
 
 	if err := os.MkdirAll(c.dataDir, 0o700); err != nil {
 		return err
+	}
+	if !c.agentsFromSettings {
+		for i, a := range c.agents {
+			if a.UID != "" {
+				continue
+			}
+			uid, err := keptAgentUID(c.dataDir, a.stateKey())
+			if err != nil {
+				return fmt.Errorf("agent %s: %w", caller.ShownAgentName(a.effectiveName()), err)
+			}
+			c.agents[i].UID = uid
+		}
 	}
 	if h, err := loadHalt(c.dataDir); err != nil {
 		return err
@@ -641,6 +720,10 @@ func run(ctx context.Context, c config) error {
 	// stopAgents stops the hosted agents, and lets the tasks they sent be
 	// cancelled while the node can still reach them.
 	stopAgents := func() {}
+	// recheck asks the network watch to ask the control service now: the
+	// trigger inbox was refused as from a node the network no longer
+	// admits, and a halt stops every agent, their tasks with them.
+	recheck := make(chan struct{}, 1)
 	if len(agents) > 0 {
 		// The agents' tasks reach the network's other agents through the
 		// node's API and the local agent API, both started below.
@@ -651,7 +734,25 @@ func run(ctx context.Context, c config) error {
 		if err != nil {
 			return fmt.Errorf("start the agents' network API: %w", err)
 		}
-		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
+		// Each agent calls as itself where the network makes agents
+		// credentials of their own; the node's otherwise.
+		network.identity = newAgentIdentity(diag.control, diag.network, priv, node.Host.ID().String(), func() []string {
+			var ids []string
+			for _, s := range host.services() {
+				if s.network != nil && caller.ValidAgentID(s.id) {
+					ids = append(ids, s.id)
+				}
+			}
+			return ids
+		}, func(ctx context.Context, token string) (agentCredential, error) {
+			return exchangeAgentToken(ctx, node, token)
+		})
+		// Trigger tasks read GitHub through the node, with its access.
+		github, err := serveGitHubGrants(nodeCtx)
+		if err != nil {
+			return fmt.Errorf("start the agents' GitHub reads API: %w", err)
+		}
+		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, github: github, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
 		host.started = func(ctx context.Context, a *hostedAgent) {
 			// Each agent's skills are read on their own, first right
 			// away, so that a slow directory never holds up the node or
@@ -684,9 +785,10 @@ func run(ctx context.Context, c config) error {
 		if err := host.start(agents, savedAgents); err != nil {
 			return err
 		}
+		go network.identity.run(nodeCtx)
 		// The catalog reports say what each agent is doing, for the owner's
 		// console; never what a task asks or returns.
-		go reportActivity(nodeCtx, host.services, func(name string, status *api.ServiceStatus) {
+		go reportActivity(nodeCtx, host.services, host.whileServed, func(name string, status *api.ServiceStatus) {
 			// The times are the node's clock, which JSON can always render;
 			// a refusal would mean a clock past year 9999.
 			if err := node.SetServiceStatus(api.ServiceType_SERVICE_TYPE_A2A, name, status); err != nil {
@@ -706,23 +808,61 @@ func run(ctx context.Context, c config) error {
 		return fmt.Errorf("start node API: %w", err)
 	}
 	defer srv.Close()
+	// inboxDone closes once the trigger inbox, if any, has ended its events.
+	var inboxDone chan struct{}
 	if host != nil {
 		localAPI, err := serveLocalHost(nodeCtx, node, nodeConfig, host, c.dataDir)
 		if err != nil {
 			return fmt.Errorf("start local agent API: %w", err)
 		}
 		defer localAPI.Close()
+		// Agents set to take a trigger get its events from the control
+		// service's inbox.
+		if c.control != "" && diag.network != "" {
+			inbox := &triggerInbox{
+				gone: func() {
+					select {
+					case recheck <- struct{}{}:
+					default:
+					}
+				},
+				inbox:  inboxClient{control: c.control, network: diag.network, priv: priv, http: inboxHTTPClient},
+				agents: host.triggerAgents,
+				runner: callerRunner{client: &caller.Client{
+					Mesh:    nodeclient.SocketClient(filepath.Join(c.dataDir, nodeclient.MeshSocketName)),
+					BaseURL: "http://agentiscaled",
+					Local:   nodeclient.SocketClient(filepath.Join(c.dataDir, localAgentSocketName)),
+				}},
+				github: githubAPI{http: githubHTTPClient},
+				grants: host.github,
+			}
+			inboxDone = make(chan struct{})
+			go func() {
+				defer close(inboxDone)
+				inbox.run(nodeCtx)
+			}()
+		}
 	}
 	log.Printf("agentiscaled running")
 
 	var halted *nodeHalt
 	select {
 	case <-ctx.Done():
-	case h := <-watchNetwork(nodeCtx, node, diag):
+	case h := <-watchNetwork(nodeCtx, node, diag, recheck):
 		halted = &h
 	}
 	stopNode()
 	stopAgents()
+	if inboxDone != nil {
+		// The inbox's events end before the node does: each says how its
+		// run ended, as a post recorded but never sent must, or a later
+		// lease would skip the review.
+		select {
+		case <-inboxDone:
+		case <-time.After(triggerFinishTimeout + 5*time.Second):
+			log.Printf("triggers: events still ending at shutdown; not waiting longer")
+		}
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -735,7 +875,7 @@ func run(ctx context.Context, c config) error {
 	return halt(ctx, c.dataDir, *halted)
 }
 
-// startNodeAPI requires the owned Unix listener: the CLI, `agentiscaled mcp`,
+// startNodeAPI requires the owned Unix listener: the CLI, `agentiscale mcp`,
 // local agent calls and `status` all reach the node there, so a node on TCP
 // alone, which Mesh would otherwise fall back to when the socket is blocked,
 // would run where none of them could see it.
@@ -1064,4 +1204,33 @@ func parseAddrs(addrs []string) []multiaddr.Multiaddr {
 		out = append(out, ma)
 	}
 	return out
+}
+
+// exchangeAgentToken trades an agent token from the control service for the
+// agent's own credential at the node's mesh. A mesh without the exchange,
+// or whose rules give the credential no role, makes no agent credentials.
+func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token string) (agentCredential, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	resp, err := node.ExchangeSubjectJWT(ctx, token, api.TokenTypeJWT, nil, false)
+	if errors.Is(err, meshnode.ErrControlPlaneNotFound) {
+		return agentCredential{}, errors.New("the mesh has no token exchange")
+	}
+	if err != nil {
+		return agentCredential{}, err
+	}
+	if len(resp.GetBiscuitToken()) == 0 || !resp.GetExpireTime().IsValid() {
+		return agentCredential{}, errors.New("the mesh answered without a credential")
+	}
+	// A credential of no role reaches nothing, as when the mesh has not
+	// taken the network's latest rules yet: the agent waits and tries
+	// again, alone (agentIdentity.renew).
+	claims, err := node.VerifyLocalBiscuit(resp.GetBiscuitToken())
+	if err != nil {
+		return agentCredential{}, fmt.Errorf("the mesh's agent credential: %w", err)
+	}
+	if len(claims.Roles) == 0 {
+		return agentCredential{}, errors.New("the mesh's rules give the agent's credential no access yet")
+	}
+	return agentCredential{token: base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), expires: resp.GetExpireTime().AsTime()}, nil
 }
