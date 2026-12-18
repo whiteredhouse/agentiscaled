@@ -9,10 +9,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // withDefaultDataDir points the default data directory into a test directory.
@@ -588,5 +592,51 @@ func TestClaudeDesktopReplaceOnlyTheEntryRead(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(c.path); string(b) != before {
 		t.Errorf("file changed to %s", b)
+	}
+}
+
+// A client entry for the client's current node names no directory, so it
+// reaches whichever node is current when the client starts it; a node that
+// is not current gets an entry that names its directory, the default one too.
+func TestClientEntriesFollowTheCurrentNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	second := "/srv/agentiscale-second"
+	if _, _, err := nodestate.UseNode(second); err != nil {
+		t.Fatal(err)
+	}
+	follows := mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}}
+	if e := mcpEntryFor("/x/agentiscale", second); !reflect.DeepEqual(e, follows) {
+		t.Errorf("entry for the current node: %v", e.Args)
+	}
+	if got := clientEntryName(second); got != "agentiscale" {
+		t.Errorf("entry name for the current node: %q", got)
+	}
+	if e := mcpEntryFor("/x/agentiscale", def); !slices.Equal(e.Args, []string{"mcp", "-data-dir", def}) {
+		t.Errorf("entry for the default node, not current: %v", e.Args)
+	}
+	if !servesNode(follows, second) || servesNode(follows, def) {
+		t.Error("an entry without a directory does not serve the current node alone")
+	}
+	if got := dataDirFlag(second); got != "" {
+		t.Errorf("printed commands for the current node pass %q", got)
+	}
+	if got := dataDirFlag(def); got == "" {
+		t.Error("printed commands for the default node, not current, pass no -data-dir")
+	}
+
+	c := testClaudeDesktop(t)
+	if out := connect(t, c, second); !strings.Contains(out, `added "agentiscale"`) {
+		t.Fatalf("connect the current node:\n%s", out)
+	}
+	if out := connect(t, c, second); !strings.Contains(out, `already connected to this node as "agentiscale"`) {
+		t.Fatalf("connect the current node again:\n%s", out)
+	}
+	// After a switch, the same entry reaches the new current node.
+	if _, err := nodestate.UseContext(nodestate.DefaultContext); err != nil {
+		t.Fatal(err)
+	}
+	if out := connect(t, c, def); !strings.Contains(out, `already connected to this node as "agentiscale"`) {
+		t.Fatalf("connect the default node once current:\n%s", out)
 	}
 }

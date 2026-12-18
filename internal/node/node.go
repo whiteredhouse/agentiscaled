@@ -588,10 +588,18 @@ func defaultDataDir() string {
 	return nodestate.DefaultDataDir()
 }
 
-// flagDataDir is the default of a command's -data-dir, which
-// AGENTISCALE_DATA_DIR can set.
+// flagDataDir is the default of a command's -data-dir: the client's
+// current node, unless AGENTISCALE_DATA_DIR names another.
 func flagDataDir() string {
 	return nodestate.SelectedDataDir()
+}
+
+// currentDataDir is the data directory of the client's current node
+// (nodestate.CurrentDataDir), which a client entry without -data-dir
+// reaches: the default node's when the client's settings cannot be read.
+func currentDataDir() string {
+	dir, _ := nodestate.CurrentDataDir()
+	return dir
 }
 
 // loggingSetup serializes meshnode.SetupLogging: it reads and writes

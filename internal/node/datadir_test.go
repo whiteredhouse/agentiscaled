@@ -254,3 +254,37 @@ func TestRuntimeCheckDataDirFromEnvironment(t *testing.T) {
 	}
 	ownerCheck()
 }
+
+// up makes the node it brings up agentiscale's current node, and a later
+// command without -data-dir acts on it.
+func TestUpMakesItsNodeCurrent(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	dir := filepath.Join(filepath.Dir(def), "agentiscale-second")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mesh := newStandInMesh(t, "fine")
+	pid := seedNode(t, dir, mesh.srv.URL, mesh.key)
+	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", PeerID: pid, MeshURL: mesh.srv.URL})
+	var out bytes.Buffer
+	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none", "-data-dir", dir}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if !strings.Contains(out.String(), `it is the current node, "second"`) {
+		t.Fatalf("up does not say it switched the current node:\n%s", &out)
+	}
+	if got, _ := nodestate.CurrentDataDir(); got != dir {
+		t.Fatalf("current node after up: %s, want %s", got, dir)
+	}
+	if got := flagDataDir(); got != dir {
+		t.Fatalf("node commands without -data-dir act on %s, want %s", got, dir)
+	}
+	out.Reset()
+	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if strings.Contains(out.String(), "current node") || !strings.Contains(out.String(), shellQuote(dir)) {
+		t.Fatalf("plain up did not bring the current node up again quietly:\n%s", &out)
+	}
+}

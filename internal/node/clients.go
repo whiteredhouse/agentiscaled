@@ -147,11 +147,12 @@ func selectClients(value string) []agentClient {
 }
 
 // clientEntryName names this node's entry in a client's configuration:
-// agentiscale for the default data directory, so the documented setup and
-// the written one agree, and after the data directory otherwise, so two
-// nodes on one machine each get their own.
+// agentiscale for the client's current node, whose entry follows the
+// current node (mcpEntryFor), so the documented setup and the written one
+// agree, and after the data directory otherwise, for an entry that stays
+// with another node.
 func clientEntryName(dataDir string) string {
-	if realAbs(dataDir) == realAbs(defaultDataDir()) {
+	if realAbs(dataDir) == realAbs(currentDataDir()) {
 		return "agentiscale"
 	}
 	var b strings.Builder
@@ -176,9 +177,13 @@ func clientEntryName(dataDir string) string {
 	}
 }
 
+// mcpEntryFor is the entry that starts `agentiscale mcp` for the node in
+// dataDir. For the client's current node it has no -data-dir, so it reaches
+// whichever node is current when the client starts it; for another node it
+// names the node's directory.
 func mcpEntryFor(exe, dataDir string) mcpEntry {
 	args := []string{"mcp"}
-	if realAbs(dataDir) != realAbs(defaultDataDir()) {
+	if realAbs(dataDir) != realAbs(currentDataDir()) {
 		args = append(args, "-data-dir", dataDir)
 	}
 	return mcpEntry{Command: exe, Args: args}
@@ -213,14 +218,15 @@ func servesNode(e mcpEntry, dataDir string) bool {
 		return realAbs(*dir) == realAbs(dataDir)
 	}
 
-	// An entry that sets or forwards its own home may have a different
-	// default.
+	// An entry that sets or forwards its own home may read other client
+	// settings.
 	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
 		if _, ok := e.Env[k]; ok || slices.Contains(e.Forwarded, k) {
 			return false
 		}
 	}
-	return realAbs(defaultDataDir()) == realAbs(dataDir)
+	// Without a directory, it reaches the client's current node.
+	return realAbs(currentDataDir()) == realAbs(dataDir)
 }
 
 // connectClients adds this node to each client's MCP configuration, with
@@ -351,10 +357,10 @@ func waitForEnter(ctx context.Context, in *bufio.Reader) bool {
 }
 
 // dataDirFlag is the -data-dir flag a command for the node in dataDir
-// needs, with a leading space, or "" for the default data directory when
+// needs, with a leading space, or "" for the client's current node when
 // AGENTISCALE_DATA_DIR does not select another.
 func dataDirFlag(dataDir string) string {
-	if realAbs(dataDir) == realAbs(defaultDataDir()) && os.Getenv(nodestate.DataDirEnv) == "" {
+	if realAbs(dataDir) == realAbs(currentDataDir()) && os.Getenv(nodestate.DataDirEnv) == "" {
 		return ""
 	}
 	return " -data-dir " + shellQuote(dataDir)

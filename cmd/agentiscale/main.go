@@ -31,11 +31,14 @@ Commands:
            (send, wait, cancel)
   mcp      serve the node's MCP tools on stdio for agent clients
   skill    print or install the skill for finding and calling agents
+  context  show or switch the node that agentiscale reaches
+           (show, list, use, remove)
   version  print the version
 
-Each command reaches the node in the default data directory, or in the one
-that -data-dir or AGENTISCALE_DATA_DIR names. Set up and run the node itself
-with agentiscaled (see agentiscaled help).
+Each command reaches the current node: the one 'agentiscaled up' last brought
+up, or the one 'agentiscale context use' chose. -data-dir, or
+AGENTISCALE_DATA_DIR in a shell, names another node instead. Set up and run
+the node itself with agentiscaled (see agentiscaled help).
 `
 
 func main() {
@@ -64,6 +67,8 @@ func main() {
 		err = runTasks(ctx, args, os.Stdin, os.Stdout, os.Stderr)
 	case "skill":
 		err = caller.RunSkill(args, os.Stdout, os.Stderr)
+	case "context":
+		err = caller.RunContext(args, os.Stdout, os.Stderr)
 	case "version":
 		fmt.Println(versionString())
 		return

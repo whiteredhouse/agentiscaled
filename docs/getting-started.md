@@ -450,17 +450,23 @@ mentions](answer-slack-mentions.md).
 ## More than one node on a machine
 
 One node offers all the agents of a machine, so most machines need no other.
-A node in a data directory of its own, such as one run apart for testing, takes
-`-data-dir` on `up`, `agent`, `clients`, `status`, `down`, `reset`, `tasks` and
-`mcp`, and has its own identity, service and recovery target. Its server in your
-agent apps, if you connect it with `client connect -data-dir <dir>`, is named after
-the directory, such as `agentiscale-reviewer`.
+A node in a data directory of its own, such as one for another network or one run
+apart for testing, is set up with `agentiscaled up -data-dir <dir>`, and has its own
+identity, service and recovery target.
 
-Instead of `-data-dir` on each command, you can set `AGENTISCALE_DATA_DIR` to the
-node's directory: every command that takes `-data-dir` uses it unless you pass the
-flag (`runtime check` only with `-name`). The node it selects is still a node of its own, not the default one: its
-service, its server in your agent apps and the commands that `agentiscaled` prints
-name its directory, so they work from a shell without the variable.
+`up` makes that node the current one: `agentiscale`, your agent apps' agentiscale
+server and the `agentiscaled` commands (`agent`, `client`, `status`, `down`,
+`reset`) then reach it without `-data-dir`. Switch back with
+`agentiscale context use default`, and list the nodes with `agentiscale context list`
+([Choose the node agentiscale reaches](connect-agents.md#choose-the-node-agentiscale-reaches)).
+
+To reach a node that is not current, pass `-data-dir <dir>` to one command, or set
+`AGENTISCALE_DATA_DIR` to its directory in a shell: every command that takes
+`-data-dir` uses it unless you pass the flag (`runtime check` only with `-name`).
+The commands that `agentiscaled` prints for a node that is not current name its
+directory, so they work from any shell. To keep a node in an agent app beside the
+current one, connect it with `client connect -data-dir <dir>`: its server is named
+after the directory, such as `agentiscale-reviewer`, and stays with that node.
 
 Nodes set up by older versions for one agent each, in directories such as
 `agentiscale-codex-2` or `agentiscale-<name>`, stay independent: this version does not

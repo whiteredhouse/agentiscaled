@@ -13,21 +13,43 @@ directory. Only your user account can open that socket, so the client's
 configuration holds no token.
 
 Use the absolute path of your `agentiscale` binary, the client that the same
-package installs next to `agentiscaled`, in the examples below. If
-you run the node with `-data-dir`, use the same directory when you configure
-`agentiscale mcp`. Give the server its own name, such as `agentiscale-agent`,
-as `up` does.
+package installs next to `agentiscaled`, in the examples below. `agentiscale mcp`
+needs no other arguments: it reaches your current node (see below), as every
+other `agentiscale` command does.
 
-An integration that launches the CLI can set `AGENTISCALE_DATA_DIR` in the
-child process's environment. Set it to the absolute path of the running node's
-data directory. Every command that takes `-data-dir`, such as `network`, `task`,
-`mcp`, `agent` and `up`, uses the first configured directory in this list.
-`runtime check` uses the variable only with `-name`, when the directory is a
-node's; an unnamed check still starts from a new empty directory.
+### Choose the node agentiscale reaches
 
-1. The subcommand's `-data-dir` flag.
-2. A nonempty `AGENTISCALE_DATA_DIR`.
-3. The per-user default.
+`agentiscale` keeps one setting for your user account: the current node, which
+your shells, `agentiscale mcp` in Claude Desktop, Codex CLI and the Claude Code
+plugin, and the `agentiscaled` commands all use. It works like `docker context`
+or `kubectl config use-context`. Each node it knows is a context. The default
+node's context is `default`. `agentiscaled up` adds the node it brings up, named
+after its data directory (`agentiscale-reviewer` becomes `reviewer`), and makes it
+the current one.
+
+```sh
+agentiscale context            # the current context's name
+agentiscale context list       # every context; * marks the current one
+agentiscale context use NAME   # switch
+agentiscale context remove NAME
+```
+
+The setting is `client.json` in your agentiscale configuration directory
+(`~/Library/Application Support/agentiscale` on macOS, `~/.config/agentiscale` on
+Linux). An agent app reads it when it starts its agentiscale server, so one that
+is running keeps its node until you restart it (or its server). A hosted agent's
+task cannot switch it.
+
+Two overrides name another node without changing the setting. Every command that
+takes `-data-dir`, such as `network`, `task`, `mcp`, `agent` and `up`, uses the
+first in this list. `runtime check` uses the variable only with `-name`, when
+the directory is a node's; an unnamed check still starts from a new empty
+directory.
+
+1. The subcommand's `-data-dir` flag, for one command.
+2. A nonempty `AGENTISCALE_DATA_DIR`, for a shell or a process that an
+   integration launches. Set it to the absolute path of the node's data directory.
+3. The current node.
 
 This command sets the variable for a single discovery call.
 
@@ -39,11 +61,16 @@ If the launcher clears the environment, pass `-data-dir` immediately after
 the full subcommand. The command still needs permission to open the node's
 Unix socket.
 
+`up` and `client connect` add an entry without `-data-dir`, named `agentiscale`,
+which reaches whichever node is current. `client connect -data-dir <dir>` for a
+node that is not the current one adds an entry that names its directory instead,
+named after it, such as `agentiscale-reviewer`, which stays with that node.
 `client connect`, `client list` and `client disconnect` know which node an
 entry serves from its `-data-dir`, or from an `AGENTISCALE_DATA_DIR` the entry
-sets in its `env`. An entry without `-data-dir` that forwards the variable from
-the client's own environment, such as Codex's `env_vars = ["AGENTISCALE_DATA_DIR"]`,
-may serve any node, so these commands count it as no node's and never remove it.
+sets in its `env`, or else as the current node. An entry without `-data-dir`
+that forwards the variable from the client's own environment, such as Codex's
+`env_vars = ["AGENTISCALE_DATA_DIR"]`, may serve any node, so these commands
+count it as no node's and never remove it.
 
 ## Claude Desktop (macOS)
 
@@ -328,7 +355,8 @@ Customizations view. To try the plugin from a clone instead:
 The plugin's server and the one `up` adds to a client both run
 `agentiscale mcp`, and each reaches its node the same way: the `-data-dir` its
 entry names, or else the `AGENTISCALE_DATA_DIR` the client passes on, or else
-your default data directory. The plugin's entry names none. If both reach the
+your current node. The plugin's entry names none, so it follows
+`agentiscale context use` like the entry `up` adds. If both reach the
 same data directory, remove the entry `up` added, or the client runs that
 server twice. If not, keep the entry and turn the plugin's server off in that
 client.

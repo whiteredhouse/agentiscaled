@@ -26,6 +26,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // settings is what `agentiscaled up` keeps in <data-dir>/agentiscaled.json for
@@ -517,6 +518,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
 		nodeUp = true
+		makeCurrent(out, c.dataDir)
 		if opts.askClients || *clients != "none" {
 			return nextSteps(ctx, out, ask, *clients, c, skill)
 		}
@@ -538,10 +540,26 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	} else {
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
+	makeCurrent(out, c.dataDir)
 	if opts.askClients || *clients != "none" {
 		return nextSteps(ctx, out, ask, *clients, c, skill)
 	}
 	return nil
+}
+
+// makeCurrent makes the node that `up` brought up the client's current one
+// (nodestate.UseNode), so that agentiscale, in a shell or as an agent
+// client's MCP server, reaches it without -data-dir, and says so when that
+// changed which node the client reaches. A failure leaves the current node
+// as it was, and says so.
+func makeCurrent(out io.Writer, dataDir string) {
+	name, changed, err := nodestate.UseNode(dataDir)
+	switch {
+	case err != nil:
+		fmt.Fprintf(out, "Could not make this node agentiscale's current node (%v); agentiscale reaches it with -data-dir %s.\n", err, shellQuote(dataDir))
+	case changed:
+		fmt.Fprintf(out, "agentiscale now reaches this node: it is the current node, %q. Switch with 'agentiscale context use NAME'.\n", name)
+	}
 }
 
 // checkSavedAgent checks an agent with the owner's configuration that the
@@ -916,6 +934,7 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 		return nil
 	}
 	fmt.Fprintf(out, "Data:     %s\n", dir)
+	fmt.Fprintf(out, "Context:  %s\n", contextStatus(dir))
 	serviceRuns := false
 	if saved {
 		serviceRuns = printSavedNodeStatus(out, dir, s)
@@ -934,6 +953,24 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "Mesh connection: %v\n", err)
 	}
 	return nil
+}
+
+// contextStatus says whether the node in dir is agentiscale's current
+// node, and how to make it so when it is not.
+func contextStatus(dir string) string {
+	cs, err := nodestate.LoadClientSettings()
+	if err != nil {
+		return fmt.Sprintf("unknown (%v)", err)
+	}
+	name, current := cs.NameOf(dir), cs.CurrentName()
+	switch {
+	case name == current:
+		return name + ", the current node"
+	case name == "":
+		return fmt.Sprintf("none; the current node is %s, and %s makes this one current", current, quoteCommand(upCommand(dir)))
+	default:
+		return fmt.Sprintf("%s; the current node is %s, and 'agentiscale context use %s' switches", name, current, name)
+	}
 }
 
 func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
