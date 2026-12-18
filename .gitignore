@@ -35,3 +35,8 @@ go.work.sum
 # Build output
 /agentiscaled
 /dist/
+/agentiscale
+
+# Python bytecode (qa/ test runs)
+__pycache__/
+*.pyc
