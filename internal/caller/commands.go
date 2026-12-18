@@ -38,7 +38,7 @@ func readySocket(ctx context.Context, dataDir string) (string, error) {
 		if errors.Is(err, nodeclient.ErrSocketDenied) {
 			return "", fmt.Errorf("cannot connect to agentiscaled at %s: a sandbox may block its socket (%w)", socket, err)
 		}
-		return "", fmt.Errorf("no running agentiscaled at %s: start it first (%w)", socket, err)
+		return "", fmt.Errorf("no running agentiscaled at %s: start it first (%w).%s", socket, err, nodestate.CurrentNote(dataDir))
 	}
 	return socket, nil
 }

@@ -402,23 +402,8 @@ func agentDirApart(agentDir, dataDir string) error {
 	return nil
 }
 
-// realAbs is path made absolute with symlinks resolved, as far as it exists.
-func realAbs(path string) string {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
-	}
-	missing := ""
-	for p := abs; ; p = filepath.Dir(p) {
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			return filepath.Join(real, missing)
-		}
-		if filepath.Dir(p) == p {
-			return abs
-		}
-		missing = filepath.Join(filepath.Base(p), missing)
-	}
-}
+// realAbs is nodestate.RealAbs.
+func realAbs(path string) string { return nodestate.RealAbs(path) }
 
 // within says whether path is dir or inside it.
 func within(path, dir string) bool {

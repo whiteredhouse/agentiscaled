@@ -17,6 +17,7 @@ import (
 	"regexp"
 	goruntime "runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -251,6 +252,11 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 		}
 		found := entryForNode(have, dataDir)
 		old := found != "" && oldClientEntry(have[found])
+		if extra := extraEntries(have, dataDir, found); len(extra) > 0 {
+			// Such as one that names this node's directory, from before it
+			// was the current node, beside the one that follows it.
+			fmt.Fprintf(out, "  %s: has %s for this node too, so it starts this node's server more than once and lists its tools twice. Remove %s from its configuration.\n", c.name(), quotedList(extra), quotedList(extra))
+		}
 		switch {
 		case found != "" && have[found].Disabled && old:
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. It starts %s, whose MCP server is agentiscale's now: when you turn it on again, change its command to %s.\n", c.name(), found, have[found].Command, e.Command)
@@ -379,6 +385,31 @@ func entryForNode(have map[string]mcpEntry, dataDir string) string {
 		}
 	}
 	return found
+}
+
+// extraEntries are the entries turned on that serve the node, other than
+// found, in name order.
+func extraEntries(have map[string]mcpEntry, dataDir, found string) []string {
+	var extra []string
+	for n, e := range have {
+		if n != found && !e.Disabled && servesNode(e, dataDir) {
+			extra = append(extra, n)
+		}
+	}
+	slices.Sort(extra)
+	return extra
+}
+
+// quotedList is names quoted and joined with commas and "and".
+func quotedList(names []string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = strconv.Quote(n)
+	}
+	if len(q) < 2 {
+		return strings.Join(q, "")
+	}
+	return strings.Join(q[:len(q)-1], ", ") + " and " + q[len(q)-1]
 }
 
 // backupFile copies a configuration file next to itself before it is changed.

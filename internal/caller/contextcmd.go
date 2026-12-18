@@ -18,10 +18,10 @@ agentiscale reaches one node, the current one, from every shell and agent
 client that runs it. 'agentiscaled up' adds the node it brings up and makes
 it current; the default node's context is "default".
 
-  show         print the current context's name (the default command)
-  list [-json] list the contexts; * marks the current one
-  use NAME     make NAME the current context
-  remove NAME  forget NAME's context; the node itself stays as it is
+  show            print the current context's name (the default command)
+  list|ls [-json] list the contexts; * marks the current one
+  use NAME        make NAME the current context
+  remove|rm NAME  forget NAME's context; the node itself stays as it is
 
 -data-dir and AGENTISCALE_DATA_DIR still name another node for one command
 or one shell.`

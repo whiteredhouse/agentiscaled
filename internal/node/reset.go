@@ -12,6 +12,7 @@ import (
 	"time"
 
 	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // RunReset is `agentiscaled reset`: it drops the node's identity, for a node
@@ -34,6 +35,9 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, dir)
+	}
 	unlock, err := lockSettings(ctx, dir, out, false)
 	if err != nil {
 		return err
@@ -47,7 +51,7 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	if !savedSettings {
 		// A node run directly with flags has a store but no saved settings.
 		if _, err := os.Stat(filepath.Join(dir, meshnode.StoreFile)); errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("no node set up in %s: run %s", dir, quoteCommand(upCommand(dir)))
+			return fmt.Errorf("no node set up in %s.%s Run %s to set one up there", dir, nodestate.CurrentNote(dir), quoteCommand(upCommand(dir)))
 		} else if err != nil {
 			return err
 		}

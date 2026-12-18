@@ -36,9 +36,19 @@ agentiscale context remove NAME
 
 The setting is `client.json` in your agentiscale configuration directory
 (`~/Library/Application Support/agentiscale` on macOS, `~/.config/agentiscale` on
-Linux). An agent app reads it when it starts its agentiscale server, so one that
-is running keeps its node until you restart it (or its server). A hosted agent's
+Linux, even when `XDG_CONFIG_HOME` names another directory, since Codex starts its
+servers without that variable). An agent app reads it when it starts its
+agentiscale server, so one that is running keeps its node until you restart it
+(or its server): switching mid-session would send a session's later calls, such
+as waiting for a task it sent, to a node that never sent it. A hosted agent's
 task cannot switch it.
+
+Commands that act on the current node without `-data-dir` say so (`up`, `down`
+and `reset` print `Node: <dir> (the current node, context "<name>")`). If the
+current node's directory no longer holds a node, such as a test node you
+deleted, a plain `agentiscaled up` refuses rather than set up a new node there,
+and commands that find no node say how to switch back with
+`agentiscale context use default`.
 
 Two overrides name another node without changing the setting. Every command that
 takes `-data-dir`, such as `network`, `task`, `mcp`, `agent` and `up`, uses the
@@ -62,7 +72,10 @@ the full subcommand. The command still needs permission to open the node's
 Unix socket.
 
 `up` and `client connect` add an entry without `-data-dir`, named `agentiscale`,
-which reaches whichever node is current. `client connect -data-dir <dir>` for a
+which reaches whichever node is current. If a client also has an entry that
+names the current node's directory, such as one `up` added for a second node
+before it became current, both start that node's server and the client lists
+its tools twice: `client connect` says so, and you remove the older entry. `client connect -data-dir <dir>` for a
 node that is not the current one adds an entry that names its directory instead,
 named after it, such as `agentiscale-reviewer`, which stays with that node.
 `client connect`, `client list` and `client disconnect` know which node an

@@ -2,10 +2,12 @@ package caller
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
@@ -89,5 +91,28 @@ func TestContextCommands(t *testing.T) {
 func TestContextIsNotOpenToATurn(t *testing.T) {
 	if err := TurnCommand([]string{"context", "use", "default"}); err == nil {
 		t.Fatal("a turn may switch the current node")
+	}
+}
+
+// A current node that runs no node says it is the current one, and how to
+// switch back.
+func TestNoNodeAtTheCurrentNode(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv(nodestate.DataDirEnv, "")
+	gone := filepath.Join(home, "agentiscale-gone")
+	if _, _, err := nodestate.UseNode(gone); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, err := readySocket(ctx, gone)
+	if err == nil || !strings.Contains(err.Error(), `the current node, context "gone"`) || !strings.Contains(err.Error(), "agentiscale context use default") {
+		t.Fatalf("no node at the current node: %v", err)
+	}
+	t.Setenv(nodestate.DataDirEnv, gone)
+	if _, err := readySocket(ctx, gone); err == nil || strings.Contains(err.Error(), "context use") {
+		t.Fatalf("a node the variable names is not the current one: %v", err)
 	}
 }

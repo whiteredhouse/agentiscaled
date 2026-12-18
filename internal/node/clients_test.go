@@ -640,3 +640,31 @@ func TestClientEntriesFollowTheCurrentNode(t *testing.T) {
 		t.Fatalf("connect the default node once current:\n%s", out)
 	}
 }
+
+// Codex gets the same entry for the current node: no -data-dir, so it
+// follows the current node; a second node there from before, which names
+// its directory, is reported as a second server for the node.
+func TestCodexEntryFollowsTheCurrentNode(t *testing.T) {
+	withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	second := "/srv/agentiscale-second"
+	if _, _, err := nodestate.UseNode(second); err != nil {
+		t.Fatal(err)
+	}
+	c, log := fakeCodexClient(t, `[]`)
+	out := connect(t, c, second)
+	if b, _ := os.ReadFile(log); string(b) != "agentiscale -- /opt/homebrew/bin/agentiscale mcp\n" {
+		t.Errorf("codex mcp add got %q\n%s", b, out)
+	}
+
+	// Upgraded: the node's own entry from before, and the one that
+	// follows the current node, which is it now.
+	c, log = fakeCodexClient(t, `[{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}},{"name":"agentiscale-second","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/agentiscale-second"]}}]`)
+	out = connect(t, c, second)
+	if _, err := os.Stat(log); err == nil {
+		t.Errorf("codex changed its configuration:\n%s", out)
+	}
+	if !strings.Contains(out, `already connected to this node as "agentiscale"`) || !strings.Contains(out, `has "agentiscale-second" for this node too`) {
+		t.Errorf("the second server for the node is not reported:\n%s", out)
+	}
+}

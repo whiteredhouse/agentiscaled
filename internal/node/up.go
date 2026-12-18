@@ -318,6 +318,14 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 	c.dataDir = dataDir
+	if !set["data-dir"] {
+		// A current node whose directory has no node any more, such as a
+		// test node since deleted, is not one to set up again unasked.
+		if err := checkCurrentNodeThere(c.dataDir); err != nil {
+			return err
+		}
+		noteCurrentNode(out, c.dataDir)
+	}
 	unlock, err := lockSettings(ctx, c.dataDir, out, true)
 	if err != nil {
 		return err
@@ -545,6 +553,35 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return nextSteps(ctx, out, ask, *clients, c, skill)
 	}
 	return nil
+}
+
+// checkCurrentNodeThere refuses dataDir when a command took it from the
+// current context, other than the default one, and it holds no node: no
+// saved settings, identity or background service.
+func checkCurrentNodeThere(dataDir string) error {
+	name := nodestate.NamedCurrent(dataDir)
+	if name == "" || exists(filepath.Join(dataDir, settingsFile)) || hasIdentity(dataDir) {
+		return nil
+	}
+	if svc := newService(dataDir); svc != nil && svc.installed() {
+		return nil
+	}
+	return fmt.Errorf("the current node, context %q, has no node in %s any more. Run 'agentiscale context use %s' to go back to the default node, or %s to set up a new node there", name, dataDir, nodestate.DefaultContext, quoteCommand(upCommand(dataDir)))
+}
+
+// noteCurrentNode says which node a command acts on when it took the
+// current context's rather than the default node, and no -data-dir named it.
+func noteCurrentNode(out io.Writer, dataDir string) {
+	if name := nodestate.NamedCurrent(dataDir); name != "" {
+		fmt.Fprintf(out, "Node: %s (the current node, context %q).\n", dataDir, name)
+	}
+}
+
+// dataDirGiven tells whether fs was given -data-dir.
+func dataDirGiven(fs *flag.FlagSet) bool {
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "data-dir" })
+	return given
 }
 
 // makeCurrent makes the node that `up` brought up the client's current one
@@ -895,6 +932,9 @@ func RunDown(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, dir)
+	}
 	svc := newService(dir)
 	if svc == nil {
 		return errors.New("no background service on this system")
@@ -930,7 +970,7 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	// run, a socket) but no saved settings. With neither there is no node here.
 	if !saved && h == nil && !exists(filepath.Join(dir, meshnode.StoreFile)) &&
 		!exists(filepath.Join(dir, nodeclient.MeshSocketName)) {
-		fmt.Fprintf(out, "No node set up in %s. Run %s.\n", dir, quoteCommand(upCommand(dir)))
+		fmt.Fprintf(out, "No node set up in %s.%s Run %s to set one up there.\n", dir, nodestate.CurrentNote(dir), quoteCommand(upCommand(dir)))
 		return nil
 	}
 	fmt.Fprintf(out, "Data:     %s\n", dir)

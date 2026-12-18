@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 const clientsUsage = `usage: agentiscaled client list|connect|disconnect [-data-dir DIR] [client ...]
@@ -63,7 +64,7 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 	}
 	s, err := loadSettings(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("no node set up in %s; run %s first", dir, quoteCommand(upCommand(dir)))
+		return fmt.Errorf("no node set up in %s.%s Run %s first", dir, nodestate.CurrentNote(dir), quoteCommand(upCommand(dir)))
 	} else if err != nil {
 		return err
 	}

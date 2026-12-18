@@ -7,23 +7,23 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 )
 
-// ClientFile is the client's own settings file, in the user's agentiscale
-// configuration directory (DefaultDataDir's): it names the nodes the
-// client knows, as contexts, and the current one, which every command that
-// reaches a node uses when neither -data-dir nor DataDirEnv names one. A
-// shell, `agentiscale mcp` started by Claude Desktop, Codex or the Claude
-// Code plugin, and the node's own commands all read this one file, so they
-// all reach the same node.
+// ClientFile is the client's own settings file (ClientFilePath): it names
+// the nodes the client knows, as contexts, and the current one, which every
+// command that reaches a node uses when neither -data-dir nor DataDirEnv
+// names one. A shell, `agentiscale mcp` started by Claude Desktop, Codex or
+// the Claude Code plugin, and the node's own commands all read this one
+// file, so they all reach the same node.
 const ClientFile = "client.json"
 
-// DefaultContext is the context of the node in DefaultDataDir. It is always
-// there and never saved.
+// DefaultContext is the default node's context. It is always there: as
+// saved, once a command has made it current, or else in DefaultDataDir.
 const DefaultContext = "default"
 
 // NodeContext is a node the client can talk to. Today that is a node on
@@ -39,9 +39,21 @@ type ClientSettings struct {
 	Contexts map[string]NodeContext `json:"contexts,omitempty"`
 }
 
-// ClientFilePath is where ClientFile is.
+// ClientFilePath is where ClientFile is: in the agentiscale directory of
+// the user's configuration directory as their home names it, so that a
+// process started without XDG_CONFIG_HOME, as Codex starts its MCP servers,
+// reads the same file as the shell. On macOS that is DefaultDataDir;
+// elsewhere ~/.config/agentiscale, which is DefaultDataDir unless
+// XDG_CONFIG_HOME names another directory.
 func ClientFilePath() string {
-	return filepath.Join(DefaultDataDir(), ClientFile)
+	if goruntime.GOOS == "darwin" || goruntime.GOOS == "windows" {
+		return filepath.Join(DefaultDataDir(), ClientFile)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(DefaultDataDir(), ClientFile)
+	}
+	return filepath.Join(home, ".config", "agentiscale", ClientFile)
 }
 
 // LoadClientSettings reads ClientFile; a missing file is empty settings.
@@ -60,11 +72,13 @@ func LoadClientSettings() (ClientSettings, error) {
 }
 
 // Context is the named context, and whether there is one by that name.
+// DefaultContext is DefaultDataDir until a command saves the directory it
+// had then, so that a process whose XDG_CONFIG_HOME differs finds it too.
 func (s ClientSettings) Context(name string) (NodeContext, bool) {
-	if name == DefaultContext {
+	c, ok := s.Contexts[name]
+	if name == DefaultContext && !ok {
 		return NodeContext{DataDir: DefaultDataDir()}, true
 	}
-	c, ok := s.Contexts[name]
 	return c, ok
 }
 
@@ -81,18 +95,50 @@ func (s ClientSettings) CurrentName() string {
 func (s ClientSettings) Names() []string {
 	names := []string{DefaultContext}
 	for n := range s.Contexts {
-		names = append(names, n)
+		if n != DefaultContext {
+			names = append(names, n)
+		}
 	}
 	slices.Sort(names[1:])
 	return names
 }
 
+// NamedCurrent is the name of the current context when it is not
+// DefaultContext and dataDir is its node's directory, else "": a command
+// that reached dataDir without -data-dir or DataDirEnv took it from there.
+func NamedCurrent(dataDir string) string {
+	if os.Getenv(DataDirEnv) != "" {
+		return ""
+	}
+	s, err := LoadClientSettings()
+	if err != nil {
+		return ""
+	}
+	name := s.CurrentName()
+	if c, _ := s.Context(name); name == DefaultContext || RealAbs(c.DataDir) != RealAbs(dataDir) {
+		return ""
+	}
+	return name
+}
+
+// CurrentNote is a sentence to add where a command finds no node in
+// dataDir: when dataDir is the current context's (NamedCurrent), it says
+// how to switch back, so that a stale current node is not taken for one
+// to set up again. Otherwise it is "".
+func CurrentNote(dataDir string) string {
+	name := NamedCurrent(dataDir)
+	if name == "" {
+		return ""
+	}
+	return fmt.Sprintf(" It is the current node, context %q; 'agentiscale context use %s' switches back to the default node.", name, DefaultContext)
+}
+
 // NameOf is the name of the context for the node in dataDir, or "" when
 // there is none.
 func (s ClientSettings) NameOf(dataDir string) string {
-	dir := realAbs(dataDir)
+	dir := RealAbs(dataDir)
 	for _, n := range s.Names() {
-		if c, _ := s.Context(n); realAbs(c.DataDir) == dir {
+		if c, _ := s.Context(n); RealAbs(c.DataDir) == dir {
 			return n
 		}
 	}
@@ -141,6 +187,10 @@ func UseNode(dataDir string) (name string, changed bool, err error) {
 	err = updateClientSettings(func(s *ClientSettings) error {
 		if name = s.NameOf(dir); name == "" {
 			name = s.newName(dir)
+		}
+		if _, saved := s.Contexts[name]; !saved {
+			// The default node's directory is saved too, once it is made
+			// current, for processes whose DefaultDataDir differs.
 			if s.Contexts == nil {
 				s.Contexts = map[string]NodeContext{}
 			}
@@ -160,6 +210,12 @@ func UseContext(name string) (NodeContext, error) {
 		var ok bool
 		if c, ok = s.Context(name); !ok {
 			return unknownContext(*s, name)
+		}
+		if _, saved := s.Contexts[name]; !saved {
+			if s.Contexts == nil {
+				s.Contexts = map[string]NodeContext{}
+			}
+			s.Contexts[name] = c
 		}
 		s.Current = name
 		return nil
@@ -258,9 +314,9 @@ func updateClientSettings(change func(*ClientSettings) error) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// realAbs is path's absolute form with links resolved in the part of it
+// RealAbs is path's absolute form with links resolved in the part of it
 // that exists, so that two spellings of one directory compare equal.
-func realAbs(path string) string {
+func RealAbs(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return filepath.Clean(path)

@@ -284,7 +284,58 @@ func TestUpMakesItsNodeCurrent(t *testing.T) {
 	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, &out); err != nil {
 		t.Fatalf("%v\n%s", err, &out)
 	}
-	if strings.Contains(out.String(), "current node") || !strings.Contains(out.String(), shellQuote(dir)) {
-		t.Fatalf("plain up did not bring the current node up again quietly:\n%s", &out)
+	if strings.Contains(out.String(), "agentiscale now reaches") || !strings.Contains(out.String(), "Node: "+dir+` (the current node, context "second")`) {
+		t.Fatalf("plain up did not say it brought the current node up again, or switched again:\n%s", &out)
+	}
+}
+
+// A current node whose directory no longer holds a node is not set up again
+// by a plain up, and the commands that find no node there say how to switch
+// back.
+func TestGoneCurrentNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	gone := filepath.Join(filepath.Dir(def), "agentiscale-gone")
+	if _, _, err := nodestate.UseNode(gone); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, &out)
+	if err == nil || !strings.Contains(err.Error(), `context "gone", has no node in`) || !strings.Contains(err.Error(), "agentiscale context use default") {
+		t.Fatalf("up on a gone current node: %v\n%s", err, &out)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Fatalf("up made the gone node's directory again: %v", err)
+	}
+	if err := RunReset(context.Background(), nil, io.Discard); err == nil || !strings.Contains(err.Error(), "agentiscale context use default") {
+		t.Fatalf("reset on a gone current node: %v", err)
+	}
+	out.Reset()
+	if err := RunStatus(context.Background(), nil, &out); err != nil || !strings.Contains(out.String(), "agentiscale context use default") {
+		t.Fatalf("status on a gone current node: %v\n%s", err, &out)
+	}
+	// Named explicitly, the directory is set up as asked.
+	if err := checkCurrentNodeThere(def); err != nil {
+		t.Fatalf("the default node: %v", err)
+	}
+}
+
+// up says when it cannot make its node current, and leaves the current
+// node as it was.
+func TestMakeCurrentFailure(t *testing.T) {
+	withDefaultDataDir(t)
+	if err := os.MkdirAll(filepath.Dir(nodestate.ClientFilePath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nodestate.ClientFilePath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	makeCurrent(&out, "/srv/agentiscale-second")
+	if !strings.Contains(out.String(), "Could not make this node agentiscale's current node") || !strings.Contains(out.String(), "-data-dir /srv/agentiscale-second") {
+		t.Fatalf("makeCurrent on an unreadable file:\n%s", &out)
+	}
+	if b, _ := os.ReadFile(nodestate.ClientFilePath()); string(b) != "{" {
+		t.Fatalf("makeCurrent wrote over the file: %q", b)
 	}
 }

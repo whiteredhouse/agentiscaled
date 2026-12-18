@@ -3,6 +3,7 @@ package nodestate
 import (
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync"
 	"testing"
 )
@@ -38,7 +39,7 @@ func TestUseNodeNamesContexts(t *testing.T) {
 		if name != tc.name || changed != tc.changed {
 			t.Errorf("UseNode(%s) = %q, %t; want %q, %t", tc.dir, name, changed, tc.name, tc.changed)
 		}
-		if dir, err := CurrentDataDir(); err != nil || realAbs(dir) != realAbs(tc.dir) {
+		if dir, err := CurrentDataDir(); err != nil || RealAbs(dir) != RealAbs(tc.dir) {
 			t.Errorf("current node after UseNode(%s) = %s, %v", tc.dir, dir, err)
 		}
 	}
@@ -106,5 +107,27 @@ func TestUseNodeAtOnce(t *testing.T) {
 	}
 	if len(s.Contexts) != 8 {
 		t.Fatalf("lost a context: %v", s.Contexts)
+	}
+}
+
+// On Linux, a process without the shell's XDG_CONFIG_HOME, as Codex starts
+// its MCP servers, reads the same file and finds the same default node.
+func TestClientFileIgnoresXDGConfigHome(t *testing.T) {
+	if goruntime.GOOS == "darwin" || goruntime.GOOS == "windows" {
+		t.Skip("the configuration directory comes from the home directory alone")
+	}
+	home := withHome(t)
+	xdg := filepath.Join(home, "elsewhere")
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	if got, want := ClientFilePath(), filepath.Join(home, ".config", "agentiscale", ClientFile); got != want {
+		t.Fatalf("ClientFilePath() = %s, want %s", got, want)
+	}
+	def := DefaultDataDir()
+	if _, _, err := UseNode(def); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", "")
+	if dir, err := CurrentDataDir(); err != nil || dir != def {
+		t.Fatalf("without XDG_CONFIG_HOME the current node is %s, %v; want %s", dir, err, def)
 	}
 }
