@@ -420,8 +420,13 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 	}
 	dataDir := t.TempDir()
 	home := filepath.Join(agentProfileDir(dataDir, "a"), "home")
-	// A temporary directory that does not hold the agent's directory.
-	tmp := t.TempDir()
+	// A temporary directory that does not hold the agent's directory, with
+	// a path short enough for the network's unix sockets on macOS.
+	tmp, err := os.MkdirTemp("/tmp", "agy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(tmp) })
 	t.Setenv("TMPDIR", tmp)
 	r := &agyRuntime{command: command, bridge: "/opt/agentiscaled", home: home, dataDir: dataDir}
 	settings := func() (deny, allow []string, nonWorkspace any) {
@@ -471,7 +476,11 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 		t.Errorf("--settings %s, want a file in the agent's profile", f)
 	}
 	// An agent's directory in the temporary directory can read it.
-	if d := r.readOnlyPermissions(filepath.Join(tmp, "agent"))["deny"].([]any); slices.Contains(d, any("read_file("+realTmp+")")) {
+	inTmp := filepath.Join(tmp, "agent")
+	if err := os.Mkdir(inTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if d := r.readOnlyPermissions(inTmp)["deny"].([]any); slices.Contains(d, any("read_file("+realTmp+")")) {
 		t.Errorf("deny %q closes the temporary directory that holds the agent's directory", d)
 	}
 	if len(allow) != 0 || nonWorkspace != false {
