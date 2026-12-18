@@ -260,6 +260,6 @@ later ends as deferred, and one whose node stopped answering, as lost.
 | Way | What starts a review | Where it runs | Who can use it |
 | :- | :- | :- | :- |
 | [The GitHub App](#set-up) | Pull request activity, per the repository's rules, or an `@agentiscale-net review` comment | Your node, with the agent you pick | Your network's owner, once the App is installed and an isolated codex or claude agent added |
-| [`task send`](connect-agents.md#call-an-agent-from-the-command-line) | You send an agent the diff, such as `git diff \| agentiscaled task send reviewer -` | The agent's node | Anyone with a node on the network |
+| [`task send`](connect-agents.md#call-an-agent-from-the-command-line) | You send an agent the diff, such as `git diff \| agentiscale task send reviewer -` | The agent's node | Anyone with a node on the network |
 | [A node in a GitHub Actions workflow](getting-started.md#a-github-actions-workflow) | Your workflow's events, such as every pull request | Your CI runner | Anyone whose network trusts the workflow |
 | [Your agent app](connect-agents.md#send-a-task-from-claude-desktop-to-codex) | You ask Claude Desktop, Codex or another client, which sends the task | The reviewer's node | Anyone who connected their app with `client connect` |

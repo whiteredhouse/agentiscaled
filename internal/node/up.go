@@ -349,7 +349,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		// way, so `up` turns it off unless asked for it again.
 		if saved.BindAddr == legacyBindAddr && !saved.BindAddrChosen && !set["bind-addr"] {
 			c.bindAddr = ""
-			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscaled mcp and the CLI use the node's Unix socket. To turn it back on, run %s.\n", legacyBindAddr, quoteCommand(upCommand(c.dataDir)+" -bind-addr "+legacyBindAddr))
+			fmt.Fprintf(out, "Streamable HTTP on %s is now off; agentiscale mcp and the CLI use the node's Unix socket. To turn it back on, run %s.\n", legacyBindAddr, quoteCommand(upCommand(c.dataDir)+" -bind-addr "+legacyBindAddr))
 		}
 	}
 	// A second node on the machine must not take the first one's ports, so
@@ -518,7 +518,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
 		nodeUp = true
 		if opts.askClients || *clients != "none" {
-			return nextSteps(ctx, out, ask, *clients, c, exe, skill)
+			return nextSteps(ctx, out, ask, *clients, c, skill)
 		}
 		return nil
 	}
@@ -539,7 +539,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
 	if opts.askClients || *clients != "none" {
-		return nextSteps(ctx, out, ask, *clients, c, exe, skill)
+		return nextSteps(ctx, out, ask, *clients, c, skill)
 	}
 	return nil
 }
@@ -609,11 +609,15 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	return nil
 }
 
-// nextSteps connects the chosen agent clients to the node, or prints how
-// to, and takes the skill step, if any. It answers ctx's error when it was
-// stopped, as with Ctrl-C, while waiting for the owner.
-func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, exe string, skill *skillStep) error {
+// nextSteps connects the chosen agent clients to the node with the
+// agentiscale next to this agentiscaled, or prints how to, and takes the
+// skill step, if any. It answers ctx's error when it was stopped, as with
+// Ctrl-C, while waiting for the owner.
+func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, skill *skillStep) error {
+	exe, err := clientExecutable()
 	switch {
+	case err != nil:
+		fmt.Fprintf(out, "\nAgent clients: %v. Then connect them with 'agentiscaled client connect%s'.\n", err, dataDirFlag(c.dataDir))
 	case clients == "none":
 		printNextSteps(out, exe, c.dataDir)
 	default:

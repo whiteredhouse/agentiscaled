@@ -316,12 +316,12 @@ func (s *skillStep) run(out io.Writer) {
 			// A copy agentiscaled did not install, such as one a skill
 			// installer keeps, is left to whoever installed it.
 			have = true
-			say("  %s: %s was not installed by agentiscaled; left it as it is. 'agentiscaled skill install %s' replaces it with this version, which up then keeps current.\n", name, shown, t.runtime)
+			say("  %s: %s was not installed by agentiscaled; left it as it is. 'agentiscale skill install %s' replaces it with this version, which up then keeps current.\n", name, shown, t.runtime)
 			continue
 		}
 		did, err := caller.InstallSkillDir(t.dir)
 		if err != nil {
-			say("  %s: %v. Install it yourself with 'agentiscaled skill install %s'.\n", name, err, t.runtime)
+			say("  %s: %v. Install it yourself with 'agentiscale skill install %s'.\n", name, err, t.runtime)
 			continue
 		}
 		have = true
@@ -337,7 +337,7 @@ func (s *skillStep) run(out io.Writer) {
 				runtimes = append(runtimes, t.runtime)
 			}
 		}
-		fmt.Fprintln(out, "\nTeach "+strings.Join(s.missing(), " and ")+" to call your other agents with 'agentiscaled skill install "+strings.Join(runtimes, " ")+"'.")
+		fmt.Fprintln(out, "\nTeach "+strings.Join(s.missing(), " and ")+" to call your other agents with 'agentiscale skill install "+strings.Join(runtimes, " ")+"'.")
 	}
 }
 

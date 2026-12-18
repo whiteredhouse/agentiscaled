@@ -247,3 +247,21 @@ func (nopWriteCloser) Close() error { return nil }
 // bridgeExecutable is the agentiscaled executable that a runtime starts as
 // the network bridge.
 var bridgeExecutable = os.Executable
+
+// TurnCommand checks that args, agentiscaled's arguments, are a command a
+// hosted agent's turn may run: version, help, or the network bridge that
+// its runtime starts. Every other agentiscaled command acts on this
+// machine's node with its owner's credential, such as agent, client, up,
+// down or reset, or runs a node, which a turn must not do. A turn calls the
+// network with agentiscale, which keeps to its own commands
+// (caller.TurnCommand).
+func TurnCommand(args []string) error {
+	if len(args) > 0 && (args[0] == "version" || args[0] == "help" || args[0] == networkBridgeCommand) {
+		return nil
+	}
+	command := "agentiscaled"
+	if len(args) > 0 {
+		command += " " + args[0]
+	}
+	return fmt.Errorf("%s is not open to an agent's task: its run may use agentiscale network agent list|card and task send|wait|cancel only", command)
+}

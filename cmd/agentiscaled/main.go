@@ -6,6 +6,9 @@
 // to their network and keeps it running as a per-user service;
 // started without a command, agentiscaled runs the node in the foreground,
 // joining with a join code or a bootstrap token.
+//
+// Calling the network's agents is the client's, agentiscale
+// (cmd/agentiscale), which the same packages ship next to it.
 package main
 
 import (
@@ -23,18 +26,6 @@ import (
 
 const usage = `agentiscaled is the agentiscale node.
 
-Use the network:
-  network agent list         discover agents on this node and its network peers
-  network agent card AGENT   read a discovered agent's current A2A card
-  network tool find|describe|call
-                             find, describe and call MCP tools that other
-                             nodes offer
-  task     send a task to an agent, wait for it to finish, or cancel it
-           (send, wait, cancel)
-  mcp      serve the node's MCP tools on stdio for agent clients
-  skill    print or install the skill for finding and calling agents
-
-Run this node:
   up       sign in, join this machine to your network and keep the node running
   down     stop the background service and keep the node's identity
   status   show the node's service, network and mesh connection
@@ -47,16 +38,23 @@ Run this node:
 
 Without a command, agentiscaled runs the node in the foreground with the
 flags given (see agentiscaled -h).
+
+Find and call the agents of your network, serve them to agent clients, and
+install the skill with agentiscale (see agentiscale help).
 `
+
+// clientCommands are the commands that agentiscale has, and agentiscaled
+// does not.
+var clientCommands = map[string]bool{"network": true, "task": true, "mcp": true, "skill": true}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	node.ReleaseVersion = version
 	if caller.InTurn() {
-		// A hosted agent's turn may call the network through the turn,
-		// and nothing that acts as the node's owner.
-		if err := caller.TurnCommand(os.Args[1:]); err != nil {
+		// A hosted agent's turn may call the network through the turn
+		// (agentiscale), and nothing that acts as the node's owner.
+		if err := node.TurnCommand(os.Args[1:]); err != nil {
 			log.Print(err)
 			os.Exit(caller.ExitCode(err))
 		}
@@ -64,13 +62,6 @@ func main() {
 	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
 		var err error
 		switch cmd, args := os.Args[1], os.Args[2:]; cmd {
-		case "network":
-			err = caller.RunNetwork(ctx, args, os.Stdin, os.Stdout, os.Stderr)
-		case "mcp":
-			// Standard output carries MCP messages; errors go to standard error.
-			err = caller.RunMCP(ctx, args)
-		case "task":
-			err = runTasks(ctx, args, os.Stdin, os.Stdout, os.Stderr)
 		case "up":
 			err = node.RunUp(ctx, args, os.Stdout)
 		case "client":
@@ -79,8 +70,6 @@ func main() {
 			err = node.RunAgent(ctx, args, os.Stdout)
 		case "runtime":
 			err = node.RunRuntimes(ctx, args, os.Stdout)
-		case "skill":
-			err = caller.RunSkill(args, os.Stdout, os.Stderr)
 		case "down":
 			err = node.RunDown(args, os.Stdout)
 		case "reset":
@@ -98,14 +87,15 @@ func main() {
 		case "help":
 			fmt.Print(usage)
 		default:
+			if clientCommands[cmd] {
+				err = fmt.Errorf("unknown command %q: the client, agentiscale, has it (agentiscale %s)", cmd, cmd)
+				break
+			}
 			fmt.Fprint(os.Stderr, usage)
 			err = fmt.Errorf("unknown command %q", cmd)
 		}
 		if err != nil {
-			// task send and task wait say with the exit status how the
-			// task ended.
-			log.Print(err)
-			os.Exit(caller.ExitCode(err))
+			log.Fatal(err)
 		}
 		return
 	}

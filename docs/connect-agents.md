@@ -7,14 +7,15 @@ after `up`. Use this page to connect a client by hand.
 
 Once agentiscaled has joined your network and is running, a local agent reaches
 the network through the node's MCP server. Clients that start MCP servers as a
-local command use `agentiscaled mcp`. It relays MCP over standard input and
+local command use `agentiscale mcp`. It relays MCP over standard input and
 output to the running node, through the node's Unix socket in its data
 directory. Only your user account can open that socket, so the client's
 configuration holds no token.
 
-Use the absolute path of your `agentiscaled` binary in the examples below. If
+Use the absolute path of your `agentiscale` binary, the client that the same
+package installs next to `agentiscaled`, in the examples below. If
 you run the node with `-data-dir`, use the same directory when you configure
-`agentiscaled mcp`. Give the server its own name, such as `agentiscale-agent`,
+`agentiscale mcp`. Give the server its own name, such as `agentiscale-agent`,
 as `up` does.
 
 An integration that launches the CLI can set `AGENTISCALE_DATA_DIR` in the
@@ -31,7 +32,7 @@ node's; an unnamed check still starts from a new empty directory.
 This command sets the variable for a single discovery call.
 
 ```sh
-AGENTISCALE_DATA_DIR="/path/to/node data" /absolute/path/to/agentiscaled network agent list
+AGENTISCALE_DATA_DIR="/path/to/node data" /absolute/path/to/agentiscale network agent list
 ```
 
 If the launcher clears the environment, pass `-data-dir` immediately after
@@ -60,7 +61,7 @@ To add it by hand, quit Claude Desktop (Cmd+Q), open
 {
   "mcpServers": {
     "agentiscale": {
-      "command": "/absolute/path/to/agentiscaled",
+      "command": "/absolute/path/to/agentiscale",
       "args": ["mcp"]
     }
   }
@@ -75,14 +76,14 @@ agent tools `get_agent_card`, `send_task`, `get_task` and `cancel_task`) then ap
 ## Codex CLI
 
 ```sh
-codex mcp add agentiscale -- /absolute/path/to/agentiscaled mcp
+codex mcp add agentiscale -- /absolute/path/to/agentiscale mcp
 ```
 
 or add to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.agentiscale]
-command = "/absolute/path/to/agentiscaled"
+command = "/absolute/path/to/agentiscale"
 args = ["mcp"]
 ```
 
@@ -99,7 +100,7 @@ agentiscaled up -bind-addr 127.0.0.1:8080
 
 It then also serves MCP at `http://127.0.0.1:8080/mcp`, with the header
 `X-Mesh-Authentication: Bearer <token>`, where the token is in
-`<data-dir>/api-token`. Prefer `agentiscaled mcp`, which needs no port and keeps
+`<data-dir>/api-token`. Prefer `agentiscale mcp`, which needs no port and keeps
 the token out of client configuration files. If another program holds the port,
 the node keeps running on its socket, and `agentiscaled status` says why HTTP is
 not served. `agentiscaled up -bind-addr ""` turns it off again.
@@ -109,8 +110,8 @@ not served. `agentiscaled up -bind-addr ""` turns it off again.
 Find agents through the running node and read a card before sending work:
 
 ```sh
-agentiscaled network agent list
-agentiscaled network agent card reviewer
+agentiscale network agent list
+agentiscale network agent card reviewer
 ```
 
 `network agent list` includes agents available on this node and agents
@@ -138,18 +139,18 @@ To see the agents configured on this machine, use `agentiscaled agent list`.
 a specific remote agent, use the same peer ID for both commands:
 
 ```sh
-agentiscaled network agent card -peer "$PEER_ID" reviewer
-agentiscaled task send -peer "$PEER_ID" reviewer "Review the changes on this branch"
+agentiscale network agent card -peer "$PEER_ID" reviewer
+agentiscale task send -peer "$PEER_ID" reviewer "Review the changes on this branch"
 ```
 
-`agentiscaled task send` calls an agent of your network without an agent client,
+`agentiscale task send` calls an agent of your network without an agent client,
 for example from a script or a CI job. It sends the task through the running node,
 shows the agent's steps on standard error while it works, and prints its answer on
 standard output:
 
 ```sh
-agentiscaled task send codex "Review the uncommitted changes in ~/src/app"
-git diff | agentiscaled task send reviewer -   # the message from standard input
+agentiscale task send codex "Review the uncommitted changes in ~/src/app"
+git diff | agentiscale task send reviewer -   # the message from standard input
 ```
 
 When only remote agents match the name and several peers offer it, the command
@@ -178,17 +179,17 @@ follows the task again.
 
 ### Wait for a task
 
-`agentiscaled task wait <task reference>` follows a task this node sent, such as one
+`agentiscale task wait <task reference>` follows a task this node sent, such as one
 sent with `task send -no-wait`, until it ends or the agent asks a question. It shows
 the agent's steps and prints its answer the way `task send` does, and returns at once
 for a task that has already ended. This lets a script start several tasks and collect
 their answers later:
 
 ```sh
-review=$(agentiscaled task send -no-wait reviewer "Review the changes on this branch")
-tests=$(agentiscaled task send -no-wait tester "Run the integration tests")
-agentiscaled task wait "$review" > review.md
-agentiscaled task wait "$tests" > tests.md
+review=$(agentiscale task send -no-wait reviewer "Review the changes on this branch")
+tests=$(agentiscale task send -no-wait tester "Run the integration tests")
+agentiscale task wait "$review" > review.md
+agentiscale task wait "$tests" > tests.md
 ```
 
 It takes `-data-dir` and `-json` as `task send` does. `-timeout` (default
@@ -198,13 +199,13 @@ Only the node that sent a task can follow it.
 
 ### Cancel a task
 
-`agentiscaled task cancel <task reference>...` cancels tasks this node sent, so that
+`agentiscale task cancel <task reference>...` cancels tasks this node sent, so that
 their agents stop working on them and can take other tasks: an agent runs one task at a
 time, and one left running keeps it busy. Cancel the tasks a script stops waiting
 for, for example in a cleanup step that runs however the script ended:
 
 ```sh
-agentiscaled task cancel "$review" "$tests"
+agentiscale task cancel "$review" "$tests"
 ```
 
 A task that has already ended is left as it is, and an empty reference is skipped, so
@@ -228,17 +229,17 @@ and exits 0 when each task is cancelled or had already ended, else 1. It takes
 
 ## Call a remote MCP tool from the command line
 
-Other nodes of your network can offer MCP services. `agentiscaled network tool` finds,
+Other nodes of your network can offer MCP services. `agentiscale network tool` finds,
 describes and calls their tools through the running node, the same way the
 node's `find_remote_tools`, `describe_remote_tool` and `call_remote_tool` MCP
 tools do:
 
 ```sh
-agentiscaled network tool find                                   # every tool on the network
-agentiscaled network tool find -service code-reviewer review_pr  # narrow by service or tool name
-agentiscaled network tool describe code-reviewer/review_pr       # its input and output schemas
-agentiscaled network tool call code-reviewer/review_pr '{"pr": 42}'
-echo '{"pr": 42}' | agentiscaled network tool call code-reviewer/review_pr -
+agentiscale network tool find                                   # every tool on the network
+agentiscale network tool find -service code-reviewer review_pr  # narrow by service or tool name
+agentiscale network tool describe code-reviewer/review_pr       # its input and output schemas
+agentiscale network tool call code-reviewer/review_pr '{"pr": 42}'
+echo '{"pr": 42}' | agentiscale network tool call code-reviewer/review_pr -
 ```
 
 A tool's full name is `mcp://SERVICE/TOOL`; `SERVICE/TOOL` is short for it.
@@ -258,13 +259,13 @@ The agentiscale skill tells an agent when to hand work to another agent of your
 network and how: which tools to use, what to put in the request, how to follow
 the task and answer its questions, and what to do when it fails. It covers the
 `agentiscale` MCP server, the `agentiscale-network` server of a hosted agent and
-`agentiscaled task send` in a shell. `agentiscaled up` offers to install it in a
+`agentiscale task send` in a shell. `agentiscaled up` offers to install it in a
 terminal (`up -skill` without asking); Claude Code gets it in the agentiscale
 plugin described below. To install it yourself:
 
 ```sh
-agentiscaled skill install          # the shared ~/.agents/skills (Codex and others)
-agentiscaled skill install claude   # Claude Code's ~/.claude/skills
+agentiscale skill install          # the shared ~/.agents/skills (Codex and others)
+agentiscale skill install claude   # Claude Code's ~/.claude/skills
 ```
 
 With no runtime named it goes to the shared `~/.agents/skills/agentiscale`, which
@@ -274,7 +275,7 @@ Claude Code reads only its own directory, so name `claude` for it: the skill goe
 several to install them at once. `-dir <project>` installs it into a project
 instead (`.agents/skills` there, and `.claude/skills` with `claude`),
 for everyone who works in it. Run the command again after an update of
-agentiscaled to take the skill's new version; `up` does that for you for the copies
+agentiscale to take the skill's new version; `agentiscaled up` does that for you for the copies
 in your user skills. `install` marks each copy it writes with a `.agentiscaled` file,
 and `up` updates only marked copies, never through a link in the skill directory.
 Remove the file to keep a copy as it is.
@@ -282,10 +283,10 @@ Remove the file to keep a copy as it is.
 The skill is a SKILL.md with what every agent needs, and one reference for each
 way in (`references/cli.md` for the shell, `references/mcp.md` for the MCP
 servers) that an agent reads only when it uses that way. An agent with a shell
-and a running node uses `agentiscaled task send`, which adds no tool
+and a running node uses `agentiscale task send`, which adds no tool
 definitions to its context, before the `agentiscale` MCP server.
 
-`agentiscaled skill` prints SKILL.md, and `agentiscaled skill print
+`agentiscale skill` prints SKILL.md, and `agentiscale skill print
 references/cli.md` one of its references, for an agent to read in one command or
 to save wherever your agent loads skills from. The skill is also in this repository
 under `skills/`, for skill installers that read a repository:
@@ -299,7 +300,8 @@ server together, in two layouts that share `skills/`: an
 [Agent Plugins](https://agent-plugins.org) 1.0 plugin (`plugin.json` and
 `mcp.json`) for the clients that read that standard, such as Codex, Cursor and
 GitHub Copilot, and a Claude Code plugin (`.claude-plugin/plugin.json`). It
-runs the `agentiscaled` on your PATH, so install agentiscaled first. The
+runs the `agentiscale` on your PATH, so install agentiscaled, whose package brings
+`agentiscale` too, first. The
 `whiteredhouse` plugin marketplace serves it as of each stable release. In
 Claude Code:
 
@@ -331,7 +333,7 @@ the Claude Desktop entry `up` adds for chat. To try the plugin from a clone inst
 `claude --plugin-dir ~/src/agentiscaled`.
 
 The plugin's server and the one `up` adds to a client both run
-`agentiscaled mcp`, and each reaches its node the same way: the `-data-dir` its
+`agentiscale mcp`, and each reaches its node the same way: the `-data-dir` its
 entry names, or else the `AGENTISCALE_DATA_DIR` the client passes on, or else
 your default data directory. The plugin's entry names none. In Claude Code the
 plugin has a `data_dir` setting that names the node instead, which comes first
@@ -367,7 +369,7 @@ from your user skills like your own runs do.
 
 ## If it does not connect
 
-- `agentiscaled mcp` exits with "no running agentiscaled": start the node first.
+- `agentiscale mcp` exits with "no running agentiscaled": start the node first.
 - The node answers 503 until it is connected to its mesh; check its log for
   "agentiscaled running".
 
@@ -602,7 +604,7 @@ the directory's instructions or skills, so `agent add grok` refuses
 the model is the one your grok settings pick.
 
 A grok turn reaches your network's other agents with the node's own
-`agentiscaled network` and `task` commands, which the prompt names by the node's path
+`agentiscale network` and `task` commands, which the prompt names by the node's path
 (see [Agents call other agents](#agents-call-other-agents)). The turn may run them
 without asking, one command at a time: grok asks for a command line that pipes or chains
 one, and a headless grok refuses what would ask. From Grok Build 2, a headless grok runs
@@ -877,8 +879,8 @@ the mesh keeps no mailbox. A stopped, refused or offline service also makes
 `get_agent_card` return a visible error; an earlier card is never reused as a
 current availability result.
 
-Claude Desktop starts `agentiscaled mcp` when it opens and keeps that process,
-so after rebuilding `agentiscaled`, quit Claude Desktop (Cmd+Q) and open it
+Claude Desktop starts `agentiscale mcp` when it opens and keeps that process,
+so after rebuilding `agentiscale`, quit Claude Desktop (Cmd+Q) and open it
 again, or it keeps the old tools. Restart the nodes too. On macOS, build to a
 new file and move it into place (`go build -o agentiscaled.new ./cmd/agentiscaled
 && mv agentiscaled.new agentiscaled`) rather than writing over the binary the
@@ -955,13 +957,14 @@ them names `agentiscale-network-*`. A headless grok gets no MCP server from the
 node: it sends its first model request without waiting for its MCP servers, so a
 server that starts slower than that is missing from the turn. Its turn has the
 network's endpoint and the bearer in its environment instead (`AGENTISCALE_NETWORK_URL`,
-`AGENTISCALE_NETWORK_TOKEN`), and the prompt names the node's own `agentiscaled`, by its
-path, whose `network agent list`, `network agent card` and `task send`, `wait` and
-`cancel` call the network through them, not through the node's socket, while the
-variables are set. The run may run those commands of that `agentiscaled` without asking
-(`--allow "Bash(<path> network agent list:*)"`, and the same for `network agent card`
-and `task`), and
-`agentiscaled` refuses every other command while the variables are set, such as
+`AGENTISCALE_NETWORK_TOKEN`), and the prompt names the `agentiscale` next to the
+node's `agentiscaled`, by its path, whose `network agent list`, `network agent card`
+and `task send`, `wait` and `cancel` call the network through them, not through the
+node's socket, while the variables are set. The run may run those commands of that
+`agentiscale` without asking (`--allow "Bash(<path> network agent list:*)"`, and the
+same for `network agent card` and `task`), and `agentiscale` refuses every other
+command while the variables are set, such as `mcp`, `skill install` or `network tool`,
+as `agentiscaled` refuses all of its own but `version` and the network bridge, such as
 `agent`, `client`, `down` or `reset`, which act as the node's owner. Everything the run starts can read the bearer, which reaches
 only the node's network endpoint, on a loopback address, and nothing once the turn
 ends. Each turn's run gets a bearer of its own, which ends with the turn (see [Grok Build as the agent](#grok-build-as-the-agent)). An ACP
@@ -1006,7 +1009,7 @@ from someone else, which could otherwise steer it into sending tasks to your oth
 agents, and for one whose work never needs another agent.
 
 The switch covers only the node's own way in. A run with your configuration may
-still reach the network through your agentiscale MCP server or `agentiscaled task`
+still reach the network through your agentiscale MCP server or `agentiscale task`
 commands that your configuration allows. Claude Code and Codex agents leave your
 configuration out with `-owner-config=false`; an ACP agent can only if it declares
 that it enforces that policy, which it then does itself, and `agent add` refuses it

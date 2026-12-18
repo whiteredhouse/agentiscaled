@@ -132,7 +132,7 @@ func TestHostedTaskFollowUpUsesTurnNetwork(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENTISCALE_DATA_DIR", dir)
 	ref := TaskRef{Target{PeerID: testPeer, Service: "helper"}, "a-1"}
-	if got, want := waitCommand(taskSendOptions{dataDir: dir}, ref), "agentiscaled task wait "+ref.String(); got != want {
+	if got, want := waitCommand(taskSendOptions{dataDir: dir}, ref), "agentiscale task wait "+ref.String(); got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
