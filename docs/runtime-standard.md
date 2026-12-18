@@ -53,6 +53,7 @@ with `-acp` included.
 | RT-NET-2 | The bearer stays out of what the agent's tools can read where the CLI allows it: a one-time ticket, a file outside the agent's reach, or a variable kept out of the environment of the commands it runs. Where it has to be in that environment, it is the run's own bearer. |
 | RT-NET-3 | In a run, the `agentiscale` and `agentiscaled` CLIs allow only the run's own network commands (and `agentiscaled` its network bridge), and allow rules name exact commands. On their own these limits are advisory; RT-ISO-1 to RT-ISO-3 enforce them. |
 | RT-NET-4 | The network's tools are ready before the agent's first model request: the CLI waits for its MCP servers, the bridge lists its tools at once, an ACP agent's readiness signal is awaited, or the network comes through the CLI. This is checked with the real CLI and a slow server. |
+| RT-NET-5 | The runtime can give a run a tool server that the node makes for that run alone, such as a channel's (GitHub's read tools and the answer), with a token made for the run and kept from the agent's commands, as RT-NET-1 and RT-NET-2 do for the network. |
 
 ## Node isolation
 
@@ -78,6 +79,10 @@ with `-acp` included.
 | RT-CFG-2 | The owner's policy flags of `agent add` (`-dir-instructions`, `-dir-skills`, `-owner-config`) are enforced, or refused at `agent add`, never ignored. |
 | RT-CFG-3 | `agent add` checks that the CLI is signed in and prints the exact command that signs it in, instead of letting the first task fail. |
 | RT-CFG-4 | The owner can choose the agent's model (`-model`). It reaches every run and wins over a definition's model, and it is never ignored: a runtime that can't pass it refuses it at `agent add`, and a run whose CLI can be seen not to take it fails before the prompt instead of running with another model. |
+| RT-CFG-5 | With `-owner-config=false` the agent has a configuration of its own: it signs in apart from the owner, and none of the owner's configuration, sign-ins, tools, skills, plugins or MCP servers reach its runs. |
+| RT-CFG-6 | With `-owner-config=false` a run changes nothing and reads only its directory. Its permissions are set before it starts, in the CLI's own settings that the node writes, and nothing in the run can widen them: they deny writing and editing files and reading outside the directory, and any command the run may start runs in a sandbox that can neither write nor reach the network. An instruction in the prompt doesn't count. |
+| RT-CFG-7 | With `-owner-config=false` a run fetches nothing from the owner's machine: no web page, and no request to localhost or the local network. A web search that the model's provider runs is allowed. |
+| RT-CFG-8 | The runtime can run a turn in which the CLI starts none of the directory's MCP servers, hooks or plugins, as the node needs for a run in a copy of someone else's repository. |
 
 ## Tests
 
@@ -92,6 +97,25 @@ with `-acp` included.
 | ID | Rule |
 | --- | --- |
 | RT-DOC-1 | Each runtime has a section in [Connect agents](connect-agents.md) with the same outline: install, sign-in, supported versions, what the owner's configuration covers, how it reaches the network, and known limits. |
+
+## Features that need rules
+
+Some features of the node work only on runtimes that fully meet a set of
+these rules: Yes in the status table. Partly is not enough, since these
+rules keep what strangers write from reaching what you have, and a part met
+is a way in. The code keeps
+one record of the rules each runtime meets (`runtimeRules` in
+`internal/node/runtime_rules.go`) and of the rules each feature needs
+(`channelRules`), and turns a feature on from them, never from a runtime's
+name. A test (`internal/node/standard_test.go`) checks that record against
+the status table, and the lists below against the code. A runtime that
+comes to meet a feature's rules gets the feature by updating its row and
+its entry, with nothing else to change.
+
+Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
+
+- **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
+- **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
 
 ## Status
 
@@ -112,6 +136,7 @@ it.
 | RT-NET-2 | Not checked | Partly: a 0600 file the agent's shell can read | Yes | Yes | Partly: the run's bearer, in the environment by design | Partly: the agent's process holds it |
 | RT-NET-3 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-NET-4 | Yes | Yes | Not checked | Not checked | Yes | No |
+| RT-NET-5 | Yes | Yes | No: not built for channel tools | No: not built for channel tools | No: not built for channel tools | No: not built for channel tools |
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Partly: only with `-owner-config=false`, whose settings deny reads of the data folder | Not checked | Not checked | Up to the agent |
@@ -122,6 +147,10 @@ it.
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-CFG-3 | Yes | Yes | Partly: only with `-owner-config=false` | No | No | Up to the agent |
 | RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused in headless runs; with -acp, as acp | Yes |
+| RT-CFG-5 | Yes | Yes | Yes | No: opencode has no configuration of its own for an agent, so `-owner-config=false` is refused | No: grok has no configuration of its own for an agent, so `-owner-config=false` is refused | Up to the agent |
+| RT-CFG-6 | Yes | Yes | Partly: settings deny each entry beside the path to the run's directory as they are when the turn starts, so a file made outside it later can be read | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
+| RT-CFG-7 | Yes | Yes | Yes | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
+| RT-CFG-8 | Yes | Yes | No: agy starts the MCP servers, hooks and plugins of a workspace's `.agents`; the node could remove them from the copy first | No: opencode reads the directory's `opencode.json`, which can start MCP servers | Not checked | Up to the agent |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
 | RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | Partly: pinned, with a stand-in model, only with `-owner-config=false`; with your configuration by hand; no scheduled run or canary | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |

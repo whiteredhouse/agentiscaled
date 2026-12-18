@@ -345,7 +345,7 @@ func TestTriggerSlackKeptAnswerMentionGone(t *testing.T) {
 func TestTriggerSlackKeptAnswerIsTheAgents(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.t.agents = func() []triggerAgent {
-		return []triggerAgent{{ID: "reviewer", Name: "reviewer"}, {ID: "writer", Name: "writer"}}
+		return []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: triggerSources}, {ID: "writer", Name: "writer", Sources: triggerSources}}
 	}
 	slackThreadOf(h)
 	h.inbox.replyStatus = http.StatusServiceUnavailable
