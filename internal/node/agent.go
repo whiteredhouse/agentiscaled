@@ -37,7 +37,7 @@ import (
 // -agent-network (an agent given on the node's command line), whose
 // command calls the owner-config flag ownerConfigFlag.
 func networkFlagUsage(ownerConfigFlag string) string {
-	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy, opencode and grok cannot"
+	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude, codex and agy agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and opencode and grok cannot"
 }
 
 // The bounds on hosted agents' tasks.
@@ -190,6 +190,12 @@ func agentProfileDir(dataDir, key string) string {
 	return filepath.Join(agentStateDir(dataDir, key), "profile")
 }
 
+// profileDataDir is the node's data directory of an agent's profile
+// directory (agentProfileDir).
+func profileDataDir(profileDir string) string {
+	return filepath.Dir(filepath.Dir(filepath.Dir(profileDir)))
+}
+
 // agentIDError tells why a saved ID cannot key an agent's state; none
 // (empty) can. An ID follows the rule for names (caller.ValidAgentName),
 // which the names that keyed agents saved before IDs follow too.
@@ -232,20 +238,24 @@ var runtimes = map[string]struct {
 	// ownerPolicyOnly is for a runtime that runs only as the owner's own
 	// would (agentPolicy all true), so that `agent add` does not ask.
 	ownerPolicyOnly bool
+	// dirPolicyOnly is for a runtime that always takes the directory's
+	// instruction files and skills, so that `agent add` asks only about the
+	// owner's configuration.
+	dirPolicyOnly bool
 	// acpCommand is the command line that starts the runtime's CLI as an
 	// ACP agent on stdio, for an agent that runs it so (agentConfig.ACP,
 	// -acp); "" for a runtime whose CLI has none.
 	acpCommand string
 }{
-	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false, ""},
+	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false, false, ""},
 	// acp agents are made from their command and arguments
 	// (agentConfig.newRuntime).
 	"acp": {},
-	// agy keeps its sign-in and settings where it alone finds them, and runs
-	// only with the owner's configuration (newAgyRuntime).
-	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, ownerPolicyOnly: true},
-	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false, ""},
-	// opencode, like agy, runs only with the owner's configuration. It is
+	// agy runs with the owner's configuration or the agent's own, always
+	// with the directory's instruction files and skills (newAgyRuntime).
+	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, signedIn: agySignedIn, login: agyLogin, dirPolicyOnly: true},
+	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false, false, ""},
+	// opencode runs only with the owner's configuration. It is
 	// checked in the agent's directory (agentConfig.newRuntime).
 	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
 	// grok, like opencode, runs only with the owner's configuration and is

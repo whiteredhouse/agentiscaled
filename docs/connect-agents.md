@@ -501,11 +501,39 @@ To let the agent edit files or run commands, allow them in agy's own settings
 
 Each task is an agy conversation. The turn's answer comes back in a fixed schema
 (`--json-schema`), and the caller's answer to a question resumes the conversation
-(`--conversation`). agy has no configuration home to give an agent of its own and no
-setting that leaves out only the directory's instructions or skills, so
-`agent add agy` refuses `-owner-config=false`, `-dir-instructions=false` and
+(`--conversation`). agy has no setting that leaves out only the directory's
+instructions or skills, so `agent add agy` refuses `-dir-instructions=false` and
 `-dir-skills=false`. A role from `-definition` comes in front of the task; its
 model and tools do not apply.
+
+With `-owner-config=false` the agent's agy has the `home` subdirectory of the
+service's [private profile](#private-runtime-profiles) as `HOME`, so its settings,
+MCP servers, skills, plugins and conversations are its own, and none of yours
+reach a task. It keeps its sign-in in a file there (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`)
+instead of the Keychain or the Secret Service, and signs in apart from you, with the
+command `agent add` prints:
+
+```sh
+HOME=<data-dir>/agents/<service-key>/profile/home AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login
+```
+
+This needs an agy with the `login` command (`agy update`). The node counts the
+agent as signed in only when agy says so and its sign-in is in the profile: one that
+agy finds elsewhere, such as yours in the Keychain, is not the agent's. The node
+excludes credential and configuration variables such as `GEMINI_API_KEY`,
+`GOOGLE_APPLICATION_CREDENTIALS` and the `XDG_` directories. The run is read-only:
+its settings deny writes and edits, commands and scripts, fetching web pages and the
+browser, and reads of the node's data directory and of everything outside the
+agent's directory. agy's Auto mode, the default for a personal Google account, reads
+files outside the workspace without asking, so the settings deny, one by one, each
+file and folder beside the path to the agent's directory, as they are when the turn
+starts: one created later in a folder above it is not denied. agy's web search has
+no rule to deny it, so the agent can still search the web: Google runs the search,
+and the query can carry what the agent read. A task that leaves the agent with no
+answer fails, saying which kind of step was denied. agy would still start what the directory configures, whatever those
+rules say, so the run refuses to start while the directory's `.agents` folder (or
+`.agent`, `_agents`, `_agent`) has MCP servers, hooks or plugins. The directory's
+`AGENTS.md` and skills load as with your configuration.
 
 With a Google account, Google's terms for Antigravity let it use what you send to
 improve its products unless you opt out. Tasks that other agents send this agent go
@@ -999,10 +1027,10 @@ agents, and for one whose work never needs another agent.
 The switch covers only the node's own way in. `agentiscale` refuses to reach the
 network with your rights in an agent's run, but a run with your configuration can
 still reach the node's socket by other means. Claude Code and Codex agents leave your
-configuration out with `-owner-config=false`; an ACP agent can only if it declares
-that it enforces that policy, which it then does itself, and `agent add` refuses it
-otherwise; an agy, opencode or grok agent cannot, since agy, opencode and grok
-run only with your configuration.
+configuration out with `-owner-config=false`, and so do agy agents; an ACP agent
+can only if it declares that it enforces that policy, which it then does itself,
+and `agent add` refuses it otherwise; an opencode or grok agent cannot, since
+opencode and grok run only with your configuration.
 
 The token also names the task it is for and how far the tasks it sends are
 delegated (`agentiscale-task/1/<task ID>` as the name of its task rule). The run
