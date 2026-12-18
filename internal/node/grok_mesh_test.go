@@ -43,11 +43,15 @@ func TestGrokAcrossNodes(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	// A runs a built agentiscaled, so that the command grok's prompt names
-	// is agentiscaled itself.
-	cli := filepath.Join(t.TempDir(), "agentiscaled")
-	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscaled").CombinedOutput(); err != nil {
-		t.Fatalf("build agentiscaled: %v\n%s", err, out)
+	// A runs a built agentiscaled, with the agentiscale built next to it
+	// as the packages install it, so that the command grok's prompt names
+	// is agentiscale itself.
+	bin := t.TempDir()
+	nodeExe := filepath.Join(bin, "agentiscaled")
+	for _, name := range []string{"agentiscaled", "agentiscale"} {
+		if out, err := exec.Command("go", "build", "-o", filepath.Join(bin, name), "../../cmd/"+name).CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v\n%s", name, err, out)
+		}
 	}
 	mesh, err := standalone.New(standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir()})
 	if err != nil {
@@ -118,7 +122,7 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 	b, _, procB := node("node-b", []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: helper, Env: []string{"CODEX_HOME=" + codexHome}}},
 		func(dir string) *nodeProcess { return startNode(t, dir) })
 	a, peerA, procA := node("node-a", []agentConfig{{Runtime: "grok", Name: "grok", Dir: t.TempDir(), Command: command, Env: []string{"GROK_HOME=" + grokHome["GROK_HOME"]}}},
-		func(dir string) *nodeProcess { return startNodeProgram(t, dir, cli, "HOME="+grokHome["HOME"]) })
+		func(dir string) *nodeProcess { return startNodeProgram(t, dir, nodeExe, "HOME="+grokHome["HOME"]) })
 
 	// Each node learns of the other as it joins: wait until A lists B's
 	// helper and B reaches A's grok.

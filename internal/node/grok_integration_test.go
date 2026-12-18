@@ -26,7 +26,7 @@ import (
 // gives grok a turn's
 // network in front of the stand-in node (fakeNodeNetworkServer), which
 // knows the agents caller (the turn's own) and helper, and refuses tasks.
-// grok must run this repository's agentiscaled, built for the test, by the
+// grok must run this repository's agentiscale, built for the test, by the
 // path the prompt names, with no approval prompt, and its commands must
 // reach the node with the turn's token. grok runs with
 // --permission-mode default, so that only the node's allow rule lets the
@@ -95,7 +95,7 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	}
 
 	t.Run("list", func(t *testing.T) {
-		out, calls, err := run(t, "List the agents of your network with the agentiscaled command you were given, and answer with the names of the agents it lists, and nothing else.")
+		out, calls, err := run(t, "List the agents of your network with the agentiscale command you were given, and answer with the names of the agents it lists, and nothing else.")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +110,7 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	t.Run("send", func(t *testing.T) {
 		// The stand-in refuses the task; what counts is that it got it
 		// with the turn's token.
-		_, calls, _ := run(t, "Send the agent helper the task \"say hello\" with the agentiscaled command you were given, and answer with what the command printed, in one line.")
+		_, calls, _ := run(t, "Send the agent helper the task \"say hello\" with the agentiscale command you were given, and answer with what the command printed, in one line.")
 		if !strings.Contains(calls, "POST /a2a/"+testSender+"/helper Bearer turn-token") {
 			t.Errorf("the node got %q", calls)
 		}
