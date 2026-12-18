@@ -892,6 +892,27 @@ func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
 	}
 }
 
+// The note names only the channels an agent lost, and none when it lost
+// none.
+func TestLostTriggersNote(t *testing.T) {
+	both := []string{triggerGitHub, triggerSlack}
+	for _, tc := range []struct {
+		before, after []string
+		want, not     string
+	}{
+		{both, both, "", ""},
+		{nil, both, "", ""},
+		{both, nil, "no longer takes GitHub or Slack events", ""},
+		{both, []string{triggerSlack}, "no longer takes GitHub events", "Slack"},
+		{both, []string{triggerGitHub}, "Its Slack rules", "GitHub"},
+	} {
+		got := lostTriggersNote("helper", tc.before, tc.after)
+		if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) || tc.not != "" && strings.Contains(got, tc.not) {
+			t.Errorf("%v -> %v: %q, want %q without %q", tc.before, tc.after, got, tc.want, tc.not)
+		}
+	}
+}
+
 // -model is saved with the agent, which agent list shows, and agent set
 // changes or clears it; a runtime that cannot take one refuses it
 // (RT-CFG-4).

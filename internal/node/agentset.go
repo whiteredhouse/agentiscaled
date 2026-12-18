@@ -282,11 +282,35 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "It is still drained; 'agentiscaled agent undrain %s' lets it take new tasks.\n", a.Name)
 	}
 	// The console's channel rules name the agent by its ID, which the
-	// change keeps; they send it nothing once it takes no events.
-	if takesTriggers(old) && !takesTriggers(a) {
-		fmt.Fprintf(out, "Agent %q no longer takes GitHub or Slack events: only claude and codex agents with -owner-config=false -network=false do. Its rules on the console's Channels page send it nothing until the agent takes them again or the rules name another agent.\n", a.Name)
+	// change keeps; they send it nothing for a channel it no longer takes.
+	if note := lostTriggersNote(a.Name, triggersOf(old), triggersOf(a)); note != "" {
+		fmt.Fprintln(out, note)
 	}
 	return nil
+}
+
+// triggerSourceNames are the trigger sources as the console names them.
+var triggerSourceNames = map[string]string{
+	triggerGitHub: "GitHub",
+	triggerSlack:  "Slack",
+}
+
+// lostTriggersNote says which trigger sources agent name took before a
+// change (before) and takes no longer (after), as triggersOf gives them,
+// or "" when it lost none. It names no runtime: which runtimes take which
+// channel is the standard's (channelRules, runtimeRules).
+func lostTriggersNote(name string, before, after []string) string {
+	var lost []string
+	for _, source := range before {
+		if !slices.Contains(after, source) {
+			lost = append(lost, triggerSourceNames[source])
+		}
+	}
+	if len(lost) == 0 {
+		return ""
+	}
+	channels := strings.Join(lost, " or ")
+	return fmt.Sprintf("Agent %q no longer takes %s events: an agent takes them only with -owner-config=false -network=false, on a runtime that meets what the runtime standard asks of them. Its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, strings.Join(lost, " and "))
 }
 
 // busyAgentsError says which agents of the node running from dataDir, of
