@@ -281,7 +281,43 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if loadDrain(drainPath(dataAbs, key)) != nil {
 		fmt.Fprintf(out, "It is still drained; 'agentiscaled agent undrain %s' lets it take new tasks.\n", a.Name)
 	}
+	// The console's channel rules name the agent by its ID, which the
+	// change keeps; they send it nothing for a channel it no longer takes,
+	// from when the node serves the change.
+	if note := lostTriggersNote(a.Name, triggersOf(old), triggersOf(a), live); note != "" {
+		fmt.Fprintln(out, note)
+	}
 	return nil
+}
+
+// triggerSourceNames are the trigger sources as the console names them.
+var triggerSourceNames = map[string]string{
+	triggerGitHub: "GitHub",
+	triggerSlack:  "Slack",
+}
+
+// lostTriggersNote says which trigger sources agent name took before a
+// change (before) and takes no longer (after), as triggersOf gives them,
+// or "" when it lost none. When the node does not serve the change yet
+// (live false), the note says the agent stops taking them when the node
+// next starts. It names no runtime: which runtimes take which channel is the
+// standard's (channelRules, runtimeRules).
+func lostTriggersNote(name string, before, after []string, live bool) string {
+	var lost []string
+	for _, source := range before {
+		if !slices.Contains(after, source) {
+			lost = append(lost, triggerSourceNames[source])
+		}
+	}
+	if len(lost) == 0 {
+		return ""
+	}
+	channels, rules := strings.Join(lost, " or "), strings.Join(lost, " and ")
+	const why = "an agent takes them only with -owner-config=false -network=false, on a runtime that meets what the runtime standard asks of them."
+	if !live {
+		return fmt.Sprintf("Agent %q will no longer take %s events when the node next starts: %s From then on its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
+	}
+	return fmt.Sprintf("Agent %q no longer takes %s events: %s Its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
 }
 
 // busyAgentsError says which agents of the node running from dataDir, of
