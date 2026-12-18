@@ -105,7 +105,10 @@ rules, at least in part (Yes or Partly in the status table). A test
 (`internal/node/standard_test.go`) keeps each list in step with the code
 that turns the feature on.
 
-- **Channel events.** A GitHub pull request or comment, or a Slack mention, is written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives these events only to an agent with `-owner-config=false -network=false`, on a runtime that meets RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5 (`takesTriggers` in `internal/node/triggers.go`): the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, reaches no other agent and nothing on your machine or network, and takes the channel's tools for the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
+Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below (`triggersOf` in `internal/node/triggers.go`): the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
+
+- **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
+- **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
 
 ## Status
 

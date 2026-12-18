@@ -16,6 +16,10 @@ agentiscaled agent add claude -name helper -dir ~/slack/helper \
   -owner-config=false -network=false
 ```
 
+A codex, claude or agy agent can answer mentions; reviews take only codex and
+claude, since an agy agent would start the MCP servers, hooks and plugins of
+the pull request's repository.
+
 Unlike a review, a Slack task runs in the agent's own directory, read-only, so
 put there what the agent should answer from: notes, docs, or a `CLAUDE.md` or
 `AGENTS.md` that says how to answer.

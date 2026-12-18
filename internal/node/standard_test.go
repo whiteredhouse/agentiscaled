@@ -141,34 +141,36 @@ func featureRules(t *testing.T, feature string) []string {
 	return nil
 }
 
-// TestStandardChannelEvents keeps the node's list of runtimes that take
-// channel events (takesTriggers) in step with the standard: a runtime the
-// node lets take them meets every rule the feature lists, at least in
-// part, and a runtime that does is one the node lets take them.
+// TestStandardChannelEvents keeps the trigger sources the node lets each
+// runtime's agents take (triggersOf) in step with the standard: a runtime
+// whose agents take a channel's events meets every rule the channel lists,
+// at least in part, and a runtime that does is one whose agents take them.
 func TestStandardChannelEvents(t *testing.T) {
 	rules, status := readStandard(t)
-	needs := featureRules(t, "Channel events")
-	if len(needs) == 0 {
-		t.Fatal("Channel events lists no rules")
-	}
-	for _, id := range needs {
-		if !slices.Contains(rules, id) {
-			t.Fatalf("Channel events needs %s, which %s does not define", id, standardDoc)
+	for feature, source := range map[string]string{"GitHub events": triggerGitHub, "Slack events": triggerSlack} {
+		needs := featureRules(t, feature)
+		if len(needs) == 0 {
+			t.Fatalf("%s lists no rules", feature)
 		}
-	}
-	for i, rt := range status.runtimes {
-		var gaps []string
 		for _, id := range needs {
-			if v := status.rows[id][i]; v != "Yes" && !strings.HasPrefix(v, "Partly") {
-				gaps = append(gaps, id)
+			if !slices.Contains(rules, id) {
+				t.Fatalf("%s needs %s, which %s does not define", feature, id, standardDoc)
 			}
 		}
-		takes := takesTriggers(agentConfig{Runtime: rt, OwnConfig: true, NoNetwork: true, UID: "agent-1"})
-		switch {
-		case takes && len(gaps) > 0:
-			t.Errorf("the node lets %s agents take channel events, but the status table says %s doesn't meet %s", rt, rt, strings.Join(gaps, ", "))
-		case !takes && len(gaps) == 0:
-			t.Errorf("the status table says %s meets every rule channel events need, but the node lets no %s agent take them (takesTriggers)", rt, rt)
+		for i, rt := range status.runtimes {
+			var gaps []string
+			for _, id := range needs {
+				if v := status.rows[id][i]; v != "Yes" && !strings.HasPrefix(v, "Partly") {
+					gaps = append(gaps, id)
+				}
+			}
+			takes := slices.Contains(triggersOf(agentConfig{Runtime: rt, OwnConfig: true, NoNetwork: true, UID: "agent-1"}), source)
+			switch {
+			case takes && len(gaps) > 0:
+				t.Errorf("the node lets %s agents take %s, but the status table says %s doesn't meet %s", rt, feature, rt, strings.Join(gaps, ", "))
+			case !takes && len(gaps) == 0:
+				t.Errorf("the status table says %s meets every rule %s need, but the node lets no %s agent take them (triggersOf)", rt, feature, rt)
+			}
 		}
 	}
 }

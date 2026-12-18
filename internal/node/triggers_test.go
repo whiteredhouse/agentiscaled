@@ -1082,7 +1082,7 @@ type triggerHarness struct {
 	t      *triggerInbox
 }
 
-var reviewer = []triggerAgent{{ID: "reviewer", Name: "reviewer"}}
+var reviewer = []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: triggerSources}}
 
 func newTriggerHarness(t *testing.T) *triggerHarness {
 	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
@@ -1551,7 +1551,7 @@ func TestTriggerInboxLoop(t *testing.T) {
 	h.inbox.events = []inboxEvent{ev}
 	h.inbox.mu.Unlock()
 	mu.Lock()
-	agents = []triggerAgent{{ID: "reviewer-2", Name: "reviewer"}}
+	agents = []triggerAgent{{ID: "reviewer-2", Name: "reviewer", Sources: triggerSources}}
 	mu.Unlock()
 	deadline := time.Now().Add(5 * time.Second)
 	for len(h.inbox.ackedLeases()) == 0 && time.Now().Before(deadline) {
@@ -1616,7 +1616,7 @@ func TestTriggerInboxStopsTasksWhenGone(t *testing.T) {
 func TestTriggerInboxRefillsWorkers(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.t.agents = func() []triggerAgent {
-		return []triggerAgent{{ID: "reviewer", Name: "reviewer"}, {ID: "writer", Name: "writer"}}
+		return []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: triggerSources}, {ID: "writer", Name: "writer", Sources: triggerSources}}
 	}
 	release := make(chan struct{})
 	h.runner.onTask = func() {
@@ -1755,7 +1755,7 @@ func TestTriggerOpeningReviewFollowsHead(t *testing.T) {
 func TestTriggerDefersEventsForBusyAgents(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.t.agents = func() []triggerAgent {
-		return []triggerAgent{{ID: "reviewer", Name: "reviewer"}, {ID: "writer", Name: "writer"}}
+		return []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: triggerSources}, {ID: "writer", Name: "writer", Sources: triggerSources}}
 	}
 	h.runner.delay = 50 * time.Millisecond
 	first, second, other := prEvent(1, nil), prEvent(2, nil), prEvent(3, nil)
@@ -1776,7 +1776,9 @@ func TestTriggerDefersEventsForBusyAgents(t *testing.T) {
 	// send, after the node looked, it is deferred too.
 	for name, setup := range map[string]func(h *triggerHarness){
 		"busy": func(h *triggerHarness) {
-			h.t.agents = func() []triggerAgent { return []triggerAgent{{ID: "reviewer", Name: "reviewer", Busy: true}} }
+			h.t.agents = func() []triggerAgent {
+				return []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: triggerSources, Busy: true}}
+			}
 		},
 		"refused": func(h *triggerHarness) { h.runner.refuse = 1 },
 	} {
@@ -1794,7 +1796,9 @@ func TestTriggerDefersEventsForBusyAgents(t *testing.T) {
 		"fork":  {"from_fork": true},
 	} {
 		h := newTriggerHarness(t)
-		h.t.agents = func() []triggerAgent { return []triggerAgent{{ID: "reviewer", Name: "reviewer", Busy: true}} }
+		h.t.agents = func() []triggerAgent {
+			return []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: triggerSources, Busy: true}}
+		}
 		ev := prEvent(1, data)
 		h.t.handleAll(context.Background(), []inboxEvent{ev})
 		if acked := h.inbox.ackedLeases(); len(acked) != 1 || len(h.inbox.deferred) != 0 || h.inbox.tokens != 0 {
@@ -1826,6 +1830,19 @@ func TestTriggerRechecksAgentAtDispatch(t *testing.T) {
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
 	if calls < 2 || len(h.runner.tasks) != 0 || len(h.inbox.ackedLeases()) != 0 {
 		t.Fatalf("looks %d tasks %d acked %v", calls, len(h.runner.tasks), h.inbox.ackedLeases())
+	}
+}
+
+// A GitHub event for an agent that takes only Slack's events, such as an
+// agy agent a repository's rule still names, gets no task and stays queued.
+func TestTriggerGitHubEventForASlackOnlyAgent(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.t.agents = func() []triggerAgent {
+		return []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: []string{triggerSlack}}}
+	}
+	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
+	if len(h.runner.tasks) != 0 || len(h.inbox.ackedLeases()) != 0 {
+		t.Fatalf("tasks %d acked %v", len(h.runner.tasks), h.inbox.ackedLeases())
 	}
 }
 
@@ -1933,7 +1950,7 @@ func TestTriggerRecordsPostWithLease(t *testing.T) {
 
 // An event goes only to the agent it names, by its ID in the network.
 func TestAgentFor(t *testing.T) {
-	agents := []triggerAgent{{ID: "a", Name: "a"}, {ID: "b", Name: "b"}}
+	agents := []triggerAgent{{ID: "a", Name: "a", Sources: triggerSources}, {ID: "b", Name: "b", Sources: triggerSources}}
 	for _, c := range []struct {
 		agent, want string
 		ok          bool
@@ -1984,11 +2001,18 @@ func TestTriggerPromptSaysWhy(t *testing.T) {
 // Only an agent that runs a trigger's task read-only, confined to its own
 // directory, with none of the owner's configuration and no other agent to
 // call, and that has an ID in the network for the console to name, takes
-// triggers; the node lists no other and says so in its metadata.
+// triggers; the node lists no other and says so in its metadata. An agy
+// agent takes only Slack's: it would start the MCP servers, hooks and
+// plugins of a pull request's repository.
 func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 	safe := agentConfig{Name: "reviewer", UID: "u1", Runtime: "claude", OwnConfig: true, NoNetwork: true}
-	if !takesTriggers(safe) {
-		t.Fatal("isolated agent refused")
+	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) {
+		t.Fatalf("isolated claude agent takes %q", got)
+	}
+	agy := safe
+	agy.Runtime = "agy"
+	if got := triggersOf(agy); !slices.Equal(got, []string{triggerSlack}) {
+		t.Fatalf("isolated agy agent takes %q", got)
 	}
 	dir := t.TempDir()
 	for name, change := range map[string]func(a *agentConfig){
@@ -2009,9 +2033,12 @@ func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 			t.Fatalf("%s: %+v", name, got)
 		}
 	}
-	md := agentActivity{Name: "reviewer", Triggers: true}.serviceMetadata()
+	md := agentActivity{Name: "reviewer", Triggers: triggersOf(safe)}.serviceMetadata()
 	if md[caller.TriggersMetadataKey] != "github,slack" {
 		t.Fatalf("metadata %v", md)
+	}
+	if md := (agentActivity{Name: "reviewer", Triggers: triggersOf(agy)}).serviceMetadata(); md[caller.TriggersMetadataKey] != "slack" {
+		t.Fatalf("metadata of an agy agent: %v", md)
 	}
 	if md := (agentActivity{Name: "reviewer"}).serviceMetadata(); md[caller.TriggersMetadataKey] != "" {
 		t.Fatalf("metadata of an agent that takes none: %v", md)
@@ -2312,7 +2339,9 @@ func TestDiffMark(t *testing.T) {
 // its diff once, and a later event for either finds its own review.
 func TestTriggerReviewsOfOneDiffByEachAgent(t *testing.T) {
 	h := newTriggerHarness(t)
-	h.t.agents = func() []triggerAgent { return append([]triggerAgent{{ID: "checker", Name: "checker"}}, reviewer...) }
+	h.t.agents = func() []triggerAgent {
+		return append([]triggerAgent{{ID: "checker", Name: "checker", Sources: triggerSources}}, reviewer...)
+	}
 	checker := prEvent(2, nil)
 	checker.Agent = "checker"
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil), checker})

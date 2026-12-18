@@ -14,6 +14,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -601,10 +602,10 @@ func (t *triggerInbox) fail(ctx context.Context, ev inboxEvent, code string) {
 }
 
 // agentFor picks the agent ev names, if the node hosts it and it takes
-// events.
+// events of ev's source.
 func agentFor(ev inboxEvent, agents []triggerAgent) (triggerAgent, bool) {
 	for _, a := range agents {
-		if ev.Agent != "" && a.ID == ev.Agent {
+		if ev.Agent != "" && a.ID == ev.Agent && slices.Contains(a.Sources, ev.Source) {
 			return a, true
 		}
 	}
