@@ -363,6 +363,8 @@ agentiscale
 	for name in $names; do
 		stage "$name"
 	done
+	# A rename in this directory that fails right after another succeeded
+	# would leave the first replaced; nothing puts it back.
 	for name in $names; do
 		mv -f "$dir/.$name.new.$$" "$dir/$name" || {
 			unstage

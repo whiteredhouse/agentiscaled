@@ -730,8 +730,8 @@ func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 // tool lists, timeouts and variables, which `codex mcp add` would drop.
 // It changes the file only where the server's own table,
 // [mcp_servers.NAME], has one command line that still starts old's
-// command, and checks with Codex afterwards that the server is old with
-// e's command; otherwise it puts the file back.
+// command, and checks with Codex afterwards that the server starts e's
+// command.
 func (c *codexClient) replace(ctx context.Context, name string, old, e mcpEntry) (string, error) {
 	if c.home == "" {
 		return "", errors.New("Codex's config.toml was not found")
@@ -745,7 +745,13 @@ func (c *codexClient) replace(ctx context.Context, name string, old, e mcpEntry)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}
-	fi, err := os.Stat(path)
+	// Write the file a link points to, as Codex does, so that a
+	// config.toml kept elsewhere, such as in dotfiles, stays linked.
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	fi, err := os.Stat(real)
 	if err != nil {
 		return "", err
 	}
@@ -753,22 +759,20 @@ func (c *codexClient) replace(ctx context.Context, name string, old, e mcpEntry)
 	if err != nil {
 		return "", err
 	}
-	tmp := path + ".agentiscaled.tmp"
+	tmp := real + ".agentiscaled.tmp"
 	if err := os.WriteFile(tmp, after, fi.Mode().Perm()); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := os.Rename(tmp, real); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
-	want := old
-	want.Command = e.Command
+	// The change is checked before it is written (replaceCodexCommand);
+	// Codex reading it back otherwise is reported, and the file is left as
+	// it is now, with whatever else changed it meanwhile.
 	have, err := c.entries(ctx)
-	if got, ok := have[name]; err != nil || !ok || got.Command != want.Command || !slices.Equal(got.Args, want.Args) || !maps.Equal(got.Env, want.Env) {
-		if werr := os.WriteFile(path, before, fi.Mode().Perm()); werr != nil {
-			return "", fmt.Errorf("Codex did not read %q back as changed, and putting %s back failed: %w (the file before: %s)", name, path, werr, backup)
-		}
-		return "", fmt.Errorf("Codex did not read %q back as changed (%v), so %s is as it was", name, err, path)
+	if got, ok := have[name]; err != nil || !ok || got.Command != e.Command {
+		return "", fmt.Errorf("changed the command of %q in %s, but Codex does not read it back so (%v); the file before is %s", name, path, err, backup)
 	}
 	return fmt.Sprintf("%q starts %s now (config.toml before: %s); new Codex sessions have it.", name, e.Command, backup), nil
 }

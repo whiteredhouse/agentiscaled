@@ -356,7 +356,15 @@ func TestOldEntriesStartAgentiscale(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		cfg := filepath.Join(home, "config.toml")
+		// config.toml is a link to a file kept elsewhere, as in dotfiles.
+		dotfiles := filepath.Join(dir, "dotfiles")
+		if err := os.Mkdir(dotfiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(dotfiles, "config.toml")
+		if err := os.Symlink(cfg, filepath.Join(home, "config.toml")); err != nil {
+			t.Fatal(err)
+		}
 		script := "#!/bin/sh\nif grep -q /opt/homebrew/bin/agentiscale " + shellQuote(cfg) + "; then cat " + shellQuote(filepath.Join(dir, "new.json")) + "; else cat " + shellQuote(filepath.Join(dir, "old.json")) + "; fi\n"
 		cmd := filepath.Join(dir, "codex")
 		if err := writeExecutable(cmd, []byte(script), 0o700); err != nil {
@@ -373,6 +381,9 @@ func TestOldEntriesStartAgentiscale(t *testing.T) {
 		want := strings.Replace(before, `command = "/x/agentiscaled" # old`, `command = "/opt/homebrew/bin/agentiscale" # old`, 1)
 		if b, _ := os.ReadFile(cfg); string(b) != want {
 			t.Errorf("config.toml:\n%s\nwant\n%s", b, want)
+		}
+		if fi, err := os.Lstat(filepath.Join(home, "config.toml")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("config.toml is no longer a link: %v", err)
 		}
 	})
 }
