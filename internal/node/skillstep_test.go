@@ -489,6 +489,24 @@ func TestSkillStepInstallsPlugin(t *testing.T) {
 			t.Errorf("output %q", &out)
 		}
 	})
+	t.Run("clients none", func(t *testing.T) {
+		// -clients none keeps MCP servers out, the plugin's too.
+		claudeDir, _ := withSkillHome(t)
+		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
+		s := newSkillStep("none", defaultDataDir())
+		s.install = true
+		var out bytes.Buffer
+		s.run(&out)
+		if !currentSkill(t, claudeDir) {
+			t.Errorf("no copy of the skill with -clients none:\n%s", &out)
+		}
+		if got := claudeCalls(t, calls); strings.Contains(got, "plugin install") {
+			t.Errorf("plugin installed with -clients none:\n%s", got)
+		}
+		if s := newSkillStep(clientsAuto, defaultDataDir()); s.dataDir == "" {
+			t.Error("no plugin with the default clients")
+		}
+	})
 	t.Run("install fails", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, "", "printf 'no network\\n' >&2; exit 1", "")
@@ -604,6 +622,8 @@ func TestSkillStepUpdatesPlugin(t *testing.T) {
 			"plugin update", "does not offer a newer one yet"},
 		{"update fails", "0.34.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "exit 1",
 			"plugin update", "did not update"},
+		{"gone after the update", "0.34.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "have '[]'",
+			"plugin update", "no longer shows it enabled"},
 		{"current", "0.33.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
 		{"newer", "0.32.0", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
 		{"dev build", "dev", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},

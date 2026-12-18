@@ -185,7 +185,11 @@ func updateClaudePlugin(t skillTarget, say func(format string, args ...any)) {
 		say("  Claude Code: the agentiscale plugin is at %s, older than this agentiscaled (%s), and did not update: %v. Run 'claude plugin update %s' later.\n", t.pluginVersion, ReleaseVersion, err, t.pluginID)
 		return
 	}
-	p, _ := claudeAgentiscalePlugin(t.command)
+	p, ok := claudeAgentiscalePlugin(t.command)
+	if !ok {
+		say("  Claude Code: updated the agentiscale plugin, but claude plugin list no longer shows it enabled. Check it with 'claude plugin list'.\n")
+		return
+	}
 	if olderVersion(p.Version, ReleaseVersion) {
 		// The marketplace may not have this release yet.
 		say("  Claude Code: the agentiscale plugin is at %s, older than this agentiscaled (%s); %s does not offer a newer one yet. Run 'claude plugin update %s' later.\n", p.Version, ReleaseVersion, marketplace, t.pluginID)
@@ -213,6 +217,17 @@ type skillStep struct {
 	// server is to reach. Without one Claude Code gets a copy of the
 	// skill, as the other runtimes do.
 	dataDir string
+}
+
+// newSkillStep is up's skill step for the -clients choice and the node's
+// data directory. The plugin adds an MCP server, which -clients none keeps
+// out: then Claude Code gets a copy of the skill alone.
+func newSkillStep(clients, dataDir string) *skillStep {
+	s := &skillStep{targets: skillTargets()}
+	if clients != "none" {
+		s.dataDir = dataDir
+	}
+	return s
 }
 
 // pluginFor tells whether t gets the agentiscale plugin in place of a

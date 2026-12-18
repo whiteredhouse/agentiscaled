@@ -349,7 +349,8 @@ other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
 and hosted agents read them as below.
 
 `up` installs the plugin for Claude Code when it installs the skill (`up
--skill`, or yes to its question): it adds the `whiteredhouse` marketplace and
+-skill`, or yes to its question), unless `-clients none` keeps MCP servers out:
+then Claude Code gets a copy of the skill alone. It adds the `whiteredhouse` marketplace and
 runs `claude plugin install agentiscale@whiteredhouse --scope user`, with
 `--config data_dir=<dir>` for a node outside the default data directory. If that
 fails, or the plugin version the marketplace serves has no `data_dir` setting
