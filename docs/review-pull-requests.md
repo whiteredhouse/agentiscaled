@@ -135,7 +135,8 @@ and the node runs events on, only an agent with its own isolated
 configuration (`-owner-config=false`) and no access to the network's other
 agents (`-network=false`), on a runtime that supports reviews (the
 [runtime standard](runtime-standard.md#features-that-need-rules) lists the
-rules it needs and which runtimes meet them). It runs read-only, without your sign-ins, tools,
+rules it needs and which runtimes meet them; `agentiscaled runtime list`
+shows them under CHANNELS). It runs read-only, without your sign-ins, tools,
 skills or MCP servers, and signs in on its own, apart from you.
 
 The node holds no GitHub token. The control service, which keeps the App's
