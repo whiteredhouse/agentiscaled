@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 
@@ -32,6 +33,11 @@ type agentAccount struct {
 	// profiles holds each agent's profile, by state key, in place of the
 	// data directory.
 	profiles string
+	// runs holds the runs' temporary directories (runTempDir): the node's,
+	// mode 0711, in a parent no other user can change, so that the agent
+	// user can reach a directory handed to it but cannot replace one while
+	// the node still writes to it.
+	runs string
 }
 
 var agentUser atomic.Pointer[agentAccount]
@@ -89,13 +95,97 @@ func useAgentUser(u runproc.User, dataDir string) error {
 	if within(realAbs(u.Home), realAbs(dataDir)) || within(realAbs(dataDir), realAbs(u.Home)) {
 		return fmt.Errorf("-agent-user %s: its home %s and the data directory %s overlap: the agent could read the node's key", u.Name, u.Home, dataDir)
 	}
+	runs, err := makeRunsDir()
+	if err != nil {
+		return fmt.Errorf("-agent-user %s: %w", u.Name, err)
+	}
+	a.runs = runs
 	agentUser.Store(a)
 	if err := makeAgentDir(a.profiles); err != nil {
 		agentUser.Store(nil)
+		os.RemoveAll(runs)
 		return err
 	}
 	runproc.RunAs(u)
 	return nil
+}
+
+// stopAgentUser removes what useAgentUser made for the node's runs, when
+// the node stops.
+func stopAgentUser() {
+	if a := agentUser.Load(); a != nil {
+		os.RemoveAll(a.runs)
+	}
+}
+
+// runTempDir makes a new directory for a run's own files, as os.MkdirTemp
+// does. With an agent user it is in the node's own runs directory, whose
+// entries the agent user cannot replace: in a directory the agent user may
+// write, such as a shared TMPDIR, the agent could swap the run's directory
+// for another while the node writes files to it or hands it over as root.
+func runTempDir(pattern string) (string, error) {
+	dir := ""
+	if a := agentUser.Load(); a != nil {
+		dir = a.runs
+	}
+	return os.MkdirTemp(dir, pattern)
+}
+
+// makeRunsDir makes the node's runs directory: a new one in the system's
+// temporary directory, else /tmp, whichever no other user can change
+// (safeParent), with search but not read or write for others (0711).
+func makeRunsDir() (string, error) {
+	var refused []string
+	for _, d := range []string{os.TempDir(), "/tmp"} {
+		base, err := safeParent(d)
+		if err != nil {
+			refused = append(refused, err.Error())
+			continue
+		}
+		dir, err := os.MkdirTemp(base, "agentiscaled-runs-")
+		if err != nil {
+			return "", err
+		}
+		if err := os.Chmod(dir, 0o711); err != nil {
+			os.RemoveAll(dir)
+			return "", err
+		}
+		return dir, nil
+	}
+	return "", fmt.Errorf("no temporary directory that the agent user cannot change: %s", strings.Join(refused, "; "))
+}
+
+// safeParent gives dir, with its links resolved, if no user other than root
+// and the node's can change its entries, or those of any directory above
+// it: each belongs to root or the node's user and others may not write to
+// it, unless it is sticky (as /tmp is), where they may add entries of their
+// own but not rename or remove the node's.
+func safeParent(dir string) (string, error) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		real, err = filepath.Abs(real)
+	}
+	if err != nil {
+		return "", err
+	}
+	for p := real; ; p = filepath.Dir(p) {
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return "", err
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		switch {
+		case !fi.IsDir() || !ok:
+			return "", fmt.Errorf("%s is not a directory", p)
+		case st.Uid != 0 && int(st.Uid) != os.Geteuid():
+			return "", fmt.Errorf("%s belongs to user %d", p, st.Uid)
+		case fi.Mode().Perm()&0o022 != 0 && fi.Mode()&fs.ModeSticky == 0:
+			return "", fmt.Errorf("other users may change %s", p)
+		}
+		if p == filepath.Dir(p) {
+			return real, nil
+		}
+	}
 }
 
 // keepDataDirOwn makes the data directory the node's alone: owned by the
@@ -175,6 +265,29 @@ func openToAgent(dir string) error {
 		return fmt.Errorf("open %s to the agent user: %w", dir, err)
 	}
 	return os.Chmod(dir, 0o750)
+}
+
+// asAgentCommand is shown, a command line that sets the agent's private
+// profile, as the agent user, if any, must run it: through sudo, with the
+// agent user's home. Without an agent user it is shown unchanged.
+func asAgentCommand(shown string) string {
+	a := agentUser.Load()
+	if a == nil {
+		return shown
+	}
+	return "sudo -u " + shellQuote(a.Name) + " -H env " + shown
+}
+
+// signInLead ends the sentence before the command that signs an agent in
+// to its private profile, saying, with an agent user, which account signs
+// in: that user, in whose home the profile is now, not where a sign-in
+// made before -agent-user is.
+func signInLead() string {
+	a := agentUser.Load()
+	if a == nil {
+		return ": run"
+	}
+	return fmt.Sprintf(". It runs as the agent user %s, whose home holds its profile now: a sign-in made before -agent-user, in the data directory, is not used (copy that profile to the new place and give it to %s, or sign in again). To sign in as %s, run", a.Name, a.Name, a.Name)
 }
 
 // agentHomeDir is the home directory the agents run with: the agent user's,

@@ -1383,7 +1383,7 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		r.copied = true
 	} else {
 		log.Printf("triggers: %s: the repository is not copied for the task: %v", ev.Subject, err)
-		if r.dir, err = os.MkdirTemp("", "agentiscale-pr-"); err != nil {
+		if r.dir, err = runTempDir("agentiscale-pr-"); err != nil {
 			return nil, fmt.Errorf("no directory for the task: %w", err)
 		}
 		if err := openToAgent(r.dir); err != nil {

@@ -518,7 +518,7 @@ func (g githubAPI) checkout(ctx context.Context, tok githubToken, sha string) (s
 		return "", err
 	}
 	defer resp.Body.Close()
-	dir, err := os.MkdirTemp("", "agentiscale-pr-")
+	dir, err := runTempDir("agentiscale-pr-")
 	if err != nil {
 		return "", err
 	}

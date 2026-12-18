@@ -322,7 +322,7 @@ func (r *agyRuntime) networkDir(n *networkAccess, settings []byte) (dir, setting
 	if err != nil {
 		return "", "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
 	}
-	root, err := os.MkdirTemp("", "agentiscale-agy-")
+	root, err := runTempDir("agentiscale-agy-")
 	if err != nil {
 		revoke()
 		return "", "", nil, err

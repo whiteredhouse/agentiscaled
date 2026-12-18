@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
@@ -61,6 +62,7 @@ func useTestAgentUser(t *testing.T) (u runproc.User, dataDir string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		stopAgentUser()
 		agentUser.Store(nil)
 		runproc.RunAsNode()
 	})
@@ -348,5 +350,124 @@ func TestAgentUserCodexSignInIsTheAgents(t *testing.T) {
 	}
 	if !codexSignedIn("", "", policy, env) {
 		t.Fatal("the agent's own sign-in did not count")
+	}
+}
+
+// A parent another user could change is refused, unless it is sticky.
+func TestSafeParent(t *testing.T) {
+	root := t.TempDir()
+	if _, err := safeParent(root); err != nil {
+		t.Skipf("the test's own temporary directory is not safe here: %v", err)
+	}
+	open := filepath.Join(root, "open")
+	sticky := filepath.Join(root, "sticky")
+	for dir, mode := range map[string]fs.FileMode{open: 0o777, sticky: 0o777 | fs.ModeSticky} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, "below"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{open, filepath.Join(open, "below")} {
+		if _, err := safeParent(dir); err == nil || !strings.Contains(err.Error(), "may change") {
+			t.Fatalf("safeParent(%s) = %v", dir, err)
+		}
+	}
+	for _, dir := range []string{sticky, filepath.Join(sticky, "below")} {
+		if got, err := safeParent(dir); err != nil || got != dir {
+			t.Fatalf("safeParent(%s) = %s, %v", dir, got, err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(open, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := safeParent(link); err == nil {
+		t.Fatal("a link to a directory others may change is safe")
+	}
+}
+
+// With the system's temporary directory open to the agent user, a run's
+// directory is made where the agent cannot replace it: in the node's runs
+// directory, which the agent may pass through but not list or change.
+func TestAgentUserRunsDirIsTheNodes(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("agents run as another user only from root")
+	}
+	shared := shortTempDir(t)
+	if err := os.Chmod(shared, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", shared)
+	useTestAgentUser(t)
+	runs := agentUser.Load().runs
+	if within(runs, shared) {
+		t.Fatalf("the runs directory %s is in a directory the agent may change", runs)
+	}
+	fi, err := os.Lstat(runs)
+	if err != nil || fi.Mode().Perm() != 0o711 || fi.Sys().(*syscall.Stat_t).Uid != 0 {
+		t.Fatalf("runs directory %v, %v", fi, err)
+	}
+	dir, err := runTempDir("agentiscale-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(dir) != runs {
+		t.Fatalf("a run's directory is at %s", dir)
+	}
+	writeFiles(t, dir, map[string]string{"a": "node"})
+	for _, script := range []string{"ls " + runs, "mv " + dir + " " + dir + ".x", "mkdir " + filepath.Join(runs, "x"), "cat " + filepath.Join(dir, "a")} {
+		if out, ok := runAsAgent(t, script); ok {
+			t.Fatalf("the agent ran %q: %s", script, out)
+		}
+	}
+	if err := handToAgent(dir); err != nil {
+		t.Fatal(err)
+	}
+	if out, ok := runAsAgent(t, "cat "+filepath.Join(dir, "a")); !ok || out != "node" {
+		t.Fatalf("the agent could not read its run's file: %s", out)
+	}
+	stopAgentUser()
+	if _, err := os.Lstat(runs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the runs directory stays: %v", err)
+	}
+}
+
+// With an agent user, an agent's private profile is in that user's home,
+// and its sign-in is that user's to make: the node says so, and the command
+// it gives runs as that user.
+func TestAgentUserSignInNamesTheAgentUser(t *testing.T) {
+	u, dataDir := useTestAgentUser(t)
+	bin := shortTempDir(t)
+	if err := os.Chmod(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	codex := filepath.Join(bin, "codex")
+	if err := writeExecutable(codex, []byte("#!/bin/sh\necho codex-cli 0.0.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	profile := agentProfileDir(dataDir, "reviewer")
+	_, err := newCodexRuntime(codex, profile, agentPolicy{}, nil)
+	want := "sudo -u nobody -H env CODEX_HOME=" + shellQuote(profile) + " " + shellQuote(codex) + " login"
+	if err == nil || !strings.Contains(err.Error(), "the agent user nobody") || !strings.Contains(err.Error(), "before -agent-user") || !strings.HasSuffix(err.Error(), "\n  "+want) {
+		t.Fatalf("not signed in: %v", err)
+	}
+	cmd, shown := codexLogin(context.Background(), codex, profile, agentPolicy{}, nil)
+	if shown != want || cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential.Uid != u.UID {
+		t.Fatalf("codex login %q, as %+v", shown, cmd.SysProcAttr)
+	}
+	cmd, shown = claudeLogin(context.Background(), "claude", profile, agentPolicy{}, nil)
+	if !strings.HasPrefix(shown, "sudo -u nobody -H env CLAUDE_CONFIG_DIR=") || cmd.SysProcAttr == nil || cmd.SysProcAttr.Credential.Uid != u.UID {
+		t.Fatalf("claude login %q, as %+v", shown, cmd.SysProcAttr)
+	}
+	stopAgentUser()
+	agentUser.Store(nil)
+	runproc.RunAsNode()
+	if _, shown := codexLogin(context.Background(), codex, profile, agentPolicy{}, nil); strings.HasPrefix(shown, "sudo") {
+		t.Fatalf("without an agent user, codex login is %q", shown)
 	}
 }

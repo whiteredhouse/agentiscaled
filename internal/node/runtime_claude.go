@@ -97,14 +97,14 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 	}
 	if policy.OwnerConfig {
 		if !claudeSignedIn(path, profileDir, policy, env) && !claudeEnvSignedIn(policy) {
-			return nil, fmt.Errorf("your Claude Code is not signed in: run\n  %s%s auth login", env.shown(), path)
+			return nil, fmt.Errorf("your Claude Code is not signed in: run\n  %s", asAgentCommand(env.shown()+path+" auth login"))
 		}
 	} else {
 		if err := makeAgentDir(config); err != nil {
 			return nil, err
 		}
 		if !claudeSignedIn(path, profileDir, policy, env) {
-			return nil, fmt.Errorf("the agent's Claude Code is not signed in. With -agent-owner-config=false it signs in apart from your own Claude Code, so that a remote request cannot reach your Claude Code skills, plugins or settings: run\n  CLAUDE_CONFIG_DIR=%s %s auth login", shellQuote(config), shellQuote(path))
+			return nil, fmt.Errorf("the agent's Claude Code is not signed in. With -agent-owner-config=false it signs in apart from your own Claude Code, so that a remote request cannot reach your Claude Code skills, plugins or settings%s\n  %s", signInLead(), asAgentCommand("CLAUDE_CONFIG_DIR="+shellQuote(config)+" "+shellQuote(path)+" auth login"))
 		}
 	}
 	r := &claudeRuntime{command: path, config: config, policy: policy, noPermissionPrompts: noPrompts}
@@ -191,7 +191,8 @@ func claudeLogin(ctx context.Context, command, profileDir string, policy agentPo
 	}
 	cmd := exec.CommandContext(ctx, command, "auth", "login")
 	cmd.Env = append(withoutEnv(os.Environ(), append([]string{"CLAUDE_CONFIG_DIR"}, claudeEnvCredentials...)), "CLAUDE_CONFIG_DIR="+config)
-	return cmd, "CLAUDE_CONFIG_DIR=" + shellQuote(config) + " " + shellQuote(command) + " auth login"
+	runproc.AsRunUser(cmd)
+	return cmd, asAgentCommand("CLAUDE_CONFIG_DIR=" + shellQuote(config) + " " + shellQuote(command) + " auth login")
 }
 
 // Skills lists the skills Claude Code loads from the directory: those in
@@ -577,7 +578,7 @@ func claudeMCPConfig(n *networkAccess, gh *githubAccess) (path string, allowed [
 		}
 		allowed = append(allowed, "mcp__"+githubServerName)
 	}
-	dir, err := os.MkdirTemp("", "agentiscale-claude-")
+	dir, err := runTempDir("agentiscale-claude-")
 	if err != nil {
 		revoke()
 		return "", nil, nil, err

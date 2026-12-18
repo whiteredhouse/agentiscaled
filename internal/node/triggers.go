@@ -662,6 +662,13 @@ func (t *triggerInbox) run(ctx context.Context) {
 		var refused *inboxError
 		switch {
 		case ctx.Err() != nil:
+			// The node is stopping, maybe after the pull leased events:
+			// they go back to the queue now, not when their leases end,
+			// which would cost each an attempt.
+			if len(events) > 0 {
+				log.Printf("triggers: stopping; giving %d events back", len(events))
+				t.returnUnhandled(ctx, events)
+			}
 			return
 		case errors.As(err, &refused) && refused.gone():
 			// The node's own watch halts it; no event is for it now, and

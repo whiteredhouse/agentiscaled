@@ -293,7 +293,7 @@ func (r *opencodeRuntime) networkConfig(n *networkAccess) (config string, cleanu
 	if err != nil {
 		return "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
 	}
-	root, err := os.MkdirTemp("", "agentiscale-opencode-")
+	root, err := runTempDir("agentiscale-opencode-")
 	if err != nil {
 		revoke()
 		return "", nil, err

@@ -224,7 +224,7 @@ func (r *grokRuntime) Run(ctx context.Context, dir string, req taskRequest) (tur
 			return turnResult{}, err
 		}
 	}
-	work, err := os.MkdirTemp("", "agentiscale-grok-")
+	work, err := runTempDir("agentiscale-grok-")
 	if err != nil {
 		return turnResult{}, err
 	}

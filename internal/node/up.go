@@ -201,6 +201,7 @@ func RunSaved(ctx context.Context, args []string) error {
 		if err := useAgentUser(u, *dataDir); err != nil {
 			return err
 		}
+		defer stopAgentUser()
 		log.Printf("agents run as %s (uid %d); their profiles are in %s", u.Name, u.UID, agentUser.Load().profiles)
 	}
 	if s, err = saveAgentUIDs(*dataDir, s); err != nil {

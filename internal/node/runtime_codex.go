@@ -74,14 +74,14 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	}
 	if policy.OwnerConfig {
 		if !codexSignedIn(path, profileDir, policy, env) && !codexEnvSignedIn(policy) {
-			return nil, fmt.Errorf("your Codex is not signed in (CODEX_HOME %s): run\n  %s%s login", home, env.shown(), path)
+			return nil, fmt.Errorf("your Codex is not signed in (CODEX_HOME %s): run\n  %s", home, asAgentCommand(env.shown()+path+" login"))
 		}
 	} else {
 		if err := makeAgentDir(filepath.Join(home, "home")); err != nil {
 			return nil, err
 		}
 		if !codexSignedIn(path, profileDir, policy, env) {
-			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  CODEX_HOME=%s %s login", shellQuote(home), shellQuote(path))
+			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings%s\n  %s", signInLead(), asAgentCommand("CODEX_HOME="+shellQuote(home)+" "+shellQuote(path)+" login"))
 		}
 	}
 	r := &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}
@@ -153,7 +153,8 @@ func codexLogin(ctx context.Context, command, profileDir string, policy agentPol
 	}
 	cmd := exec.CommandContext(ctx, command, "login")
 	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
-	return cmd, "CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login"
+	runproc.AsRunUser(cmd)
+	return cmd, asAgentCommand("CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login")
 }
 
 // codexInstallDir is the directory that holds the Codex executable at path
@@ -380,7 +381,7 @@ func (r *codexRuntime) skillRules() codexSkillRules {
 //     other. The run ends with an answer in turnSchema (--output-schema),
 //     and the caller's answer to a question resumes the session.
 func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
-	tmp, err := os.MkdirTemp("", "agentiscale-codex-")
+	tmp, err := runTempDir("agentiscale-codex-")
 	if err != nil {
 		return turnResult{}, err
 	}
