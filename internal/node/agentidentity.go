@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/libp2p/go-libp2p/core/crypto"
 )
 
 // A hosted agent calls other agents as itself, not as its node. For each
@@ -95,7 +93,7 @@ var errNoAgentID = errors.New("the agent has no ID in the network, so it gets no
 // agentIdentity keeps a credential for each agent the node serves.
 type agentIdentity struct {
 	control, network string
-	priv             crypto.PrivKey
+	priv             signer
 	peer             string
 	// agents lists the IDs of the agents the node serves now.
 	agents func() []string
@@ -151,7 +149,7 @@ func (i *agentIdentity) decide(node bool, why error) {
 
 // newAgentIdentity is nil, and so off, without a control service or a
 // network to ask.
-func newAgentIdentity(control, network string, priv crypto.PrivKey, peer string, agents func() []string, exchange func(context.Context, string) (agentCredential, error)) *agentIdentity {
+func newAgentIdentity(control, network string, priv signer, peer string, agents func() []string, exchange func(context.Context, string) (agentCredential, error)) *agentIdentity {
 	if control == "" || network == "" || priv == nil {
 		return nil
 	}

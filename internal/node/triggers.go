@@ -131,8 +131,32 @@ func takesTriggers(a agentConfig) bool {
 type inboxClient struct {
 	control string
 	network string
-	priv    crypto.PrivKey
-	http    *http.Client
+	// priv signs for the node: its key, or what signs with it elsewhere
+	// (linkSigner), when peer names the node.
+	priv signer
+	peer string
+	http *http.Client
+}
+
+// signer signs with the node's key.
+type signer interface {
+	Sign(data []byte) ([]byte, error)
+}
+
+// peerID is the node the client signs for.
+func (c inboxClient) peerID() (string, error) {
+	if c.peer != "" {
+		return c.peer, nil
+	}
+	key, ok := c.priv.(crypto.PrivKey)
+	if !ok {
+		return "", errors.New("the inbox client has no peer ID")
+	}
+	pid, err := peer.IDFromPrivateKey(key)
+	if err != nil {
+		return "", err
+	}
+	return pid.String(), nil
 }
 
 // inboxLease names one lease of an event: the event and the attempt the
@@ -247,16 +271,16 @@ func (c inboxClient) call(ctx context.Context, path string, payload func(peerID 
 // request is the request call sends: body, with the fields of the node's
 // signature of payload, posted to path.
 func (c inboxClient) request(ctx context.Context, path string, payload func(peerID string, unixMs int64) []byte, body map[string]any) (*http.Request, error) {
-	pid, err := peer.IDFromPrivateKey(c.priv)
+	pid, err := c.peerID()
 	if err != nil {
 		return nil, err
 	}
 	ts := time.Now().UnixMilli()
-	sig, err := c.priv.Sign(payload(pid.String(), ts))
+	sig, err := c.priv.Sign(payload(pid, ts))
 	if err != nil {
 		return nil, err
 	}
-	req := map[string]any{"network_id": c.network, "peer_id": pid.String(), "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
+	req := map[string]any{"network_id": c.network, "peer_id": pid, "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
 	for k, v := range body {
 		req[k] = v
 	}

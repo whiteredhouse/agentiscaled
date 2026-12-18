@@ -93,6 +93,14 @@ func main() {
 			return
 		case "run":
 			err = node.RunSaved(ctx, args)
+		case "exec":
+			// Not listed: a node whose presence is elsewhere starts it
+			// for each task.
+			if err := node.RunExec(ctx, args); err != nil {
+				log.Print(err)
+				os.Exit(node.ExecExitCode(err))
+			}
+			return
 		case "network-bridge":
 			// Not listed: an agy, opencode or grok run starts it to reach the network.
 			err = node.RunNetworkBridge(ctx, args, os.Stdin, os.Stdout)
