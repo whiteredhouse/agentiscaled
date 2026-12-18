@@ -281,6 +281,11 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if loadDrain(drainPath(dataAbs, key)) != nil {
 		fmt.Fprintf(out, "It is still drained; 'agentiscaled agent undrain %s' lets it take new tasks.\n", a.Name)
 	}
+	// The console's channel rules name the agent by its ID, which the
+	// change keeps; they send it nothing once it takes no events.
+	if takesTriggers(old) && !takesTriggers(a) {
+		fmt.Fprintf(out, "Agent %q no longer takes GitHub or Slack events: only claude and codex agents with -owner-config=false -network=false do. Its rules on the console's Channels page send it nothing until the agent takes them again or the rules name another agent.\n", a.Name)
+	}
 	return nil
 }
 

@@ -863,6 +863,35 @@ func TestAgentNetworkSetting(t *testing.T) {
 	}
 }
 
+// A change that stops an agent taking channel events says so, since the
+// console's rules for it then send it nothing; one that keeps it says nothing.
+func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	// The isolated agent's own Codex sign-in.
+	write(t, filepath.Join(agentStateDir(def, "helper"), "profile", "auth.json"), "{}")
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-owner-config=false", "-network=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); !takesTriggers(s.Agents[0]) {
+		t.Fatalf("an isolated codex agent without the network takes no events: %+v", s.Agents[0])
+	}
+	var out bytes.Buffer
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-dir-skills=false"}, &out); err != nil {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	if strings.Contains(out.String(), "no longer takes") {
+		t.Errorf("a change that keeps events:\n%s", &out)
+	}
+	out.Reset()
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-network"}, &out); err != nil {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	if !strings.Contains(out.String(), `Agent "helper" no longer takes GitHub or Slack events`) {
+		t.Errorf("a change that stops events:\n%s", &out)
+	}
+}
+
 // -model is saved with the agent, which agent list shows, and agent set
 // changes or clears it; a runtime that cannot take one refuses it
 // (RT-CFG-4).
