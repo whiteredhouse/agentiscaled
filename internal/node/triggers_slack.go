@@ -164,8 +164,7 @@ func (t *triggerInbox) handleSlack(ctx context.Context, ev inboxEvent) {
 		t.skip(ctx, ev, "posted_earlier", "an earlier attempt posted the answer")
 		return
 	}
-	if _, ok := agentFor(ev, t.agents()); !ok {
-		t.retry(ctx, ev, "its agent takes no events here now")
+	if !t.agentTakes(ctx, ev) {
 		return
 	}
 	if kept := t.slackKept(ev); kept.answer != "" {

@@ -420,10 +420,10 @@ type agentService struct {
 	// id is the agent's ID in the network (agentConfig.UID), which a
 	// rename keeps, for its service metadata; "" for none.
 	id string
-	// takesTriggers says the node lets the agent take trigger events
-	// (takesTriggers): it starts a task that says it comes from a trigger
-	// (caller.TriggerMetadataKey) only then.
-	takesTriggers bool
+	// triggers are the trigger sources whose events the node lets the
+	// agent take (triggersOf): it starts a task that says it comes from a
+	// trigger (caller.TriggerMetadataKey) only of one of them.
+	triggers []string
 }
 
 type agentRun struct {
@@ -521,7 +521,9 @@ func (s *agentService) takesTriggerOf(md map[string]any) bool {
 		return true
 	}
 	id, _ := md[caller.TriggerAgentMetadataKey].(string)
-	return s.takesTriggers && s.id != "" && id == s.id
+	trigger, _ := md[caller.TriggerMetadataKey].(string)
+	source, _, _ := strings.Cut(trigger, ":")
+	return slices.Contains(s.triggers, source) && s.id != "" && id == s.id
 }
 
 // busy reports whether the agent runs a task, so it refuses a new one.
@@ -1277,9 +1279,10 @@ type agentActivity struct {
 	// ID is the node's ID for the agent, which a rename keeps. Only the
 	// service metadata carries it.
 	ID string `json:"-"`
-	// Triggers says the agent takes trigger events. Only the service
-	// metadata carries it, for the owner's console to offer the agent.
-	Triggers bool `json:"-"`
+	// Triggers are the trigger sources whose events the agent takes. Only
+	// the service metadata carries them, for the owner's console to offer
+	// the agent.
+	Triggers []string `json:"-"`
 }
 
 const (
@@ -1324,7 +1327,7 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.takesTriggers}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.triggers}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1383,8 +1386,8 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	if caller.ValidRuntime(a.Runtime) {
 		md[caller.RuntimeMetadataKey] = a.Runtime
 	}
-	if a.Triggers {
-		md[caller.TriggersMetadataKey] = caller.TriggerSourceGitHub + "," + caller.TriggerSourceSlack
+	if len(a.Triggers) > 0 {
+		md[caller.TriggersMetadataKey] = strings.Join(a.Triggers, ",")
 	}
 	// "" says the agent runs its runtime's default model, so the key is
 	// there even then: only a node too old to say leaves it out, and so
