@@ -369,9 +369,16 @@ func TestNewAgyRuntimeOwnConfiguration(t *testing.T) {
 	}
 	os.Remove(record + ".keyring")
 
+	// The sign-in may open the owner's browser on their display.
+	t.Setenv("DISPLAY", ":7")
+	t.Setenv("XAUTHORITY", "")
 	cmd, shown := agyLogin(context.Background(), command, profile, own, nil)
-	if !slices.Equal(cmd.Args[1:], []string{"login"}) || cmd.Dir != home || !slices.Contains(cmd.Env, "HOME="+home) || !slices.Contains(cmd.Env, agyFileTokenEnv+"=1") {
+	if !slices.Equal(cmd.Args[1:], []string{"login"}) || cmd.Dir != home || !slices.Contains(cmd.Env, "HOME="+home) || !slices.Contains(cmd.Env, agyFileTokenEnv+"=1") ||
+		!slices.Contains(cmd.Env, "DISPLAY=:7") || !slices.Contains(cmd.Env, "XAUTHORITY="+filepath.Join(os.Getenv("HOME"), ".Xauthority")) || slices.Contains(cmd.Env, "GEMINI_API_KEY=owner-key") {
 		t.Errorf("login %q in %s with %q", cmd.Args, cmd.Dir, cmd.Env)
+	}
+	if slices.Contains(agyEnv(os.Environ(), home), "DISPLAY=:7") {
+		t.Error("a run gets the owner's display")
 	}
 	if want := "HOME=" + shellQuote(home) + " " + agyFileTokenEnv + "=1 " + shellQuote(command) + " login"; shown != want {
 		t.Errorf("login shown as %q, want %q", shown, want)
@@ -413,6 +420,9 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 	}
 	dataDir := t.TempDir()
 	home := filepath.Join(agentProfileDir(dataDir, "a"), "home")
+	// A temporary directory that does not hold the agent's directory.
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
 	r := &agyRuntime{command: command, bridge: "/opt/agentiscaled", home: home, dataDir: dataDir}
 	settings := func() (deny, allow []string, nonWorkspace any) {
 		t.Helper()
@@ -451,8 +461,18 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 			t.Errorf("deny %q lacks %q", deny, want)
 		}
 	}
-	if realTmp, _ := filepath.EvalSymlinks(os.TempDir()); !within(dir, os.TempDir()) && !slices.Contains(deny, "read_file("+realTmp+")") {
+	realTmp, _ := filepath.EvalSymlinks(tmp)
+	if !slices.Contains(deny, "read_file("+realTmp+")") {
 		t.Errorf("deny %q lets the run read the temporary directory", deny)
+	}
+	// The run's settings are in the agent's profile, which the run may not
+	// read, not in the temporary directory.
+	if f, _ := argAfter(args, "--settings"); !within(f, filepath.Dir(home)) {
+		t.Errorf("--settings %s, want a file in the agent's profile", f)
+	}
+	// An agent's directory in the temporary directory can read it.
+	if d := r.readOnlyPermissions(filepath.Join(tmp, "agent"))["deny"].([]any); slices.Contains(d, any("read_file("+realTmp+")")) {
+		t.Errorf("deny %q closes the temporary directory that holds the agent's directory", d)
 	}
 	if len(allow) != 0 || nonWorkspace != false {
 		t.Errorf("allow %q, allowNonWorkspaceAccess %v", allow, nonWorkspace)
@@ -468,8 +488,8 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := argAfter(fakeArgs(t, record), "--add-dir"); !ok {
-		t.Error("run with the network has no --add-dir")
+	if added, ok := argAfter(fakeArgs(t, record), "--add-dir"); !ok || !within(added, filepath.Dir(home)) {
+		t.Errorf("run with the network: --add-dir %q, want a folder in the agent's profile", added)
 	}
 	deny, allow, _ = settings()
 	if !slices.Contains(deny, "command(*)") || len(allow) != len(agyNetworkTools) || slices.Contains(allow, "command(go test)") {

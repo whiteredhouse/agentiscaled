@@ -86,6 +86,7 @@ func agyEnv(environ []string, home string) []string {
 		"LANG": true, "TERM": true, "TZ": true,
 		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
 		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "AGY_CA_CERT": true,
+		"AGY_CLI_DISABLE_AUTO_UPDATE": true,
 	}
 	env := []string{"HOME=" + home, agyFileTokenEnv + "=1"}
 	for _, kv := range environ {
@@ -146,9 +147,30 @@ func agyLogin(ctx context.Context, command, profileDir string, policy agentPolic
 		home = filepath.Join(profileDir, "home")
 	}
 	cmd := exec.CommandContext(ctx, command, "login")
-	cmd.Env = agyEnv(os.Environ(), home)
+	cmd.Env = agyLoginEnv(os.Environ(), home)
 	cmd.Dir = home
 	return cmd, "HOME=" + shellQuote(home) + " " + agyFileTokenEnv + "=1 " + shellQuote(command) + " login"
+}
+
+// agyLoginEnv is agyEnv with what the sign-in needs to open the owner's
+// browser on a Linux desktop: the display, the session bus and the browser
+// the owner chose. The X authority file stays the owner's, which the agent's
+// HOME would hide. Without a display, agy prints the address to open and
+// asks for the code instead.
+func agyLoginEnv(environ []string, home string) []string {
+	env := agyEnv(environ, home)
+	for _, kv := range environ {
+		switch k, _, _ := strings.Cut(kv, "="); k {
+		case "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "BROWSER", "XAUTHORITY":
+			env = append(env, kv)
+		}
+	}
+	if os.Getenv("DISPLAY") != "" && os.Getenv("XAUTHORITY") == "" {
+		if owner, err := os.UserHomeDir(); err == nil {
+			env = append(env, "XAUTHORITY="+filepath.Join(owner, ".Xauthority"))
+		}
+	}
+	return env
 }
 
 func newAgyRuntime(command, profileDir string, policy agentPolicy, _ ownerSettings) (runtime, error) {
@@ -456,7 +478,8 @@ func (r *agyRuntime) prompt(req taskRequest) string {
 	return p
 }
 
-// runDir makes, in a folder readable only by the owner, the run's settings,
+// runDir makes, in a folder readable only by the owner (in the temporary
+// directory, or with home in the agent's profile), the run's settings,
 // which are kept out of the process list (settingsFile), and with n the
 // folder from which the run starts the network bridge (dir):
 // .agents/mcp_config.json naming the bridge, and the file it reads a fresh
@@ -464,6 +487,13 @@ func (r *agyRuntime) prompt(req taskRequest) string {
 // workspace. cleanup revokes the ticket and the bearer it redeemed, and
 // removes both.
 func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFile string, cleanup func(), err error) {
+	// A run with the agent's own configuration has it in the agent's
+	// profile, in the node's data directory, which the run may not read
+	// (readOnlyPermissions); agy still starts the bridge from there.
+	parent := ""
+	if r.home != "" {
+		parent = filepath.Dir(r.home)
+	}
 	revoke := func() {}
 	var ticket string
 	if n != nil {
@@ -474,7 +504,13 @@ func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFil
 			return "", "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
 		}
 	}
-	root, err := os.MkdirTemp("", "agentiscale-agy-")
+	if parent != "" {
+		err = os.MkdirAll(parent, 0o700)
+	}
+	var root string
+	if err == nil {
+		root, err = os.MkdirTemp(parent, "agentiscale-agy-")
+	}
 	if err != nil {
 		revoke()
 		return "", "", nil, err
@@ -514,26 +550,28 @@ func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFil
 // configuration: it reads the agent's directory and changes nothing. agy
 // lets a run read its workspace and the temporary directory; these rules
 // deny writes and edits, commands and scripts, web pages and the browser,
-// and reads of the node's data directory and, unless dir is in it, the
-// temporary directory, where the node keeps other runs' files. agy reads
-// nothing else outside its workspace without asking, and a headless run
-// cannot ask. A deny rule wins over any allow, and agy resolves a path
-// before it matches one.
+// and reads of the node's data directory, where the run's own settings and
+// network ticket are too (runDir), and of the temporary directory, where
+// other runs keep files, unless dir is in it. agy reads nothing else
+// outside its workspace without asking, and a headless run cannot ask. A
+// deny rule wins over any allow, and agy resolves a path before it matches
+// one. agy's web search, which Google runs for the model, has no rule.
 func (r *agyRuntime) readOnlyPermissions(dir string) map[string]any {
 	deny := []any{"write_file(*)", "command(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)"}
+	resolved := func(p string) string {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return real
+		}
+		return p
+	}
+	if r.dataDir != "" {
+		deny = append(deny, "read_file("+resolved(r.dataDir)+")")
+	}
+	realDir := resolved(dir)
 	var closed []string
-	for _, d := range []string{r.dataDir, os.TempDir(), "/tmp"} {
-		if d == "" {
-			continue
-		}
-		if real, err := filepath.EvalSymlinks(d); err == nil {
-			d = real
-		}
-		realDir := dir
-		if real, err := filepath.EvalSymlinks(dir); err == nil {
-			realDir = real
-		}
-		if d != r.dataDir && within(realDir, d) || slices.Contains(closed, d) {
+	for _, d := range []string{os.TempDir(), "/tmp"} {
+		d = resolved(d)
+		if within(realDir, d) || slices.Contains(closed, d) {
 			continue
 		}
 		closed = append(closed, d)
