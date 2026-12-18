@@ -880,20 +880,22 @@ func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
 	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-dir-skills=false"}, &out); err != nil {
 		t.Fatalf("set: %v\n%s", err, &out)
 	}
-	if strings.Contains(out.String(), "no longer takes") {
+	if strings.Contains(out.String(), "no longer") {
 		t.Errorf("a change that keeps events:\n%s", &out)
 	}
 	out.Reset()
 	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-network"}, &out); err != nil {
 		t.Fatalf("set: %v\n%s", err, &out)
 	}
-	if !strings.Contains(out.String(), `Agent "helper" no longer takes GitHub or Slack events`) {
-		t.Errorf("a change that stops events:\n%s", &out)
+	// The node runs in the foreground and is not running, so the agent
+	// keeps taking events until it starts.
+	if !strings.Contains(out.String(), `Agent "helper" takes GitHub or Slack events until the node next starts, then no longer`) {
+		t.Errorf("a change that stops events when the node next starts:\n%s", &out)
 	}
 }
 
 // The note names only the channels an agent lost, and none when it lost
-// none.
+// none; until the node serves the change, it says the agent stops then.
 func TestLostTriggersNote(t *testing.T) {
 	both := []string{triggerGitHub, triggerSlack}
 	for _, tc := range []struct {
@@ -906,10 +908,14 @@ func TestLostTriggersNote(t *testing.T) {
 		{both, []string{triggerSlack}, "no longer takes GitHub events", "Slack"},
 		{both, []string{triggerGitHub}, "Its Slack rules", "GitHub"},
 	} {
-		got := lostTriggersNote("helper", tc.before, tc.after)
+		got := lostTriggersNote("helper", tc.before, tc.after, true)
 		if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) || tc.not != "" && strings.Contains(got, tc.not) {
 			t.Errorf("%v -> %v: %q, want %q without %q", tc.before, tc.after, got, tc.want, tc.not)
 		}
+	}
+	later := lostTriggersNote("helper", both, []string{triggerSlack}, false)
+	if !strings.Contains(later, `Agent "helper" takes GitHub events until the node next starts, then no longer`) || strings.Contains(later, "no longer takes") || strings.Contains(later, "Slack") {
+		t.Errorf("before the node serves the change: %q", later)
 	}
 }
 

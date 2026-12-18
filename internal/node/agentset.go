@@ -282,8 +282,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "It is still drained; 'agentiscaled agent undrain %s' lets it take new tasks.\n", a.Name)
 	}
 	// The console's channel rules name the agent by its ID, which the
-	// change keeps; they send it nothing for a channel it no longer takes.
-	if note := lostTriggersNote(a.Name, triggersOf(old), triggersOf(a)); note != "" {
+	// change keeps; they send it nothing for a channel it no longer takes,
+	// from when the node serves the change.
+	if note := lostTriggersNote(a.Name, triggersOf(old), triggersOf(a), live); note != "" {
 		fmt.Fprintln(out, note)
 	}
 	return nil
@@ -297,9 +298,11 @@ var triggerSourceNames = map[string]string{
 
 // lostTriggersNote says which trigger sources agent name took before a
 // change (before) and takes no longer (after), as triggersOf gives them,
-// or "" when it lost none. It names no runtime: which runtimes take which
-// channel is the standard's (channelRules, runtimeRules).
-func lostTriggersNote(name string, before, after []string) string {
+// or "" when it lost none. Until the node serves the change (live false)
+// the agent still takes them, so the note says it stops when the node next
+// starts. It names no runtime: which runtimes take which channel is the
+// standard's (channelRules, runtimeRules).
+func lostTriggersNote(name string, before, after []string, live bool) string {
 	var lost []string
 	for _, source := range before {
 		if !slices.Contains(after, source) {
@@ -309,8 +312,12 @@ func lostTriggersNote(name string, before, after []string) string {
 	if len(lost) == 0 {
 		return ""
 	}
-	channels := strings.Join(lost, " or ")
-	return fmt.Sprintf("Agent %q no longer takes %s events: an agent takes them only with -owner-config=false -network=false, on a runtime that meets what the runtime standard asks of them. Its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, strings.Join(lost, " and "))
+	channels, rules := strings.Join(lost, " or "), strings.Join(lost, " and ")
+	const why = "an agent takes them only with -owner-config=false -network=false, on a runtime that meets what the runtime standard asks of them."
+	if !live {
+		return fmt.Sprintf("Agent %q takes %s events until the node next starts, then no longer: %s From then on its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
+	}
+	return fmt.Sprintf("Agent %q no longer takes %s events: %s Its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
 }
 
 // busyAgentsError says which agents of the node running from dataDir, of
