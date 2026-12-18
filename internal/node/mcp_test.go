@@ -18,7 +18,7 @@ import (
 )
 
 // A client speaking MCP over stdio reaches the tools of a Streamable HTTP
-// server on a Unix socket through `agentiscaled mcp`, for a session of
+// server on a Unix socket through `agentiscale mcp`, for a session of
 // several requests, with the bridge's shorter descriptions and instructions.
 func TestMCPBridgeReachesTheNodeOverItsSocket(t *testing.T) {
 	t.Parallel()

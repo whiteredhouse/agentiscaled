@@ -1,6 +1,7 @@
 # The agentiscaled container image (ghcr.io/whiteredhouse/agentiscaled).
 # GoReleaser builds it from the release binaries: it puts each platform's
-# binary at $TARGETPLATFORM/agentiscaled in the build context. The final
+# binaries at $TARGETPLATFORM/agentiscaled and $TARGETPLATFORM/agentiscale
+# (the client) in the build context. The final
 # stage only copies files, so a multi-platform build needs no emulation.
 
 # CA certificates and the node's user, prepared on the build machine.
@@ -21,6 +22,7 @@ COPY --from=base /etc/passwd /etc/group /etc/
 COPY --from=base /out/home/ /home/
 COPY LICENSE NOTICE /usr/share/doc/agentiscaled/
 COPY $TARGETPLATFORM/agentiscaled /usr/bin/agentiscaled
+COPY $TARGETPLATFORM/agentiscale /usr/bin/agentiscale
 USER 65532:65532
 ENV HOME=/home/agentiscaled
 WORKDIR /home/agentiscaled

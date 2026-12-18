@@ -339,31 +339,53 @@ install_binary() {
 	fetch "$releases/download/$version/checksums.txt" "$tmp/checksums.txt"
 	fetch "$releases/download/$version/$archive" "$tmp/$archive"
 	verify "$archive"
-	# -d follows a symlink: mv would put the binary inside a linked directory.
-	if [ -d "$dir/agentiscaled" ]; then
-		fail "$dir/agentiscaled is a directory; move it away or pass another -dir"
+	# Releases before the client split have no agentiscale.
+	listing=$(tar -tzf "$tmp/$archive") || fail "couldn't read $archive"
+	case "
+$listing
+" in
+	*"
+agentiscale
+"*) names="agentiscale agentiscaled" ;;
+	*) names=agentiscaled ;;
+	esac
+	for name in $names; do
+		# -d follows a symlink: mv would put the binary inside a linked directory.
+		if [ -d "$dir/$name" ]; then
+			fail "$dir/$name is a directory; move it away or pass another -dir"
+		fi
+	done
+	# shellcheck disable=SC2086 # names are words
+	tar -xzf "$tmp/$archive" -C "$tmp" $names || fail "couldn't unpack $names from $archive"
+	# The client goes first: once agentiscaled is replaced, the agentiscale
+	# next to it is the one of its release.
+	for name in $names; do
+		place "$name"
+	done
+	report "$dir/agentiscaled"
+	if [ "$os" = darwin ] && command -v brew >/dev/null 2>&1; then
+		echo "Homebrew is installed: to have brew upgrade keep agentiscaled current, remove $names from $dir and run"
+		echo "  brew install whiteredhouse/tap/agentiscaled"
 	fi
-	tar -xzf "$tmp/$archive" -C "$tmp" agentiscaled || fail "couldn't unpack agentiscaled from $archive"
-	chmod 755 "$tmp/agentiscaled"
+}
+
+# place NAME puts the unpacked binary NAME in dir.
+place() {
+	chmod 755 "$tmp/$1"
 	# Copy next to the target, check that the copy runs there, then rename
 	# it over the target: a binary that doesn't run never replaces a working
 	# one, a running node keeps its old binary, and nothing ever sees a
 	# half-written file.
-	staged="$dir/.agentiscaled.new.$$"
-	cp "$tmp/agentiscaled" "$staged" || fail "couldn't write to $dir"
+	staged="$dir/.$1.new.$$"
+	cp "$tmp/$1" "$staged" || fail "couldn't write to $dir"
 	if ! out=$("$staged" version 2>&1); then
 		rm -f "$staged"
-		fail "the downloaded agentiscaled doesn't run here, so $dir/agentiscaled is unchanged: $(printf '%s\n' "$out" | head -n 1)"
+		fail "the downloaded $1 doesn't run here, so $dir/$1 is unchanged: $(printf '%s\n' "$out" | head -n 1)"
 	fi
-	mv -f "$staged" "$dir/agentiscaled" || {
+	mv -f "$staged" "$dir/$1" || {
 		rm -f "$staged"
-		fail "couldn't replace $dir/agentiscaled"
+		fail "couldn't replace $dir/$1"
 	}
-	report "$dir/agentiscaled"
-	if [ "$os" = darwin ] && command -v brew >/dev/null 2>&1; then
-		echo "Homebrew is installed: to have brew upgrade keep agentiscaled current, remove $dir/agentiscaled and run"
-		echo "  brew install whiteredhouse/tap/agentiscaled"
-	fi
 }
 
 # report BINARY says what was installed and whether `agentiscaled` runs it.

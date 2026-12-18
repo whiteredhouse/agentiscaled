@@ -47,7 +47,7 @@ func TestGrokRuntimeRunsATurn(t *testing.T) {
 	dir := t.TempDir()
 	command, record := fakeGrok(t, t.TempDir(), fakeOutput{Out: grokTurnEvents})
 	var steps []string
-	r := &grokRuntime{command: command, cli: "/bin/agentiscaled"}
+	r := &grokRuntime{command: command, cli: "/bin/agentiscale"}
 	t.Setenv(networkTokenEnv, "leaked")
 	out, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Review main.go",
 		Progress: func(step string) { steps = append(steps, step) }})
@@ -273,7 +273,7 @@ func TestGrokRuntimeNetworkOnBackgroundService(t *testing.T) {
 
 	// A network turn after an update to grok 2 fails before grok runs.
 	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) { return "turn-bearer", func() {}, nil }}
-	r := &grokRuntime{command: command, cli: "/opt/agentiscaled"}
+	r := &grokRuntime{command: command, cli: "/opt/agentiscale"}
 	_, err = r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access})
 	wantErr(t, err)
 	if _, err := os.Stat(record + ".args"); !errors.Is(err, os.ErrNotExist) {
@@ -351,7 +351,7 @@ func TestGrokProgress(t *testing.T) {
 	}
 }
 
-// With the network, the run may run this agentiscaled's network and task
+// With the network, the run may run agentiscale's network and task
 // commands without asking, and only those by this rule; its environment
 // has the turn's network for them, and the prompt names them. Without it,
 // none of that, also when the node itself runs in a turn's environment.
@@ -364,7 +364,7 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) {
 		return "turn-bearer", func() { revoked = true }, nil
 	}}
-	r := &grokRuntime{command: command, cli: "/opt/agentiscale/bin/agentiscaled"}
+	r := &grokRuntime{command: command, cli: "/opt/agentiscale/bin/agentiscale"}
 	if _, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access}); err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 		t.Error("the turn's bearer outlived the turn")
 	}
 	args := fakeArgs(t, record)
-	if allow := argsAfter(args, "--allow"); !slices.Equal(allow, []string{"Bash(/opt/agentiscale/bin/agentiscaled network agent list:*)", "Bash(/opt/agentiscale/bin/agentiscaled network agent card:*)", "Bash(/opt/agentiscale/bin/agentiscaled task:*)"}) {
+	if allow := argsAfter(args, "--allow"); !slices.Equal(allow, []string{"Bash(/opt/agentiscale/bin/agentiscale network agent list:*)", "Bash(/opt/agentiscale/bin/agentiscale network agent card:*)", "Bash(/opt/agentiscale/bin/agentiscale task:*)"}) {
 		t.Errorf("--allow %q", allow)
 	}
 	if slices.Contains(args, "--agent") {
@@ -391,7 +391,7 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 		t.Error("the node's own turn reached grok")
 	}
 	prompt := readRecord(t, record+".prompt")
-	for _, want := range []string{"<network>", "/opt/agentiscale/bin/agentiscaled network agent list -json", "/opt/agentiscale/bin/agentiscaled task send -timeout 2m AGENT", "no pipes"} {
+	for _, want := range []string{"<network>", "/opt/agentiscale/bin/agentiscale network agent list -json", "/opt/agentiscale/bin/agentiscale task send -timeout 2m AGENT", "no pipes"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("the prompt lacks %q:\n%s", want, prompt)
 		}
@@ -413,18 +413,18 @@ func TestGrokRuntimeNetwork(t *testing.T) {
 }
 
 // grok's allow rule matches only a program written without quotes, so a
-// network turn of an agentiscaled whose path has a space runs it through a
+// network turn of an agentiscale whose path has a space runs it through a
 // link in the turn's own folder.
 func TestGrokRuntimeNetworkCLIPath(t *testing.T) {
 	dir := t.TempDir()
 	command, record := fakeGrok(t, t.TempDir(), fakeOutput{Out: grokTurnEvents})
-	cli := filepath.Join(t.TempDir(), "Application Support", "agentiscaled")
+	cli := filepath.Join(t.TempDir(), "Application Support", "agentiscale")
 	r := &grokRuntime{command: command, cli: cli}
 	access := &networkAccess{URL: "http://127.0.0.1:1/mcp", Token: "task-bearer", turnBearer: func() (string, func(), error) { return "turn-bearer", func() {}, nil }}
 	_, err := r.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "x", Network: access})
 	// The link goes in the turn's folder under TMPDIR, which can't hold it
 	// either when its path needs quoting.
-	if !grokPlainPath.MatchString(filepath.Join(os.TempDir(), "agentiscale-grok-x", "agentiscaled")) {
+	if !grokPlainPath.MatchString(filepath.Join(os.TempDir(), "agentiscale-grok-x", "agentiscale")) {
 		if err == nil || !strings.Contains(err.Error(), "set TMPDIR") {
 			t.Fatalf("a turn with TMPDIR %q: %v, want a refusal that names TMPDIR", os.TempDir(), err)
 		}
@@ -435,8 +435,8 @@ func TestGrokRuntimeNetworkCLIPath(t *testing.T) {
 	}
 	allow, _ := argAfter(fakeArgs(t, record), "--allow")
 	link := strings.TrimSuffix(strings.TrimPrefix(allow, "Bash("), " network agent list:*)")
-	if link == cli || !grokPlainPath.MatchString(link) || filepath.Base(link) != "agentiscaled" {
-		t.Fatalf("--allow %q for agentiscaled at %q", allow, cli)
+	if link == cli || !grokPlainPath.MatchString(link) || filepath.Base(link) != "agentiscale" {
+		t.Fatalf("--allow %q for agentiscale at %q", allow, cli)
 	}
 	if prompt := readRecord(t, record+".prompt"); !strings.Contains(prompt, link+" task send") {
 		t.Errorf("the prompt does not name %s:\n%s", link, prompt)

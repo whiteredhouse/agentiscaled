@@ -324,7 +324,7 @@ Then offer your agent on a test node and send it a task:
 
 ```sh
 agentiscaled agent add acp -name my-agent -command "my-agent acp" -dir ~/work/sandbox
-agentiscaled task send my-agent "List the files in this directory"
+agentiscale task send my-agent "List the files in this directory"
 ```
 
 ## Versions

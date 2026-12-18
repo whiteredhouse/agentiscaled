@@ -55,9 +55,9 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	if command == "" || os.Getenv("AGENTISCALE_TEST_GROK_MODEL_URL") == "" && os.Getenv("AGENTISCALE_TEST_GROK_SIGNED_IN") != "1" {
 		t.Skip("set AGENTISCALE_TEST_GROK to a Grok Build CLI and AGENTISCALE_TEST_GROK_MODEL_URL (or AGENTISCALE_TEST_GROK_SIGNED_IN=1) to run")
 	}
-	cli := filepath.Join(t.TempDir(), "agentiscaled")
-	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscaled").CombinedOutput(); err != nil {
-		t.Fatalf("build agentiscaled: %v\n%s", err, out)
+	cli := filepath.Join(t.TempDir(), "agentiscale")
+	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscale").CombinedOutput(); err != nil {
+		t.Fatalf("build agentiscale: %v\n%s", err, out)
 	}
 	rt, err := newGrokRuntime(context.Background(), command, t.TempDir(), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, true, grokTestModel(t))
 	if err != nil {

@@ -83,7 +83,7 @@ func TestAgentPluginMCP(t *testing.T) {
 	// directory, under the same name.
 	want := map[string]any{"agentiscale": map[string]any{
 		"type":    "stdio",
-		"command": "agentiscaled",
+		"command": "agentiscale",
 		"args":    []any{"mcp"},
 	}}
 	if !reflect.DeepEqual(m["mcpServers"], want) {
@@ -156,7 +156,7 @@ func TestClaudeValidatesPlugin(t *testing.T) {
 		t.Fatalf("claude plugin validate: %v\n%s", err, out.String())
 	}
 	// Claude Code reads the server from mcp.json and the skill from skills/.
-	for _, want := range []string{`mcpServers: agentiscale stdio agentiscaled ["mcp"]`, "skills: agentiscale:agentiscale"} {
+	for _, want := range []string{`mcpServers: agentiscale stdio agentiscale ["mcp"]`, "skills: agentiscale:agentiscale"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("claude plugin validate does not list %q:\n%s", want, out.String())
 		}

@@ -1,4 +1,4 @@
-// Package skills holds the agent skills agentiscaled ships, in the layout
+// Package skills holds the agent skills agentiscale ships, in the layout
 // that skill installers such as `npx skills add` read (skills/<name>/SKILL.md
 // and the files it links to), so that the binary prints and installs the same
 // files.

@@ -36,14 +36,14 @@ func TestAnswerCommand(t *testing.T) {
 	t.Setenv(NetworkTokenEnv, "")
 	o := taskSendOptions{dataDir: nodestate.DefaultDataDir()}
 	ref := TaskRef{Target{PeerID: testPeer, Service: "helper"}, "a-1"}
-	if got, want := answerCommand(o, ref), `agentiscaled task send -data-dir `+cli.ShellQuote(o.dataDir)+` -task `+testPeer+`/helper/a-1 -- "<your answer>"`; got != want {
+	if got, want := answerCommand(o, ref), `agentiscale task send -data-dir `+cli.ShellQuote(o.dataDir)+` -task `+testPeer+`/helper/a-1 -- "<your answer>"`; got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 	o.dataDir = "/tmp/my node"
-	if got, want := answerCommand(o, ref), `agentiscaled task send -data-dir '/tmp/my node' -task `+testPeer+`/helper/a-1 -- "<your answer>"`; got != want {
+	if got, want := answerCommand(o, ref), `agentiscale task send -data-dir '/tmp/my node' -task `+testPeer+`/helper/a-1 -- "<your answer>"`; got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
-	if got, want := waitCommand(o, ref), `agentiscaled task wait -data-dir '/tmp/my node' `+testPeer+`/helper/a-1`; got != want {
+	if got, want := waitCommand(o, ref), `agentiscale task wait -data-dir '/tmp/my node' `+testPeer+`/helper/a-1`; got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
@@ -95,7 +95,7 @@ func TestAnswerCommandRoundTrips(t *testing.T) {
 	ref := TaskRef{Target{PeerID: testPeer, Service: "helper"}, "a-1"}
 	cmd := answerCommand(taskSendOptions{dataDir: "/tmp/it's here"}, ref)
 	cmd = strings.Replace(cmd, `"<your answer>"`, `-42`, 1)
-	out, err := exec.Command(bash, "-c", `agentiscaled() { printf '%s\0' "$@"; }; `+cmd).Output()
+	out, err := exec.Command(bash, "-c", `agentiscale() { printf '%s\0' "$@"; }; `+cmd).Output()
 	if err != nil {
 		t.Fatalf("bash ran %s: %v", cmd, err)
 	}

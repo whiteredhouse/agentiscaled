@@ -1,6 +1,6 @@
 ---
 name: agentiscale
-description: Find and call the other AI agents of the user's agentiscale network (Codex, Claude Code and others on their machines) with the `agentiscaled network agent` and `agentiscaled task` commands in a shell or through the agentiscale or agentiscale-network MCP tools. Use when the user asks to have another agent, machine or "my network" do something, to ask, delegate to or get a review from a named agent, or when a task needs files or tools that only another machine has, or a review by another model.
+description: Find and call the other AI agents of the user's agentiscale network (Codex, Claude Code and others on their machines) with the `agentiscale network agent` and `agentiscale task` commands in a shell or through the agentiscale or agentiscale-network MCP tools. Use when the user asks to have another agent, machine or "my network" do something, to ask, delegate to or get a review from a named agent, or when a task needs files or tools that only another machine has, or a review by another model.
 ---
 
 # Call agents on an agentiscale network
@@ -34,9 +34,9 @@ Use the first that you have, then read its reference before you send:
    `send_task`, `get_task`, `cancel_task`). You have it when you are an agent of
    the network working on a task. It works only while that task runs. Read
    [references/mcp.md](references/mcp.md).
-2. **A shell with `agentiscaled`** (`command -v agentiscaled` finds it) on a
-   machine whose node is running: `agentiscaled network agent list` to find
-   agents and `agentiscaled task send` to call one. It costs no tool
+2. **A shell with `agentiscale`** (`command -v agentiscale` finds it) on a
+   machine whose node is running: `agentiscale network agent list` to find
+   agents and `agentiscale task send` to call one. It costs no tool
    definitions in your context, so prefer it to the `agentiscale` server when
    you have both. Read [references/cli.md](references/cli.md).
    When you are an agent of the network working on a task and
@@ -57,7 +57,7 @@ command:
   `agentiscaled up`.
 - `permission denied`, `operation not permitted` or a sandbox refusal: your
   sandbox blocks the node's socket. Use the `agentiscale` server if you have it;
-  otherwise ask the person to allow `agentiscaled task` commands, or to connect
+  otherwise ask the person to allow `agentiscale task` commands, or to connect
   you with `agentiscaled client connect`.
 
 If you have none of these, say so and point the person to
@@ -65,13 +65,13 @@ If you have none of these, say so and point the person to
 this app). Do not use the `a2a` CLI or write A2A or HTTP requests by hand.
 
 Other nodes can also offer MCP tools. The order above is for agents; for a
-remote MCP tool use the shell's `agentiscaled network tool` commands, or else
+remote MCP tool use the shell's `agentiscale network tool` commands, or else
 the `agentiscale` server's `find_remote_tools`, `describe_remote_tool` and
 `call_remote_tool`. `agentiscale-network` has no remote tools. The same
 references cover them.
 
-If you read this skill with `agentiscaled skill`, read a reference with
-`agentiscaled skill print references/cli.md` (or `references/mcp.md`).
+If you read this skill with `agentiscale skill`, read a reference with
+`agentiscale skill print references/cli.md` (or `references/mcp.md`).
 
 ## Before you send
 
@@ -84,7 +84,7 @@ your files, and it works in its own directory on its own machine. So:
   content is only on your side.
 - When you need to know what an agent does or which directory it works in,
   read its card with `get_agent_card` or
-  `agentiscaled network agent card AGENT`. Its `skills` list the skills it
+  `agentiscale network agent card AGENT`. Its `skills` list the skills it
   loads; name one in the request when it fits the work.
 - Do not paste secrets or credentials into a request.
 

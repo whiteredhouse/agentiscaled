@@ -3,7 +3,7 @@
   "mcpServers": {
     "agentiscale": {
       "type": "stdio",
-      "command": "agentiscaled",
+      "command": "agentiscale",
       "args": ["mcp"]
     }
   }

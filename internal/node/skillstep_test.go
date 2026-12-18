@@ -95,7 +95,7 @@ func TestSkillStep(t *testing.T) {
 		s := skillStep{targets: skillTargets()}
 		var out bytes.Buffer
 		s.run(&out)
-		if !strings.Contains(out.String(), "Teach Codex to call your other agents with 'agentiscaled skill install codex'") {
+		if !strings.Contains(out.String(), "Teach Codex to call your other agents with 'agentiscale skill install codex'") {
 			t.Errorf("no hint to install the skill: %q", &out)
 		}
 	})

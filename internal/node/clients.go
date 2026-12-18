@@ -21,7 +21,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-// mcpEntry is a client's MCP server entry that starts `agentiscaled mcp`.
+// mcpEntry is a client's MCP server entry that starts `agentiscale mcp`.
 type mcpEntry struct {
 	Command string            `json:"command"`
 	Args    []string          `json:"args"`
@@ -44,8 +44,44 @@ type agentClient interface {
 	add(ctx context.Context, name string, e mcpEntry) (string, error)
 	// remove removes a server by name, and says what it did.
 	remove(ctx context.Context, name string) (string, error)
+	// replace replaces the command of the server named name, which the
+	// client has, with e's, and keeps the rest of it; it says what it did.
+	replace(ctx context.Context, name string, old, e mcpEntry) (string, error)
 	// step is how to add the server by hand.
 	step(name string, e mcpEntry) string
+}
+
+// clientCommand is the client's executable name, which the packages
+// install next to agentiscaled.
+const clientCommand = "agentiscale"
+
+// clientExecutable is the agentiscale that agent clients and network
+// turns start: the one next to this agentiscaled, by the same stable path,
+// or else the one on PATH. Tests replace it.
+var clientExecutable = findClientExecutable
+
+func findClientExecutable() (string, error) {
+	exe, err := stableExecutable()
+	if err != nil {
+		return "", err
+	}
+	next := filepath.Join(filepath.Dir(exe), clientCommand)
+	if fi, err := os.Stat(next); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+		return next, nil
+	}
+	if path, err := exec.LookPath(clientCommand); err == nil {
+		if abs, err := filepath.Abs(path); err == nil {
+			return stablePath(abs), nil
+		}
+	}
+	return "", fmt.Errorf("agentiscale, the client, is neither next to agentiscaled (in %s) nor on PATH: install both from the same package", filepath.Dir(exe))
+}
+
+// oldClientEntry tells whether e starts the node's own binary as
+// `agentiscaled mcp`, as `up` connected clients before agentiscale, the
+// client, served the node's MCP tools.
+func oldClientEntry(e mcpEntry) bool {
+	return strings.HasPrefix(filepath.Base(e.Command), "agentiscaled")
 }
 
 const clientsAuto = "auto"
@@ -144,10 +180,12 @@ func mcpEntryFor(exe, dataDir string) mcpEntry {
 	return mcpEntry{Command: exe, Args: args}
 }
 
-// servesNode tells whether an entry runs `agentiscaled mcp` for the node in
-// dataDir, whichever binary and name it has.
+// servesNode tells whether an entry runs `agentiscale mcp` for the node in
+// dataDir, whichever binary and name it has: an old entry that runs
+// `agentiscaled mcp` (oldClientEntry) counts too, so that connecting
+// replaces it and disconnecting removes it.
 func servesNode(e mcpEntry, dataDir string) bool {
-	if !strings.HasPrefix(filepath.Base(e.Command), "agentiscaled") || len(e.Args) == 0 || e.Args[0] != "mcp" {
+	if !strings.HasPrefix(filepath.Base(e.Command), clientCommand) || len(e.Args) == 0 || e.Args[0] != "mcp" {
 		return false
 	}
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
@@ -181,11 +219,13 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	return realAbs(defaultDataDir()) == realAbs(dataDir)
 }
 
-// connectClients adds this node to each client's MCP configuration. It never
-// changes an entry that is there: when this node already has one, or its name
-// is taken, or the configuration cannot be read, it says so and leaves the
-// step to the owner. in is the owner's answers, or nil when nobody may be
-// asked.
+// connectClients adds this node to each client's MCP configuration, with
+// exe, the client's agentiscale. It changes only an entry for this node
+// that still starts agentiscaled (oldClientEntry), whose command it
+// replaces with exe; it never changes another entry that is there: when
+// this node already has one, or its name is taken, or the configuration
+// cannot be read, it says so and leaves the step to the owner. in is the
+// owner's answers, or nil when nobody may be asked.
 func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, clients []agentClient, exe, dataDir string) {
 	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	fmt.Fprintln(out, "\nAgent clients:")
@@ -199,16 +239,23 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			fmt.Fprintf(out, "  %s: could not read its configuration (%v); left it as it is. Connect it yourself:\n%s", c.name(), err, c.step(name, e))
 			continue
 		}
-		if found := entryForNode(have, dataDir); found != "" && have[found].Disabled {
+		found := entryForNode(have, dataDir)
+		old := found != "" && oldClientEntry(have[found])
+		switch {
+		case found != "" && have[found].Disabled && old:
+			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. It starts %s, whose MCP server is agentiscale's now: when you turn it on again, change its command to %s.\n", c.name(), found, have[found].Command, e.Command)
+			continue
+		case found != "" && have[found].Disabled:
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. Turn it on again in its configuration.\n", c.name(), found)
 			continue
-		} else if found != "" {
+		case found != "" && !old:
 			fmt.Fprintf(out, "  %s: already connected to this node as %q.\n", c.name(), found)
 			continue
-		}
-		if _, taken := have[name]; taken {
-			fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
-			continue
+		case found == "":
+			if _, taken := have[name]; taken {
+				fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
+				continue
+			}
 		}
 		app, hasApp := c.(openApp)
 		if hasApp {
@@ -231,8 +278,14 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 				continue
 			}
 		}
-		did, err := c.add(ctx, name, e)
-		if err != nil {
+		var did string
+		if old {
+			did, err = c.replace(ctx, found, have[found], e)
+			if err != nil {
+				fmt.Fprintf(out, "  %s: %v. Change the command of %q from %s to %s yourself.\n", c.name(), err, found, have[found].Command, e.Command)
+				continue
+			}
+		} else if did, err = c.add(ctx, name, e); err != nil {
 			fmt.Fprintf(out, "  %s: %v. Connect it yourself:\n%s", c.name(), err, c.step(name, e))
 			continue
 		}
@@ -478,6 +531,31 @@ func (c *claudeDesktop) remove(_ context.Context, name string) (string, error) {
 	return fmt.Sprintf("removed %q from %s (the file before: %s). Quit Claude Desktop (Cmd+Q) and open it again.", name, c.path, backup), nil
 }
 
+func (c *claudeDesktop) replace(_ context.Context, name string, _, e mcpEntry) (string, error) {
+	top, servers, err := c.read()
+	if err != nil {
+		return "", err
+	}
+	raw, ok := lookup(servers, name)
+	if !ok {
+		return "", fmt.Errorf("%s changed: it has no server named %q now", c.path, name)
+	}
+	entry, err := parseObject(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: mcpServers: %s: %w", c.path, name, err)
+	}
+	command, err := json.Marshal(e.Command)
+	if err != nil {
+		return "", err
+	}
+	servers = set(servers, name, encodeObject(set(entry, "command", command)))
+	backup, err := c.write(set(top, "mcpServers", encodeObject(servers)))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%q starts %s now (the file before: %s).", name, e.Command, backup), nil
+}
+
 // write replaces the configuration, keeping a copy of the file before, and
 // answers where that copy is, if there was a file.
 func (c *claudeDesktop) write(top []field) (backup string, err error) {
@@ -635,6 +713,41 @@ func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 		did += fmt.Sprintf(" (config.toml before: %s)", backup)
 	}
 	return did + ".", nil
+}
+
+// replace adds the server again under its name with e's command, and the
+// arguments and variables it had: Codex's CLI changes a server only by
+// removing and adding it. A server that forwards variables from Codex's
+// environment (env_vars) cannot be added again so, and is left as it is.
+func (c *codexClient) replace(ctx context.Context, name string, old, e mcpEntry) (string, error) {
+	if len(old.Forwarded) > 0 {
+		return "", fmt.Errorf("%q passes on variables from Codex's environment (env_vars), which codex mcp add cannot give it again", name)
+	}
+	backup, err := c.backup()
+	if err != nil {
+		return "", err
+	}
+	args := []string{"mcp", "add", name}
+	keys := make([]string, 0, len(old.Env))
+	for k := range old.Env {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		args = append(args, "--env", k+"="+old.Env[k])
+	}
+	args = append(append(args, "--", e.Command), old.Args...)
+	if _, err := c.run(ctx, "mcp", "remove", name); err != nil {
+		return "", err
+	}
+	if _, err := c.run(ctx, args...); err != nil {
+		return "", fmt.Errorf("%w; %q is removed: add it again with %s", err, name, strings.TrimSpace(c.step(name, mcpEntry{Command: e.Command, Args: old.Args})))
+	}
+	did := fmt.Sprintf("%q starts %s now", name, e.Command)
+	if backup != "" {
+		did += fmt.Sprintf(" (config.toml before: %s)", backup)
+	}
+	return did + "; new Codex sessions have it.", nil
 }
 
 // backup copies config.toml before a change, if there is one.

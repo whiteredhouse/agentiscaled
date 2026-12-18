@@ -24,7 +24,7 @@ import (
 // real Grok Build CLI (AGENTISCALE_TEST_GROK) from its saved settings, with
 // the scripted model (scriptedGrokModel); node B hosts helper, a stand-in
 // Codex. B's owner sends A's grok tasks over the mesh, and grok calls
-// helper with agentiscaled task send, as the turn's network lets it: so
+// helper with agentiscale task send, as the turn's network lets it: so
 // grok's network commands reach a real node, a real peer and a real agent,
 // with no key and no quota. The subtests check that helper's answer comes
 // back to the sender (send); that grok reads helper's card (card); that

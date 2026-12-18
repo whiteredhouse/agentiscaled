@@ -15,7 +15,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-const taskCancelUsage = `usage: agentiscaled task cancel [flags] TASK...
+const taskCancelUsage = `usage: agentiscale task cancel [flags] TASK...
 
 Cancels tasks this node sent, such as ones sent with task send -no-wait that
 a script no longer waits for, so that their agents stop working on them and
@@ -34,7 +34,7 @@ Flags:
 // cancelWait is the default of task cancel's -timeout.
 const cancelWait = 30 * time.Second
 
-// RunTaskCancel is `agentiscaled task cancel`: it stops tasks this node sent.
+// RunTaskCancel is `agentiscale task cancel`: it stops tasks this node sent.
 func RunTaskCancel(ctx context.Context, args []string, out, errOut io.Writer) error {
 	var o taskSendOptions
 	fs := flag.NewFlagSet("task cancel", flag.ContinueOnError)
