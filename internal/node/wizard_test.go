@@ -302,20 +302,22 @@ func TestOfferAgentDetectsRuntimes(t *testing.T) {
 	}
 }
 
-// agy runs only with the owner's configuration and the directory's
-// guidance, so its offer does not ask about them.
-func TestOfferAgentAgyAsksNoPolicy(t *testing.T) {
+// agy runs only with the directory's guidance, so its offer asks only
+// about the owner's configuration.
+func TestOfferAgentAgyAsksOnlyAboutYourConfiguration(t *testing.T) {
 	withDefaultDataDir(t)
-	dir := t.TempDir()
 	old := installedRuntimes
 	t.Cleanup(func() { installedRuntimes = old })
 	installedRuntimes = func() []string { return []string{"agy"} }
-	w, out := testWizard("y\n\n\n" + dir + "\n")
-	o, err := w.offerAgent()
-	if err != nil || o == nil || o.runtime != "agy" || o.name != "agy" || o.policy != (agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}) {
-		t.Fatalf("offered %+v, %v\n%s", o, err, out)
-	}
-	if strings.Contains(out.String(), "Load the directory") || !strings.Contains(out.String(), "It runs with your own agy configuration") {
-		t.Errorf("output:\n%s", out)
+	for answer, ownerConfig := range map[string]bool{"\n": true, "n\n": false} {
+		dir := t.TempDir()
+		w, out := testWizard("y\n\n\n" + dir + "\n" + answer)
+		o, err := w.offerAgent()
+		if err != nil || o == nil || o.runtime != "agy" || o.name != "agy" || o.policy != (agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: ownerConfig}) {
+			t.Fatalf("answer %q: offered %+v, %v\n%s", answer, o, err, out)
+		}
+		if strings.Contains(out.String(), "Load the directory") || !strings.Contains(out.String(), "Use your own agy configuration") || !strings.Contains(out.String(), "It loads the directory's instruction files and skills") {
+			t.Errorf("output:\n%s", out)
+		}
 	}
 }

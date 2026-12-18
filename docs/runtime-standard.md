@@ -120,7 +120,7 @@ it.
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
 | RT-CFG-1 | Yes | Yes | Not checked | Not checked | Yes | Up to the agent |
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
-| RT-CFG-3 | Yes | Yes | No | No | No | Up to the agent |
+| RT-CFG-3 | Yes | Yes | Partly: only with `-owner-config=false` | No | No | Up to the agent |
 | RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused in headless runs; with -acp, as acp | Yes |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
 | RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | No: by hand | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |

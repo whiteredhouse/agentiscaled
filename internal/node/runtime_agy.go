@@ -10,25 +10,38 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
 )
 
 // agyRuntime does tasks with Google's Antigravity CLI (agy) in the agent's
-// directory, one headless run per turn, with the owner's own
-// agy configuration and sign-in. It runs the unmodified agy binary; the node
-// never reads or stores its sign-in.
+// directory, one headless run per turn. With the owner's configuration it
+// runs with their own agy configuration and sign-in; otherwise with the
+// agent's own, in its private profile, signed in apart from the owner. It
+// runs the unmodified agy binary; the node never reads or stores its
+// sign-in.
 type agyRuntime struct {
 	command string
 	// bridge is the agentiscaled executable that serves a run the network
 	// (networkBridgeCommand).
 	bridge string
 	def    *agentDefinition
-	// extra goes before the run's own options; tests use it.
-	extra []string
+	// home is the run's HOME with -owner-config=false, which holds the
+	// agent's own agy configuration and sign-in (agyHome); "" with the
+	// owner's configuration.
+	home string
+	// dataDir is the node's data directory, which a run with home may not
+	// read.
+	dataDir string
+	// extra goes before the run's own options, and testEnv after the
+	// environment of a run with home; tests use them.
+	extra   []string
+	testEnv []string
 }
 
 func (r *agyRuntime) setDefinition(d *agentDefinition) { r.def = d }
@@ -46,7 +59,99 @@ func agyOwnerConfigDir() (string, error) {
 // may call without asking: the token is what bounds them.
 var agyNetworkTools = []string{"list_agents", "get_agent_card", "send_task", "get_task", "cancel_task"}
 
-func newAgyRuntime(command, _ string, policy agentPolicy, _ ownerSettings) (runtime, error) {
+// agyFileTokenEnv makes agy keep its sign-in in a file of its configuration
+// instead of the system keyring (the macOS Keychain, the Secret Service),
+// where every agy of the user finds the same one, whatever its HOME.
+const agyFileTokenEnv = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE"
+
+// agyHome is the HOME of an agent's agy without the owner's configuration:
+// agy keeps its settings, MCP servers, skills, plugins, conversations and,
+// with agyFileTokenEnv, its sign-in under it (.gemini, and the user
+// configuration directory it finds there).
+func agyHome(profileDir string) (string, error) {
+	if profileDir == "" {
+		return "", errors.New("the agent has no profile directory for its own agy configuration")
+	}
+	return filepath.Abs(filepath.Join(profileDir, "home"))
+}
+
+// agyEnv is the environment of an agent's agy without the owner's
+// configuration: its own HOME, its sign-in kept there, and only the process,
+// locale, proxy and CA variables of environ, so that no credential or
+// configuration of the owner's (GEMINI_API_KEY, Google Cloud credentials,
+// XDG directories, the network token) reaches it.
+func agyEnv(environ []string, home string) []string {
+	keep := map[string]bool{
+		"PATH": true, "USER": true, "LOGNAME": true, "SHELL": true, "TMPDIR": true,
+		"LANG": true, "TERM": true, "TZ": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "AGY_CA_CERT": true,
+	}
+	env := []string{"HOME=" + home, agyFileTokenEnv + "=1"}
+	for _, kv := range environ {
+		k, _, _ := strings.Cut(kv, "=")
+		if keep[strings.ToUpper(k)] || strings.HasPrefix(k, "LC_") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
+// agyLoginCommand finds the login subcommand in agy's help. It signs an
+// agent in and tells whether it is (agySignedIn); an older agy signs in only
+// from its terminal UI.
+var agyLoginCommand = regexp.MustCompile(`(?m)^\s+login\s`)
+
+// agySignedIn says whether an agent's agy without the owner's configuration
+// is signed in on its own: agy says it is (login --status), and its sign-in
+// is in the agent's profile. One that agy found elsewhere, such as the
+// owner's in the keyring, is not the agent's. With the owner's
+// configuration agy signs in as the owner's own does, which the node leaves
+// to agy.
+func agySignedIn(command, profileDir string, policy agentPolicy, _ ownerSettings) bool {
+	if policy.OwnerConfig {
+		return true
+	}
+	if command == "" {
+		command = "agy"
+	}
+	home, err := agyHome(profileDir)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, command, "login", "--status")
+	cmd.Env = agyEnv(os.Environ(), home)
+	cmd.Dir = home
+	if cmd.Run() != nil {
+		return false
+	}
+	tokens, _ := filepath.Glob(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token*"))
+	return len(tokens) > 0
+}
+
+// agyLogin is `agy login`, agy's own sign-in flow, for the agent's own agy
+// configuration, whose HOME it creates first; with the owner's
+// configuration, the owner's own.
+func agyLogin(ctx context.Context, command, profileDir string, policy agentPolicy, _ ownerSettings) (*exec.Cmd, string) {
+	if policy.OwnerConfig {
+		return exec.CommandContext(ctx, command, "login"), shellQuote(command) + " login"
+	}
+	home, err := agyHome(profileDir)
+	if err == nil {
+		err = os.MkdirAll(home, 0o700)
+	}
+	if err != nil {
+		home = filepath.Join(profileDir, "home")
+	}
+	cmd := exec.CommandContext(ctx, command, "login")
+	cmd.Env = agyEnv(os.Environ(), home)
+	cmd.Dir = home
+	return cmd, "HOME=" + shellQuote(home) + " " + agyFileTokenEnv + "=1 " + shellQuote(command) + " login"
+}
+
+func newAgyRuntime(command, profileDir string, policy agentPolicy, _ ownerSettings) (runtime, error) {
 	if command == "" {
 		command = "agy"
 	}
@@ -54,11 +159,8 @@ func newAgyRuntime(command, _ string, policy agentPolicy, _ ownerSettings) (runt
 	if err != nil {
 		return nil, fmt.Errorf("the Antigravity CLI %q was not found: %w", command, err)
 	}
-	// agy has no configuration home to give an agent of its own, and no
-	// setting that leaves out only the directory's instructions or skills.
-	if !policy.OwnerConfig {
-		return nil, errors.New("agy has no configuration of its own for an agent: run it with your own agy configuration (without -owner-config=false)")
-	}
+	// agy has no setting that leaves out only the directory's instructions
+	// or skills.
 	var off []string
 	if !policy.DirInstructions {
 		off = append(off, "-dir-instructions=false")
@@ -69,16 +171,45 @@ func newAgyRuntime(command, _ string, policy agentPolicy, _ ownerSettings) (runt
 	if len(off) > 0 {
 		return nil, fmt.Errorf("agy cannot leave out the directory's instruction files or skills: run it without %s", strings.Join(off, " and "))
 	}
-	out, err := exec.Command(path, "--version").Output()
+	r := &agyRuntime{command: path}
+	probe := func(args ...string) ([]byte, error) { return exec.Command(path, args...).Output() }
+	if !policy.OwnerConfig {
+		if r.home, err = agyHome(profileDir); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(r.home, 0o700); err != nil {
+			return nil, err
+		}
+		r.dataDir = profileDataDir(profileDir)
+		probe = func(args ...string) ([]byte, error) {
+			cmd := exec.Command(path, args...)
+			cmd.Env, cmd.Dir = agyEnv(os.Environ(), r.home), r.home
+			return cmd.Output()
+		}
+	}
+	out, err := probe("--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
-	log.Printf("agy runtime uses %s", strings.TrimSpace(string(out)))
-	bridge, err := bridgeExecutable()
-	if err != nil {
+	version := strings.TrimSpace(string(out))
+	log.Printf("agy runtime uses %s", version)
+	if !policy.OwnerConfig {
+		help, err := probe("--help")
+		if err != nil {
+			return nil, fmt.Errorf("%s --help: %w", path, err)
+		}
+		if !agyLoginCommand.Match(help) {
+			return nil, fmt.Errorf("agy %s has no login command, which -owner-config=false needs to sign the agent in apart from you: update it with\n  %s update", version, path)
+		}
+		if !agySignedIn(path, profileDir, policy, nil) {
+			_, shown := agyLogin(context.Background(), path, profileDir, policy, nil)
+			return nil, fmt.Errorf("the agent's agy is not signed in. With -owner-config=false it signs in apart from your own agy, so that a remote request cannot reach your agy settings, skills, plugins or MCP servers: run\n  %s", shown)
+		}
+	}
+	if r.bridge, err = bridgeExecutable(); err != nil {
 		return nil, fmt.Errorf("find agentiscaled for the network bridge: %w", err)
 	}
-	return &agyRuntime{command: path, bridge: bridge}, nil
+	return r, nil
 }
 
 func (r *agyRuntime) Describe(card *a2a.AgentCard) {
@@ -129,12 +260,22 @@ func (r *agyRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 		}
 		args = append(args, "--conversation", session)
 	}
-	if req.Network != nil {
-		if err := agyNetworkShadowed(dir); err != nil {
+	if r.home != "" {
+		if err := agyDirRunsNothing(dir); err != nil {
 			return turnResult{}, err
 		}
-		permissions, err := agyPermissions()
-		if err != nil {
+	}
+	var permissions map[string]any
+	if r.home != "" {
+		permissions = r.readOnlyPermissions(dir)
+	} else if req.Network != nil {
+		var err error
+		if permissions, err = agyPermissions(); err != nil {
+			return turnResult{}, err
+		}
+	}
+	if req.Network != nil {
+		if err := agyNetworkShadowed(dir, r.home); err != nil {
 			return turnResult{}, err
 		}
 		allow, _ := permissions["allow"].([]any)
@@ -142,21 +283,34 @@ func (r *agyRuntime) Run(ctx context.Context, dir string, req taskRequest) (turn
 			allow = append(allow, "mcp("+networkServerName+"/"+tool+")")
 		}
 		permissions["allow"] = allow
-		settings, err := json.Marshal(map[string]any{"permissions": permissions})
+	}
+	if permissions != nil {
+		run := map[string]any{"permissions": permissions}
+		if r.home != "" {
+			run["allowNonWorkspaceAccess"] = false
+		}
+		settings, err := json.Marshal(run)
 		if err != nil {
 			return turnResult{}, err
 		}
-		network, settingsFile, cleanup, err := r.networkDir(req.Network, settings)
+		network, settingsFile, cleanup, err := r.runDir(req.Network, settings)
 		if err != nil {
 			return turnResult{}, err
 		}
 		defer cleanup()
-		args = append(args, "--add-dir", network, "--settings", settingsFile)
+		if network != "" {
+			args = append(args, "--add-dir", network)
+		}
+		args = append(args, "--settings", settingsFile)
 	}
 	cmd := exec.CommandContext(ctx, r.command, args...)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(r.prompt(req))
-	cmd.Env = withoutEnv(os.Environ(), []string{networkTokenEnv})
+	if r.home != "" {
+		cmd.Env = append(agyEnv(os.Environ(), r.home), r.testEnv...)
+	} else {
+		cmd.Env = withoutEnv(os.Environ(), []string{networkTokenEnv})
+	}
 	var result []byte
 	reported := map[int]bool{}
 	stdout := &lineWriter{line: func(line []byte) {
@@ -302,19 +456,23 @@ func (r *agyRuntime) prompt(req taskRequest) string {
 	return p
 }
 
-// networkDir makes, in a folder readable only by the owner, the folder from
-// which a run starts the network bridge (dir): .agents/mcp_config.json
-// naming the bridge, and the file it reads a fresh one-time ticket from;
-// and beside dir, out of the run's workspace, the run's settings, which
-// are kept out of the process list. cleanup revokes the ticket and the
-// bearer it redeemed, and removes both.
-func (r *agyRuntime) networkDir(n *networkAccess, settings []byte) (dir, settingsFile string, cleanup func(), err error) {
-	if n.ticket == nil {
-		return "", "", nil, errors.New("the network gives agy no ticket")
-	}
-	ticket, revoke, err := n.ticket()
-	if err != nil {
-		return "", "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
+// runDir makes, in a folder readable only by the owner, the run's settings,
+// which are kept out of the process list (settingsFile), and with n the
+// folder from which the run starts the network bridge (dir):
+// .agents/mcp_config.json naming the bridge, and the file it reads a fresh
+// one-time ticket from. The settings are beside dir, out of the run's
+// workspace. cleanup revokes the ticket and the bearer it redeemed, and
+// removes both.
+func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFile string, cleanup func(), err error) {
+	revoke := func() {}
+	var ticket string
+	if n != nil {
+		if n.ticket == nil {
+			return "", "", nil, errors.New("the network gives agy no ticket")
+		}
+		if ticket, revoke, err = n.ticket(); err != nil {
+			return "", "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
+		}
 	}
 	root, err := os.MkdirTemp("", "agentiscale-agy-")
 	if err != nil {
@@ -325,30 +483,114 @@ func (r *agyRuntime) networkDir(n *networkAccess, settings []byte) (dir, setting
 		revoke()
 		os.RemoveAll(root)
 	}
-	dir = filepath.Join(root, "network")
 	settingsFile = filepath.Join(root, "settings.json")
-	ticketFile := filepath.Join(dir, "ticket")
-	config, err := json.Marshal(map[string]any{"mcpServers": map[string]any{networkServerName: map[string]any{
-		"command": r.bridge,
-		"args":    []string{networkBridgeCommand, "-url", n.URL, "-ticket-file", ticketFile},
-	}}})
-	if err == nil {
-		err = os.WriteFile(settingsFile, settings, 0o600)
-	}
-	if err == nil {
-		err = os.MkdirAll(filepath.Join(dir, ".agents"), 0o700)
-	}
-	if err == nil {
-		err = os.WriteFile(ticketFile, []byte(ticket), 0o600)
-	}
-	if err == nil {
-		err = os.WriteFile(filepath.Join(dir, ".agents", "mcp_config.json"), config, 0o600)
+	err = os.WriteFile(settingsFile, settings, 0o600)
+	if err == nil && n != nil {
+		dir = filepath.Join(root, "network")
+		ticketFile := filepath.Join(dir, "ticket")
+		var config []byte
+		config, err = json.Marshal(map[string]any{"mcpServers": map[string]any{networkServerName: map[string]any{
+			"command": r.bridge,
+			"args":    []string{networkBridgeCommand, "-url", n.URL, "-ticket-file", ticketFile},
+		}}})
+		if err == nil {
+			err = os.MkdirAll(filepath.Join(dir, ".agents"), 0o700)
+		}
+		if err == nil {
+			err = os.WriteFile(ticketFile, []byte(ticket), 0o600)
+		}
+		if err == nil {
+			err = os.WriteFile(filepath.Join(dir, ".agents", "mcp_config.json"), config, 0o600)
+		}
 	}
 	if err != nil {
 		cleanup()
 		return "", "", nil, err
 	}
 	return dir, settingsFile, cleanup, nil
+}
+
+// readOnlyPermissions are the permissions of a run without the owner's
+// configuration: it reads the agent's directory and changes nothing. agy
+// lets a run read its workspace and the temporary directory; these rules
+// deny writes and edits, commands and scripts, web pages and the browser,
+// and reads of the node's data directory and, unless dir is in it, the
+// temporary directory, where the node keeps other runs' files. agy reads
+// nothing else outside its workspace without asking, and a headless run
+// cannot ask. A deny rule wins over any allow, and agy resolves a path
+// before it matches one.
+func (r *agyRuntime) readOnlyPermissions(dir string) map[string]any {
+	deny := []any{"write_file(*)", "command(*)", "unsandboxed(*)", "read_url(*)", "execute_url(*)"}
+	var closed []string
+	for _, d := range []string{r.dataDir, os.TempDir(), "/tmp"} {
+		if d == "" {
+			continue
+		}
+		if real, err := filepath.EvalSymlinks(d); err == nil {
+			d = real
+		}
+		realDir := dir
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			realDir = real
+		}
+		if d != r.dataDir && within(realDir, d) || slices.Contains(closed, d) {
+			continue
+		}
+		closed = append(closed, d)
+		deny = append(deny, "read_file("+d+")")
+	}
+	return map[string]any{"deny": deny}
+}
+
+// agyDirRunsNothing fails when dir configures something that agy would
+// start for a run there, whatever its permissions: MCP servers, hooks or
+// plugins in its .agents folder (or .agent, _agents, _agent). A run without
+// the owner's configuration starts none of the directory's programs.
+func agyDirRunsNothing(dir string) error {
+	for _, folder := range []string{".agents", ".agent", "_agents", "_agent"} {
+		base := filepath.Join(dir, folder)
+		for _, name := range []string{"mcp_config.json", "hooks.json", "plugins.json", "plugins.txt", "plugins"} {
+			f := filepath.Join(base, name)
+			fi, err := os.Stat(f)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("check %s for what agy would run: %w", f, err)
+			}
+			if empty, err := agyEmptyConfig(f, fi); err != nil {
+				return err
+			} else if empty {
+				continue
+			}
+			return fmt.Errorf("%s configures what agy would run for every task, which an agent without your configuration (-owner-config=false) does not: remove it, or run the agent with your own agy configuration", f)
+		}
+	}
+	return nil
+}
+
+// agyEmptyConfig says whether f, an MCP, hooks or plugins file or folder,
+// configures nothing: an empty folder or file, or an MCP configuration that
+// names no server.
+func agyEmptyConfig(f string, fi os.FileInfo) (bool, error) {
+	if fi.IsDir() {
+		entries, err := os.ReadDir(f)
+		return err == nil && len(entries) == 0, err
+	}
+	b, err := os.ReadFile(f)
+	if err != nil {
+		return false, err
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return true, nil
+	}
+	if filepath.Base(f) != "mcp_config.json" {
+		return false, nil
+	}
+	var config struct {
+		Servers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	return json.Unmarshal(b, &config) == nil && len(config.Servers) == 0, nil
 }
 
 // agyProgress is the step an event of `agy --output-format stream-json`
@@ -446,15 +688,18 @@ func agyPermissions() (map[string]any, error) {
 	return settings.Permissions, nil
 }
 
-// agyNetworkShadowed fails when the agent's directory or the owner's agy
-// configuration has an MCP server of the network server's name, which agy
-// could start in the place of the network's, with its tools allowed. A file
-// it cannot read or parse fails too: agy may read what this check cannot.
-func agyNetworkShadowed(dir string) error {
+// agyNetworkShadowed fails when the agent's directory or the agy
+// configuration of the run (the owner's, or with home the agent's own) has an
+// MCP server of the network server's name, which agy could start in the
+// place of the network's, with its tools allowed. A file it cannot read or
+// parse fails too: agy may read what this check cannot.
+func agyNetworkShadowed(dir, home string) error {
 	files := []string{filepath.Join(dir, ".agents", "mcp_config.json")}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("find agy's MCP configuration to check for a server named %s: %w", networkServerName, err)
+	if home == "" {
+		var err error
+		if home, err = os.UserHomeDir(); err != nil {
+			return fmt.Errorf("find agy's MCP configuration to check for a server named %s: %w", networkServerName, err)
+		}
 	}
 	files = append(files, filepath.Join(home, ".gemini", "config", "mcp_config.json"))
 	for _, f := range files {
