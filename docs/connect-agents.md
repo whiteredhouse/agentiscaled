@@ -831,7 +831,10 @@ service, so a unit of your own must keep the defaults `KillMode=control-group` a
 `ExitType=main`. The node sends each process SIGTERM at most once, but an
 agent may pass it on to its tools as well, so a tool can get it twice. The node
 starts every run with `AGENTISCALE_AGENT_RUN=1` in its environment, with or
-without the network, and Codex runs pass it on to the commands Codex runs.
+without the network, and Codex runs pass it on to the commands Codex runs
+(if your own Codex configuration lists the variables commands may get, with
+`shell_environment_policy.include_only` or include `filters`, add
+`AGENTISCALE_AGENT_RUN` to it: the node leaves your list as it is).
 `agentiscale` and `agentiscaled` that find it, in their own environment or, on
 Linux and macOS, in a process they descend from (a runtime may leave it out of
 what it starts, as Codex does for MCP servers), keep to the run (see

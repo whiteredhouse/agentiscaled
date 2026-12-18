@@ -250,8 +250,8 @@ func TestCodexScriptCheckSkipsANamedPipe(t *testing.T) {
 }
 
 // The commands a Codex run starts get the run's marker, which the core
-// variables alone would drop (and an owner's include_only with them), so
-// that agentiscale started there keeps to the run.
+// variables alone would drop, so that agentiscale started there keeps to
+// the run, and the owner's own filters stay as they are.
 func TestCodexCommandsGetTheRunMarker(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -269,8 +269,9 @@ func TestCodexCommandsGetTheRunMarker(t *testing.T) {
 		if !strings.Contains(args, "\n-c\nshell_environment_policy.set."+caller.AgentRunEnv+"=\"1\"\n") {
 			t.Errorf("owner config %v: codex arguments lack the run's marker for commands: %q", owner, b)
 		}
-		if got := strings.Contains(args, "\n-c\nshell_environment_policy.include_only=[]\n"); got != owner {
-			t.Errorf("owner config %v: include_only cleared %v: %q", owner, got, b)
+		// The owner's own filters stay.
+		if strings.Contains(args, "shell_environment_policy.include_only") || strings.Contains(args, "shell_environment_policy.filters") || strings.Contains(args, "shell_environment_policy.exclude") {
+			t.Errorf("owner config %v: codex arguments change the owner's filters: %q", owner, b)
 		}
 	}
 }

@@ -451,14 +451,12 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	}
 	// The commands Codex runs get the core variables only, and the run's
 	// marker, which inherit="core" would drop, so that agentiscale run
-	// there keeps to the run. An owner's include_only would drop it again;
-	// past inherit="core" it can only narrow the core variables and the
-	// owner's own set ones.
+	// there keeps to the run. The owner's own filters stay: an allowlist of
+	// theirs (include_only, or include filters) that leaves the marker out
+	// drops it again, and agentiscale then finds it in the processes it
+	// descends from where it can see them.
 	args = append(args, "-c", `shell_environment_policy.inherit="core"`,
 		"-c", "shell_environment_policy.set."+caller.AgentRunEnv+`="1"`)
-	if r.policy.OwnerConfig {
-		args = append(args, "-c", "shell_environment_policy.include_only=[]")
-	}
 	if !r.policy.OwnerConfig {
 		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
 			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir))
