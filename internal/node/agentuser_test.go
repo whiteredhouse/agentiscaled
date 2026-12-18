@@ -355,7 +355,12 @@ func TestAgentUserCodexSignInIsTheAgents(t *testing.T) {
 
 // A parent another user could change is refused, unless it is sticky.
 func TestSafeParent(t *testing.T) {
-	root := t.TempDir()
+	// safeParent gives a directory with its links resolved, such as
+	// macOS's /var, which is /private/var.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := safeParent(root); err != nil {
 		t.Skipf("the test's own temporary directory is not safe here: %v", err)
 	}
