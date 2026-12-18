@@ -82,6 +82,10 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.handleSlack(ctx, ev)
 		return
 	}
+	if ev.Source == triggerWebhook {
+		t.handleWebhook(ctx, ev)
+		return
+	}
 	if ev.Source != triggerGitHub {
 		// A control service from before pulls named their sources can
 		// hand out an event of a source this node doesn't read: it goes

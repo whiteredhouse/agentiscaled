@@ -38,11 +38,12 @@ import (
 
 // Trigger sources an agent can take.
 const (
-	triggerGitHub = "github"
-	triggerSlack  = "slack"
+	triggerGitHub  = "github"
+	triggerSlack   = "slack"
+	triggerWebhook = "webhook"
 )
 
-var triggerSources = []string{triggerGitHub, triggerSlack}
+var triggerSources = []string{triggerGitHub, triggerSlack, triggerWebhook}
 
 // The inbox's timings.
 var (
