@@ -934,7 +934,7 @@ func (h *agentHost) triggerAgents() []triggerAgent {
 }
 
 // callerRunner runs an event's task as the node's owner would with
-// `agentiscaled task send`, through the node's own API, so it counts and
+// `agentiscale task send`, through the node's own API, so it counts and
 // shows like any other task of the agent.
 type callerRunner struct{ client taskClient }
 

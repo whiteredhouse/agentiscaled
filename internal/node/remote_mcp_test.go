@@ -17,7 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// A client of `agentiscaled mcp`, over stdio, finds an MCP tool that a
+// A client of `agentiscale mcp`, over stdio, finds an MCP tool that a
 // service configured on another node offers, reads its schema and calls it.
 func TestRemoteMCPToolThroughStdio(t *testing.T) {
 	t.Parallel()
@@ -69,7 +69,7 @@ func TestRemoteMCPToolThroughStdio(t *testing.T) {
 	a := node("node-a", "")
 	node("node-b", nodeConfig)
 
-	// The client starts `agentiscaled mcp` for A and speaks to it on stdio.
+	// The client starts `agentiscale mcp` for A and speaks to it on stdio.
 	cmd := exec.Command(os.Args[0], "mcp", "-data-dir", a)
 	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_MCP=1")
 	cmd.Stderr = os.Stderr

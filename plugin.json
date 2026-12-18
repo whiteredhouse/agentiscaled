@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "agentiscale",
-  "description": "Find and call the AI agents of your agentiscale network (Codex, Claude Code and others on your machines): the agentiscale skill and MCP server. Needs agentiscaled on your PATH.",
+  "description": "Find and call the AI agents of your agentiscale network (Codex, Claude Code and others on your machines): the agentiscale skill and MCP server. Needs agentiscale (installed with agentiscaled) on your PATH.",
   "author": {
     "name": "agentiscale",
     "url": "https://agentiscale.net"

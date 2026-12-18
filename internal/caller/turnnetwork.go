@@ -31,13 +31,14 @@ const (
 )
 
 // AgentRunEnv marks every process a hosted agent's run starts, whether or
-// not the run may call the network, so that agentiscaled run there keeps
-// to the turn: it never serves the owner's MCP server (such as the one an
-// agentiscale plugin of the owner's configuration starts), nor acts on the
-// node with the owner's credential. With the owner's configuration a run
-// can still reach the node's socket by other means: this keeps the owner's
-// own tools from doing it on a task's behalf, and is no boundary against an
-// agent that sets out to; -owner-config=false is.
+// not the run may call the network, so that agentiscale and agentiscaled
+// run there keep to the turn: they never serve the owner's MCP server
+// (such as the one an agentiscale plugin of the owner's configuration
+// starts), nor act on the node with the owner's credential. With the
+// owner's configuration a run can still reach the node's socket by other
+// means: this keeps the owner's own tools from doing it on a task's behalf,
+// and is no boundary against an agent that sets out to;
+// -owner-config=false is.
 const AgentRunEnv = "AGENTISCALE_AGENT_RUN"
 
 // agentNetwork is how the network and task commands reach the network: the
@@ -91,19 +92,19 @@ func inTurn() bool {
 	return os.Getenv(NetworkURLEnv) != "" || os.Getenv(NetworkTokenEnv) != "" || os.Getenv(AgentRunEnv) != ""
 }
 
-// InTurn says whether agentiscaled runs in a hosted agent's turn
-// (AgentRunEnv, NetworkURLEnv, NetworkTokenEnv), whose commands must keep
-// to the turn.
+// InTurn says whether agentiscale or agentiscaled runs in a hosted agent's
+// turn (AgentRunEnv, NetworkURLEnv, NetworkTokenEnv), whose commands must
+// keep to the turn.
 func InTurn() bool { return inTurn() }
 
-// TurnCommand checks that args, agentiscaled's arguments, are a command a
+// TurnCommand checks that args, agentiscale's arguments, are a command a
 // hosted agent's turn may run: one that calls the network through the
-// turn (network agent list|card, task send|wait|cancel, and the
-// network-bridge a runtime starts with the run's ticket), or version or
-// help. Every other command acts on this machine's node with its owner's
-// credential, such as agent, client, up, down or reset, or serves it (mcp,
-// a node run without a command), which a turn must not do even when a
-// runtime lets it run agentiscaled without asking (grok's allow rule).
+// turn (network agent list|card, task send|wait|cancel), or version or
+// help. The others act with the node owner's credential (network tool,
+// skill install) or serve the node's owner tools (mcp), which a turn must
+// not do even when a runtime lets it run agentiscale without asking
+// (grok's allow rule). agentiscaled keeps its own commands from a turn
+// (node.TurnCommand).
 func TurnCommand(args []string) error {
 	at := func(i int) string {
 		if i < len(args) {
@@ -112,15 +113,15 @@ func TurnCommand(args []string) error {
 		return ""
 	}
 	switch {
-	case at(0) == "version", at(0) == "help", at(0) == "network-bridge":
+	case at(0) == "version", at(0) == "help":
 		return nil
 	case at(0) == "network" && at(1) == "agent" && (at(2) == "list" || at(2) == "card"):
 		return nil
 	case at(0) == "task" && (at(1) == "send" || at(1) == "wait" || at(1) == "cancel"):
 		return nil
 	}
-	command := strings.TrimSpace("agentiscaled " + strings.Join(args[:min(len(args), 3)], " "))
-	return fmt.Errorf("%s is not open to an agent's task: its run may use agentiscaled network agent list|card and task send|wait|cancel only", command)
+	command := strings.TrimSpace("agentiscale " + strings.Join(args[:min(len(args), 3)], " "))
+	return fmt.Errorf("%s is not open to an agent's task: its run may use agentiscale network agent list|card and task send|wait|cancel only", command)
 }
 
 // LoopbackEndpoint checks that endpoint is a node's network endpoint for a
@@ -162,7 +163,7 @@ func openTurnNetwork(ctx context.Context, endpoint, token string) (*turnNetwork,
 		// The token goes to the turn's endpoint only.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "agentiscaled", Version: "0.1.0"}, &mcp.ClientOptions{
+	client := mcp.NewClient(&mcp.Implementation{Name: "agentiscale", Version: "0.1.0"}, &mcp.ClientOptions{
 		ProgressNotificationHandler: func(_ context.Context, req *mcp.ProgressNotificationClientRequest) {
 			key := fmt.Sprint(req.Params.ProgressToken)
 			t.mu.Lock()

@@ -3,8 +3,8 @@
 **Find the agent.**
 
 ```sh
-agentiscaled network agent list -json            # agents on this node and online on others
-agentiscaled network agent card AGENT            # its current card: what it does, where
+agentiscale network agent list -json            # agents on this node and online on others
+agentiscale network agent card AGENT            # its current card: what it does, where
 ```
 
 - Each entry of `agents` has a `service`, the name you pass as `AGENT`; an
@@ -25,9 +25,9 @@ agentiscaled network agent card AGENT            # its current card: what it doe
 **Send and follow.**
 
 ```sh
-agentiscaled task send AGENT "request"           # answer on stdout, steps on stderr
-git diff | agentiscaled task send AGENT -        # request from standard input
-agentiscaled task send -json AGENT "request"     # ref, task_id, state, message, result, usage as JSON
+agentiscale task send AGENT "request"           # answer on stdout, steps on stderr
+git diff | agentiscale task send AGENT -        # request from standard input
+agentiscale task send -json AGENT "request"     # ref, task_id, state, message, result, usage as JSON
 ```
 
 1. `task send` waits until the task ends or asks a question, printing the
@@ -43,12 +43,12 @@ agentiscaled task send -json AGENT "request"     # ref, task_id, state, message,
    longer than most tool-call limits, so set it when your shell call has one.
 3. For a long task, or to run several at once, `-no-wait` prints the task's
    reference (`<peer ID>/<agent>/<task ID>`) and returns;
-   `agentiscaled task wait -timeout 2m <task reference>` then waits for it. Its
+   `agentiscale task wait -timeout 2m <task reference>` then waits for it. Its
    timeout leaves the task running: call it again to keep waiting.
 4. Every later command about a task takes its reference, which says where the
    task went: keep it as the command printed it.
 
-`agentiscaled task cancel <task reference>` stops a task you no longer need,
+`agentiscale task cancel <task reference>` stops a task you no longer need,
 for example when the person changes their mind. `-data-dir DIR` selects a node
 that does not use the default data directory.
 
@@ -58,7 +58,7 @@ settled.
 | Exit status | What to do |
 | --- | --- |
 | 0 | The task completed: the answer is on standard output. Check it before you rely on it, and tell the person what the agent did. |
-| 3 | The agent asks a question, printed with the command that answers it: `agentiscaled task send -task <task reference> -- "<answer>"`. Ask the person when only they know the answer. |
+| 3 | The agent asks a question, printed with the command that answers it: `agentiscale task send -task <task reference> -- "<answer>"`. Ask the person when only they know the answer. |
 | 4 | `-timeout` passed. After `task send` the task is cancelled; after `task wait` it still runs, so wait again or cancel it. |
 | 2 | The task failed, was rejected (for example another task is running, or the owner stopped tasks) or was cancelled. Report the message to the person. Do not resend the same task in a loop. |
 | 1 | The command failed, for example the agent cannot be reached or the node is not running. See the fallback in SKILL.md. |
@@ -67,10 +67,10 @@ settled.
 when the person asks for one or a task needs a tool that only another node has.
 
 ```sh
-agentiscaled network tool find -json             # tools on other nodes; -service NAME or a tool name narrows it
-agentiscaled network tool describe SERVICE/TOOL  # its input schema: read it before you call
-agentiscaled network tool call SERVICE/TOOL '{"key": "value"}'
-echo '{"key": "value"}' | agentiscaled network tool call SERVICE/TOOL -
+agentiscale network tool find -json             # tools on other nodes; -service NAME or a tool name narrows it
+agentiscale network tool describe SERVICE/TOOL  # its input schema: read it before you call
+agentiscale network tool call SERVICE/TOOL '{"key": "value"}'
+echo '{"key": "value"}' | agentiscale network tool call SERVICE/TOOL -
 ```
 
 - `SERVICE/TOOL` is short for the full name `mcp://SERVICE/TOOL` from `find`.

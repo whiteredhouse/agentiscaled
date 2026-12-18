@@ -22,9 +22,6 @@ func TestTurnCommand(t *testing.T) {
 		{"task", "wait", "PEER/helper/1"},
 		{"task", "cancel", "PEER/helper/1"},
 		{"version"},
-		// A runtime starts it in the run with the run's ticket: it
-		// holds no credential of the owner's.
-		{"network-bridge", "-url", "x"},
 		{"help"},
 	} {
 		if err := TurnCommand(args); err != nil {
@@ -47,6 +44,7 @@ func TestTurnCommand(t *testing.T) {
 		{"status"},
 		{"runtime", "list"},
 		{"network", "tool", "call", "x"},
+		{"network-bridge", "-url", "x"},
 		{"task", "status", "x"},
 		{"task"},
 		{"network"},
@@ -85,7 +83,7 @@ func TestCommandsReportAHaltedNode(t *testing.T) {
 }
 
 // A hosted agent's run is marked whether or not it may call the network:
-// agentiscaled keeps to the turn there, so it serves no MCP server of the
+// agentiscale keeps to the turn there, so it serves no MCP server of the
 // owner's (TurnCommand refuses mcp) and never opens the node's socket.
 func TestAgentRunWithoutNetwork(t *testing.T) {
 	t.Setenv(NetworkURLEnv, "")

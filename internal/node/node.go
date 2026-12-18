@@ -875,7 +875,7 @@ func run(ctx context.Context, c config) error {
 	return halt(ctx, c.dataDir, *halted)
 }
 
-// startNodeAPI requires the owned Unix listener: the CLI, `agentiscaled mcp`,
+// startNodeAPI requires the owned Unix listener: the CLI, `agentiscale mcp`,
 // local agent calls and `status` all reach the node there, so a node on TCP
 // alone, which Mesh would otherwise fall back to when the socket is blocked,
 // would run where none of them could see it.

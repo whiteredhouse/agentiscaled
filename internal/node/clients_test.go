@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -106,7 +107,7 @@ func testClaudeDesktop(t *testing.T) *claudeDesktop {
 func connect(t *testing.T, c agentClient, dataDir string) string {
 	t.Helper()
 	var out bytes.Buffer
-	connectClients(context.Background(), &out, nil, []agentClient{c}, "/opt/homebrew/bin/agentiscaled", dataDir)
+	connectClients(context.Background(), &out, nil, []agentClient{c}, "/opt/homebrew/bin/agentiscale", dataDir)
 	return out.String()
 }
 
@@ -164,7 +165,7 @@ func TestClaudeDesktopKeepsTheOwnersConfig(t *testing.T) {
 		t.Errorf("zed entry changed: %s", zed)
 	}
 	ours, _ := lookup(servers, "agentiscale-review")
-	if compact(t, ours) != `{"command":"/opt/homebrew/bin/agentiscaled","args":["mcp","-data-dir","/srv/agentiscale-review"]}` {
+	if compact(t, ours) != `{"command":"/opt/homebrew/bin/agentiscale","args":["mcp","-data-dir","/srv/agentiscale-review"]}` {
 		t.Errorf("our entry: %s", ours)
 	}
 	if fi, _ := os.Stat(c.path); fi.Mode().Perm() != original.Mode().Perm() {
@@ -199,10 +200,11 @@ func compact(t *testing.T, raw json.RawMessage) string {
 func TestClaudeDesktopNeverReplacesAnEntry(t *testing.T) {
 	def := withDefaultDataDir(t)
 	for name, before := range map[string]string{
-		"name taken by another node":             `{"mcpServers":{"agentiscale":{"command":"/x/agentiscaled","args":["mcp","-data-dir","/srv/other"]}}}`,
-		"name taken by a node with its own HOME": `{"mcpServers":{"agentiscale":{"command":"/x/agentiscaled","args":["mcp"],"env":{"HOME":"/Users/b"}}}}`,
+		"name taken by another node":             `{"mcpServers":{"agentiscale":{"command":"/x/agentiscale","args":["mcp","-data-dir","/srv/other"]}}}`,
+		"name taken by an old other node":        `{"mcpServers":{"agentiscale":{"command":"/x/agentiscaled","args":["mcp","-data-dir","/srv/other"]}}}`,
+		"name taken by a node with its own HOME": `{"mcpServers":{"agentiscale":{"command":"/x/agentiscale","args":["mcp"],"env":{"HOME":"/Users/b"}}}}`,
 		"name taken by another tool":             `{"mcpServers":{"agentiscale":{"url":"http://127.0.0.1:8080/mcp"}}}`,
-		"node under another name":                `{"mcpServers":{"mesh":{"command":"/dev/build/agentiscaled","args":["mcp"]}}}`,
+		"node under another name":                `{"mcpServers":{"mesh":{"command":"/dev/build/agentiscale","args":["mcp"]}}}`,
 		"not JSON":                               `{"mcpServers": {`,
 		"servers not an object":                  `{"mcpServers": []}`,
 	} {
@@ -239,7 +241,7 @@ func TestClaudeDesktopFirstConfig(t *testing.T) {
 	want := `{
   "mcpServers": {
     "agentiscale": {
-      "command": "/opt/homebrew/bin/agentiscaled",
+      "command": "/opt/homebrew/bin/agentiscale",
       "args": [
         "mcp"
       ]
@@ -265,7 +267,7 @@ func fakeCodexClient(t *testing.T, list string) (*codexClient, string) {
 	if err := os.WriteFile(listFile, []byte(list), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\nadd) shift 2; echo \"$*\" >> " + shellQuote(log) + ";;\nesac\n"
+	script := "#!/bin/sh\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\nadd) shift 2; echo \"$*\" >> " + shellQuote(log) + ";;\nremove) shift 2; echo \"remove $*\" >> " + shellQuote(log) + ";;\nesac\n"
 	cmd := filepath.Join(dir, "codex")
 	if err := writeExecutable(cmd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
@@ -284,7 +286,7 @@ func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := connect(t, c, def)
-	if b, _ := os.ReadFile(log); string(b) != "agentiscale -- /opt/homebrew/bin/agentiscaled mcp\n" {
+	if b, _ := os.ReadFile(log); string(b) != "agentiscale -- /opt/homebrew/bin/agentiscale mcp\n" {
 		t.Errorf("codex mcp add got %q\n%s", b, out)
 	}
 	if backups, _ := filepath.Glob(filepath.Join(c.home, "config.toml.agentiscaled-*.bak")); len(backups) != 1 {
@@ -292,11 +294,14 @@ func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 	}
 
 	for list, want := range map[string]string{
-		`[{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp","-data-dir","/srv/b"]}}]`:                                                                                      `has another server named "agentiscale"`,
-		`[{"name":"mesh","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"]}}]`:                                                                                                                  `already connected to this node as "mesh"`,
-		`[{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env":{"HOME":"/Users/b"}}}]`:                                                                                 `has another server named "agentiscale"`,
-		`[{"name":"agentiscale","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env":null}}]`:                                                                                `has "agentiscale" for this node, but it is turned off`,
-		`[{"name":"a","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"]}},{"name":"b","enabled":true,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"]}}]`: `already connected to this node as "b"`,
+		`[{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/b"]}}]`:                                                                                     `has another server named "agentiscale"`,
+		`[{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp","-data-dir","/srv/b"]}}]`:                                                                                    `has another server named "agentiscale"`,
+		`[{"name":"mesh","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}}]`:                                                                                                                 `already connected to this node as "mesh"`,
+		`[{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"],"env":{"HOME":"/Users/b"}}}]`:                                                                                `has another server named "agentiscale"`,
+		`[{"name":"agentiscale","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"],"env":null}}]`:                                                                               `has "agentiscale" for this node, but it is turned off`,
+		`[{"name":"agentiscale","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env":null}}]`:                                                                              `change its command to /opt/homebrew/bin/agentiscale`,
+		`[{"name":"a","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}},{"name":"b","enabled":true,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}}]`: `already connected to this node as "b"`,
+		`[{"name":"mesh","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":["LOG"]}}]`:                                                                                             `Change the command of "mesh" from /x/agentiscaled to /opt/homebrew/bin/agentiscale yourself`,
 		`not json`: "could not read its configuration",
 	} {
 		c, log := fakeCodexClient(t, list)
@@ -308,6 +313,115 @@ func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 			t.Errorf("list %s:\n%s", list, out)
 		}
 	}
+}
+
+// An entry that `up` wrote before agentiscale, the client, served the
+// node's MCP tools starts `agentiscaled mcp`: connecting again gives it
+// agentiscale's command and keeps the rest of it.
+func TestOldEntriesStartAgentiscale(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Run("Claude Desktop", func(t *testing.T) {
+		c := testClaudeDesktop(t)
+		before := `{"mcpServers":{"files":{"command":"npx"},"mesh":{"command":"/opt/homebrew/bin/agentiscaled","args":["mcp"],"env":{"LOG":"1"},"x":true}},"theme":"dark"}`
+		if err := os.WriteFile(c.path, []byte(before), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := connect(t, c, def)
+		if !strings.Contains(out, `"mesh" starts /opt/homebrew/bin/agentiscale now`) {
+			t.Errorf("output:\n%s", out)
+		}
+		b, _ := os.ReadFile(c.path)
+		if got := compact(t, b); got != `{"mcpServers":{"files":{"command":"npx"},"mesh":{"command":"/opt/homebrew/bin/agentiscale","args":["mcp"],"env":{"LOG":"1"},"x":true}},"theme":"dark"}` {
+			t.Errorf("file: %s", got)
+		}
+		if backups, _ := filepath.Glob(c.path + ".agentiscaled-*.bak"); len(backups) != 1 {
+			t.Errorf("backups %v", backups)
+		}
+		if out := connect(t, c, def); !strings.Contains(out, `already connected to this node as "mesh"`) {
+			t.Errorf("second run:\n%s", out)
+		}
+	})
+	t.Run("Codex", func(t *testing.T) {
+		// A stand-in codex that lists the server as config.toml has it.
+		dir := t.TempDir()
+		home := filepath.Join(dir, "home")
+		if err := os.Mkdir(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		entry := func(cmd string) string {
+			return `[{"name":"agentiscale","enabled":true,"transport":{"type":"stdio","command":"` + cmd + `","args":["mcp","-data-dir",` + strconvQuote(def) + `],"env":{"A":"1"}}}]`
+		}
+		for name, body := range map[string]string{"old.json": entry("/x/agentiscaled"), "new.json": entry("/opt/homebrew/bin/agentiscale")} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// config.toml is a link to a file kept elsewhere, as in dotfiles.
+		dotfiles := filepath.Join(dir, "dotfiles")
+		if err := os.Mkdir(dotfiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(dotfiles, "config.toml")
+		if err := os.Symlink(cfg, filepath.Join(home, "config.toml")); err != nil {
+			t.Fatal(err)
+		}
+		script := "#!/bin/sh\nif grep -q /opt/homebrew/bin/agentiscale " + shellQuote(cfg) + "; then cat " + shellQuote(filepath.Join(dir, "new.json")) + "; else cat " + shellQuote(filepath.Join(dir, "old.json")) + "; fi\n"
+		cmd := filepath.Join(dir, "codex")
+		if err := writeExecutable(cmd, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		before := "model = \"gpt-5\"\n\n[mcp_servers.agentiscale] # mine\ncommand = \"/x/agentiscaled\" # old\nargs = [\"mcp\", \"-data-dir\", " + strconvQuote(def) + "]\nstartup_timeout_sec = 30\nenabled_tools = [\"send_task\"]\n\n[mcp_servers.agentiscale.env]\nA = \"1\"\n\n[mcp_servers.other]\ncommand = \"/x/agentiscaled\"\n"
+		if err := os.WriteFile(cfg, []byte(before), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out := connect(t, &codexClient{command: cmd, home: home}, def)
+		if !strings.Contains(out, `"agentiscale" starts /opt/homebrew/bin/agentiscale now`) {
+			t.Errorf("output:\n%s", out)
+		}
+		want := strings.Replace(before, `command = "/x/agentiscaled" # old`, `command = "/opt/homebrew/bin/agentiscale" # old`, 1)
+		if b, _ := os.ReadFile(cfg); string(b) != want {
+			t.Errorf("config.toml:\n%s\nwant\n%s", b, want)
+		}
+		if fi, err := os.Lstat(filepath.Join(home, "config.toml")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("config.toml is no longer a link: %v", err)
+		}
+	})
+}
+
+// replaceCodexCommand changes one command line, in the server's own table,
+// and nothing else; it refuses what it cannot change so.
+func TestReplaceCodexCommand(t *testing.T) {
+	for _, tc := range []struct{ name, in, want, err string }{
+		{"plain", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n", "[mcp_servers.a]\ncommand = \"/y/agentiscale\"\nargs = [\"mcp\"]\n", ""},
+		{"quoted key, literal string, CRLF", "[ mcp_servers . \"a\" ]\r\ncommand='/x/agentiscaled'\r\nargs=['mcp']\r\n", "[ mcp_servers . \"a\" ]\r\ncommand=\"/y/agentiscale\"\r\nargs=['mcp']\r\n", ""},
+		{"other server first", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n[mcp_servers.a]\ncommand = \"/y/agentiscale\"\nargs = [\"mcp\"]\n", ""},
+		{"inline table", "mcp_servers.a = { command = \"/x/agentiscaled\", args = [\"mcp\"] }\n", "", "no [mcp_servers.a] table"},
+		{"another command", "[mcp_servers.a]\ncommand = \"/z/agentiscaled\"\nargs = [\"mcp\"]\n", "", "not the one read before"},
+		// The entry now serves another node: its arguments, variables or
+		// forwarded variables changed since Codex listed it.
+		{"other data directory", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\", \"-data-dir\", \"/srv/b\"]\n", "", "not the one read before"},
+		{"variable added", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\nenv = { AGENTISCALE_DATA_DIR = \"/srv/b\" }\n", "", "not the one read before"},
+		{"forwarded variable added", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\nenv_vars = [\"AGENTISCALE_DATA_DIR\"]\n", "", "not the one read before"},
+		{"no server", "model = \"x\"\n", "", "not the one read before"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := replaceCodexCommand([]byte(tc.in), "a", mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}}, "/y/agentiscale")
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Errorf("err %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil || string(got) != tc.want {
+				t.Errorf("got %q, %v\nwant %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
 
 // TestCodexWithTheRealCLI adds a node to a real Codex CLI's configuration in
@@ -338,7 +452,7 @@ func TestCodexWithTheRealCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := have["agentiscale-review"]; !servesNode(e, dataDir) || e.Command != "/opt/homebrew/bin/agentiscaled" {
+	if e := have["agentiscale-review"]; !servesNode(e, dataDir) || e.Command != "/opt/homebrew/bin/agentiscale" {
 		t.Errorf("entry %+v", e)
 	}
 	b, _ := os.ReadFile(filepath.Join(home, "config.toml"))
@@ -347,6 +461,35 @@ func TestCodexWithTheRealCLI(t *testing.T) {
 	}
 	if out := connect(t, c, dataDir); !strings.Contains(out, "already connected") {
 		t.Errorf("second run:\n%s", out)
+	}
+
+	// An old entry that starts agentiscaled mcp gets agentiscale's command
+	// and keeps its arguments and variables.
+	oldDir := "/srv/agentiscale-old"
+	if _, err := c.run(context.Background(), "mcp", "add", "old", "--env", "LOG=1", "--", "/x/agentiscaled", "mcp", "-data-dir", oldDir); err != nil {
+		t.Fatal(err)
+	}
+	// and a setting codex mcp add cannot give, which must stay.
+	cfg := filepath.Join(home, "config.toml")
+	b, _ = os.ReadFile(cfg)
+	withTimeout := strings.Replace(string(b), "[mcp_servers.old]\n", "[mcp_servers.old]\ntool_timeout_sec = 9\n", 1)
+	if withTimeout == string(b) {
+		t.Fatalf("no [mcp_servers.old] table in\n%s", b)
+	}
+	if err := os.WriteFile(cfg, []byte(withTimeout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out := connect(t, c, oldDir); !strings.Contains(out, `"old" starts /opt/homebrew/bin/agentiscale now`) {
+		t.Fatalf("old entry:\n%s", out)
+	}
+	if have, err = c.entries(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e := have["old"]; e.Command != "/opt/homebrew/bin/agentiscale" || !servesNode(e, oldDir) || e.Env["LOG"] != "1" {
+		t.Errorf("old entry now %+v", e)
+	}
+	if got, err := c.run(context.Background(), "mcp", "get", "old", "--json"); err != nil || !regexp.MustCompile(`"tool_timeout_sec":\s*9`).Match(got) {
+		t.Errorf("codex mcp get old: %v\n%s", err, got)
 	}
 }
 
@@ -427,5 +570,23 @@ func TestClaudeDesktopStepOrder(t *testing.T) {
 	quit, file := strings.Index(step, "Quit Claude Desktop"), strings.Index(step, "claude_desktop_config.json")
 	if quit < 0 || file < quit || strings.Contains(step, "Settings") {
 		t.Errorf("step:\n%s", step)
+	}
+}
+
+// A Claude Desktop configuration that changed since it was read, such as
+// while waiting for the app to quit, is not changed: the server of that
+// name may be another one now.
+func TestClaudeDesktopReplaceOnlyTheEntryRead(t *testing.T) {
+	c := testClaudeDesktop(t)
+	before := `{"mcpServers":{"mesh":{"command":"/x/other-tool","args":["serve"]}}}`
+	if err := os.WriteFile(c.path, []byte(before), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read := mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}}
+	if _, err := c.replace(context.Background(), "mesh", read, mcpEntry{Command: "/y/agentiscale", Args: []string{"mcp"}}); err == nil || !strings.Contains(err.Error(), "not the one read before") {
+		t.Errorf("err %v", err)
+	}
+	if b, _ := os.ReadFile(c.path); string(b) != before {
+		t.Errorf("file changed to %s", b)
 	}
 }

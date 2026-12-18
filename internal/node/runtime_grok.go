@@ -30,8 +30,9 @@ import (
 // instead, with the command line "grok agent stdio".
 type grokRuntime struct {
 	command string
-	// cli is this agentiscaled's executable, whose network and task
-	// commands a network turn may run (grokNetworkPrompt).
+	// cli is the agentiscale next to this agentiscaled, whose network
+	// and task commands a network turn may run (grokNetworkPrompt); ""
+	// for an agent off the network.
 	cli string
 	def *agentDefinition
 	// env is the agent's own GROK_HOME (agentConfig.ownerVars), which its
@@ -85,9 +86,11 @@ func newGrokRuntime(ctx context.Context, command, dir string, policy agentPolicy
 	if len(off) > 0 {
 		return nil, fmt.Errorf("grok cannot leave out the directory's instruction files or skills: run it without %s", strings.Join(off, " and "))
 	}
-	cli, err := bridgeExecutable()
-	if err != nil {
-		return nil, fmt.Errorf("find agentiscaled for the network commands: %w", err)
+	var cli string
+	if network {
+		if cli, err = clientExecutable(); err != nil {
+			return nil, fmt.Errorf("find agentiscale for the network commands: %w", err)
+		}
 	}
 	r := &grokRuntime{command: path, cli: cli, env: env}
 	v, err := r.version(ctx, dir)
@@ -192,7 +195,7 @@ func (r *grokRuntime) Describe(card *a2a.AgentCard) {
 //     goes to req.Progress as it starts, and the text after the last tool
 //     call is the answer.
 //   - With req.Network, the run may call the network's other agents with
-//     this agentiscaled's network and task commands, by its absolute path,
+//     agentiscale's network and task commands, by its absolute path,
 //     which the prompt names (grokNetworkPrompt) and the run may run
 //     without asking (--allow); no other command is allowed by it. The
 //     run's environment holds the turn's network endpoint and bearer
@@ -375,8 +378,8 @@ func (r *grokRuntime) prompt(req taskRequest, cli string) string {
 
 // grokAllowRules are the rules that let a network turn run, without
 // asking, the commands its prompt names (grokNetworkPrompt), by cli's path,
-// and no other agentiscaled command: grok's Bash rules match a command
-// line's beginning. agentiscaled itself refuses the rest in a turn
+// and no other agentiscale command: grok's Bash rules match a command
+// line's beginning. agentiscale itself refuses the rest in a turn
 // (caller.TurnCommand) too.
 func grokAllowRules(cli string) []string {
 	return []string{"Bash(" + cli + " network agent list:*)", "Bash(" + cli + " network agent card:*)", "Bash(" + cli + " task:*)"}
@@ -387,19 +390,22 @@ func grokAllowRules(cli string) []string {
 // program is quoted or escaped.
 var grokPlainPath = regexp.MustCompile(`^/[A-Za-z0-9_./+@%,=:-]+$`)
 
-// networkCLI is the path by which a network turn runs this agentiscaled
+// networkCLI is the path by which a network turn runs agentiscale
 // (grokNetworkPrompt): its own, or else a link to it in the turn's folder
 // work, when its own needs quoting in a shell.
 func (r *grokRuntime) networkCLI(work string) (string, error) {
+	if r.cli == "" {
+		return "", errors.New("this grok agent was set up off the network, without agentiscale for its turns")
+	}
 	if grokPlainPath.MatchString(r.cli) {
 		return r.cli, nil
 	}
-	link := filepath.Join(work, "agentiscaled")
+	link := filepath.Join(work, clientCommand)
 	if !grokPlainPath.MatchString(link) {
-		return "", fmt.Errorf("neither agentiscaled's path %q nor the temporary folder %q can go unquoted in a shell command, which grok needs to let a turn run it: install agentiscaled, or set TMPDIR, to a path without spaces, or keep this agent off the network (-network=false)", r.cli, work)
+		return "", fmt.Errorf("neither agentiscale's path %q nor the temporary folder %q can go unquoted in a shell command, which grok needs to let a turn run it: install agentiscale, or set TMPDIR, to a path without spaces, or keep this agent off the network (-network=false)", r.cli, work)
 	}
 	if err := os.Symlink(r.cli, link); err != nil {
-		return "", fmt.Errorf("link agentiscaled for the turn: %w", err)
+		return "", fmt.Errorf("link agentiscale for the turn: %w", err)
 	}
 	return link, nil
 }

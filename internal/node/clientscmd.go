@@ -72,7 +72,7 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 		listClients(ctx, out, dir)
 		return nil
 	case "connect":
-		exe, err := stableExecutable()
+		exe, err := clientExecutable()
 		if err != nil {
 			return err
 		}

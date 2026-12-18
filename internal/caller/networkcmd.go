@@ -17,7 +17,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-const networkUsage = "usage: agentiscaled network agent list [flags]\n       agentiscaled network agent card [flags] AGENT\n" + toolUsageLines
+const networkUsage = "usage: agentiscale network agent list [flags]\n       agentiscale network agent card [flags] AGENT\n" + toolUsageLines
 
 // RunNetwork lists local and remote agents and reads their current A2A
 // cards, and finds, describes and calls remote MCP tools.
@@ -37,9 +37,9 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 	fs.SetOutput(errOut)
 	fs.Usage = func() {
 		if card {
-			fmt.Fprintln(errOut, "usage: agentiscaled network agent card [flags] AGENT\nRead the current JSON card of a local or remote agent.")
+			fmt.Fprintln(errOut, "usage: agentiscale network agent card [flags] AGENT\nRead the current JSON card of a local or remote agent.")
 		} else {
-			fmt.Fprintln(errOut, "usage: agentiscaled network agent list [flags]\nList the agents hosted here and those discovered on other nodes.")
+			fmt.Fprintln(errOut, "usage: agentiscale network agent list [flags]\nList the agents hosted here and those discovered on other nodes.")
 		}
 		fs.PrintDefaults()
 	}

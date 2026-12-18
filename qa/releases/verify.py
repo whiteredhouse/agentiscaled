@@ -150,15 +150,17 @@ def fetch_manifest(release, directory):
 
 def archive(path, *, license_digest=None, notice_digest=None):
     wanted = {"agentiscaled", "LICENSE", "NOTICE", "README.md"}
+    # Releases since the client split also ship the client, agentiscale.
+    optional = {"agentiscale"}
     files = {}
     with tarfile.open(path, "r:gz") as tar:
         for entry in tar:
-            if entry.name not in wanted or entry.name in files or not entry.isfile() or entry.size > 100 * 1024 * 1024:
+            if entry.name not in wanted | optional or entry.name in files or not entry.isfile() or entry.size > 100 * 1024 * 1024:
                 raise ValueError("unexpected, duplicate or unsafe archive entry")
-            if entry.name == "agentiscaled" and entry.mode & 0o111 != 0o111:
+            if entry.name in {"agentiscaled", "agentiscale"} and entry.mode & 0o111 != 0o111:
                 raise ValueError("archive binary lacks executable permissions")
             files[entry.name] = tar.extractfile(entry).read()
-    if set(files) != wanted:
+    if not wanted <= set(files):
         raise ValueError("archive missing binary/license/notice/readme")
     if sha256(files["LICENSE"]) != (license_digest or PINS["license_sha256"]):
         raise ValueError("wrong Apache license")
