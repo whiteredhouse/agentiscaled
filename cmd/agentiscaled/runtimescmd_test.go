@@ -36,25 +36,25 @@ func TestRuntimesList(t *testing.T) {
 				t.Fatalf("runtime list: %v\n%s", err, out)
 			}
 			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if len(lines) != 7 || strings.Join(strings.Fields(lines[0]), " ") != "RUNTIME COMMAND EXECUTABLE CONFIG DIR" {
+			if len(lines) != 7 || strings.Join(strings.Fields(lines[0]), " ") != "RUNTIME COMMAND EXECUTABLE CONFIG DIR CHANNELS" {
 				t.Fatalf("unexpected table:\n%s", out)
 			}
-			if got := strings.Join(strings.Fields(lines[1]), " "); got != "acp - set with -command -" {
+			if got := strings.Join(strings.Fields(lines[1]), " "); got != "acp - set with -command - -" {
 				t.Errorf("ACP row: %s", lines[1])
 			}
-			if got := strings.Join(strings.Fields(lines[2]), " "); got != "agy agy not found on PATH ~/.gemini/antigravity-cli" {
+			if got := strings.Join(strings.Fields(lines[2]), " "); got != "agy agy not found on PATH ~/.gemini/antigravity-cli -" {
 				t.Errorf("agy row: %s", lines[2])
 			}
-			if got := strings.Join(strings.Fields(lines[3]), " "); got != "claude claude not found on PATH "+tc.wantClaude {
+			if got := strings.Join(strings.Fields(lines[3]), " "); got != "claude claude not found on PATH "+tc.wantClaude+" github, slack" {
 				t.Errorf("Claude row: %s", lines[3])
 			}
-			if got := strings.Join(strings.Fields(lines[4]), " "); got != "codex codex "+codex+" "+tc.wantCodex {
+			if got := strings.Join(strings.Fields(lines[4]), " "); got != "codex codex "+codex+" "+tc.wantCodex+" github, slack" {
 				t.Errorf("Codex row: %s", lines[4])
 			}
-			if got := strings.Join(strings.Fields(lines[5]), " "); got != "grok grok not found on PATH ~/.grok" {
+			if got := strings.Join(strings.Fields(lines[5]), " "); got != "grok grok not found on PATH ~/.grok -" {
 				t.Errorf("Grok row: %s", lines[5])
 			}
-			if got := strings.Join(strings.Fields(lines[6]), " "); got != "opencode opencode not found on PATH ~/.config/opencode" {
+			if got := strings.Join(strings.Fields(lines[6]), " "); got != "opencode opencode not found on PATH ~/.config/opencode -" {
 				t.Errorf("OpenCode row: %s", lines[6])
 			}
 		})
