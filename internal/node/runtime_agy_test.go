@@ -29,7 +29,7 @@ func fakeAgy(t *testing.T, dir string, out fakeOutput) (command, record string) 
 		promptFromStdin: true,
 		// login --status succeeds once the agent's sign-in file exists, unless
 		// $rec.keyring says agy found a sign-in elsewhere.
-		commands: `--help) printf 'Available subcommands:\n  login           Sign in to your account\n'; exit 0;;
+		commands: `--help) printf 'Available subcommands:\n  login           Sign in to your account\n' >&2; exit 0;;
 login) env > "$rec.login.env"; pwd > "$rec.login.pwd"
   [ -f "$rec.keyring" ] && exit 0
   [ -f "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] && exit 0
@@ -398,7 +398,7 @@ func TestNewAgyRuntimeOwnConfiguration(t *testing.T) {
 
 	// An agy too old to sign in apart.
 	old := filepath.Join(t.TempDir(), "agy")
-	if err := writeExecutable(old, []byte("#!/bin/sh\ncase \"$1\" in --version) echo 1.5.27;; --help) echo 'Usage of agy:';; esac\n"), 0o755); err != nil {
+	if err := writeExecutable(old, []byte("#!/bin/sh\ncase \"$1\" in --version) echo 1.5.27;; --help) echo 'Usage of agy:' >&2;; esac\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := newAgyRuntime(old, profile, own, nil); err == nil || !strings.Contains(err.Error(), "no login command") || !strings.Contains(err.Error(), "update") {

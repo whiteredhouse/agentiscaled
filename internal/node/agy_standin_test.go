@@ -112,6 +112,16 @@ func TestAgyOwnConfigurationWithAStandInModel(t *testing.T) {
 		t.Skip("set AGENTISCALE_TEST_AGY_STAND_IN to an Antigravity CLI to run")
 	}
 
+	t.Run("signed out", func(t *testing.T) {
+		// The real agy has a login command (its help is on stderr) and
+		// finds no sign-in in a fresh profile.
+		profile := agentProfileDir(t.TempDir(), "a")
+		_, err := newAgyRuntime(command, profile, agentPolicy{DirInstructions: true, DirSkills: true}, nil)
+		if err == nil || !strings.Contains(err.Error(), "is not signed in") || !strings.Contains(err.Error(), "login") {
+			t.Fatalf("a fresh profile: %v, want the agent's sign-in command", err)
+		}
+	})
+
 	t.Run("read-only", func(t *testing.T) {
 		dir, dataDir, outside := t.TempDir(), t.TempDir(), t.TempDir()
 		write(t, filepath.Join(dir, "in.txt"), "in the directory")

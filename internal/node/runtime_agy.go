@@ -194,7 +194,7 @@ func newAgyRuntime(command, profileDir string, policy agentPolicy, _ ownerSettin
 		return nil, fmt.Errorf("agy cannot leave out the directory's instruction files or skills: run it without %s", strings.Join(off, " and "))
 	}
 	r := &agyRuntime{command: path}
-	probe := func(args ...string) ([]byte, error) { return exec.Command(path, args...).Output() }
+	probe := func(args ...string) *exec.Cmd { return exec.Command(path, args...) }
 	if !policy.OwnerConfig {
 		if r.home, err = agyHome(profileDir); err != nil {
 			return nil, err
@@ -203,20 +203,21 @@ func newAgyRuntime(command, profileDir string, policy agentPolicy, _ ownerSettin
 			return nil, err
 		}
 		r.dataDir = profileDataDir(profileDir)
-		probe = func(args ...string) ([]byte, error) {
+		probe = func(args ...string) *exec.Cmd {
 			cmd := exec.Command(path, args...)
 			cmd.Env, cmd.Dir = agyEnv(os.Environ(), r.home), r.home
-			return cmd.Output()
+			return cmd
 		}
 	}
-	out, err := probe("--version")
+	out, err := probe("--version").Output()
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	version := strings.TrimSpace(string(out))
 	log.Printf("agy runtime uses %s", version)
 	if !policy.OwnerConfig {
-		help, err := probe("--help")
+		// agy prints its help on stderr.
+		help, err := probe("--help").CombinedOutput()
 		if err != nil {
 			return nil, fmt.Errorf("%s --help: %w", path, err)
 		}
