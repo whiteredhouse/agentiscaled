@@ -887,9 +887,9 @@ func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
 	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-network"}, &out); err != nil {
 		t.Fatalf("set: %v\n%s", err, &out)
 	}
-	// The node runs in the foreground and is not running, so the agent
-	// keeps taking events until it starts.
-	if !strings.Contains(out.String(), `Agent "helper" takes GitHub or Slack events until the node next starts, then no longer`) {
+	// The node runs in the foreground and is not running, so the change
+	// applies when it next starts.
+	if !strings.Contains(out.String(), `Agent "helper" will no longer take GitHub or Slack events when the node next starts`) {
 		t.Errorf("a change that stops events when the node next starts:\n%s", &out)
 	}
 }
@@ -914,7 +914,7 @@ func TestLostTriggersNote(t *testing.T) {
 		}
 	}
 	later := lostTriggersNote("helper", both, []string{triggerSlack}, false)
-	if !strings.Contains(later, `Agent "helper" takes GitHub events until the node next starts, then no longer`) || strings.Contains(later, "no longer takes") || strings.Contains(later, "Slack") {
+	if !strings.Contains(later, `Agent "helper" will no longer take GitHub events when the node next starts`) || strings.Contains(later, "no longer takes") || strings.Contains(later, "Slack") {
 		t.Errorf("before the node serves the change: %q", later)
 	}
 }

@@ -298,9 +298,9 @@ var triggerSourceNames = map[string]string{
 
 // lostTriggersNote says which trigger sources agent name took before a
 // change (before) and takes no longer (after), as triggersOf gives them,
-// or "" when it lost none. Until the node serves the change (live false)
-// the agent still takes them, so the note says it stops when the node next
-// starts. It names no runtime: which runtimes take which channel is the
+// or "" when it lost none. When the node does not serve the change yet
+// (live false), the note says the agent stops taking them when the node
+// next starts. It names no runtime: which runtimes take which channel is the
 // standard's (channelRules, runtimeRules).
 func lostTriggersNote(name string, before, after []string, live bool) string {
 	var lost []string
@@ -315,7 +315,7 @@ func lostTriggersNote(name string, before, after []string, live bool) string {
 	channels, rules := strings.Join(lost, " or "), strings.Join(lost, " and ")
 	const why = "an agent takes them only with -owner-config=false -network=false, on a runtime that meets what the runtime standard asks of them."
 	if !live {
-		return fmt.Sprintf("Agent %q takes %s events until the node next starts, then no longer: %s From then on its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
+		return fmt.Sprintf("Agent %q will no longer take %s events when the node next starts: %s From then on its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
 	}
 	return fmt.Sprintf("Agent %q no longer takes %s events: %s Its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
 }
