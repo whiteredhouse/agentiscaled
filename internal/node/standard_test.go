@@ -124,24 +124,41 @@ func TestStandardRulesTestsCite(t *testing.T) {
 	}
 }
 
-// TestStandardChannelEvents keeps the node's list of runtimes that take
-// channel events (takesTriggers) in step with the RT-CHAN rows of the
-// status table: a runtime the node lets take them meets every RT-CHAN rule
-// at least in part, and a runtime that does is one the node lets take them.
-func TestStandardChannelEvents(t *testing.T) {
-	rules, status := readStandard(t)
-	var chans []string
-	for _, id := range rules {
-		if strings.HasPrefix(id, "RT-CHAN-") {
-			chans = append(chans, id)
+// featureRules reads the rules a feature of "Features that need rules"
+// needs: the rule IDs of the list item that starts with its name in bold.
+func featureRules(t *testing.T, feature string) []string {
+	t.Helper()
+	b, err := os.ReadFile(standardDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if strings.HasPrefix(line, "- **"+feature+".**") {
+			return ruleID.FindAllString(line, -1)
 		}
 	}
-	if len(chans) == 0 {
-		t.Fatalf("%s defines no RT-CHAN rules", standardDoc)
+	t.Fatalf("%s lists no feature %q", standardDoc, feature)
+	return nil
+}
+
+// TestStandardChannelEvents keeps the node's list of runtimes that take
+// channel events (takesTriggers) in step with the standard: a runtime the
+// node lets take them meets every rule the feature lists, at least in
+// part, and a runtime that does is one the node lets take them.
+func TestStandardChannelEvents(t *testing.T) {
+	rules, status := readStandard(t)
+	needs := featureRules(t, "Channel events")
+	if len(needs) == 0 {
+		t.Fatal("Channel events lists no rules")
+	}
+	for _, id := range needs {
+		if !slices.Contains(rules, id) {
+			t.Fatalf("Channel events needs %s, which %s does not define", id, standardDoc)
+		}
 	}
 	for i, rt := range status.runtimes {
 		var gaps []string
-		for _, id := range chans {
+		for _, id := range needs {
 			if v := status.rows[id][i]; v != "Yes" && !strings.HasPrefix(v, "Partly") {
 				gaps = append(gaps, id)
 			}
@@ -151,7 +168,7 @@ func TestStandardChannelEvents(t *testing.T) {
 		case takes && len(gaps) > 0:
 			t.Errorf("the node lets %s agents take channel events, but the status table says %s doesn't meet %s", rt, rt, strings.Join(gaps, ", "))
 		case !takes && len(gaps) == 0:
-			t.Errorf("the status table says %s meets every RT-CHAN rule, but the node lets no %s agent take channel events (takesTriggers)", rt, rt)
+			t.Errorf("the status table says %s meets every rule channel events need, but the node lets no %s agent take them (takesTriggers)", rt, rt)
 		}
 	}
 }
