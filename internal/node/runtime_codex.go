@@ -16,6 +16,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // codexRuntime does tasks with the Codex CLI in the agent's directory, one
@@ -448,7 +449,16 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 			"-c", "skills.bundled.enabled=false",
 			"-c", "skills.config="+disabled)
 	}
-	args = append(args, "-c", `shell_environment_policy.inherit="core"`)
+	// The commands Codex runs get the core variables only, and the run's
+	// marker, which inherit="core" would drop, so that agentiscale run
+	// there keeps to the run. An owner's include_only would drop it again;
+	// past inherit="core" it can only narrow the core variables and the
+	// owner's own set ones.
+	args = append(args, "-c", `shell_environment_policy.inherit="core"`,
+		"-c", "shell_environment_policy.set."+caller.AgentRunEnv+`="1"`)
+	if r.policy.OwnerConfig {
+		args = append(args, "-c", "shell_environment_policy.include_only=[]")
+	}
 	if !r.policy.OwnerConfig {
 		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
 			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir))

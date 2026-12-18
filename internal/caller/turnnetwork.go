@@ -30,9 +30,11 @@ const (
 	NetworkTokenEnv = "AGENTISCALE_NETWORK_TOKEN"
 )
 
-// AgentRunEnv marks every process a hosted agent's run starts, whether or
-// not the run may call the network, so that agentiscale and agentiscaled
-// run there keep to the turn: they never serve the owner's MCP server
+// AgentRunEnv marks a hosted agent's run: the node starts each one with it,
+// whether or not the run may call the network, and agentiscale and
+// agentiscaled look for it in their own environment and in the processes
+// they descend from, since a runtime may leave it out of what it starts
+// (Codex's MCP servers). Found, they keep to the turn: they never serve the owner's MCP server
 // (such as the one an agentiscale plugin of the owner's configuration
 // starts), nor act on the node with the owner's credential. With the
 // owner's configuration a run can still reach the node's socket by other
@@ -76,7 +78,7 @@ func (t *Client) Close() error { return nil }
 func openNetwork(ctx context.Context, dataDir string) (agentNetwork, error) {
 	endpoint, token := os.Getenv(NetworkURLEnv), os.Getenv(NetworkTokenEnv)
 	if endpoint == "" && token == "" {
-		if os.Getenv(AgentRunEnv) != "" {
+		if agentRun() {
 			return nil, errors.New("this agent's run has no network of its own here: call other agents with the agentiscale-network MCP server's tools, where the run has them")
 		}
 		return openClient(ctx, dataDir)
@@ -89,12 +91,12 @@ func openNetwork(ctx context.Context, dataDir string) (agentNetwork, error) {
 
 // inTurn says whether the commands run in a hosted agent's turn.
 func inTurn() bool {
-	return os.Getenv(NetworkURLEnv) != "" || os.Getenv(NetworkTokenEnv) != "" || os.Getenv(AgentRunEnv) != ""
+	return os.Getenv(NetworkURLEnv) != "" || os.Getenv(NetworkTokenEnv) != "" || agentRun()
 }
 
 // InTurn says whether agentiscale or agentiscaled runs in a hosted agent's
-// turn (AgentRunEnv, NetworkURLEnv, NetworkTokenEnv), whose commands must
-// keep to the turn.
+// turn (AgentRunEnv, NetworkURLEnv, NetworkTokenEnv, or AgentRunEnv in a
+// process it descends from), whose commands must keep to the turn.
 func InTurn() bool { return inTurn() }
 
 // TurnCommand checks that args, agentiscale's arguments, are a command a

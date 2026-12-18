@@ -829,10 +829,12 @@ Runs get cgroups only in a systemd service with `Delegate=yes` whose main proces
 is the node. What a node that crashed left running ends when systemd stops the
 service, so a unit of your own must keep the defaults `KillMode=control-group` and
 `ExitType=main`. The node sends each process SIGTERM at most once, but an
-agent may pass it on to its tools as well, so a tool can get it twice. Every
-process of an agent's run has `AGENTISCALE_AGENT_RUN=1` in its environment, with
-or without the network, and `agentiscale` and `agentiscaled` started there keep to
-the run (see
+agent may pass it on to its tools as well, so a tool can get it twice. The node
+starts every run with `AGENTISCALE_AGENT_RUN=1` in its environment, with or
+without the network, and Codex runs pass it on to the commands Codex runs.
+`agentiscale` and `agentiscaled` that find it, in their own environment or, on
+Linux and macOS, in a process they descend from (a runtime may leave it out of
+what it starts, as Codex does for MCP servers), keep to the run (see
 [Agents call other agents](#agents-call-other-agents)): your own agentiscale MCP
 server, which your configuration may start for the run, refuses to serve there, so
 the agent cannot send tasks with your rights through it.
