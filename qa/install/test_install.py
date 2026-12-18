@@ -154,6 +154,26 @@ class InstallTest(Base):
         self.assertEqual(sorted(os.listdir(self.tmp / "bin")), ["agentiscaled"])
         self.assertEqual((self.tmp / "bin" / "agentiscaled").read_text(), "old")
 
+    def test_a_failed_rename_puts_the_client_back(self):
+        # agentiscale is replaced first; a rename of agentiscaled that
+        # fails then puts the old agentiscale back.
+        self.publish(VERSION, FAKE_BINARY, client=FAKE_CLIENT)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "agentiscale").write_text("old client")
+        (bin_dir / "agentiscaled").write_text("old node")
+        stub = self.tmp / "stub-mv"
+        stub.mkdir()
+        mv = stub / "mv"
+        mv.write_text('#!/bin/sh\ncase "$3" in */agentiscaled) case "$2" in *.new.*) exit 1;; esac;; esac\nexec ' + shutil.which("mv") + ' "$@"\n')
+        mv.chmod(0o755)
+        result = self.install("-dir", str(bin_dir), PATH=f"{stub}:{os.environ['PATH']}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"couldn't replace {bin_dir / 'agentiscaled'}", result.stderr)
+        self.assertEqual(sorted(os.listdir(bin_dir)), ["agentiscale", "agentiscaled"])
+        self.assertEqual((bin_dir / "agentiscale").read_text(), "old client")
+        self.assertEqual((bin_dir / "agentiscaled").read_text(), "old node")
+
     def test_version_and_dir_from_environment(self):
         self.publish("v1.2.3", FAKE_BINARY)
         bin_dir = self.tmp / "envbin"
@@ -300,7 +320,7 @@ class InstallTest(Base):
 
 
 TOOLS = ["sh", "curl", "grep", "mktemp", "rm", "chmod", "awk", "sha256sum", "shasum", "openssl",
-         "tar", "cp", "mv", "head", "tail", "sed", "sort", "mkdir", "cat", "sysctl", "env", "gzip"]
+         "tar", "cp", "ln", "mv", "head", "tail", "sed", "sort", "mkdir", "cat", "sysctl", "env", "gzip"]
 TESTDATA = Path(__file__).resolve().parent / "testdata"
 
 

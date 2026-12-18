@@ -741,7 +741,7 @@ func (c *codexClient) replace(ctx context.Context, name string, old, e mcpEntry)
 	if err != nil {
 		return "", err
 	}
-	after, err := replaceCodexCommand(before, name, old.Command, e.Command)
+	after, err := replaceCodexCommand(before, name, old, e.Command)
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", path, err)
 	}
@@ -785,20 +785,22 @@ var codexTable = regexp.MustCompile(`^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(#.*)?$`)
 var codexCommand = regexp.MustCompile(`^(\s*command\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')(\s*(#.*)?)$`)
 
 // replaceCodexCommand gives the server name in config.toml the command
-// to in place of from: in its table, [mcp_servers.NAME], it replaces the
-// value of the one command line, which must be from, and leaves every other
-// byte as it is. A server written another way, such as an inline table,
-// is an error, as is a file that would not read the same afterwards apart
-// from that command.
-func replaceCodexCommand(b []byte, name, from, to string) ([]byte, error) {
+// to in place of old's: in its table, [mcp_servers.NAME], it replaces the
+// value of the one command line and leaves every other byte as it is. The
+// server must still be old, as Codex listed it (command, arguments,
+// variables and forwarded variables), since the file may have changed
+// since. A server written another way, such as an inline table, is an
+// error, as is a file that would not read the same afterwards apart from
+// that command.
+func replaceCodexCommand(b []byte, name string, old mcpEntry, to string) ([]byte, error) {
 	var cfg struct {
 		Servers map[string]map[string]any `toml:"mcp_servers"`
 	}
 	if _, err := toml.Decode(string(b), &cfg); err != nil {
 		return nil, err
 	}
-	if cmd, _ := cfg.Servers[name]["command"].(string); cmd != from {
-		return nil, fmt.Errorf("its server %q does not start %s", name, from)
+	if cur, ok := codexTOMLEntry(cfg.Servers[name]); !ok || cur.Command != old.Command || !slices.Equal(cur.Args, old.Args) || !maps.Equal(cur.Env, old.Env) || !slices.Equal(cur.Forwarded, old.Forwarded) {
+		return nil, fmt.Errorf("its server %q is not the one read before, which starts %s", name, old.Command)
 	}
 	lines := strings.SplitAfter(string(b), "\n")
 	in, found := false, -1
@@ -835,6 +837,64 @@ func replaceCodexCommand(b []byte, name, from, to string) ([]byte, error) {
 		return nil, fmt.Errorf("changing [mcp_servers.%s]'s command line would change more than its command", name)
 	}
 	return out, nil
+}
+
+// codexTOMLEntry reads a server's command, arguments, variables and
+// forwarded variables (env_vars: names, or tables with a name) from its
+// table in config.toml, as Codex lists them; ok is false for a server of
+// another shape.
+func codexTOMLEntry(t map[string]any) (e mcpEntry, ok bool) {
+	if e.Command, ok = t["command"].(string); !ok {
+		return e, false
+	}
+	if raw, has := t["args"]; has {
+		list, _ := raw.([]any)
+		if list == nil {
+			return e, false
+		}
+		for _, v := range list {
+			s, isString := v.(string)
+			if !isString {
+				return e, false
+			}
+			e.Args = append(e.Args, s)
+		}
+	}
+	if raw, has := t["env"]; has {
+		env, _ := raw.(map[string]any)
+		if env == nil {
+			return e, false
+		}
+		e.Env = map[string]string{}
+		for k, v := range env {
+			s, isString := v.(string)
+			if !isString {
+				return e, false
+			}
+			e.Env[k] = s
+		}
+	}
+	if raw, has := t["env_vars"]; has {
+		list, _ := raw.([]any)
+		if list == nil {
+			return e, false
+		}
+		for _, v := range list {
+			switch v := v.(type) {
+			case string:
+				e.Forwarded = append(e.Forwarded, v)
+			case map[string]any:
+				n, isString := v["name"].(string)
+				if !isString {
+					return e, false
+				}
+				e.Forwarded = append(e.Forwarded, n)
+			default:
+				return e, false
+			}
+		}
+	}
+	return e, true
 }
 
 // codexTableKey is a table header's dotted key with its parts unquoted

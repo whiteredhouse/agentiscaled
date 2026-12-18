@@ -363,14 +363,33 @@ agentiscale
 	for name in $names; do
 		stage "$name"
 	done
-	# A rename in this directory that fails right after another succeeded
-	# would leave the first replaced; nothing puts it back.
+	# Keep a link to each binary being replaced, so that a rename that
+	# fails after another succeeded can put the replaced one back: the
+	# client and the node stay at the same release.
 	for name in $names; do
-		mv -f "$dir/.$name.new.$$" "$dir/$name" || {
+		rm -f "$dir/.$name.old.$$"
+		if [ -e "$dir/$name" ] && ! ln "$dir/$name" "$dir/.$name.old.$$" 2>/dev/null &&
+			! cp -p "$dir/$name" "$dir/.$name.old.$$"; then
 			unstage
-			fail "couldn't replace $dir/$name"
-		}
+			fail "couldn't keep a copy of $dir/$name, so it is unchanged"
+		fi
 	done
+	replaced=''
+	for name in $names; do
+		if ! mv -f "$dir/.$name.new.$$" "$dir/$name"; then
+			for r in $replaced; do
+				if [ -e "$dir/.$r.old.$$" ]; then
+					mv -f "$dir/.$r.old.$$" "$dir/$r" || echo "install.sh: couldn't put $dir/$r back; it is $version" >&2
+				else
+					rm -f "$dir/$r"
+				fi
+			done
+			unstage
+			fail "couldn't replace $dir/$name, so $names are as they were"
+		fi
+		replaced="$replaced $name"
+	done
+	unstage
 	report "$dir/agentiscaled"
 	if [ "$os" = darwin ] && command -v brew >/dev/null 2>&1; then
 		echo "Homebrew is installed: to have brew upgrade keep agentiscaled current, remove $names from $dir and run"
@@ -395,10 +414,11 @@ stage() {
 	fi
 }
 
-# unstage removes the staged copies that are still there.
+# unstage removes the staged copies, and the kept ones, that are still
+# there.
 unstage() {
 	for n in $names; do
-		rm -f "$dir/.$n.new.$$"
+		rm -f "$dir/.$n.new.$$" "$dir/.$n.old.$$"
 	done
 }
 

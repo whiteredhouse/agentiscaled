@@ -393,14 +393,19 @@ func TestOldEntriesStartAgentiscale(t *testing.T) {
 func TestReplaceCodexCommand(t *testing.T) {
 	for _, tc := range []struct{ name, in, want, err string }{
 		{"plain", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n", "[mcp_servers.a]\ncommand = \"/y/agentiscale\"\nargs = [\"mcp\"]\n", ""},
-		{"quoted key, literal string, CRLF", "[ mcp_servers . \"a\" ]\r\ncommand='/x/agentiscaled'\r\n", "[ mcp_servers . \"a\" ]\r\ncommand=\"/y/agentiscale\"\r\n", ""},
-		{"other server first", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\n[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\n", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\n[mcp_servers.a]\ncommand = \"/y/agentiscale\"\n", ""},
-		{"inline table", "mcp_servers.a = { command = \"/x/agentiscaled\" }\n", "", "no [mcp_servers.a] table"},
-		{"another command", "[mcp_servers.a]\ncommand = \"/z/agentiscaled\"\n", "", "does not start /x/agentiscaled"},
-		{"no server", "model = \"x\"\n", "", "does not start"},
+		{"quoted key, literal string, CRLF", "[ mcp_servers . \"a\" ]\r\ncommand='/x/agentiscaled'\r\nargs=['mcp']\r\n", "[ mcp_servers . \"a\" ]\r\ncommand=\"/y/agentiscale\"\r\nargs=['mcp']\r\n", ""},
+		{"other server first", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n", "[mcp_servers.b]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\n[mcp_servers.a]\ncommand = \"/y/agentiscale\"\nargs = [\"mcp\"]\n", ""},
+		{"inline table", "mcp_servers.a = { command = \"/x/agentiscaled\", args = [\"mcp\"] }\n", "", "no [mcp_servers.a] table"},
+		{"another command", "[mcp_servers.a]\ncommand = \"/z/agentiscaled\"\nargs = [\"mcp\"]\n", "", "not the one read before"},
+		// The entry now serves another node: its arguments, variables or
+		// forwarded variables changed since Codex listed it.
+		{"other data directory", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\", \"-data-dir\", \"/srv/b\"]\n", "", "not the one read before"},
+		{"variable added", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\nenv = { AGENTISCALE_DATA_DIR = \"/srv/b\" }\n", "", "not the one read before"},
+		{"forwarded variable added", "[mcp_servers.a]\ncommand = \"/x/agentiscaled\"\nargs = [\"mcp\"]\nenv_vars = [\"AGENTISCALE_DATA_DIR\"]\n", "", "not the one read before"},
+		{"no server", "model = \"x\"\n", "", "not the one read before"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := replaceCodexCommand([]byte(tc.in), "a", "/x/agentiscaled", "/y/agentiscale")
+			got, err := replaceCodexCommand([]byte(tc.in), "a", mcpEntry{Command: "/x/agentiscaled", Args: []string{"mcp"}}, "/y/agentiscale")
 			if tc.err != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.err) {
 					t.Errorf("err %v, want %q", err, tc.err)
