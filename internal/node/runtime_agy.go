@@ -560,10 +560,11 @@ func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFil
 // Google runs for the model, has no rule.
 func (r *agyRuntime) readOnlyPermissions(dir string) map[string]any {
 	deny := []any{"write_file(*)", "command(*)", "read_url(*)", "execute_url(*)"}
-	if r.dataDir != "" {
-		deny = append(deny, "read_file("+resolvedPath(r.dataDir)+")")
+	reads := agyOutsideDenies(resolvedPath(dir))
+	if r.dataDir != "" && !slices.Contains(reads, resolvedPath(r.dataDir)) {
+		reads = append(reads, resolvedPath(r.dataDir))
 	}
-	for _, p := range agyOutsideDenies(resolvedPath(dir)) {
+	for _, p := range reads {
 		deny = append(deny, "read_file("+p+")")
 	}
 	return map[string]any{"deny": deny}

@@ -466,8 +466,17 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 			t.Errorf("deny %q lacks %q", deny, want)
 		}
 	}
+	// covered tells whether a read_file rule of deny covers p.
+	covered := func(deny []string, p string) bool {
+		for _, rule := range deny {
+			if d, ok := strings.CutPrefix(rule, "read_file("); ok && within(p, strings.TrimSuffix(d, ")")) {
+				return true
+			}
+		}
+		return false
+	}
 	realTmp, _ := filepath.EvalSymlinks(tmp)
-	if !slices.Contains(deny, "read_file("+realTmp+")") {
+	if !covered(deny, realTmp) {
 		t.Errorf("deny %q lets the run read the temporary directory", deny)
 	}
 	if slices.Contains(deny, "unsandboxed(*)") {
@@ -483,8 +492,12 @@ func TestAgyRuntimeOwnConfigurationRun(t *testing.T) {
 	if err := os.Mkdir(inTmp, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if d := r.readOnlyPermissions(inTmp)["deny"].([]any); slices.Contains(d, any("read_file("+realTmp+")")) {
-		t.Errorf("deny %q closes the temporary directory that holds the agent's directory", d)
+	var inTmpDeny []string
+	for _, rule := range r.readOnlyPermissions(inTmp)["deny"].([]any) {
+		inTmpDeny = append(inTmpDeny, rule.(string))
+	}
+	if realIn, _ := filepath.EvalSymlinks(inTmp); covered(inTmpDeny, realIn) {
+		t.Errorf("deny %q closes an agent's directory in the temporary directory", inTmpDeny)
 	}
 	if len(allow) != 0 || nonWorkspace != false {
 		t.Errorf("allow %q, allowNonWorkspaceAccess %v", allow, nonWorkspace)
