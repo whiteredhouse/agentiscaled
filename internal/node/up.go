@@ -300,6 +300,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	noService := fs.Bool("foreground", false, "Do not install a background service; join and exit, then run 'agentiscaled run' yourself")
 	assumeYes := fs.Bool("y", false, "Ask nothing; take every default, as when 'up' runs without a terminal")
 	clients := fs.String("clients", clientsAuto, "Agent clients to connect to this node: auto (every installed one, including when it hosts an agent), none, or a list of "+strings.Join(clientNames, ","))
+	useNode := fs.Bool("use", false, "Make this node the one agentiscale and your agent apps reach; -use=false keeps the current one (default: when nothing usable is current, or when you say so in a terminal)")
 	installSkill := fs.Bool("skill", false, "Install the agentiscale skill for Claude Code and Codex; -skill=false leaves it as it is (default: ask in a terminal, and update it where it is installed)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -437,6 +438,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 	}
 
+	// Whether this node becomes the current one: asked with the rest, and
+	// done once the node is up.
+	use, err := chooseCurrent(ask, c.dataDir, set["use"], *useNode, joined != nil)
+	if err != nil {
+		return err
+	}
+
 	// Ctrl-C during the wizard ends here, before its answers are saved or
 	// the service starts: a node that joined first stays joined, and the
 	// next `up` asks again without signing in.
@@ -526,7 +534,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
 		nodeUp = true
-		makeCurrent(out, c.dataDir)
+		applyCurrent(out, c.dataDir, use)
 		if opts.askClients || *clients != "none" {
 			return nextSteps(ctx, out, ask, *clients, c, skill)
 		}
@@ -548,7 +556,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	} else {
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
-	makeCurrent(out, c.dataDir)
+	applyCurrent(out, c.dataDir, use)
 	if opts.askClients || *clients != "none" {
 		return nextSteps(ctx, out, ask, *clients, c, skill)
 	}
@@ -560,13 +568,65 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 // saved settings, identity or background service.
 func checkCurrentNodeThere(dataDir string) error {
 	name := nodestate.NamedCurrent(dataDir)
-	if name == "" || exists(filepath.Join(dataDir, settingsFile)) || hasIdentity(dataDir) {
-		return nil
-	}
-	if svc := newService(dataDir); svc != nil && svc.installed() {
+	if name == "" || nodeThere(dataDir) {
 		return nil
 	}
 	return fmt.Errorf("the current node, context %q, has no node in %s any more. Run 'agentiscale context use %s' to go back to the default node, or %s to set up a new node there", name, dataDir, nodestate.DefaultContext, quoteCommand(upCommand(dataDir)))
+}
+
+// nodeThere tells whether dataDir holds a node: saved settings, an
+// identity or a background service.
+func nodeThere(dataDir string) bool {
+	if exists(filepath.Join(dataDir, settingsFile)) || hasIdentity(dataDir) {
+		return true
+	}
+	svc := newService(dataDir)
+	return svc != nil && svc.installed()
+}
+
+// chooseCurrent tells whether `up` makes the node in dataDir the current
+// one, which every agentiscale command and agent app without -data-dir
+// reaches. It does when the node is current already, as -use says when
+// given, and when the current node is not usable (no node in its
+// directory, as before the first `up`). Otherwise it would take the agent
+// apps away from a working node, so it asks in a terminal, yes by default
+// for a node that has just joined, and with nobody to ask (-y, no
+// terminal, as in CI) it does not. An unreadable setting answers yes, so
+// that makeCurrent says why it cannot.
+func chooseCurrent(ask *wizard, dataDir string, given, use, newNode bool) (bool, error) {
+	cs, err := nodestate.LoadClientSettings()
+	if err != nil {
+		return true, nil
+	}
+	name := cs.CurrentName()
+	current, _ := cs.Context(name)
+	switch {
+	case realAbs(current.DataDir) == realAbs(dataDir):
+		return true, nil
+	case given:
+		return use, nil
+	case !nodeThere(current.DataDir):
+		return true, nil
+	case ask == nil:
+		return false, nil
+	}
+	yes, err := ask.yesNo(fmt.Sprintf("\nagentiscale and your agent apps reach the node %q (%s). Make this node the one they reach instead?", name, cli.HomeRelative(current.DataDir)), newNode)
+	return yes, ignoreEOF(err)
+}
+
+// applyCurrent makes the node current when use says so, and otherwise
+// adds it as a context to switch to later, and says how.
+func applyCurrent(out io.Writer, dataDir string, use bool) {
+	if use {
+		makeCurrent(out, dataDir)
+		return
+	}
+	name, err := nodestate.AddNode(dataDir)
+	if err != nil {
+		fmt.Fprintf(out, "Could not add this node to agentiscale's nodes (%v); agentiscale reaches it with -data-dir %s.\n", err, shellQuote(dataDir))
+		return
+	}
+	fmt.Fprintf(out, "agentiscale and your agent apps still reach the current node; to reach this one, %q, instead, run 'agentiscale context use %s'.\n", name, name)
 }
 
 // noteCurrentNode says which node a command acts on when it took the

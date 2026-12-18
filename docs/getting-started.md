@@ -454,9 +454,11 @@ A node in a data directory of its own, such as one for another network or one ru
 apart for testing, is set up with `agentiscaled up -data-dir <dir>`, and has its own
 identity, service and recovery target.
 
-`up` makes that node the current one: `agentiscale`, your agent apps' agentiscale
+Once that node is the current one, `agentiscale`, your agent apps' agentiscale
 server and the `agentiscaled` commands (`agent`, `client`, `status`, `down`,
-`reset`) then reach it without `-data-dir`. Switch back with
+`reset`) reach it without `-data-dir`. `up` makes it current when no other working
+node is, asks in a terminal when one is, and keeps the current node with `-y`
+(`-use` and `-use=false` decide yourself). Switch back with
 `agentiscale context use default`, and list the nodes with `agentiscale context list`
 ([Choose the node agentiscale reaches](connect-agents.md#choose-the-node-agentiscale-reaches)).
 

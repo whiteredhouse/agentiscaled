@@ -24,8 +24,17 @@ your shells, `agentiscale mcp` in Claude Desktop, Codex CLI and the Claude Code
 plugin, and the `agentiscaled` commands all use. It works like `docker context`
 or `kubectl config use-context`. Each node it knows is a context. The default
 node's context is `default`. `agentiscaled up` adds the node it brings up, named
-after its data directory (`agentiscale-reviewer` becomes `reviewer`), and makes it
-the current one.
+after its data directory (`agentiscale-reviewer` becomes `reviewer`). It makes it
+the current one only where that takes your apps from no working node:
+
+- When nothing usable is current, as on your first `up` or when the current
+  node's directory no longer holds a node, `up` makes its node current.
+- When a working node is current, `up` asks in a terminal whether to switch
+  (yes by default for a node that has just joined, no for one set up before).
+- With `-y` or without a terminal, as in CI, it keeps the current node and
+  prints the `agentiscale context use` command that switches.
+- `up -use` switches and `up -use=false` keeps the current node, whatever the
+  rest.
 
 ```sh
 agentiscale context            # the current context's name

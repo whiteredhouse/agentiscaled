@@ -15,8 +15,9 @@ import (
 const contextUsage = `usage: agentiscale context [show|list|use NAME|remove NAME]
 
 agentiscale reaches one node, the current one, from every shell and agent
-client that runs it. 'agentiscaled up' adds the node it brings up and makes
-it current; the default node's context is "default".
+client that runs it. 'agentiscaled up' adds the node it brings up, and makes
+it current when no other working node is, or when you say so (-use, or yes
+in its terminal); the default node's context is "default".
 
   show            print the current context's name (the default command)
   list|ls [-json] list the contexts; * marks the current one

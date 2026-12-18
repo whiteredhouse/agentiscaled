@@ -180,6 +180,17 @@ func SelectedDataDir() string {
 // for it if there is none yet, and answers the context's name and whether
 // the current context changed.
 func UseNode(dataDir string) (name string, changed bool, err error) {
+	return addNode(dataDir, true)
+}
+
+// AddNode adds a context for the node in dataDir if there is none yet, and
+// leaves the current context as it is; it answers the context's name.
+func AddNode(dataDir string) (name string, err error) {
+	name, _, err = addNode(dataDir, false)
+	return name, err
+}
+
+func addNode(dataDir string, use bool) (name string, changed bool, err error) {
 	dir, err := filepath.Abs(dataDir)
 	if err != nil {
 		return "", false, err
@@ -189,15 +200,17 @@ func UseNode(dataDir string) (name string, changed bool, err error) {
 			name = s.newName(dir)
 		}
 		if _, saved := s.Contexts[name]; !saved {
-			// The default node's directory is saved too, once it is made
-			// current, for processes whose DefaultDataDir differs.
+			// The default node's directory is saved too, for processes
+			// whose DefaultDataDir differs.
 			if s.Contexts == nil {
 				s.Contexts = map[string]NodeContext{}
 			}
 			s.Contexts[name] = NodeContext{DataDir: dir}
 		}
-		changed = s.CurrentName() != name
-		s.Current = name
+		if use {
+			changed = s.CurrentName() != name
+			s.Current = name
+		}
 		return nil
 	})
 	return name, changed, err
