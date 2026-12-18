@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // codexThreadStarted is the event that starts a Codex turn's JSON stream
@@ -244,5 +246,32 @@ func TestCodexScriptCheckSkipsANamedPipe(t *testing.T) {
 			f.Close()
 		}
 		t.Fatal("the shebang check blocked on a named pipe")
+	}
+}
+
+// The commands a Codex run starts get the run's marker, which the core
+// variables alone would drop, so that agentiscale started there keeps to
+// the run, and the owner's own filters stay as they are.
+func TestCodexCommandsGetTheRunMarker(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	codex, record := fakeCodex(t, dir, fakeOutput{Out: codexThreadStarted, Final: "done"})
+	for _, owner := range []bool{false, true} {
+		rt := &codexRuntime{command: codex, home: filepath.Join(dir, "agent-codex"), policy: agentPolicy{OwnerConfig: owner}}
+		if _, err := rt.Run(context.Background(), dir, taskRequest{Sender: testSender, Text: "Review"}); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(record + ".args")
+		if err != nil {
+			t.Fatal(err)
+		}
+		args := "\n" + string(b)
+		if !strings.Contains(args, "\n-c\nshell_environment_policy.set."+caller.AgentRunEnv+"=\"1\"\n") {
+			t.Errorf("owner config %v: codex arguments lack the run's marker for commands: %q", owner, b)
+		}
+		// The owner's own filters stay.
+		if strings.Contains(args, "shell_environment_policy.include_only") || strings.Contains(args, "shell_environment_policy.filters") || strings.Contains(args, "shell_environment_policy.exclude") {
+			t.Errorf("owner config %v: codex arguments change the owner's filters: %q", owner, b)
+		}
 	}
 }

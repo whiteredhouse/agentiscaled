@@ -110,7 +110,7 @@ it.
 | RT-TURN-5 | No | No | Yes | No | Yes | No |
 | RT-NET-1 | Yes | Yes | Yes | Yes | Yes | No: kept processes reuse the task's bearer |
 | RT-NET-2 | Not checked | Partly: a 0600 file the agent's shell can read | Yes | Yes | Partly: the run's bearer, in the environment by design | Partly: the agent's process holds it |
-| RT-NET-3 | Not checked | No | No | No | Yes | No |
+| RT-NET-3 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-NET-4 | Yes | Yes | Not checked | Not checked | Yes | No |
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |

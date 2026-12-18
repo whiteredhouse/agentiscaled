@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // opencodeRuntime does tasks with the OpenCode CLI (opencode) in the
@@ -229,7 +228,7 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
 	// opencode starts its server and MCP servers; end the whole process
 	// group with it.
-	runErr := runproc.New(cmd, runStopGrace).Run()
+	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
 	if ctx.Err() != nil {
 		return turnResult{}, ctx.Err()

@@ -829,10 +829,18 @@ Runs get cgroups only in a systemd service with `Delegate=yes` whose main proces
 is the node. What a node that crashed left running ends when systemd stops the
 service, so a unit of your own must keep the defaults `KillMode=control-group` and
 `ExitType=main`. The node sends each process SIGTERM at most once, but an
-agent may pass it on to its tools as well, so a tool can get it twice. With your configuration the agent can also send tasks through your
-own agentiscale MCP server, if your configuration has it; those calls carry your
-rights and count as a person's (depth zero), so use `-owner-config=false` where that
-must not happen.
+agent may pass it on to its tools as well, so a tool can get it twice. The node
+starts every run with `AGENTISCALE_AGENT_RUN=1` in its environment, with or
+without the network, and Codex runs pass it on to the commands Codex runs
+(if your own Codex configuration lists the variables commands may get, with
+`shell_environment_policy.include_only` or include `filters`, add
+`AGENTISCALE_AGENT_RUN` to it: the node leaves your list as it is).
+`agentiscale` and `agentiscaled` that find it, in their own environment or, on
+Linux and macOS, in a process they descend from (a runtime may leave it out of
+what it starts, as Codex does for MCP servers), keep to the run (see
+[Agents call other agents](#agents-call-other-agents)): your own agentiscale MCP
+server, which your configuration may start for the run, refuses to serve there, so
+the agent cannot send tasks with your rights through it.
 A repeated message ID from the same node is refused instead of run
 again, also after node B restarts (`<data-dir>/agents/<service-key>/tasks-delivered.jsonl`). Incomplete
 final log writes are repaired before new tasks start. A malformed completed
@@ -936,10 +944,12 @@ node's `agentiscaled`, by its path, whose `network agent list`, `network agent c
 and `task send`, `wait` and `cancel` call the network through them, not through the
 node's socket, while the variables are set. The run may run those commands of that
 `agentiscale` without asking (`--allow "Bash(<path> network agent list:*)"`, and the
-same for `network agent card` and `task`), and `agentiscale` refuses every other
-command while the variables are set, such as `mcp`, `skill install` or `network tool`,
-as `agentiscaled` refuses all of its own but `version` and the network bridge, such as
-`agent`, `client`, `down` or `reset`, which act as the node's owner. Everything the run starts can read the bearer, which reaches
+same for `network agent card` and `task`). In an agent's run `agentiscale` refuses
+every other command, such as `mcp`, `skill install` or `network tool`, as
+`agentiscaled` refuses all of its own but `version` and the network bridge, such as
+`agent`, `client`, `down` or `reset`, which act as the node's owner. In a run of any
+runtime that has no network variables, the network and task commands refuse too,
+rather than use the node's socket. Everything the run starts can read the bearer, which reaches
 only the node's network endpoint, on a loopback address, and nothing once the turn
 ends. Each turn's run gets a bearer of its own, which ends with the turn (see [Grok Build as the agent](#grok-build-as-the-agent)). An ACP
 agent gets the server in `session/new`: over HTTP with the bearer in its headers when
@@ -971,8 +981,12 @@ With `-owner-config=false` this server is the run's only way into the network: t
 run has no MCP server of yours and cannot reach the node's socket or credential in
 the node's data directory, so it cannot use your network's MCP services or mint
 tokens of its own.
-With your configuration the run also has whatever your configuration gives it, your
-own agentiscale MCP server included if you added it.
+With your configuration the run also has whatever your configuration gives it, but
+not your own agentiscale MCP server: `agentiscale mcp`, such as the one the
+agentiscale plugin starts, refuses to serve in an agent's run. This keeps your own
+tools from acting for a task with your rights; it is no wall against an agent that
+sets out to reach the node's socket, which only `-owner-config=false` keeps out of
+reach.
 
 To keep the node from giving an agent's tasks this way to the network, set the
 agent up with `-network=false` (`agent add` or `agent set`; for an agent given on
@@ -982,9 +996,9 @@ call it. Use it for an agent that takes text from outside, such as issues or cod
 from someone else, which could otherwise steer it into sending tasks to your other
 agents, and for one whose work never needs another agent.
 
-The switch covers only the node's own way in. A run with your configuration may
-still reach the network through your agentiscale MCP server or `agentiscale task`
-commands that your configuration allows. Claude Code and Codex agents leave your
+The switch covers only the node's own way in. `agentiscale` refuses to reach the
+network with your rights in an agent's run, but a run with your configuration can
+still reach the node's socket by other means. Claude Code and Codex agents leave your
 configuration out with `-owner-config=false`; an ACP agent can only if it declares
 that it enforces that policy, which it then does itself, and `agent add` refuses it
 otherwise; an agy, opencode or grok agent cannot, since agy, opencode and grok
