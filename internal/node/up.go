@@ -173,7 +173,7 @@ func networkFromMeshURL(meshURL string) string {
 // node in the foreground with the settings `up` saved.
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -319,7 +319,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 	c.dataDir = dataDir
-	if !set["data-dir"] {
+	if !set["data-dir"] && !set["context"] {
 		// A current node whose directory has no node any more, such as a
 		// test node since deleted, is not one to set up again unasked.
 		if err := checkCurrentNodeThere(c.dataDir); err != nil {
@@ -640,7 +640,7 @@ func noteCurrentNode(out io.Writer, dataDir string) {
 // dataDirGiven tells whether fs was given -data-dir.
 func dataDirGiven(fs *flag.FlagSet) bool {
 	given := false
-	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "data-dir" })
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "data-dir" || f.Name == "context" })
 	return given
 }
 
@@ -984,7 +984,7 @@ var (
 // and `up` starts it again without signing in.
 func RunDown(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1009,7 +1009,7 @@ func RunDown(args []string, out io.Writer) error {
 // RunStatus is `agentiscaled status`.
 func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

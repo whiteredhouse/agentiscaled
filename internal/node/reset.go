@@ -24,7 +24,7 @@ import (
 // clients' entries, which name the data directory, all stay as they are.
 func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

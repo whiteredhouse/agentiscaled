@@ -107,7 +107,8 @@ Run `agentiscaled <command> -h` or `agentiscale <command> -h` for its flags.
 Each `agentiscale` command, and `agentiscale mcp` in your agent apps, reaches the
 current node: the one `agentiscaled up` last brought up, or the one
 `agentiscale context use <name>` chose ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
-`-data-dir` or `AGENTISCALE_DATA_DIR` names another node for one command or one shell.
+`-context` or `-data-dir` names another node for one command, and `AGENTISCALE_CONTEXT`
+or `AGENTISCALE_DATA_DIR` for one shell.
 
 ### Upgrading from a release before `agentiscale`
 

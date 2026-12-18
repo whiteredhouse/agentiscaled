@@ -278,7 +278,7 @@ func TestUpMakesItsNodeCurrent(t *testing.T) {
 	if got, _ := nodestate.CurrentDataDir(); got != dir {
 		t.Fatalf("current node after up: %s, want %s", got, dir)
 	}
-	if got := flagDataDir(); got != dir {
+	if got := nodestate.SelectedDataDir(); got != dir {
 		t.Fatalf("node commands without -data-dir act on %s, want %s", got, dir)
 	}
 	out.Reset()

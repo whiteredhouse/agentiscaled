@@ -624,6 +624,28 @@ func TestClientEntriesFollowTheCurrentNode(t *testing.T) {
 	if got := dataDirFlag(def); got == "" {
 		t.Error("printed commands for the default node, not current, pass no -data-dir")
 	}
+	for _, tc := range []struct {
+		e    mcpEntry
+		dir  string
+		want bool
+	}{
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp", "-context", "second"}}, second, true},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp", "-context", "second"}}, def, false},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp", "-context", "default"}}, def, true},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp", "-context", "nope"}}, second, false},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}, Env: map[string]string{nodestate.ContextEnv: "default"}}, def, true},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}, Env: map[string]string{nodestate.ContextEnv: "default"}}, second, false},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}, Forwarded: []string{nodestate.ContextEnv}}, second, false},
+	} {
+		if got := servesNode(tc.e, tc.dir); got != tc.want {
+			t.Errorf("servesNode(%v, %q) = %v, want %v", tc.e, tc.dir, got, tc.want)
+		}
+	}
+	t.Setenv(nodestate.ContextEnv, "second")
+	if got := dataDirFlag(second); got == "" {
+		t.Error("printed commands pass no -data-dir in a shell whose AGENTISCALE_CONTEXT may differ elsewhere")
+	}
+	t.Setenv(nodestate.ContextEnv, "")
 
 	c := testClaudeDesktop(t)
 	if out := connect(t, c, second); !strings.Contains(out, `added "agentiscale"`) {

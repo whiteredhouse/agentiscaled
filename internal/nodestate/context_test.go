@@ -1,9 +1,13 @@
 package nodestate
 
 import (
+	"flag"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -129,5 +133,78 @@ func TestClientFileIgnoresXDGConfigHome(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
 	if dir, err := CurrentDataDir(); err != nil || dir != def {
 		t.Fatalf("without XDG_CONFIG_HOME the current node is %s, %v; want %s", dir, err, def)
+	}
+}
+
+func TestDataDirFlags(t *testing.T) {
+	home := withHome(t)
+	t.Setenv(ContextEnv, "")
+	second := filepath.Join(home, "agentiscale-second")
+	if _, err := AddNode(second); err != nil {
+		t.Fatal(err)
+	}
+	parse := func(args ...string) (string, error) {
+		fs := flag.NewFlagSet("x", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		dir := DataDirFlags(fs, "")
+		err := fs.Parse(args)
+		return *dir, err
+	}
+	for _, tc := range []struct {
+		name, dataDirEnv, contextEnv string
+		args                         []string
+		want                         string
+	}{
+		{"current node", "", "", nil, DefaultDataDir()},
+		{"-context", "", "", []string{"-context", "second"}, second},
+		{"-data-dir", "", "", []string{"-data-dir", "/x"}, "/x"},
+		{"AGENTISCALE_CONTEXT", "", "second", nil, second},
+		{"AGENTISCALE_DATA_DIR before AGENTISCALE_CONTEXT", "/y", "second", nil, "/y"},
+		{"-context before the variables", "/y", "default", []string{"-context", "second"}, second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(DataDirEnv, tc.dataDirEnv)
+			t.Setenv(ContextEnv, tc.contextEnv)
+			if got, err := parse(tc.args...); err != nil || got != tc.want {
+				t.Fatalf("got %s, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+	if _, err := parse("-context", "nope"); err == nil || !strings.Contains(err.Error(), `no context "nope"`) {
+		t.Fatalf("unknown -context: %v", err)
+	}
+	if _, err := parse("-context", "second", "-data-dir", "/x"); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Fatalf("-context and -data-dir: %v", err)
+	}
+
+	// An unknown context in the variable ends the command rather than
+	// reach another node.
+	var exited error
+	exitWithError = func(err error) { exited = err }
+	t.Cleanup(func() { exitWithError = func(err error) { log.Print(err); os.Exit(2) } })
+	t.Setenv(ContextEnv, "nope")
+	SelectedDataDir()
+	if exited == nil || !strings.Contains(exited.Error(), "AGENTISCALE_CONTEXT=nope") {
+		t.Fatalf("unknown AGENTISCALE_CONTEXT: %v", exited)
+	}
+}
+
+func TestClientFileVersion(t *testing.T) {
+	withHome(t)
+	if _, _, err := UseNode("/srv/agentiscale-second"); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(ClientFilePath())
+	if err != nil || !strings.Contains(string(b), `"version": 1`) {
+		t.Fatalf("written without its version: %s, %v", b, err)
+	}
+	if err := os.WriteFile(ClientFilePath(), []byte(`{"version":2,"current_context":"x"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadClientSettings(); err == nil || !strings.Contains(err.Error(), "newer agentiscale") {
+		t.Fatalf("a newer file: %v", err)
+	}
+	if _, _, err := UseNode("/srv/agentiscale-third"); err == nil {
+		t.Fatal("wrote over a newer file")
 	}
 }

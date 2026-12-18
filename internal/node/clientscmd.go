@@ -37,7 +37,7 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 		return fmt.Errorf("unknown client command %q\n%s", cmd, clientsUsage)
 	}
 	fs := flag.NewFlagSet("client "+cmd, flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	names, err := parseInterleaved(fs, args[1:])
 	if err != nil {
 		return err

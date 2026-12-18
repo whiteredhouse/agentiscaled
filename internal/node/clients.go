@@ -201,22 +201,36 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	dir := fs.String("data-dir", e.Env[nodestate.DataDirEnv], "")
+	context := fs.String("context", "", "")
 	if err := fs.Parse(e.Args[1:]); err != nil {
 		return false
+	}
+	if *context != "" {
+		// A context it names is this node's only while the client's
+		// settings say so; an unknown one serves no node.
+		named, err := nodestate.ContextDataDir(*context)
+		return err == nil && realAbs(named) == realAbs(dataDir)
 	}
 	if fs.NFlag() != 0 {
 		// An explicit empty directory leaves socket lookup relative to the
 		// client's working directory, which we cannot determine here.
 		return *dir != "" && realAbs(*dir) == realAbs(dataDir)
 	}
-	// Without the flag, a directory the client forwards from its own
-	// environment is unknown here: the entry may serve any node, so it
-	// serves none, and nothing removes or reuses it.
+	// Without the flag, a directory or context the client forwards from
+	// its own environment is unknown here: the entry may serve any node,
+	// so it serves none, and nothing removes or reuses it.
 	if slices.Contains(e.Forwarded, nodestate.DataDirEnv) {
 		return false
 	}
 	if *dir != "" {
 		return realAbs(*dir) == realAbs(dataDir)
+	}
+	if slices.Contains(e.Forwarded, nodestate.ContextEnv) {
+		return false
+	}
+	if name := e.Env[nodestate.ContextEnv]; name != "" {
+		named, err := nodestate.ContextDataDir(name)
+		return err == nil && realAbs(named) == realAbs(dataDir)
 	}
 
 	// An entry that sets or forwards its own home may read other client
@@ -364,9 +378,9 @@ func waitForEnter(ctx context.Context, in *bufio.Reader) bool {
 
 // dataDirFlag is the -data-dir flag a command for the node in dataDir
 // needs, with a leading space, or "" for the client's current node when
-// AGENTISCALE_DATA_DIR does not select another.
+// neither AGENTISCALE_DATA_DIR nor AGENTISCALE_CONTEXT selects another.
 func dataDirFlag(dataDir string) string {
-	if realAbs(dataDir) == realAbs(currentDataDir()) && os.Getenv(nodestate.DataDirEnv) == "" {
+	if realAbs(dataDir) == realAbs(currentDataDir()) && os.Getenv(nodestate.DataDirEnv) == "" && os.Getenv(nodestate.ContextEnv) == "" {
 		return ""
 	}
 	return " -data-dir " + shellQuote(dataDir)

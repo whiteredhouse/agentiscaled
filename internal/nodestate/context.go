@@ -32,8 +32,15 @@ type NodeContext struct {
 	DataDir string `json:"data_dir"`
 }
 
+// ClientFileVersion is the version of ClientFile's format that this
+// agentiscale reads and writes. A file without one is version 1.
+const ClientFileVersion = 1
+
 // ClientSettings is what ClientFile holds.
 type ClientSettings struct {
+	// Version is ClientFileVersion when written; a file from a newer
+	// agentiscale is refused rather than read wrongly or written over.
+	Version int `json:"version"`
 	// Current names the current context; empty is DefaultContext.
 	Current  string                 `json:"current_context,omitempty"`
 	Contexts map[string]NodeContext `json:"contexts,omitempty"`
@@ -67,6 +74,9 @@ func LoadClientSettings() (ClientSettings, error) {
 	}
 	if err := json.Unmarshal(b, &s); err != nil {
 		return s, fmt.Errorf("%s: %w", ClientFilePath(), err)
+	}
+	if s.Version > ClientFileVersion {
+		return ClientSettings{}, fmt.Errorf("%s is version %d, from a newer agentiscale than this one (which reads version %d): upgrade agentiscale", ClientFilePath(), s.Version, ClientFileVersion)
 	}
 	return s, nil
 }
@@ -107,7 +117,7 @@ func (s ClientSettings) Names() []string {
 // DefaultContext and dataDir is its node's directory, else "": a command
 // that reached dataDir without -data-dir or DataDirEnv took it from there.
 func NamedCurrent(dataDir string) string {
-	if os.Getenv(DataDirEnv) != "" {
+	if os.Getenv(DataDirEnv) != "" || os.Getenv(ContextEnv) != "" {
 		return ""
 	}
 	s, err := LoadClientSettings()
@@ -159,12 +169,26 @@ func CurrentDataDir() (string, error) {
 
 var warnClientFile sync.Once
 
-// SelectedDataDir is the default of a command's -data-dir: a nonempty
-// DataDirEnv, a one-off override, else the current context's node
-// (CurrentDataDir). When ClientFile cannot be read, it says so once and
-// takes DefaultDataDir.
+// exitWithError ends the command with err. Tests replace it.
+var exitWithError = func(err error) {
+	log.Print(err)
+	os.Exit(2)
+}
+
+// SelectedDataDir is the default of a command's -data-dir and -context
+// (DataDirFlags): a nonempty DataDirEnv, else the context a nonempty
+// ContextEnv names, both one-off overrides for a shell, else the current
+// context's node (CurrentDataDir). When ClientFile cannot be read, it says
+// so once and takes DefaultDataDir. An unknown context in ContextEnv ends
+// the command, as an unknown -context does: no other node stands in for
+// the one asked for.
 func SelectedDataDir() string {
 	if dir := os.Getenv(DataDirEnv); dir != "" {
+		return dir
+	}
+	if dir, err := envContextDir(); err != nil {
+		exitWithError(err)
+	} else if dir != "" {
 		return dir
 	}
 	dir, err := CurrentDataDir()
@@ -308,6 +332,7 @@ func updateClientSettings(change func(*ClientSettings) error) error {
 	if err := change(&s); err != nil {
 		return err
 	}
+	s.Version = ClientFileVersion
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err

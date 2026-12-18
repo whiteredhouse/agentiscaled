@@ -462,9 +462,10 @@ node is, asks in a terminal when one is, and keeps the current node with `-y`
 `agentiscale context use default`, and list the nodes with `agentiscale context list`
 ([Choose the node agentiscale reaches](connect-agents.md#choose-the-node-agentiscale-reaches)).
 
-To reach a node that is not current, pass `-data-dir <dir>` to one command, or set
-`AGENTISCALE_DATA_DIR` to its directory in a shell: every command that takes
-`-data-dir` uses it unless you pass the flag (`runtime check` only with `-name`).
+To reach a node that is not current, pass `-context <name>` (or `-data-dir <dir>`)
+to one command, or set `AGENTISCALE_CONTEXT` to its name (or `AGENTISCALE_DATA_DIR`
+to its directory) in a shell: every command that takes `-data-dir` uses it unless
+you pass a flag (`runtime check` uses `AGENTISCALE_DATA_DIR` only with `-name`).
 The commands that `agentiscaled` prints for a node that is not current name its
 directory, so they work from any shell. To keep a node in an agent app beside the
 current one, connect it with `client connect -data-dir <dir>`: its server is named

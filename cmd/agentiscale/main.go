@@ -36,8 +36,9 @@ Commands:
   version  print the version
 
 Each command reaches the current node: the one 'agentiscaled up' last brought
-up, or the one 'agentiscale context use' chose. -data-dir, or
-AGENTISCALE_DATA_DIR in a shell, names another node instead. Set up and run
+up, or the one 'agentiscale context use' chose. -data-dir or -context, or
+AGENTISCALE_DATA_DIR or AGENTISCALE_CONTEXT in a shell, names another node
+instead. Set up and run
 the node itself with agentiscaled (see agentiscaled help).
 `
 

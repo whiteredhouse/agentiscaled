@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
@@ -24,8 +25,10 @@ in its terminal); the default node's context is "default".
   use NAME        make NAME the current context
   remove|rm NAME  forget NAME's context; the node itself stays as it is
 
--data-dir and AGENTISCALE_DATA_DIR still name another node for one command
-or one shell.`
+Another node, for one command or one shell, in this order:
+  -data-dir DIR or -context NAME   one command
+  AGENTISCALE_DATA_DIR=DIR         a shell or a process an integration starts
+  AGENTISCALE_CONTEXT=NAME         a shell, by the node's context`
 
 // RunContext is `agentiscale context`: it shows and switches the node that
 // agentiscale reaches when neither -data-dir nor AGENTISCALE_DATA_DIR names
@@ -44,7 +47,16 @@ func RunContext(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(out, s.CurrentName())
+		// The context this shell's commands use: the one ContextEnv
+		// names, if it does, as docker context show does.
+		if name := os.Getenv(nodestate.ContextEnv); name != "" && os.Getenv(nodestate.DataDirEnv) == "" {
+			if _, ok := s.Context(name); !ok {
+				return fmt.Errorf("%s=%s: no such context (have %s)", nodestate.ContextEnv, name, strings.Join(s.Names(), ", "))
+			}
+			fmt.Fprintln(out, name)
+		} else {
+			fmt.Fprintln(out, s.CurrentName())
+		}
 		warnOverride(errOut)
 		return nil
 	case "list", "ls":
@@ -131,10 +143,12 @@ func listContexts(args []string, out, errOut io.Writer) error {
 	return nil
 }
 
-// warnOverride says when AGENTISCALE_DATA_DIR sends this shell's commands
-// to another node than the current context's.
+// warnOverride says when AGENTISCALE_DATA_DIR or AGENTISCALE_CONTEXT
+// sends this shell's commands to another node than the current context's.
 func warnOverride(errOut io.Writer) {
 	if dir := os.Getenv(nodestate.DataDirEnv); dir != "" {
 		fmt.Fprintf(errOut, "%s is set: commands in this shell reach the node in %s instead.\n", nodestate.DataDirEnv, cli.HomeRelative(dir))
+	} else if name := os.Getenv(nodestate.ContextEnv); name != "" {
+		fmt.Fprintf(errOut, "%s is set: commands in this shell reach context %q, whatever the current one is.\n", nodestate.ContextEnv, name)
 	}
 }

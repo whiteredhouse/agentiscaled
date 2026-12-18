@@ -81,6 +81,18 @@ func TestContextCommands(t *testing.T) {
 		t.Fatal("removed the default context")
 	}
 
+	if _, err := nodestate.AddNode(second); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(nodestate.ContextEnv, "second")
+	if out, errOut, err := run("show"); err != nil || out != "second\n" || !strings.Contains(errOut, "AGENTISCALE_CONTEXT is set") {
+		t.Fatalf("show with AGENTISCALE_CONTEXT: %q, %q, %v", out, errOut, err)
+	}
+	t.Setenv(nodestate.ContextEnv, "nope")
+	if _, _, err := run("show"); err == nil {
+		t.Fatal("show accepts an unknown AGENTISCALE_CONTEXT")
+	}
+	t.Setenv(nodestate.ContextEnv, "")
 	t.Setenv(nodestate.DataDirEnv, filepath.Join(home, "elsewhere"))
 	if _, errOut, _ := run("show"); !strings.Contains(errOut, "AGENTISCALE_DATA_DIR is set") {
 		t.Fatalf("show does not say the variable overrides it: %q", errOut)

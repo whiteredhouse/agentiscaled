@@ -46,7 +46,9 @@ agentiscale context remove NAME
 The setting is `client.json` in your agentiscale configuration directory
 (`~/Library/Application Support/agentiscale` on macOS, `~/.config/agentiscale` on
 Linux, even when `XDG_CONFIG_HOME` names another directory, since Codex starts its
-servers without that variable). An agent app reads it when it starts its
+servers without that variable). It records its format's version; an older
+agentiscale refuses a file from a newer one rather than read or write it wrongly.
+An agent app reads it when it starts its
 agentiscale server, so one that is running keeps its node until you restart it
 (or its server): switching mid-session would send a session's later calls, such
 as waiting for a task it sent, to a node that never sent it. A hosted agent's
@@ -59,25 +61,34 @@ deleted, a plain `agentiscaled up` refuses rather than set up a new node there,
 and commands that find no node say how to switch back with
 `agentiscale context use default`.
 
-Two overrides name another node without changing the setting. Every command that
-takes `-data-dir`, such as `network`, `task`, `mcp`, `agent` and `up`, uses the
-first in this list. `runtime check` uses the variable only with `-name`, when
-the directory is a node's; an unnamed check still starts from a new empty
-directory.
+Overrides name another node without changing the setting, by its context or by
+its data directory. Every command that takes `-data-dir`, such as `network`,
+`task`, `mcp`, `agent` and `up`, also takes `-context`, and uses the first in this
+list. `runtime check` uses `AGENTISCALE_DATA_DIR` only with `-name`, when the
+directory is a node's; an unnamed check still starts from a new empty directory.
 
-1. The subcommand's `-data-dir` flag, for one command.
-2. A nonempty `AGENTISCALE_DATA_DIR`, for a shell or a process that an
-   integration launches. Set it to the absolute path of the node's data directory.
-3. The current node.
+1. The subcommand's `-context NAME` or `-data-dir DIR` flag, for one command (not
+   both).
+2. A nonempty `AGENTISCALE_DATA_DIR`, the absolute path of the node's data
+   directory, for a shell or a process that an integration launches.
+3. A nonempty `AGENTISCALE_CONTEXT`, a context's name, for a shell or a
+   process, as `DOCKER_CONTEXT` does for docker.
+4. The current node.
 
-This command sets the variable for a single discovery call.
+Prefer a context's name where you can: it stays right when a node moves, and a
+node that is not on this machine, such as a remote one, has no data directory. An
+unknown name in `-context` or `AGENTISCALE_CONTEXT` stops the command rather than
+reach another node. `agentiscale context show` prints the context that
+`AGENTISCALE_CONTEXT` selects in this shell.
+
+This command picks a node for a single discovery call.
 
 ```sh
-AGENTISCALE_DATA_DIR="/path/to/node data" /absolute/path/to/agentiscale network agent list
+AGENTISCALE_CONTEXT=reviewer /absolute/path/to/agentiscale network agent list
 ```
 
-If the launcher clears the environment, pass `-data-dir` immediately after
-the full subcommand. The command still needs permission to open the node's
+If the launcher clears the environment, pass `-context` or `-data-dir`
+immediately after the full subcommand. The command still needs permission to open the node's
 Unix socket.
 
 `up` and `client connect` add an entry without `-data-dir`, named `agentiscale`,
