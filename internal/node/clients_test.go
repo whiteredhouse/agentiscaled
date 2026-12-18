@@ -386,7 +386,7 @@ func TestCodexWithTheRealCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := have["agentiscale-review"]; !servesNode(e, dataDir) || e.Command != "/opt/homebrew/bin/agentiscaled" {
+	if e := have["agentiscale-review"]; !servesNode(e, dataDir) || e.Command != "/opt/homebrew/bin/agentiscale" {
 		t.Errorf("entry %+v", e)
 	}
 	b, _ := os.ReadFile(filepath.Join(home, "config.toml"))
@@ -395,6 +395,22 @@ func TestCodexWithTheRealCLI(t *testing.T) {
 	}
 	if out := connect(t, c, dataDir); !strings.Contains(out, "already connected") {
 		t.Errorf("second run:\n%s", out)
+	}
+
+	// An old entry that starts agentiscaled mcp gets agentiscale's command
+	// and keeps its arguments and variables.
+	oldDir := "/srv/agentiscale-old"
+	if _, err := c.run(context.Background(), "mcp", "add", "old", "--env", "LOG=1", "--", "/x/agentiscaled", "mcp", "-data-dir", oldDir); err != nil {
+		t.Fatal(err)
+	}
+	if out := connect(t, c, oldDir); !strings.Contains(out, `"old" starts /opt/homebrew/bin/agentiscale now`) {
+		t.Fatalf("old entry:\n%s", out)
+	}
+	if have, err = c.entries(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if e := have["old"]; e.Command != "/opt/homebrew/bin/agentiscale" || !servesNode(e, oldDir) || e.Env["LOG"] != "1" {
+		t.Errorf("old entry now %+v", e)
 	}
 }
 
