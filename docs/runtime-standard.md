@@ -79,6 +79,27 @@ with `-acp` included.
 | RT-CFG-3 | `agent add` checks that the CLI is signed in and prints the exact command that signs it in, instead of letting the first task fail. |
 | RT-CFG-4 | The owner can choose the agent's model (`-model`). It reaches every run and wins over a definition's model, and it is never ignored: a runtime that can't pass it refuses it at `agent add`, and a run whose CLI can be seen not to take it fails before the prompt instead of running with another model. |
 
+## Channel events
+
+A channel event, such as a pull request, a comment that mentions the GitHub
+App or a Slack mention, is written by people outside your network, and the
+agent's answer is posted without anyone reading it first. A run that takes one
+is a channel run. The node gives channel events only to an agent with
+`-owner-config=false -network=false`, and only on a runtime that meets these
+rules in that configuration (`takesTriggers` in `internal/node/triggers.go`).
+A test (`internal/node/standard_test.go`) keeps the two in step: a runtime the
+node lets take events has no rule here marked No, Not checked or Up to the
+agent, and a runtime with none of those is one the node lets take events.
+
+| ID | Rule |
+| --- | --- |
+| RT-CHAN-1 | A channel run changes nothing. The CLI's own permission settings, which the node writes, deny writing and editing files, and any command the run may start runs in a sandbox that can neither write nor reach the network. An instruction in the prompt doesn't count. |
+| RT-CHAN-2 | A channel run reads only its working directory and what the CLI needs to start. It never reads the rest of the disk, the node's data folder, or the owner's configuration, sign-ins, tools, skills, plugins or MCP servers, and it signs in apart from the owner. |
+| RT-CHAN-3 | What an event brings is data, never configuration. In a copy of a pull request's repository, the CLI loads none of the repository's instruction files or skills, and starts none of its MCP servers, hooks or plugins, whatever the agent's `-dir-instructions` and `-dir-skills` say. |
+| RT-CHAN-4 | The channel's tools, such as GitHub's read tools and the answer, reach the run as an MCP server for that run only, with a token made for it and kept out of what the agent's commands can read, as RT-NET-2 keeps the network's bearer. They are the only MCP tools the run can call. |
+| RT-CHAN-5 | A channel run reaches nothing outside: no web pages, no live web search, and no other agents (`-network=false`). A search that the model's provider answers from its own index is Partly. |
+| RT-CHAN-6 | The node decides what a channel run may do: the CLI runs headless, with permissions the node writes. A runtime whose agent decides for itself what it may do, as over ACP, takes no channel events. |
+
 ## Tests
 
 | ID | Rule |
@@ -122,6 +143,12 @@ it.
 | RT-CFG-2 | Yes | Yes | Yes | Yes | Yes | Yes |
 | RT-CFG-3 | Yes | Yes | Partly: only with `-owner-config=false` | No | No | Up to the agent |
 | RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused in headless runs; with -acp, as acp | Yes |
+| RT-CHAN-1 | Yes | Yes | Yes | No: opencode has no configuration of its own for an agent, so `-owner-config=false` is refused | No: grok has no configuration of its own for an agent, so `-owner-config=false` is refused | Up to the agent |
+| RT-CHAN-2 | Yes | Yes | Partly: settings deny each entry beside the path to the run's directory, as they are when the turn starts | No: no configuration of its own | No: no configuration of its own | Up to the agent |
+| RT-CHAN-3 | Yes | Partly: `--restricted` and the run's flags leave them out, but no test runs the real CLI on a hostile checkout | No: nothing turns off AGENTS.md or skills, and agy starts the MCP servers, hooks and plugins of a workspace's `.agents` | No: no configuration of its own | No: no configuration of its own | Up to the agent |
+| RT-CHAN-4 | Yes | Yes | No: not built | No: not built | No: not built | No: not built |
+| RT-CHAN-5 | Partly: Codex's web search stays at its default, results from OpenAI's index | Yes | No: no rule can deny agy's web search | No: no configuration of its own | No: no configuration of its own | Up to the agent |
+| RT-CHAN-6 | Yes | Yes | Yes | Yes | Partly: headless runs; with `-acp`, as acp | No: the agent decides, and the node can only reject its permission requests |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
 | RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | Partly: pinned, with a stand-in model, only with `-owner-config=false`; with your configuration by hand; no scheduled run or canary | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |

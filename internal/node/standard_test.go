@@ -123,3 +123,35 @@ func TestStandardRulesTestsCite(t *testing.T) {
 		}
 	}
 }
+
+// TestStandardChannelEvents keeps the node's list of runtimes that take
+// channel events (takesTriggers) in step with the RT-CHAN rows of the
+// status table: a runtime the node lets take them meets every RT-CHAN rule
+// at least in part, and a runtime that does is one the node lets take them.
+func TestStandardChannelEvents(t *testing.T) {
+	rules, status := readStandard(t)
+	var chans []string
+	for _, id := range rules {
+		if strings.HasPrefix(id, "RT-CHAN-") {
+			chans = append(chans, id)
+		}
+	}
+	if len(chans) == 0 {
+		t.Fatalf("%s defines no RT-CHAN rules", standardDoc)
+	}
+	for i, rt := range status.runtimes {
+		var gaps []string
+		for _, id := range chans {
+			if v := status.rows[id][i]; v != "Yes" && !strings.HasPrefix(v, "Partly") {
+				gaps = append(gaps, id)
+			}
+		}
+		takes := takesTriggers(agentConfig{Runtime: rt, OwnConfig: true, NoNetwork: true, UID: "agent-1"})
+		switch {
+		case takes && len(gaps) > 0:
+			t.Errorf("the node lets %s agents take channel events, but the status table says %s doesn't meet %s", rt, rt, strings.Join(gaps, ", "))
+		case !takes && len(gaps) == 0:
+			t.Errorf("the status table says %s meets every RT-CHAN rule, but the node lets no %s agent take channel events (takesTriggers)", rt, rt)
+		}
+	}
+}

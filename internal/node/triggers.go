@@ -117,9 +117,11 @@ type triggerAgent struct {
 // sign-ins, and that calls no other agent, takes them: a codex or claude
 // agent (not over ACP) with the isolated configuration
 // (-owner-config=false), the only runtimes whose isolated configuration is
-// read-only, without the network (-network=false). The console names it by
-// its ID in the network, so an agent saved before IDs takes none until it
-// has one.
+// read-only, without the network (-network=false). The runtime standard's
+// RT-CHAN rules say what a runtime must meet to join them
+// (docs/runtime-standard.md), and TestStandardChannelEvents keeps this list
+// and its status table in step. The console names the agent by its ID in
+// the network, so an agent saved before IDs takes none until it has one.
 func takesTriggers(a agentConfig) bool {
 	return (a.Runtime == "codex" || a.Runtime == "claude") && !a.ACP && !a.policy().OwnerConfig && a.NoNetwork && a.UID != ""
 }
