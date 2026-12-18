@@ -13,14 +13,16 @@ const (
 )
 
 // runtimeRules are, for each runtime, the rules a feature needs that it
-// meets, at least in part: Yes or Partly in the standard's status table,
-// which says why and which TestStandardRuntimeRules checks against this.
+// fully meets: Yes in the standard's status table, which says why any other
+// value isn't and which TestStandardRuntimeRules checks against this. Partly
+// is not enough: these rules keep what strangers write from reaching what
+// the owner has, and a part met is a way in.
 // This is the one place that says what a runtime can be trusted with: a
 // feature asks runtimeMeets, never a runtime's name.
 var runtimeRules = map[string][]string{
 	"codex":    {ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch, ruleNoDirectoryCode, ruleRunToolServer},
 	"claude":   {ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch, ruleNoDirectoryCode, ruleRunToolServer},
-	"agy":      {ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch},
+	"agy":      {ruleOwnConfiguration, ruleNoLocalFetch},
 	"opencode": nil,
 	"grok":     nil,
 	"acp":      nil,

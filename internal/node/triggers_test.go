@@ -1833,16 +1833,20 @@ func TestTriggerRechecksAgentAtDispatch(t *testing.T) {
 	}
 }
 
-// A GitHub event for an agent that takes only Slack's events, such as an
-// agy agent a repository's rule still names, gets no task and stays queued.
+// A GitHub event for an agent that takes only Slack's events, such as one
+// whose runtime changed, gets no task and waits without spending an
+// attempt, so it is not used up before the owner fixes the agent or rule.
 func TestTriggerGitHubEventForASlackOnlyAgent(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.t.agents = func() []triggerAgent {
 		return []triggerAgent{{ID: "reviewer", Name: "reviewer", Sources: []string{triggerSlack}}}
 	}
 	h.t.handleAll(context.Background(), []inboxEvent{prEvent(1, nil)})
-	if len(h.runner.tasks) != 0 || len(h.inbox.ackedLeases()) != 0 {
-		t.Fatalf("tasks %d acked %v", len(h.runner.tasks), h.inbox.ackedLeases())
+	if len(h.runner.tasks) != 0 || len(h.inbox.ackedLeases()) != 0 || len(h.inbox.retried) != 0 {
+		t.Fatalf("tasks %d acked %v retried %v", len(h.runner.tasks), h.inbox.ackedLeases(), h.inbox.retried)
+	}
+	if len(h.inbox.deferred) != 1 || h.inbox.deferDelays[0] != triggerRetryMax.Milliseconds() {
+		t.Fatalf("deferred %v %v", h.inbox.deferred, h.inbox.deferDelays)
 	}
 }
 
@@ -2001,17 +2005,17 @@ func TestTriggerPromptSaysWhy(t *testing.T) {
 // Only an agent that runs a trigger's task read-only, confined to its own
 // directory, with none of the owner's configuration and no other agent to
 // call, and that has an ID in the network for the console to name, takes
-// triggers; the node lists no other and says so in its metadata. An agy
-// agent takes only Slack's: it would start the MCP servers, hooks and
-// plugins of a pull request's repository.
+// triggers; the node lists no other and says so in its metadata.
 func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 	safe := agentConfig{Name: "reviewer", UID: "u1", Runtime: "claude", OwnConfig: true, NoNetwork: true}
 	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) {
 		t.Fatalf("isolated claude agent takes %q", got)
 	}
+	// agy's deny rules are a snapshot of the disk at the turn's start, so
+	// it doesn't fully meet RT-CFG-6 and takes no channel's events.
 	agy := safe
 	agy.Runtime = "agy"
-	if got := triggersOf(agy); !slices.Equal(got, []string{triggerSlack}) {
+	if got := triggersOf(agy); len(got) != 0 {
 		t.Fatalf("isolated agy agent takes %q", got)
 	}
 	dir := t.TempDir()
@@ -2037,8 +2041,8 @@ func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 	if md[caller.TriggersMetadataKey] != "github,slack" {
 		t.Fatalf("metadata %v", md)
 	}
-	if md := (agentActivity{Name: "reviewer", Triggers: triggersOf(agy)}).serviceMetadata(); md[caller.TriggersMetadataKey] != "slack" {
-		t.Fatalf("metadata of an agy agent: %v", md)
+	if md := (agentActivity{Name: "reviewer", Triggers: []string{triggerSlack}}).serviceMetadata(); md[caller.TriggersMetadataKey] != "slack" {
+		t.Fatalf("metadata of an agent that takes only Slack's: %v", md)
 	}
 	if md := (agentActivity{Name: "reviewer"}).serviceMetadata(); md[caller.TriggersMetadataKey] != "" {
 		t.Fatalf("metadata of an agent that takes none: %v", md)

@@ -146,7 +146,7 @@ func featureRules(t *testing.T, feature string) []string {
 // TestStandardRuntimeRules keeps runtimeRules, the node's one record of
 // which rules each runtime meets, in step with the standard's status table:
 // for every rule a feature needs, a runtime lists it exactly when the
-// table marks it Yes or Partly for that runtime. Every runtime has an entry.
+// table marks it Yes for that runtime. Every runtime has an entry.
 func TestStandardRuntimeRules(t *testing.T) {
 	_, status := readStandard(t)
 	if got, want := slices.Sorted(maps.Keys(runtimeRules)), slices.Sorted(maps.Keys(runtimes)); !slices.Equal(got, want) {
@@ -168,7 +168,7 @@ func TestStandardRuntimeRules(t *testing.T) {
 				t.Fatalf("a feature needs %s, which the status table has no row for", id)
 			}
 			v := row[i]
-			met := v == "Yes" || strings.HasPrefix(v, "Partly")
+			met := v == "Yes"
 			if listed := slices.Contains(runtimeRules[rt], id); listed != met {
 				t.Errorf("%s: runtimeRules lists %s %v, but the status table says %q", rt, id, listed, v)
 			}

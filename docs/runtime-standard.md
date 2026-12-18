@@ -100,8 +100,10 @@ with `-acp` included.
 
 ## Features that need rules
 
-Some features of the node work only on runtimes that meet a set of these
-rules, at least in part (Yes or Partly in the status table). The code keeps
+Some features of the node work only on runtimes that fully meet a set of
+these rules: Yes in the status table. Partly is not enough, since these
+rules keep what strangers write from reaching what you have, and a part met
+is a way in. The code keeps
 one record of the rules each runtime meets (`runtimeRules` in
 `internal/node/runtime_rules.go`) and of the rules each feature needs
 (`channelRules`), and turns a feature on from them, never from a runtime's
@@ -146,9 +148,9 @@ it.
 | RT-CFG-3 | Yes | Yes | Partly: only with `-owner-config=false` | No | No | Up to the agent |
 | RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused in headless runs; with -acp, as acp | Yes |
 | RT-CFG-5 | Yes | Yes | Yes | No: opencode has no configuration of its own for an agent, so `-owner-config=false` is refused | No: grok has no configuration of its own for an agent, so `-owner-config=false` is refused | Up to the agent |
-| RT-CFG-6 | Yes | Yes | Partly: settings deny each entry beside the path to the run's directory, as they are when the turn starts | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
+| RT-CFG-6 | Yes | Yes | Partly: settings deny each entry beside the path to the run's directory as they are when the turn starts, so a file made outside it later can be read | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
 | RT-CFG-7 | Yes | Yes | Yes | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
-| RT-CFG-8 | Yes | Partly: `--restricted` loads no project settings or MCP servers, but no test runs the real CLI on a hostile checkout | No: agy starts the MCP servers, hooks and plugins of a workspace's `.agents`; the node could remove them from the copy first | No: opencode reads the directory's `opencode.json`, which can start MCP servers | Not checked | Up to the agent |
+| RT-CFG-8 | Yes | Yes | No: agy starts the MCP servers, hooks and plugins of a workspace's `.agents`; the node could remove them from the copy first | No: opencode reads the directory's `opencode.json`, which can start MCP servers | Not checked | Up to the agent |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
 | RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | Partly: pinned, with a stand-in model, only with `-owner-config=false`; with your configuration by hand; no scheduled run or canary | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |
