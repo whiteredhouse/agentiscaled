@@ -205,11 +205,19 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	if err := fs.Parse(e.Args[1:]); err != nil {
 		return false
 	}
+	// An entry that sets or forwards its own home reads other client
+	// settings, so a context it names, or the current one, is unknown
+	// here; only a directory it names says its node.
+	ownHome := false
+	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		if _, ok := e.Env[k]; ok || slices.Contains(e.Forwarded, k) {
+			ownHome = true
+		}
+	}
 	if *context != "" {
 		// A context it names is this node's only while the client's
 		// settings say so; an unknown one serves no node.
-		named, err := nodestate.ContextDataDir(*context)
-		return err == nil && realAbs(named) == realAbs(dataDir)
+		return !ownHome && contextServes(*context, dataDir)
 	}
 	if fs.NFlag() != 0 {
 		// An explicit empty directory leaves socket lookup relative to the
@@ -225,23 +233,34 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	if *dir != "" {
 		return realAbs(*dir) == realAbs(dataDir)
 	}
-	if slices.Contains(e.Forwarded, nodestate.ContextEnv) {
+	if slices.Contains(e.Forwarded, nodestate.ContextEnv) || ownHome {
 		return false
 	}
 	if name := e.Env[nodestate.ContextEnv]; name != "" {
-		named, err := nodestate.ContextDataDir(name)
-		return err == nil && realAbs(named) == realAbs(dataDir)
+		return contextServes(name, dataDir)
 	}
+	// Without a directory, it reaches the client's current node.
+	return realAbs(currentDataDir()) == realAbs(dataDir)
+}
 
-	// An entry that sets or forwards its own home may read other client
-	// settings.
-	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+// follows tells whether an entry starts `agentiscale mcp` with nothing
+// that names a node, so that it reaches whichever node is current.
+func follows(e mcpEntry) bool {
+	if len(e.Args) != 1 {
+		return false
+	}
+	for _, k := range []string{nodestate.DataDirEnv, nodestate.ContextEnv, "HOME", "XDG_CONFIG_HOME", "AppData"} {
 		if _, ok := e.Env[k]; ok || slices.Contains(e.Forwarded, k) {
 			return false
 		}
 	}
-	// Without a directory, it reaches the client's current node.
-	return realAbs(currentDataDir()) == realAbs(dataDir)
+	return true
+}
+
+// contextServes tells whether the named context is the node in dataDir's.
+func contextServes(name, dataDir string) bool {
+	named, err := nodestate.ContextDataDir(name)
+	return err == nil && realAbs(named) == realAbs(dataDir)
 }
 
 // connectClients adds this node to each client's MCP configuration, with
@@ -252,8 +271,11 @@ func servesNode(e mcpEntry, dataDir string) bool {
 // cannot be read, it says so and leaves the step to the owner. in is the
 // owner's answers, or nil when nobody may be asked.
 func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, clients []agentClient, exe, dataDir string) {
-	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	fmt.Fprintln(out, "\nAgent clients:")
+	if !clientSettingsReadable(out) {
+		return
+	}
+	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	for _, c := range clients {
 		if !c.installed() {
 			fmt.Fprintf(out, "  %s: not installed. To connect it later:\n%s", c.name(), c.step(name, e))
@@ -265,6 +287,20 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			continue
 		}
 		found := entryForNode(have, dataDir)
+		if follows(e) && found != "" && !follows(have[found]) && !oldClientEntry(have[found]) {
+			// An entry that names this node's directory, from before it was
+			// the current node, stays on it when the current node changes:
+			// the entry to keep or add is one that follows. (An old entry
+			// that starts agentiscaled gets agentiscale's command, and keeps
+			// the rest as it is.)
+			following := map[string]mcpEntry{}
+			for n, x := range have {
+				if follows(x) {
+					following[n] = x
+				}
+			}
+			found = entryForNode(following, dataDir)
+		}
 		old := found != "" && oldClientEntry(have[found])
 		if extra := extraEntries(have, dataDir, found); len(extra) > 0 {
 			// Such as one that names this node's directory, from before it
@@ -324,6 +360,18 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			fmt.Fprintf(out, "  Open %s, then check that it kept the server with 'agentiscaled client list%s'.\n", c.name(), dataDirFlag(dataDir))
 		}
 	}
+}
+
+// clientSettingsReadable tells whether the client's settings, which say
+// the current node, can be read, and says why not when they cannot: which
+// entry serves which node depends on them, so without them no entry is
+// added, changed or removed.
+func clientSettingsReadable(out io.Writer) bool {
+	if _, err := nodestate.LoadClientSettings(); err != nil {
+		fmt.Fprintf(out, "  Left every agent client as it is: cannot tell which node is current (%v).\n", err)
+		return false
+	}
+	return true
 }
 
 // openApp is a client app that may rewrite its configuration while it is

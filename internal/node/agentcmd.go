@@ -348,7 +348,7 @@ func runAgentList(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("agent list", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	wide := fs.Bool("wide", false, "Show directories and definition paths whole; by default a long one keeps its last directories")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
@@ -66,7 +67,7 @@ func openClient(ctx context.Context, dataDir string) (*Client, error) {
 func RunMCP(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	dir := nodestate.DataDirFlags(fs, "Data directory of the running agentiscaled")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if err := nodestate.CheckHalt(*dir); err != nil {

@@ -14,8 +14,10 @@ const ContextEnv = "AGENTISCALE_CONTEXT"
 
 // DataDirFlags defines -data-dir and -context on fs, which both name the
 // node a command acts on, by its data directory or by its context, and
-// answers the directory. Without either, it is SelectedDataDir. Giving
-// both is an error, and so is an unknown context.
+// answers the directory. Without either, it is SelectedDataDir, worked out
+// once the command line is parsed (cli.Parse, cli.ParseInterleaved or
+// cli.ResolveFlags), so that either flag stands in for a selection that
+// cannot be read. Giving both is an error, and so is an unknown context.
 func DataDirFlags(fs *flag.FlagSet, usage string) *string {
 	dir := new(string)
 	DataDirFlagsVar(fs, dir, usage)
@@ -24,7 +26,9 @@ func DataDirFlags(fs *flag.FlagSet, usage string) *string {
 
 // DataDirFlagsVar is DataDirFlags into dir.
 func DataDirFlagsVar(fs *flag.FlagSet, dir *string, usage string) {
-	*dir = SelectedDataDir()
+	// The selection as it reads now is what -h shows; Resolve reads it
+	// again, and fails, when no flag stands in for it.
+	*dir, _ = SelectedDataDir()
 	g := &dataDirGiven{dir: dir}
 	// The quoted words name the flags' values in -h, as for a string.
 	fs.Var(dataDirFlag{g}, "data-dir", strings.Replace(usage, "directory", "`directory`", 1))
@@ -51,6 +55,20 @@ func (f dataDirFlag) String() string {
 		return ""
 	}
 	return *f.g.dir
+}
+
+// Resolve sets the directory to SelectedDataDir when neither -data-dir nor
+// -context was given, or fails when that cannot be read.
+func (f dataDirFlag) Resolve() error {
+	if f.g.given != "" {
+		return nil
+	}
+	dir, err := SelectedDataDir()
+	if err != nil {
+		return err
+	}
+	*f.g.dir = dir
+	return nil
 }
 
 func (f dataDirFlag) Set(v string) error {

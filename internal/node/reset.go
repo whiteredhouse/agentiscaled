@@ -12,6 +12,7 @@ import (
 	"time"
 
 	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
@@ -25,7 +26,7 @@ import (
 func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {

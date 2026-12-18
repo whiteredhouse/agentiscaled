@@ -26,6 +26,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 	"github.com/whiteredhouse/agentiscaled/internal/runproc"
@@ -80,6 +81,9 @@ func RunForeground(ctx context.Context) error {
 	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
 	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
 	flag.Parse()
+	if err := cli.ResolveFlags(fs); err != nil {
+		return err
+	}
 	if a, err := agent(); err != nil {
 		return err
 	} else if a != nil {

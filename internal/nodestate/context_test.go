@@ -3,13 +3,14 @@ package nodestate
 import (
 	"flag"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 )
 
 func withHome(t *testing.T) string {
@@ -51,19 +52,51 @@ func TestUseNodeNamesContexts(t *testing.T) {
 
 func TestSelectedDataDir(t *testing.T) {
 	home := withHome(t)
-	if got := SelectedDataDir(); got != DefaultDataDir() {
-		t.Fatalf("without settings: %s", got)
+	if got, err := SelectedDataDir(); err != nil || got != DefaultDataDir() {
+		t.Fatalf("without settings: %s, %v", got, err)
 	}
 	node := filepath.Join(home, "second")
 	if _, _, err := UseNode(node); err != nil {
 		t.Fatal(err)
 	}
-	if got := SelectedDataDir(); got != node {
-		t.Fatalf("current node: got %s, want %s", got, node)
+	if got, err := SelectedDataDir(); err != nil || got != node {
+		t.Fatalf("current node: got %s, %v; want %s", got, err, node)
 	}
 	t.Setenv(DataDirEnv, "/elsewhere")
-	if got := SelectedDataDir(); got != "/elsewhere" {
-		t.Fatalf("the variable does not override the current node: %s", got)
+	if got, err := SelectedDataDir(); err != nil || got != "/elsewhere" {
+		t.Fatalf("the variable does not override the current node: %s, %v", got, err)
+	}
+}
+
+// Settings that cannot be read select no node: a command must not fall
+// back to the default node, which may not be the one meant, as for reset.
+func TestUnreadableSettingsSelectNoNode(t *testing.T) {
+	withHome(t)
+	if _, _, err := UseNode("/srv/agentiscale-second"); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"newer version": `{"version":2,"current_context":"second"}`,
+		"not JSON":      `{`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(ClientFilePath(), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if dir, err := SelectedDataDir(); err == nil || !strings.Contains(err.Error(), "-data-dir") {
+				t.Fatalf("selected %q, %v", dir, err)
+			}
+			fs := flag.NewFlagSet("x", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			dir := DataDirFlags(fs, "")
+			if err := cli.Parse(fs, nil); err == nil {
+				t.Fatalf("a command without -data-dir acts on %q", *dir)
+			}
+			// -data-dir names the node whatever the settings are.
+			if err := cli.Parse(fs, []string{"-data-dir", "/x"}); err != nil || *dir != "/x" {
+				t.Fatalf("-data-dir: %s, %v", *dir, err)
+			}
+		})
 	}
 }
 
@@ -147,7 +180,7 @@ func TestDataDirFlags(t *testing.T) {
 		fs := flag.NewFlagSet("x", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		dir := DataDirFlags(fs, "")
-		err := fs.Parse(args)
+		err := cli.Parse(fs, args)
 		return *dir, err
 	}
 	for _, tc := range []struct {
@@ -177,15 +210,17 @@ func TestDataDirFlags(t *testing.T) {
 		t.Fatalf("-context and -data-dir: %v", err)
 	}
 
-	// An unknown context in the variable ends the command rather than
-	// reach another node.
-	var exited error
-	exitWithError = func(err error) { exited = err }
-	t.Cleanup(func() { exitWithError = func(err error) { log.Print(err); os.Exit(2) } })
+	// An unknown context in the variable stops the command rather than
+	// reach another node, unless a flag names the node.
 	t.Setenv(ContextEnv, "nope")
-	SelectedDataDir()
-	if exited == nil || !strings.Contains(exited.Error(), "AGENTISCALE_CONTEXT=nope") {
-		t.Fatalf("unknown AGENTISCALE_CONTEXT: %v", exited)
+	if _, err := parse(); err == nil || !strings.Contains(err.Error(), "AGENTISCALE_CONTEXT=nope") {
+		t.Fatalf("unknown AGENTISCALE_CONTEXT: %v", err)
+	}
+	if got, err := parse("-context", "default"); err != nil || got != DefaultDataDir() {
+		t.Fatalf("-context with an unknown AGENTISCALE_CONTEXT: %s, %v", got, err)
+	}
+	if got, err := parse("-data-dir", "/x"); err != nil || got != "/x" {
+		t.Fatalf("-data-dir with an unknown AGENTISCALE_CONTEXT: %s, %v", got, err)
 	}
 }
 

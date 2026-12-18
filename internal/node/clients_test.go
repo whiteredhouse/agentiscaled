@@ -636,6 +636,12 @@ func TestClientEntriesFollowTheCurrentNode(t *testing.T) {
 		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}, Env: map[string]string{nodestate.ContextEnv: "default"}}, def, true},
 		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}, Env: map[string]string{nodestate.ContextEnv: "default"}}, second, false},
 		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}, Forwarded: []string{nodestate.ContextEnv}}, second, false},
+		// With its own home, it reads other client settings: a context
+		// it names may be another node there.
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp", "-context", "second"}, Env: map[string]string{"HOME": "/other"}}, second, false},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp"}, Env: map[string]string{"HOME": "/other", nodestate.ContextEnv: "second"}}, second, false},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp", "-context", "second"}, Forwarded: []string{"HOME"}}, second, false},
+		{mcpEntry{Command: "/x/agentiscale", Args: []string{"mcp", "-data-dir", second}, Env: map[string]string{"HOME": "/other"}}, second, true},
 	} {
 		if got := servesNode(tc.e, tc.dir); got != tc.want {
 			t.Errorf("servesNode(%v, %q) = %v, want %v", tc.e, tc.dir, got, tc.want)
@@ -688,5 +694,17 @@ func TestCodexEntryFollowsTheCurrentNode(t *testing.T) {
 	}
 	if !strings.Contains(out, `already connected to this node as "agentiscale"`) || !strings.Contains(out, `has "agentiscale-second" for this node too`) {
 		t.Errorf("the second server for the node is not reported:\n%s", out)
+	}
+
+	// Only the entry pinned to the node, from before it was current: it
+	// would stay on this node after a switch, so the entry that follows
+	// the current node is added beside it, and the pinned one reported.
+	c, log = fakeCodexClient(t, `[{"name":"agentiscale-second","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/agentiscale-second"]}}]`)
+	out = connect(t, c, second)
+	if b, _ := os.ReadFile(log); string(b) != "agentiscale -- /opt/homebrew/bin/agentiscale mcp\n" {
+		t.Errorf("codex mcp add got %q\n%s", b, out)
+	}
+	if strings.Contains(out, "already connected") || !strings.Contains(out, `has "agentiscale-second" for this node too`) {
+		t.Errorf("the pinned entry passed for the one that follows, or is not reported:\n%s", out)
 	}
 }

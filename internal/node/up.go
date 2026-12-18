@@ -174,7 +174,7 @@ func networkFromMeshURL(meshURL string) string {
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	s, err := loadSettings(*dataDir)
@@ -302,7 +302,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	clients := fs.String("clients", clientsAuto, "Agent clients to connect to this node: auto (every installed one, including when it hosts an agent), none, or a list of "+strings.Join(clientNames, ","))
 	useNode := fs.Bool("use", false, "Make this node the one agentiscale and your agent apps reach; -use=false keeps the current one (default: when nothing usable is current, or when you say so in a terminal)")
 	installSkill := fs.Bool("skill", false, "Install the agentiscale skill for Claude Code and Codex; -skill=false leaves it as it is (default: ask in a terminal, and update it where it is installed)")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
@@ -584,6 +584,14 @@ func nodeThere(dataDir string) bool {
 	return svc != nil && svc.installed()
 }
 
+// currentChoice is whether `up` makes its node the current one, decided
+// with the rest of its questions and done once the node is up, and the
+// current context it decided from, if it could be read.
+type currentChoice struct {
+	use  bool
+	from *string
+}
+
 // chooseCurrent tells whether `up` makes the node in dataDir the current
 // one, which every agentiscale command and agent app without -data-dir
 // reaches. It does when the node is current already, as -use says when
@@ -593,32 +601,33 @@ func nodeThere(dataDir string) bool {
 // for a node that has just joined, and with nobody to ask (-y, no
 // terminal, as in CI) it does not. An unreadable setting answers yes, so
 // that makeCurrent says why it cannot.
-func chooseCurrent(ask *wizard, dataDir string, given, use, newNode bool) (bool, error) {
+func chooseCurrent(ask *wizard, dataDir string, given, use, newNode bool) (currentChoice, error) {
 	cs, err := nodestate.LoadClientSettings()
 	if err != nil {
-		return true, nil
+		return currentChoice{use: true}, nil
 	}
 	name := cs.CurrentName()
+	choice := func(use bool) currentChoice { return currentChoice{use: use, from: &name} }
 	current, _ := cs.Context(name)
 	switch {
 	case realAbs(current.DataDir) == realAbs(dataDir):
-		return true, nil
+		return choice(true), nil
 	case given:
-		return use, nil
+		return choice(use), nil
 	case !nodeThere(current.DataDir):
-		return true, nil
+		return choice(true), nil
 	case ask == nil:
-		return false, nil
+		return choice(false), nil
 	}
 	yes, err := ask.yesNo(fmt.Sprintf("\nagentiscale and your agent apps reach the node %q (%s). Make this node the one they reach instead?", name, cli.HomeRelative(current.DataDir)), newNode)
-	return yes, ignoreEOF(err)
+	return choice(yes), ignoreEOF(err)
 }
 
-// applyCurrent makes the node current when use says so, and otherwise
-// adds it as a context to switch to later, and says how.
-func applyCurrent(out io.Writer, dataDir string, use bool) {
-	if use {
-		makeCurrent(out, dataDir)
+// applyCurrent makes the node current when the choice says so, and
+// otherwise adds it as a context to switch to later, and says how.
+func applyCurrent(out io.Writer, dataDir string, c currentChoice) {
+	if c.use {
+		makeCurrent(out, dataDir, c.from)
 		return
 	}
 	name, err := nodestate.AddNode(dataDir)
@@ -647,13 +656,25 @@ func dataDirGiven(fs *flag.FlagSet) bool {
 // makeCurrent makes the node that `up` brought up the client's current one
 // (nodestate.UseNode), so that agentiscale, in a shell or as an agent
 // client's MCP server, reaches it without -data-dir, and says so when that
-// changed which node the client reaches. A failure leaves the current node
-// as it was, and says so.
-func makeCurrent(out io.Writer, dataDir string) {
-	name, changed, err := nodestate.UseNode(dataDir)
+// changed which node the client reaches. With from, the current context
+// `up` decided from, it switches only while that is still current: a
+// switch made meanwhile, as with 'agentiscale context use' while the node
+// started, is kept. A failure leaves the current node as it was, and says
+// so.
+func makeCurrent(out io.Writer, dataDir string, from *string) {
+	var name, other string
+	var changed bool
+	var err error
+	if from != nil {
+		name, changed, other, err = nodestate.UseNodeIf(dataDir, *from)
+	} else {
+		name, changed, err = nodestate.UseNode(dataDir)
+	}
 	switch {
 	case err != nil:
 		fmt.Fprintf(out, "Could not make this node agentiscale's current node (%v); agentiscale reaches it with -data-dir %s.\n", err, shellQuote(dataDir))
+	case other != "":
+		fmt.Fprintf(out, "The current node changed to %q while this node started, so it stays current; to reach this one, %q, instead, run 'agentiscale context use %s'.\n", other, name, name)
 	case changed:
 		fmt.Fprintf(out, "agentiscale now reaches this node: it is the current node, %q. Switch with 'agentiscale context use NAME'.\n", name)
 	}
@@ -985,7 +1006,7 @@ var (
 func RunDown(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	dir, err := filepath.Abs(*dataDir)
@@ -1010,7 +1031,7 @@ func RunDown(args []string, out io.Writer) error {
 func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	dir, err := filepath.Abs(*dataDir)

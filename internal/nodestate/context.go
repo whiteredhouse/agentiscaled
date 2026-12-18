@@ -4,14 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 // ClientFile is the client's own settings file (ClientFilePath): it names
@@ -46,21 +44,26 @@ type ClientSettings struct {
 	Contexts map[string]NodeContext `json:"contexts,omitempty"`
 }
 
-// ClientFilePath is where ClientFile is: in the agentiscale directory of
-// the user's configuration directory as their home names it, so that a
-// process started without XDG_CONFIG_HOME, as Codex starts its MCP servers,
-// reads the same file as the shell. On macOS that is DefaultDataDir;
-// elsewhere ~/.config/agentiscale, which is DefaultDataDir unless
-// XDG_CONFIG_HOME names another directory.
-func ClientFilePath() string {
+// HomeConfigDir is the agentiscale directory of the user's configuration
+// directory as their home alone names it, the same in every process of
+// theirs: a process started without XDG_CONFIG_HOME, as Codex starts its
+// MCP servers, finds the same directory as the shell. On macOS that is
+// DefaultDataDir; elsewhere ~/.config/agentiscale, which is DefaultDataDir
+// unless XDG_CONFIG_HOME names another directory.
+func HomeConfigDir() string {
 	if goruntime.GOOS == "darwin" || goruntime.GOOS == "windows" {
-		return filepath.Join(DefaultDataDir(), ClientFile)
+		return DefaultDataDir()
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return filepath.Join(DefaultDataDir(), ClientFile)
+		return DefaultDataDir()
 	}
-	return filepath.Join(home, ".config", "agentiscale", ClientFile)
+	return filepath.Join(home, ".config", "agentiscale")
+}
+
+// ClientFilePath is where ClientFile is: in HomeConfigDir.
+func ClientFilePath() string {
+	return filepath.Join(HomeConfigDir(), ClientFile)
 }
 
 // LoadClientSettings reads ClientFile; a missing file is empty settings.
@@ -167,57 +170,53 @@ func CurrentDataDir() (string, error) {
 	return c.DataDir, nil
 }
 
-var warnClientFile sync.Once
-
-// exitWithError ends the command with err. Tests replace it.
-var exitWithError = func(err error) {
-	log.Print(err)
-	os.Exit(2)
-}
-
 // SelectedDataDir is the default of a command's -data-dir and -context
 // (DataDirFlags): a nonempty DataDirEnv, else the context a nonempty
 // ContextEnv names, both one-off overrides for a shell, else the current
-// context's node (CurrentDataDir). When ClientFile cannot be read, it says
-// so once and takes DefaultDataDir. An unknown context in ContextEnv ends
-// the command, as an unknown -context does: no other node stands in for
-// the one asked for.
-func SelectedDataDir() string {
+// context's node (CurrentDataDir). It fails, rather than take another
+// node, when ContextEnv names no context or ClientFile cannot be read: a
+// command such as reset must not act on a node nobody asked for.
+func SelectedDataDir() (string, error) {
 	if dir := os.Getenv(DataDirEnv); dir != "" {
-		return dir
+		return dir, nil
 	}
-	if dir, err := envContextDir(); err != nil {
-		exitWithError(err)
-	} else if dir != "" {
-		return dir
+	if dir, err := envContextDir(); err != nil || dir != "" {
+		return dir, err
 	}
 	dir, err := CurrentDataDir()
 	if err != nil {
-		warnClientFile.Do(func() {
-			log.Printf("agentiscale: cannot read the current node (%v); using %s", err, DefaultDataDir())
-		})
+		return "", fmt.Errorf("cannot tell which node is current (%w); name the node with -data-dir", err)
 	}
-	return dir
+	return dir, nil
 }
 
 // UseNode makes the node in dataDir the current context, adding a context
 // for it if there is none yet, and answers the context's name and whether
 // the current context changed.
 func UseNode(dataDir string) (name string, changed bool, err error) {
-	return addNode(dataDir, true)
+	name, changed, _, err = addNode(dataDir, true, nil)
+	return name, changed, err
+}
+
+// UseNodeIf is UseNode while the current context is still the one named
+// expected, as when a command chose to switch from it: when another
+// command has made another context current meanwhile, it only adds the
+// node's context, and answers that other context's name as other.
+func UseNodeIf(dataDir, expected string) (name string, changed bool, other string, err error) {
+	return addNode(dataDir, true, &expected)
 }
 
 // AddNode adds a context for the node in dataDir if there is none yet, and
 // leaves the current context as it is; it answers the context's name.
 func AddNode(dataDir string) (name string, err error) {
-	name, _, err = addNode(dataDir, false)
+	name, _, _, err = addNode(dataDir, false, nil)
 	return name, err
 }
 
-func addNode(dataDir string, use bool) (name string, changed bool, err error) {
+func addNode(dataDir string, use bool, expected *string) (name string, changed bool, other string, err error) {
 	dir, err := filepath.Abs(dataDir)
 	if err != nil {
-		return "", false, err
+		return "", false, "", err
 	}
 	err = updateClientSettings(func(s *ClientSettings) error {
 		if name = s.NameOf(dir); name == "" {
@@ -231,13 +230,15 @@ func addNode(dataDir string, use bool) (name string, changed bool, err error) {
 			}
 			s.Contexts[name] = NodeContext{DataDir: dir}
 		}
-		if use {
-			changed = s.CurrentName() != name
+		if current := s.CurrentName(); expected != nil && current != *expected && current != name {
+			other = current
+		} else if use {
+			changed = current != name
 			s.Current = name
 		}
 		return nil
 	})
-	return name, changed, err
+	return name, changed, other, err
 }
 
 // UseContext makes the named context the current one.

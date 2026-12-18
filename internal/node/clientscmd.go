@@ -55,6 +55,10 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	if cmd != "list" {
+		// Which entry serves which node depends on the current node.
+		if _, err := nodestate.LoadClientSettings(); err != nil {
+			return fmt.Errorf("cannot tell which node is current (%w); left every agent client as it is", err)
+		}
 		// connect and disconnect write the settings they read.
 		unlock, err := lockSettings(ctx, dir, out, false)
 		if err != nil {
@@ -183,6 +187,9 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 // client's MCP configuration, and leaves every other entry as it is.
 func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient, dataDir string) {
 	fmt.Fprintln(out, "Agent clients:")
+	if !clientSettingsReadable(out) {
+		return
+	}
 	for _, c := range clients {
 		if !c.installed() {
 			fmt.Fprintf(out, "  %s: not installed.\n", c.name())

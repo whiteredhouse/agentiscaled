@@ -35,6 +35,8 @@ the current one only where that takes your apps from no working node:
   prints the `agentiscale context use` command that switches.
 - `up -use` switches and `up -use=false` keeps the current node, whatever the
   rest.
+- If you switch with `agentiscale context use` while `up` starts its node, `up`
+  keeps your choice and prints the command that switches to its node.
 
 ```sh
 agentiscale context            # the current context's name
@@ -48,6 +50,10 @@ The setting is `client.json` in your agentiscale configuration directory
 Linux, even when `XDG_CONFIG_HOME` names another directory, since Codex starts its
 servers without that variable). It records its format's version; an older
 agentiscale refuses a file from a newer one rather than read or write it wrongly.
+A command that cannot read the file, because it is from a newer agentiscale or
+damaged, stops rather than act on the default node, which may not be the one you
+meant; `-data-dir` still names a node, and `client connect` and
+`client disconnect` leave your apps as they are.
 An agent app reads it when it starts its
 agentiscale server, so one that is running keeps its node until you restart it
 (or its server): switching mid-session would send a session's later calls, such
@@ -78,7 +84,7 @@ directory is a node's; an unnamed check still starts from a new empty directory.
 Prefer a context's name where you can: it stays right when a node moves, and a
 node that is not on this machine, such as a remote one, has no data directory. An
 unknown name in `-context` or `AGENTISCALE_CONTEXT` stops the command rather than
-reach another node. `agentiscale context show` prints the context that
+reach another node; a flag still overrides an unknown `AGENTISCALE_CONTEXT`. `agentiscale context show` prints the context that
 `AGENTISCALE_CONTEXT` selects in this shell.
 
 This command picks a node for a single discovery call.
@@ -92,15 +98,18 @@ immediately after the full subcommand. The command still needs permission to ope
 Unix socket.
 
 `up` and `client connect` add an entry without `-data-dir`, named `agentiscale`,
-which reaches whichever node is current. If a client also has an entry that
-names the current node's directory, such as one `up` added for a second node
-before it became current, both start that node's server and the client lists
-its tools twice: `client connect` says so, and you remove the older entry. `client connect -data-dir <dir>` for a
+which reaches whichever node is current, even when the client already has an
+entry that names the current node's directory, such as one `up` added for a
+second node before it became current, since that one stays on its node when you
+switch. Both then start that node's server and the client lists its tools
+twice: `client connect` says so, and you remove the older entry. `client connect -data-dir <dir>` for a
 node that is not the current one adds an entry that names its directory instead,
 named after it, such as `agentiscale-reviewer`, which stays with that node.
 `client connect`, `client list` and `client disconnect` know which node an
-entry serves from its `-data-dir`, or from an `AGENTISCALE_DATA_DIR` the entry
-sets in its `env`, or else as the current node. An entry without `-data-dir`
+entry serves from its `-data-dir` or `-context`, or from an
+`AGENTISCALE_DATA_DIR` or `AGENTISCALE_CONTEXT` the entry sets in its `env`, or
+else as the current node. An entry that sets its own `HOME` reads other client
+settings, so only a `-data-dir` or `AGENTISCALE_DATA_DIR` says its node. An entry without `-data-dir`
 that forwards the variable from the client's own environment, such as Codex's
 `env_vars = ["AGENTISCALE_DATA_DIR"]`, may serve any node, so these commands
 count it as no node's and never remove it.
