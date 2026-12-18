@@ -43,6 +43,12 @@ func TestMain(m *testing.M) {
 	// and no agentiscale skill to install or update, whatever this
 	// machine's home has.
 	skillTargets = func() []skillTarget { return nil }
+	// and agentiscale, the client, next to the test binary, as the
+	// packages install it next to agentiscaled.
+	clientExecutable = func() (string, error) {
+		exe, err := os.Executable()
+		return filepath.Join(filepath.Dir(exe), clientCommand), err
+	}
 	// A tool that an agent stub starts (TestCancelledRunStopsItsTools).
 	if pidFile := os.Getenv("AGENTISCALED_TEST_TOOL"); pidFile != "" {
 		runTestTool(pidFile)

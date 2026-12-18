@@ -79,7 +79,7 @@ func TestSkillNamesRealTools(t *testing.T) {
 	if len(runTaskSendFlags) == 0 {
 		t.Fatalf("no flags in task send -h:\n%s", help.String())
 	}
-	for _, m := range regexp.MustCompile("`(?:agentiscaled task send )?-([a-z-]+)").FindAllStringSubmatch(text, -1) {
+	for _, m := range regexp.MustCompile("`(?:agentiscale task send )?-([a-z-]+)").FindAllStringSubmatch(text, -1) {
 		if !runTaskSendFlags[m[1]] {
 			t.Errorf("the skill names task send flag -%s, which does not exist", m[1])
 		}

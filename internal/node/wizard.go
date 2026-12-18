@@ -299,10 +299,14 @@ func (w *wizard) chooseAgent(confirm bool, policy agentPolicy, flagsSet map[stri
 	// The agent runs as the owner's own runtime would, with their
 	// configuration and the directory's own guidance, unless the owner says
 	// no, such as for code from someone else.
-	// A runtime that can run no other way is not asked (ownerPolicyOnly).
+	// What a runtime can run no other way is not asked (ownerPolicyOnly,
+	// dirPolicyOnly).
 	only := runtimes[rt].ownerPolicyOnly
+	dirOnly := only || runtimes[rt].dirPolicyOnly
 	if only {
 		fmt.Fprintf(w.out, "  It runs with your own %s configuration (sign-in, skills, plugins, MCP servers) and the directory's instruction files and skills.\n", rt)
+	} else if dirOnly {
+		fmt.Fprintf(w.out, "  It loads the directory's instruction files and skills.\n")
 	}
 	for _, q := range []struct {
 		flag     string
@@ -316,7 +320,7 @@ func (w *wizard) chooseAgent(confirm bool, policy agentPolicy, flagsSet map[stri
 		if flagsSet[q.flag] {
 			continue
 		}
-		if only {
+		if only || dirOnly && q.flag != "owner-config" {
 			*q.allow = true
 			continue
 		}

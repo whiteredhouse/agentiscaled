@@ -411,7 +411,7 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	}}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
-	runErr := runproc.New(cmd, runStopGrace).Run()
+	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
 	if ctx.Err() != nil {
 		return turnResult{}, ctx.Err()

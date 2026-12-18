@@ -230,7 +230,7 @@ func (r *opencodeRuntime) Run(ctx context.Context, dir string, req taskRequest) 
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
 	// opencode starts its server and MCP servers; end the whole process
 	// group with it.
-	runErr := runproc.New(cmd, runStopGrace).Run()
+	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
 	if ctx.Err() != nil {
 		return turnResult{}, ctx.Err()

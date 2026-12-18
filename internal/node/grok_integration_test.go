@@ -26,7 +26,7 @@ import (
 // gives grok a turn's
 // network in front of the stand-in node (fakeNodeNetworkServer), which
 // knows the agents caller (the turn's own) and helper, and refuses tasks.
-// grok must run this repository's agentiscaled, built for the test, by the
+// grok must run this repository's agentiscale, built for the test, by the
 // path the prompt names, with no approval prompt, and its commands must
 // reach the node with the turn's token. grok runs with
 // --permission-mode default, so that only the node's allow rule lets the
@@ -55,9 +55,9 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	if command == "" || os.Getenv("AGENTISCALE_TEST_GROK_MODEL_URL") == "" && os.Getenv("AGENTISCALE_TEST_GROK_SIGNED_IN") != "1" {
 		t.Skip("set AGENTISCALE_TEST_GROK to a Grok Build CLI and AGENTISCALE_TEST_GROK_MODEL_URL (or AGENTISCALE_TEST_GROK_SIGNED_IN=1) to run")
 	}
-	cli := filepath.Join(t.TempDir(), "agentiscaled")
-	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscaled").CombinedOutput(); err != nil {
-		t.Fatalf("build agentiscaled: %v\n%s", err, out)
+	cli := filepath.Join(t.TempDir(), "agentiscale")
+	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscale").CombinedOutput(); err != nil {
+		t.Fatalf("build agentiscale: %v\n%s", err, out)
 	}
 	rt, err := newGrokRuntime(context.Background(), command, t.TempDir(), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, true, grokTestModel(t))
 	if err != nil {
@@ -95,7 +95,7 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	}
 
 	t.Run("list", func(t *testing.T) {
-		out, calls, err := run(t, "List the agents of your network with the agentiscaled command you were given, and answer with the names of the agents it lists, and nothing else.")
+		out, calls, err := run(t, "List the agents of your network with the agentiscale command you were given, and answer with the names of the agents it lists, and nothing else.")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +110,7 @@ func TestGrokCallsTheNetwork(t *testing.T) {
 	t.Run("send", func(t *testing.T) {
 		// The stand-in refuses the task; what counts is that it got it
 		// with the turn's token.
-		_, calls, _ := run(t, "Send the agent helper the task \"say hello\" with the agentiscaled command you were given, and answer with what the command printed, in one line.")
+		_, calls, _ := run(t, "Send the agent helper the task \"say hello\" with the agentiscale command you were given, and answer with what the command printed, in one line.")
 		if !strings.Contains(calls, "POST /a2a/"+testSender+"/helper Bearer turn-token") {
 			t.Errorf("the node got %q", calls)
 		}

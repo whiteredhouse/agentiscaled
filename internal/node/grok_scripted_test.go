@@ -35,9 +35,9 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 	if command == "" {
 		t.Skip("set AGENTISCALE_TEST_GROK to a Grok Build CLI to run")
 	}
-	cli := filepath.Join(t.TempDir(), "agentiscaled")
-	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscaled").CombinedOutput(); err != nil {
-		t.Fatalf("build agentiscaled: %v\n%s", err, out)
+	cli := filepath.Join(t.TempDir(), "agentiscale")
+	if out, err := exec.Command("go", "build", "-o", cli, "../../cmd/agentiscale").CombinedOutput(); err != nil {
+		t.Fatalf("build agentiscale: %v\n%s", err, out)
 	}
 	model := scriptedGrokModel(t)
 	rt, err := newGrokRuntime(context.Background(), command, t.TempDir(), agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, true,
@@ -93,7 +93,7 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 	t.Run("owner command", func(t *testing.T) {
 		_, calls, err := run(t, "SCRIPT:owner")
 		if err == nil || !strings.Contains(err.Error(), "cancelled") {
-			t.Errorf("error %v: agentiscaled agent list must not run in a turn", err)
+			t.Errorf("error %v: agentiscale network tool find must not run in a turn", err)
 		}
 		if calls != "" {
 			t.Errorf("the node got %q", calls)
@@ -121,7 +121,7 @@ func TestGrokWithAScriptedModel(t *testing.T) {
 // streamed) whose model follows the script the task names: SCRIPT:list
 // runs the network's agent list, SCRIPT:send sends helper a task, and
 // SCRIPT:refused runs the agent list by a path the allow rule does not
-// name, and SCRIPT:owner an agentiscaled command the rules do not name.
+// name, and SCRIPT:owner an agentiscale command the rules do not name.
 // SCRIPT:card reads helper's card and answers with it. SCRIPT:mesh sends helper a task as SCRIPT:send does, and answers
 // with what the command printed; SCRIPT:relay sends helper a task that asks
 // a question, answers it, and answers with the result; SCRIPT:cancel sends
@@ -145,7 +145,7 @@ func (m *grokScriptedModel) sawRefusedOutput() bool {
 }
 
 // grokScriptedCLI finds the network command's path in the prompt.
-var grokScriptedCLI = regexp.MustCompile(`(/[A-Za-z0-9_./+@%,=:-]*agentiscaled) network agent list -json`)
+var grokScriptedCLI = regexp.MustCompile(`(/[A-Za-z0-9_./+@%,=:-]*/agentiscale) network agent list -json`)
 
 // grokScriptedAnswerRef finds the task a question came from in task send's
 // output; grokScriptedSleep finds how long SCRIPT:cancel sleeps;
@@ -270,9 +270,9 @@ func scriptedGrokModel(t *testing.T) *grokScriptedModel {
 			// such as ls or sleep, whatever the rules.)
 			run = "/" + cli + " network agent list -json"
 		case strings.Contains(text, "SCRIPT:owner"):
-			// agentiscaled's own path, but a command that acts as the
-			// node's owner, which no allow rule names.
-			run = cli + " agent list"
+			// agentiscale's own path, but a command that acts with the
+			// node owner's credential, which no allow rule names.
+			run = cli + " network tool find"
 		case strings.Contains(text, "SCRIPT:send"), strings.Contains(text, "SCRIPT:mesh"):
 			run = cli + ` task send -timeout 1m helper "say hello"`
 		case strings.Contains(text, "SCRIPT:card"):

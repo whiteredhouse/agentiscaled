@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "install.sh"
 VERSION = "v9.8.7"
 FAKE_BINARY = b"#!/bin/sh\necho 'agentiscaled 9.8.7 (commit test, fake)'\n"
+FAKE_CLIENT = b"#!/bin/sh\necho 'agentiscale 9.8.7 (commit test, fake)'\n"
 
 
 def platform_name():
@@ -34,10 +35,14 @@ def platform_name():
     return f"{system}_{arch}"
 
 
-def archive(binary):
+def archive(binary, client=None):
     buf = io.BytesIO()
+    files = [("LICENSE", b"license\n"), ("agentiscaled", binary)]
+    if client is not None:
+        # Releases since the client split ship agentiscale too.
+        files.append(("agentiscale", client))
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-        for name, data in (("LICENSE", b"license\n"), ("agentiscaled", binary)):
+        for name, data in files:
             info = tarfile.TarInfo(name)
             info.size = len(data)
             info.mode = 0o644  # install.sh makes it executable
@@ -92,9 +97,9 @@ class Base(unittest.TestCase):
                     "TMPDIR": str(self.tmp), "AGENTISCALE_RELEASES_URL": self.base,
                     "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
 
-    def publish(self, version, binary, checksum=None, packages=False):
+    def publish(self, version, binary, checksum=None, packages=False, client=None):
         v = version[1:]
-        assets = {f"agentiscaled_{v}_{platform_name()}.tar.gz": archive(binary)}
+        assets = {f"agentiscaled_{v}_{platform_name()}.tar.gz": archive(binary, client)}
         if packages:
             # The stand-in package managers "install" a package by copying
             # it, so a package here is the binary itself.
@@ -129,6 +134,45 @@ class InstallTest(Base):
         self.assertIn("/releases/latest", Releases.requests)
         self.assertEqual(sorted(os.listdir(self.tmp / "bin")), ["agentiscaled"])
         self.assertEqual([p for p in os.listdir(self.tmp) if p.startswith("agentiscaled-install")], [])
+
+    def test_installs_the_client_next_to_the_node(self):
+        self.publish(VERSION, FAKE_BINARY, client=FAKE_CLIENT)
+        result = self.install("-dir", str(self.tmp / "bin"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(os.listdir(self.tmp / "bin")), ["agentiscale", "agentiscaled"])
+        self.assertEqual((self.tmp / "bin" / "agentiscale").read_bytes(), FAKE_CLIENT)
+        self.assertTrue(os.access(self.tmp / "bin" / "agentiscale", os.X_OK))
+        self.assertIn(f"Installed agentiscaled 9.8.7 (commit test, fake) to {self.tmp / 'bin' / 'agentiscaled'}", result.stdout)
+
+    def test_a_client_that_does_not_run_replaces_nothing(self):
+        self.publish(VERSION, FAKE_BINARY, client=b"#!/bin/sh\nexit 1\n")
+        (self.tmp / "bin").mkdir()
+        (self.tmp / "bin" / "agentiscaled").write_text("old")
+        result = self.install("-dir", str(self.tmp / "bin"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the downloaded agentiscale doesn't run here", result.stderr)
+        self.assertEqual(sorted(os.listdir(self.tmp / "bin")), ["agentiscaled"])
+        self.assertEqual((self.tmp / "bin" / "agentiscaled").read_text(), "old")
+
+    def test_a_failed_rename_puts_the_client_back(self):
+        # agentiscale is replaced first; a rename of agentiscaled that
+        # fails then puts the old agentiscale back.
+        self.publish(VERSION, FAKE_BINARY, client=FAKE_CLIENT)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "agentiscale").write_text("old client")
+        (bin_dir / "agentiscaled").write_text("old node")
+        stub = self.tmp / "stub-mv"
+        stub.mkdir()
+        mv = stub / "mv"
+        mv.write_text('#!/bin/sh\ncase "$3" in */agentiscaled) case "$2" in *.new.*) exit 1;; esac;; esac\nexec ' + shutil.which("mv") + ' "$@"\n')
+        mv.chmod(0o755)
+        result = self.install("-dir", str(bin_dir), PATH=f"{stub}:{os.environ['PATH']}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"couldn't replace {bin_dir / 'agentiscaled'}", result.stderr)
+        self.assertEqual(sorted(os.listdir(bin_dir)), ["agentiscale", "agentiscaled"])
+        self.assertEqual((bin_dir / "agentiscale").read_text(), "old client")
+        self.assertEqual((bin_dir / "agentiscaled").read_text(), "old node")
 
     def test_version_and_dir_from_environment(self):
         self.publish("v1.2.3", FAKE_BINARY)
@@ -276,7 +320,7 @@ class InstallTest(Base):
 
 
 TOOLS = ["sh", "curl", "grep", "mktemp", "rm", "chmod", "awk", "sha256sum", "shasum", "openssl",
-         "tar", "cp", "mv", "head", "tail", "sed", "sort", "mkdir", "cat", "sysctl", "env", "gzip"]
+         "tar", "cp", "ln", "mv", "head", "tail", "sed", "sort", "mkdir", "cat", "sysctl", "env", "gzip"]
 TESTDATA = Path(__file__).resolve().parent / "testdata"
 
 

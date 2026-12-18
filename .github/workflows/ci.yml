@@ -62,6 +62,15 @@ jobs:
           # scripted model: no key.
           grok=$(.github/grok/install.sh "$RUNNER_TEMP/grok-test")
           echo "AGENTISCALE_TEST_GROK=$grok" >> "$GITHUB_ENV"
+      - name: Prepare real Antigravity CLI tests
+        run: |
+          # TestAgyOwnConfigurationWithAStandInModel runs agy without the
+          # owner's configuration against a stand-in Gemini API: no key and
+          # no sign-in. TestAgyCallsTheNetwork needs a signed-in agy, so it
+          # is not given one (AGENTISCALE_TEST_AGY).
+          agy=$(.github/agy/install.sh "$RUNNER_TEMP/agy-test")
+          echo "AGENTISCALE_TEST_AGY_STAND_IN=$agy" >> "$GITHUB_ENV"
+          echo "AGY_CLI_DISABLE_AUTO_UPDATE=1" >> "$GITHUB_ENV"
       - name: Prepare real OpenCode tests
         run: |
           # TestOpencodeWithAStandInModel runs the OpenCode CLI, pinned by
@@ -250,4 +259,5 @@ jobs:
         run: |
           image=$(jq -r '.[] | select(.type == "Docker Image" and .extra.Platforms == ["linux/amd64"]) | .name' dist/artifacts.json)
           docker run --rm "$image" version | grep -q '^agentiscaled .*linux/amd64)$'
+          docker run --rm --entrypoint agentiscale "$image" version | grep -q '^agentiscale .*linux/amd64)$'
           [ "$(docker run --rm --entrypoint id "$image" -u)" = 65532 ]

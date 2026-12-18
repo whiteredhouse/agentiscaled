@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -1323,4 +1325,15 @@ func (n *taskNetwork) redeem(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, v.alias)
+}
+
+// newAgentRun readies cmd, an agent's run that has not started, to run as
+// runproc.New does, with caller.AgentRunEnv set for it and every process it
+// starts: agentiscaled run there keeps to the run's turn (caller.InTurn).
+func newAgentRun(cmd *exec.Cmd, grace time.Duration) *runproc.Run {
+	if cmd.Env == nil {
+		cmd.Env = cmd.Environ()
+	}
+	cmd.Env = append(withoutEnv(cmd.Env, []string{caller.AgentRunEnv}), caller.AgentRunEnv+"=1")
+	return runproc.New(cmd, grace)
 }
