@@ -339,31 +339,87 @@ install_binary() {
 	fetch "$releases/download/$version/checksums.txt" "$tmp/checksums.txt"
 	fetch "$releases/download/$version/$archive" "$tmp/$archive"
 	verify "$archive"
-	# -d follows a symlink: mv would put the binary inside a linked directory.
-	if [ -d "$dir/agentiscaled" ]; then
-		fail "$dir/agentiscaled is a directory; move it away or pass another -dir"
-	fi
-	tar -xzf "$tmp/$archive" -C "$tmp" agentiscaled || fail "couldn't unpack agentiscaled from $archive"
-	chmod 755 "$tmp/agentiscaled"
-	# Copy next to the target, check that the copy runs there, then rename
-	# it over the target: a binary that doesn't run never replaces a working
-	# one, a running node keeps its old binary, and nothing ever sees a
-	# half-written file.
-	staged="$dir/.agentiscaled.new.$$"
-	cp "$tmp/agentiscaled" "$staged" || fail "couldn't write to $dir"
-	if ! out=$("$staged" version 2>&1); then
-		rm -f "$staged"
-		fail "the downloaded agentiscaled doesn't run here, so $dir/agentiscaled is unchanged: $(printf '%s\n' "$out" | head -n 1)"
-	fi
-	mv -f "$staged" "$dir/agentiscaled" || {
-		rm -f "$staged"
-		fail "couldn't replace $dir/agentiscaled"
-	}
+	# Releases before the client split have no agentiscale.
+	listing=$(tar -tzf "$tmp/$archive") || fail "couldn't read $archive"
+	case "
+$listing
+" in
+	*"
+agentiscale
+"*) names="agentiscale agentiscaled" ;;
+	*) names=agentiscaled ;;
+	esac
+	for name in $names; do
+		# -d follows a symlink: mv would put the binary inside a linked directory.
+		if [ -d "$dir/$name" ]; then
+			fail "$dir/$name is a directory; move it away or pass another -dir"
+		fi
+	done
+	# shellcheck disable=SC2086 # names are words
+	tar -xzf "$tmp/$archive" -C "$tmp" $names || fail "couldn't unpack $names from $archive"
+	# Stage and check every binary before replacing any, so that a binary
+	# that doesn't run leaves the client and the node as they were, at the
+	# same release.
+	for name in $names; do
+		stage "$name"
+	done
+	# Keep a link to each binary being replaced, so that a rename that
+	# fails after another succeeded can put the replaced one back: the
+	# client and the node stay at the same release.
+	for name in $names; do
+		rm -f "$dir/.$name.old.$$"
+		if [ -e "$dir/$name" ] && ! ln "$dir/$name" "$dir/.$name.old.$$" 2>/dev/null &&
+			! cp -p "$dir/$name" "$dir/.$name.old.$$"; then
+			unstage
+			fail "couldn't keep a copy of $dir/$name, so it is unchanged"
+		fi
+	done
+	replaced=''
+	for name in $names; do
+		if ! mv -f "$dir/.$name.new.$$" "$dir/$name"; then
+			for r in $replaced; do
+				if [ -e "$dir/.$r.old.$$" ]; then
+					mv -f "$dir/.$r.old.$$" "$dir/$r" || echo "install.sh: couldn't put $dir/$r back; it is $version" >&2
+				else
+					rm -f "$dir/$r"
+				fi
+			done
+			unstage
+			fail "couldn't replace $dir/$name, so $names are as they were"
+		fi
+		replaced="$replaced $name"
+	done
+	unstage
 	report "$dir/agentiscaled"
 	if [ "$os" = darwin ] && command -v brew >/dev/null 2>&1; then
-		echo "Homebrew is installed: to have brew upgrade keep agentiscaled current, remove $dir/agentiscaled and run"
+		echo "Homebrew is installed: to have brew upgrade keep agentiscaled current, remove $names from $dir and run"
 		echo "  brew install whiteredhouse/tap/agentiscaled"
 	fi
+}
+
+# stage NAME copies the unpacked binary NAME next to its target in dir
+# and checks that the copy runs there, so that a binary that doesn't run
+# never replaces a working one, a running node keeps its old binary, and
+# nothing ever sees a half-written file. On a failure it removes every
+# staged copy.
+stage() {
+	chmod 755 "$tmp/$1"
+	cp "$tmp/$1" "$dir/.$1.new.$$" || {
+		unstage
+		fail "couldn't write to $dir"
+	}
+	if ! out=$("$dir/.$1.new.$$" version 2>&1); then
+		unstage
+		fail "the downloaded $1 doesn't run here, so $dir/$1 is unchanged: $(printf '%s\n' "$out" | head -n 1)"
+	fi
+}
+
+# unstage removes the staged copies, and the kept ones, that are still
+# there.
+unstage() {
+	for n in $names; do
+		rm -f "$dir/.$n.new.$$" "$dir/.$n.old.$$"
+	done
 }
 
 # report BINARY says what was installed and whether `agentiscaled` runs it.

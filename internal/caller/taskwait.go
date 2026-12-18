@@ -16,7 +16,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-const taskWaitUsage = `usage: agentiscaled task wait [flags] TASK
+const taskWaitUsage = `usage: agentiscale task wait [flags] TASK
 
 Waits for task TASK, such as one sent with task send -no-wait, to end or to
 ask a question, printing the agent's steps on standard error while it works
@@ -49,7 +49,7 @@ const (
 	exitTimeout       = 4
 )
 
-// exitError is an error that ends agentiscaled with a given exit status.
+// exitError is an error that ends agentiscale with a given exit status.
 type exitError struct {
 	code int
 	err  error
@@ -66,7 +66,7 @@ func withExit(code int, err error) error {
 	return exitError{code, err}
 }
 
-// ExitCode is the exit status err ends agentiscaled with.
+// ExitCode is the exit status err ends agentiscale with.
 func ExitCode(err error) int {
 	if err == nil {
 		return 0
@@ -96,7 +96,7 @@ func safeError(err error) error {
 	return withExit(ExitCode(err), errors.New(terminalSafe(err.Error())))
 }
 
-// RunTaskWait is `agentiscaled task wait`: it follows a task the node sent
+// RunTaskWait is `agentiscale task wait`: it follows a task the node sent
 // until the task ends or asks a question.
 func RunTaskWait(ctx context.Context, args []string, out, errOut io.Writer) error {
 	var o taskSendOptions
@@ -190,7 +190,7 @@ func taskCommand(cmd string, o taskSendOptions, ref TaskRef) string {
 
 // Pin the local node so the follow-up can run in a different shell.
 func taskCommandArgs(cmd, dataDir string) []string {
-	args := []string{"agentiscaled task " + cmd}
+	args := []string{"agentiscale task " + cmd}
 	if inTurn() {
 		return args
 	}

@@ -16,7 +16,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
-// startTaskCancel runs `agentiscaled task cancel args...` in the background.
+// startTaskCancel runs `agentiscale task cancel args...` in the background.
 func startTaskCancel(args ...string) *sendRun {
 	r := &sendRun{out: &syncBuffer{}, errOut: &syncBuffer{}, done: make(chan error, 1)}
 	go func() {

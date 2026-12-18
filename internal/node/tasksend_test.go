@@ -47,7 +47,7 @@ type sendRun struct {
 	done        chan error
 }
 
-// startTaskSend runs `agentiscaled task send args...` in the background.
+// startTaskSend runs `agentiscale task send args...` in the background.
 func startTaskSend(stdin string, args ...string) *sendRun {
 	r := &sendRun{out: &syncBuffer{}, errOut: &syncBuffer{}, done: make(chan error, 1)}
 	go func() {

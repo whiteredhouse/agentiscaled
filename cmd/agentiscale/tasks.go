@@ -11,7 +11,7 @@ import (
 
 func runTasks(ctx context.Context, args []string, stdin io.Reader, out, errOut io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: agentiscaled task send|wait|cancel")
+		return errors.New("usage: agentiscale task send|wait|cancel")
 	}
 	switch args[0] {
 	case "send":

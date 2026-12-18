@@ -9,19 +9,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	goruntime "runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-// mcpEntry is a client's MCP server entry that starts `agentiscaled mcp`.
+// mcpEntry is a client's MCP server entry that starts `agentiscale mcp`.
 type mcpEntry struct {
 	Command string            `json:"command"`
 	Args    []string          `json:"args"`
@@ -44,8 +48,44 @@ type agentClient interface {
 	add(ctx context.Context, name string, e mcpEntry) (string, error)
 	// remove removes a server by name, and says what it did.
 	remove(ctx context.Context, name string) (string, error)
+	// replace replaces the command of the server named name, which the
+	// client has, with e's, and keeps the rest of it; it says what it did.
+	replace(ctx context.Context, name string, old, e mcpEntry) (string, error)
 	// step is how to add the server by hand.
 	step(name string, e mcpEntry) string
+}
+
+// clientCommand is the client's executable name, which the packages
+// install next to agentiscaled.
+const clientCommand = "agentiscale"
+
+// clientExecutable is the agentiscale that agent clients and network
+// turns start: the one next to this agentiscaled, by the same stable path,
+// or else the one on PATH. Tests replace it.
+var clientExecutable = findClientExecutable
+
+func findClientExecutable() (string, error) {
+	exe, err := stableExecutable()
+	if err != nil {
+		return "", err
+	}
+	next := filepath.Join(filepath.Dir(exe), clientCommand)
+	if fi, err := os.Stat(next); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+		return next, nil
+	}
+	if path, err := exec.LookPath(clientCommand); err == nil {
+		if abs, err := filepath.Abs(path); err == nil {
+			return stablePath(abs), nil
+		}
+	}
+	return "", fmt.Errorf("agentiscale, the client, is neither next to agentiscaled (in %s) nor on PATH: install both from the same package", filepath.Dir(exe))
+}
+
+// oldClientEntry tells whether e starts the node's own binary as
+// `agentiscaled mcp`, as `up` connected clients before agentiscale, the
+// client, served the node's MCP tools.
+func oldClientEntry(e mcpEntry) bool {
+	return strings.HasPrefix(filepath.Base(e.Command), "agentiscaled")
 }
 
 const clientsAuto = "auto"
@@ -144,10 +184,12 @@ func mcpEntryFor(exe, dataDir string) mcpEntry {
 	return mcpEntry{Command: exe, Args: args}
 }
 
-// servesNode tells whether an entry runs `agentiscaled mcp` for the node in
-// dataDir, whichever binary and name it has.
+// servesNode tells whether an entry runs `agentiscale mcp` for the node in
+// dataDir, whichever binary and name it has: an old entry that runs
+// `agentiscaled mcp` (oldClientEntry) counts too, so that connecting
+// replaces it and disconnecting removes it.
 func servesNode(e mcpEntry, dataDir string) bool {
-	if !strings.HasPrefix(filepath.Base(e.Command), "agentiscaled") || len(e.Args) == 0 || e.Args[0] != "mcp" {
+	if !strings.HasPrefix(filepath.Base(e.Command), clientCommand) || len(e.Args) == 0 || e.Args[0] != "mcp" {
 		return false
 	}
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
@@ -181,11 +223,13 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	return realAbs(defaultDataDir()) == realAbs(dataDir)
 }
 
-// connectClients adds this node to each client's MCP configuration. It never
-// changes an entry that is there: when this node already has one, or its name
-// is taken, or the configuration cannot be read, it says so and leaves the
-// step to the owner. in is the owner's answers, or nil when nobody may be
-// asked.
+// connectClients adds this node to each client's MCP configuration, with
+// exe, the client's agentiscale. It changes only an entry for this node
+// that still starts agentiscaled (oldClientEntry), whose command it
+// replaces with exe; it never changes another entry that is there: when
+// this node already has one, or its name is taken, or the configuration
+// cannot be read, it says so and leaves the step to the owner. in is the
+// owner's answers, or nil when nobody may be asked.
 func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, clients []agentClient, exe, dataDir string) {
 	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	fmt.Fprintln(out, "\nAgent clients:")
@@ -199,16 +243,23 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			fmt.Fprintf(out, "  %s: could not read its configuration (%v); left it as it is. Connect it yourself:\n%s", c.name(), err, c.step(name, e))
 			continue
 		}
-		if found := entryForNode(have, dataDir); found != "" && have[found].Disabled {
+		found := entryForNode(have, dataDir)
+		old := found != "" && oldClientEntry(have[found])
+		switch {
+		case found != "" && have[found].Disabled && old:
+			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. It starts %s, whose MCP server is agentiscale's now: when you turn it on again, change its command to %s.\n", c.name(), found, have[found].Command, e.Command)
+			continue
+		case found != "" && have[found].Disabled:
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. Turn it on again in its configuration.\n", c.name(), found)
 			continue
-		} else if found != "" {
+		case found != "" && !old:
 			fmt.Fprintf(out, "  %s: already connected to this node as %q.\n", c.name(), found)
 			continue
-		}
-		if _, taken := have[name]; taken {
-			fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
-			continue
+		case found == "":
+			if _, taken := have[name]; taken {
+				fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
+				continue
+			}
 		}
 		app, hasApp := c.(openApp)
 		if hasApp {
@@ -231,8 +282,14 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 				continue
 			}
 		}
-		did, err := c.add(ctx, name, e)
-		if err != nil {
+		var did string
+		if old {
+			did, err = c.replace(ctx, found, have[found], e)
+			if err != nil {
+				fmt.Fprintf(out, "  %s: %v. Change the command of %q from %s to %s yourself.\n", c.name(), err, found, have[found].Command, e.Command)
+				continue
+			}
+		} else if did, err = c.add(ctx, name, e); err != nil {
 			fmt.Fprintf(out, "  %s: %v. Connect it yourself:\n%s", c.name(), err, c.step(name, e))
 			continue
 		}
@@ -478,6 +535,37 @@ func (c *claudeDesktop) remove(_ context.Context, name string) (string, error) {
 	return fmt.Sprintf("removed %q from %s (the file before: %s). Quit Claude Desktop (Cmd+Q) and open it again.", name, c.path, backup), nil
 }
 
+func (c *claudeDesktop) replace(_ context.Context, name string, old, e mcpEntry) (string, error) {
+	top, servers, err := c.read()
+	if err != nil {
+		return "", err
+	}
+	raw, ok := lookup(servers, name)
+	if !ok {
+		return "", fmt.Errorf("%s changed: it has no server named %q now", c.path, name)
+	}
+	// The file may have changed since it was read, such as while the app
+	// was open: change only the entry that was read.
+	var cur mcpEntry
+	if json.Unmarshal(raw, &cur) != nil || cur.Command != old.Command || !slices.Equal(cur.Args, old.Args) || !maps.Equal(cur.Env, old.Env) {
+		return "", fmt.Errorf("%s changed: its server %q is not the one read before", c.path, name)
+	}
+	entry, err := parseObject(raw)
+	if err != nil {
+		return "", fmt.Errorf("%s: mcpServers: %s: %w", c.path, name, err)
+	}
+	command, err := json.Marshal(e.Command)
+	if err != nil {
+		return "", err
+	}
+	servers = set(servers, name, encodeObject(set(entry, "command", command)))
+	backup, err := c.write(set(top, "mcpServers", encodeObject(servers)))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%q starts %s now (the file before: %s).", name, e.Command, backup), nil
+}
+
 // write replaces the configuration, keeping a copy of the file before, and
 // answers where that copy is, if there was a file.
 func (c *claudeDesktop) write(top []field) (backup string, err error) {
@@ -635,6 +723,199 @@ func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 		did += fmt.Sprintf(" (config.toml before: %s)", backup)
 	}
 	return did + ".", nil
+}
+
+// replace changes only the command of the server named name in Codex's
+// config.toml, in place, and keeps every other setting of it, such as its
+// tool lists, timeouts and variables, which `codex mcp add` would drop.
+// It changes the file only where the server's own table,
+// [mcp_servers.NAME], has one command line that still starts old's
+// command, and checks with Codex afterwards that the server starts e's
+// command.
+func (c *codexClient) replace(ctx context.Context, name string, old, e mcpEntry) (string, error) {
+	if c.home == "" {
+		return "", errors.New("Codex's config.toml was not found")
+	}
+	path := filepath.Join(c.home, "config.toml")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	after, err := replaceCodexCommand(before, name, old, e.Command)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	// Write the file a link points to, as Codex does, so that a
+	// config.toml kept elsewhere, such as in dotfiles, stays linked.
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return "", err
+	}
+	backup, err := c.backup()
+	if err != nil {
+		return "", err
+	}
+	tmp := real + ".agentiscaled.tmp"
+	if err := os.WriteFile(tmp, after, fi.Mode().Perm()); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, real); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	// The change is checked before it is written (replaceCodexCommand);
+	// Codex reading it back otherwise is reported, and the file is left as
+	// it is now, with whatever else changed it meanwhile.
+	have, err := c.entries(ctx)
+	if got, ok := have[name]; err != nil || !ok || got.Command != e.Command {
+		return "", fmt.Errorf("changed the command of %q in %s, but Codex does not read it back so (%v); the file before is %s", name, path, err, backup)
+	}
+	return fmt.Sprintf("%q starts %s now (config.toml before: %s); new Codex sessions have it.", name, e.Command, backup), nil
+}
+
+// codexTable matches a TOML table header, or an array of tables', and
+// captures its key.
+var codexTable = regexp.MustCompile(`^\s*\[\[?\s*([^\[\]]+?)\s*\]\]?\s*(#.*)?$`)
+
+// codexCommand matches a command = "..." line and captures its value.
+var codexCommand = regexp.MustCompile(`^(\s*command\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')(\s*(#.*)?)$`)
+
+// replaceCodexCommand gives the server name in config.toml the command
+// to in place of old's: in its table, [mcp_servers.NAME], it replaces the
+// value of the one command line and leaves every other byte as it is. The
+// server must still be old, as Codex listed it (command, arguments,
+// variables and forwarded variables), since the file may have changed
+// since. A server written another way, such as an inline table, is an
+// error, as is a file that would not read the same afterwards apart from
+// that command.
+func replaceCodexCommand(b []byte, name string, old mcpEntry, to string) ([]byte, error) {
+	var cfg struct {
+		Servers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(string(b), &cfg); err != nil {
+		return nil, err
+	}
+	if cur, ok := codexTOMLEntry(cfg.Servers[name]); !ok || cur.Command != old.Command || !slices.Equal(cur.Args, old.Args) || !maps.Equal(cur.Env, old.Env) || !slices.Equal(cur.Forwarded, old.Forwarded) {
+		return nil, fmt.Errorf("its server %q is not the one read before, which starts %s", name, old.Command)
+	}
+	lines := strings.SplitAfter(string(b), "\n")
+	in, found := false, -1
+	for i, line := range lines {
+		if m := codexTable.FindStringSubmatch(strings.TrimRight(line, "\r\n")); m != nil {
+			in = codexTableKey(m[1]) == "mcp_servers\x00"+name
+			continue
+		}
+		if !in || codexCommand.FindStringSubmatch(strings.TrimRight(line, "\r\n")) == nil {
+			continue
+		}
+		if found >= 0 {
+			return nil, fmt.Errorf("[mcp_servers.%s] has more than one command line", name)
+		}
+		found = i
+	}
+	if found < 0 {
+		return nil, fmt.Errorf("no [mcp_servers.%s] table with a command line", name)
+	}
+	line := lines[found]
+	eol := line[len(strings.TrimRight(line, "\r\n")):]
+	m := codexCommand.FindStringSubmatch(strings.TrimRight(line, "\r\n"))
+	quoted, _ := json.Marshal(to)
+	lines[found] = m[1] + string(quoted) + m[3] + eol
+	out := []byte(strings.Join(lines, ""))
+	var check struct {
+		Servers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(string(out), &check); err != nil {
+		return nil, err
+	}
+	cfg.Servers[name]["command"] = to
+	if !reflect.DeepEqual(cfg.Servers, check.Servers) {
+		return nil, fmt.Errorf("changing [mcp_servers.%s]'s command line would change more than its command", name)
+	}
+	return out, nil
+}
+
+// codexTOMLEntry reads a server's command, arguments, variables and
+// forwarded variables (env_vars: names, or tables with a name) from its
+// table in config.toml, as Codex lists them; ok is false for a server of
+// another shape.
+func codexTOMLEntry(t map[string]any) (e mcpEntry, ok bool) {
+	if e.Command, ok = t["command"].(string); !ok {
+		return e, false
+	}
+	if raw, has := t["args"]; has {
+		list, _ := raw.([]any)
+		if list == nil {
+			return e, false
+		}
+		for _, v := range list {
+			s, isString := v.(string)
+			if !isString {
+				return e, false
+			}
+			e.Args = append(e.Args, s)
+		}
+	}
+	if raw, has := t["env"]; has {
+		env, _ := raw.(map[string]any)
+		if env == nil {
+			return e, false
+		}
+		e.Env = map[string]string{}
+		for k, v := range env {
+			s, isString := v.(string)
+			if !isString {
+				return e, false
+			}
+			e.Env[k] = s
+		}
+	}
+	if raw, has := t["env_vars"]; has {
+		list, _ := raw.([]any)
+		if list == nil {
+			return e, false
+		}
+		for _, v := range list {
+			switch v := v.(type) {
+			case string:
+				e.Forwarded = append(e.Forwarded, v)
+			case map[string]any:
+				n, isString := v["name"].(string)
+				if !isString {
+					return e, false
+				}
+				e.Forwarded = append(e.Forwarded, n)
+			default:
+				return e, false
+			}
+		}
+	}
+	return e, true
+}
+
+// codexTableKey is a table header's dotted key with its parts unquoted
+// and joined by NUL, or "" for a key it does not read.
+func codexTableKey(key string) string {
+	var parts []string
+	for _, part := range strings.Split(key, ".") {
+		part = strings.TrimSpace(part)
+		switch {
+		case len(part) >= 2 && part[0] == '"' && part[len(part)-1] == '"':
+			var v map[string]string
+			if _, err := toml.Decode("k = "+part, &v); err != nil {
+				return ""
+			}
+			part = v["k"]
+		case len(part) >= 2 && part[0] == '\'' && part[len(part)-1] == '\'':
+			part = part[1 : len(part)-1]
+		}
+		parts = append(parts, part)
+	}
+	return strings.Join(parts, "\x00")
 }
 
 // backup copies config.toml before a change, if there is one.
