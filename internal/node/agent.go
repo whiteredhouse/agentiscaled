@@ -134,6 +134,11 @@ type taskRequest struct {
 	// is the repository's copy it names: one whose instruction files and
 	// skills came with the pull request, so the run loads none of them.
 	GitHub *githubAccess
+	// Sandbox, if set, is the run's sandbox (an agent at -isolation os):
+	// the runtime starts its CLI only through it, gives the CLI the
+	// node's servers at the addresses it gives, and keeps the CLI's state
+	// in the task's state it names.
+	Sandbox *runSandbox
 }
 
 func (r taskRequest) progress(line string) {
@@ -382,6 +387,11 @@ type agentService struct {
 	// github serves trigger tasks' GitHub reads, which a task the node's
 	// trigger inbox sent claims (caller.TriggerGrantMetadataKey).
 	github *githubGrants
+	// isolation, for an agent at -isolation os, makes each run's
+	// sandbox; isolationErr, when set, is why the agent can't run at its
+	// level here, and every turn fails with it.
+	isolation    *agentIsolation
+	isolationErr error
 
 	mu      sync.Mutex
 	current *agentRun
@@ -801,7 +811,17 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			req.GitHub, dir = run.github, run.github.Dir
 		}
 		go func() {
+			// An agent at os runs in a sandbox made for this run, or not
+			// at all.
+			sb, err := s.sandboxFor(runCtx, dir, &req)
+			if err != nil {
+				release()
+				done <- runOutcome{turnResult{}, err}
+				return
+			}
+			req.Sandbox = sb
 			out, err := s.rt.Run(runCtx, dir, req)
+			sb.close()
 			release()
 			done <- runOutcome{out, err}
 		}()
@@ -988,6 +1008,9 @@ func (s *agentService) endTaskLocked(id a2a.TaskID) {
 	s.removeWaitLocked(id)
 	s.release(id)
 	s.network.forget(id)
+	if s.isolation != nil {
+		s.isolation.endTask(id)
+	}
 }
 
 func (s *agentService) removeWaitLocked(id a2a.TaskID) {
@@ -1010,6 +1033,9 @@ func (s *agentService) endWaitLocked(id a2a.TaskID, state a2a.TaskState, text, t
 	}
 	s.release(id)
 	s.network.forget(id)
+	if s.isolation != nil {
+		s.isolation.endTask(id)
+	}
 	go s.publishEnd(s.life, s.updates, end)
 }
 
