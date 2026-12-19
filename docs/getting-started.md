@@ -540,6 +540,39 @@ and install the runtime's CLI, then pass the agent's flags (see `agentiscaled -h
 Check the image with
 `gh attestation verify oci://ghcr.io/whiteredhouse/agentiscaled:<version> -R whiteredhouse/agentiscaled`.
 
+## A node that runs only while there is work
+
+On a machine that starts the node only when its agents have work, such as a container
+started on demand, `agentiscaled run` takes options that keep such a node safe and
+cheap:
+
+| Option | What it does |
+| --- | --- |
+| `-agent-user <user>` | Run every agent, and every check of an agent's runtime, as this user, with its group, no supplementary groups and its home as `HOME`. The node keeps its data directory to itself (mode 0700), so an agent cannot read the node's key, credential or API token. Each run's own temporary files are handed to the agent user, and a repository copy it reviews is opened to it read-only. The node makes them in a directory of its own in the system's temporary directory (or `/tmp`, if `TMPDIR` is one other users may change), which the agent user can pass through but not list or change. Agents' profiles move from the data directory to `.agentiscale/profiles` in the agent user's home. What the node does in the agent user's places (making its profiles, reading a run's answer or an agent's settings) it does through a helper that runs as the agent user, so the agent user must be able to run the `agentiscaled` binary. The node must run as root; the user must not be root or the node's own, and its home must not overlap the data directory. |
+| `-idle-exit <duration>` | Stop once no agent has run a task, and no trigger event has been held, for this long. Once it decides to stop, the node refuses new tasks and leaves new trigger events to their queue. |
+| `-github-relay-only` | Take a GitHub event only when the control service reads GitHub and posts the answer for the node, which then never holds a GitHub token. Any other GitHub event is dropped with the reason `relay_required`. |
+| `-exit-on-halt` | Exit with an error when the network removes the node or no longer accepts its credential, instead of waiting for `agentiscaled reset`, including at a start that finds such a halt from before. |
+
+All of a node's agents run as the same agent user, so they can read each other's
+profiles.
+
+Turning on `-agent-user` for a node whose agents already have a
+[private profile](connect-agents.md#private-runtime-profiles) (`-owner-config=false`)
+moves those profiles: the node no longer reads `agents/<agent>/profile` in the data
+directory, but `.agentiscale/profiles/<agent>` in the agent user's home, which starts
+empty. Until an agent signs in there, the node refuses to start, and its error names
+the agent user and the command to run, as that user:
+
+```sh
+sudo -u agent -H env CODEX_HOME=/home/agent/.agentiscale/profiles/reviewer codex login
+```
+
+Instead of signing in again, you can copy the old profile to the new place and give it
+to the agent user (`chown -R agent: /home/agent/.agentiscale/profiles/reviewer`). An
+agent that uses your own configuration (`-owner-config`) keeps it: it reads the
+runtime's configuration in the agent user's home, so sign in there as that user; the
+node's error gives that command too.
+
 ## Nodes that join with a workload token
 
 A trusted workload can add short-lived nodes to your network without storing a join

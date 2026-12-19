@@ -126,6 +126,23 @@ jobs:
             -E AGENTISCALE_TEST_CGROUP=1 -E GORACE=atexit_sleep_ms=0 -E PATH="$PATH" \
             "$RUNNER_TEMP/runproc.test" -test.v -test.count=1
 
+  test-agent-user:
+    # Agents that run as a user of their own (agentiscaled run
+    # -agent-user): only root can start them, so these tests run as root
+    # here and are skipped by the main suite.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Test agents that run as another user
+        run: |
+          go test -c -race -o "$RUNNER_TEMP/runproc.test" ./internal/runproc
+          go test -c -race -o "$RUNNER_TEMP/node.test" ./internal/node
+          (cd internal/runproc && sudo "$RUNNER_TEMP/runproc.test" -test.run 'AnotherUser' -test.v -test.count=1)
+          (cd internal/node && sudo "$RUNNER_TEMP/node.test" -test.run 'AgentUser' -test.v -test.count=1)
+
   test-agentmesh:
     # The Agent Mesh fork's patched packages, beside the main suite.
     runs-on: ubuntu-latest

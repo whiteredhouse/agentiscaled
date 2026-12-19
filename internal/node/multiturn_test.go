@@ -757,3 +757,32 @@ func TestARequestOfAStoppedListenerDoesNotRunWhenServedAgain(t *testing.T) {
 	fix.release <- "No findings"
 	h.await(t, task.ID, a2a.TaskStateCompleted)
 }
+
+// A task waiting for an answer is work: a node does not stop idle while
+// the task can still resume, and stops once it ends.
+func TestAWaitingTaskKeepsTheNodeFromStoppingIdle(t *testing.T) {
+	t.Parallel()
+	h := newAgentHarness(t, testSender)
+	gate := newWorkGate(time.Now())
+	h.svc.gate = gate
+	task := h.send(t, "", "double a number", nil)
+	<-h.fix.prompts
+	h.fix.ask <- "Which number?"
+	h.await(t, task.ID, a2a.TaskStateInputRequired)
+	waitIdle(t, h.svc)
+	if gate.stopIfIdle(time.Millisecond, time.Now().Add(time.Hour)) {
+		t.Fatal("stopped idle with a task waiting for an answer")
+	}
+	h.answer(t, task.ID, "", "21")
+	<-h.fix.prompts
+	h.fix.release <- "42"
+	h.await(t, task.ID, a2a.TaskStateCompleted)
+	waitIdle(t, h.svc)
+	deadline := time.Now().Add(5 * time.Second)
+	for !gate.stopIfIdle(time.Millisecond, time.Now().Add(time.Hour)) {
+		if time.Now().After(deadline) {
+			t.Fatal("the node did not become idle after the task ended")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

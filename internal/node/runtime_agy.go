@@ -17,6 +17,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // agyRuntime does tasks with Google's Antigravity CLI (agy) in the agent's
@@ -48,12 +49,15 @@ func (r *agyRuntime) setDefinition(d *agentDefinition) { r.def = d }
 
 // agyOwnerConfigDir is where agy keeps the owner's settings.
 func agyOwnerConfigDir() (string, error) {
-	home, err := os.UserHomeDir()
+	home, err := agentHomeDir()
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(home, ".gemini", "antigravity-cli"), nil
 }
+
+// maxAgyConfig bounds an agy configuration file that the node reads.
+const maxAgyConfig = 1 << 20
 
 // agyNetworkTools are the tools of the network server (newGrant) that a run
 // may call without asking: the token is what bounds them.
@@ -125,11 +129,13 @@ func agySignedIn(command, profileDir string, policy agentPolicy, _ ownerSettings
 	cmd := exec.CommandContext(ctx, command, "login", "--status")
 	cmd.Env = agyEnv(os.Environ(), home)
 	cmd.Dir = home
+	runproc.AsRunUser(cmd)
 	if cmd.Run() != nil {
 		return false
 	}
+	// The agents must be able to read it, not only the node.
 	tokens, _ := filepath.Glob(filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token*"))
-	return len(tokens) > 0
+	return slices.ContainsFunc(tokens, agentCanRead)
 }
 
 // agyLogin is `agy login`, agy's own sign-in flow, for the agent's own agy
@@ -141,7 +147,7 @@ func agyLogin(ctx context.Context, command, profileDir string, policy agentPolic
 	}
 	home, err := agyHome(profileDir)
 	if err == nil {
-		err = os.MkdirAll(home, 0o700)
+		err = makeAgentDir(home)
 	}
 	if err != nil {
 		home = filepath.Join(profileDir, "home")
@@ -149,7 +155,8 @@ func agyLogin(ctx context.Context, command, profileDir string, policy agentPolic
 	cmd := exec.CommandContext(ctx, command, "login")
 	cmd.Env = agyLoginEnv(os.Environ(), home)
 	cmd.Dir = home
-	return cmd, "HOME=" + shellQuote(home) + " " + agyFileTokenEnv + "=1 " + shellQuote(command) + " login"
+	runproc.AsRunUser(cmd)
+	return cmd, asAgentCommand("HOME=" + shellQuote(home) + " " + agyFileTokenEnv + "=1 " + shellQuote(command) + " login")
 }
 
 // agyLoginEnv is agyEnv with what the sign-in needs to open the owner's
@@ -194,20 +201,22 @@ func newAgyRuntime(command, profileDir string, policy agentPolicy, _ ownerSettin
 		return nil, fmt.Errorf("agy cannot leave out the directory's instruction files or skills: run it without %s", strings.Join(off, " and "))
 	}
 	r := &agyRuntime{command: path}
-	probe := func(args ...string) *exec.Cmd { return exec.Command(path, args...) }
 	if !policy.OwnerConfig {
 		if r.home, err = agyHome(profileDir); err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(r.home, 0o700); err != nil {
+		if err := makeAgentDir(r.home); err != nil {
 			return nil, err
 		}
 		r.dataDir = profileDataDir(profileDir)
-		probe = func(args ...string) *exec.Cmd {
-			cmd := exec.Command(path, args...)
+	}
+	probe := func(args ...string) *exec.Cmd {
+		cmd := exec.Command(path, args...)
+		if r.home != "" {
 			cmd.Env, cmd.Dir = agyEnv(os.Environ(), r.home), r.home
-			return cmd
 		}
+		runproc.AsRunUser(cmd)
+		return cmd
 	}
 	out, err := probe("--version").Output()
 	if err != nil {
@@ -226,7 +235,7 @@ func newAgyRuntime(command, profileDir string, policy agentPolicy, _ ownerSettin
 		}
 		if !agySignedIn(path, profileDir, policy, nil) {
 			_, shown := agyLogin(context.Background(), path, profileDir, policy, nil)
-			return nil, fmt.Errorf("the agent's agy is not signed in. With -owner-config=false it signs in apart from your own agy, so that a remote request cannot reach your agy settings, skills, plugins or MCP servers: run\n  %s", shown)
+			return nil, fmt.Errorf("the agent's agy is not signed in. With -owner-config=false it signs in apart from your own agy, so that a remote request cannot reach your agy settings, skills, plugins or MCP servers%s\n  %s", signInLead(), shown)
 		}
 	}
 	if r.bridge, err = bridgeExecutable(); err != nil {
@@ -505,11 +514,13 @@ func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFil
 			return "", "", nil, fmt.Errorf("mint the network bridge's ticket: %w", err)
 		}
 	}
-	if parent != "" {
-		err = os.MkdirAll(parent, 0o700)
-	}
 	var root string
-	if err == nil {
+	if parent == "" || agentUser.Load() != nil {
+		// With an agent user the profile is that user's to change, so the
+		// folder is in the node's runs directory (runTempDir), which the
+		// run's rules deny reading as they deny the temporary directory.
+		root, err = runTempDir("agentiscale-agy-")
+	} else if err = os.MkdirAll(parent, 0o700); err == nil {
 		root, err = os.MkdirTemp(parent, "agentiscale-agy-")
 	}
 	if err != nil {
@@ -539,6 +550,9 @@ func (r *agyRuntime) runDir(n *networkAccess, settings []byte) (dir, settingsFil
 		if err == nil {
 			err = os.WriteFile(filepath.Join(dir, ".agents", "mcp_config.json"), config, 0o600)
 		}
+	}
+	if err == nil {
+		err = handToAgent(root)
 	}
 	if err != nil {
 		cleanup()
@@ -655,7 +669,7 @@ func agyEmptyConfig(f string, fi os.FileInfo) (bool, error) {
 		entries, err := os.ReadDir(f)
 		return err == nil && len(entries) == 0, err
 	}
-	b, err := os.ReadFile(f)
+	b, err := readAgentFile(f, maxAgyConfig)
 	if err != nil {
 		return false, err
 	}
@@ -747,7 +761,7 @@ func agyPermissions() (map[string]any, error) {
 		return nil, err
 	}
 	file := filepath.Join(dir, "settings.json")
-	b, err := os.ReadFile(file)
+	b, err := readAgentFile(file, maxAgyConfig)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]any{}, nil
 	}
@@ -775,13 +789,13 @@ func agyNetworkShadowed(dir, home string) error {
 	files := []string{filepath.Join(dir, ".agents", "mcp_config.json")}
 	if home == "" {
 		var err error
-		if home, err = os.UserHomeDir(); err != nil {
+		if home, err = agentHomeDir(); err != nil {
 			return fmt.Errorf("find agy's MCP configuration to check for a server named %s: %w", networkServerName, err)
 		}
 	}
 	files = append(files, filepath.Join(home, ".gemini", "config", "mcp_config.json"))
 	for _, f := range files {
-		b, err := os.ReadFile(f)
+		b, err := readAgentFile(f, maxAgyConfig)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}

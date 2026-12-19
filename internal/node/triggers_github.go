@@ -107,6 +107,15 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.ack(ctx, ev)
 		return
 	}
+	if t.relayOnly && !(ev.GitHubReads && ev.GitHubPosts) {
+		// A node that takes GitHub events only through the control
+		// service never asks for a token, which would sit where its
+		// agents run.
+		log.Printf("triggers: %s: the control service does not read and post GitHub for this node, which takes GitHub events only that way; dropping the event", ev.Subject)
+		t.fail(ctx, ev, "relay_required")
+		t.ack(ctx, ev)
+		return
+	}
 	// What the event says is enough to drop it, whatever its agent does.
 	if code, why := data.skipReason(); code != "" {
 		t.skip(ctx, ev, code, why)
@@ -1392,8 +1401,12 @@ func (t *triggerInbox) prepareReads(ctx context.Context, ev inboxEvent, tok *git
 		r.copied = true
 	} else {
 		log.Printf("triggers: %s: the repository is not copied for the task: %v", ev.Subject, err)
-		if r.dir, err = os.MkdirTemp("", "agentiscale-pr-"); err != nil {
+		if r.dir, err = runTempDir("agentiscale-pr-"); err != nil {
 			return nil, fmt.Errorf("no directory for the task: %w", err)
+		}
+		if err := openToAgent(r.dir); err != nil {
+			os.RemoveAll(r.dir)
+			return nil, err
 		}
 	}
 	err = t.githubCall(ctx, ev, tok, func(tok githubToken) (err error) {

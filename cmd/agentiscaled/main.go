@@ -48,6 +48,7 @@ install the skill with agentiscale (see agentiscale help).
 var clientCommands = map[string]bool{"network": true, "task": true, "mcp": true, "skill": true}
 
 func main() {
+	node.AgentFSHelperIfAsked()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	node.ReleaseVersion = version

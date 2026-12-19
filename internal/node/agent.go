@@ -30,6 +30,7 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -179,14 +180,24 @@ type agentPolicy struct {
 // only by case or be dot names; hashing the exact key keeps them distinct
 // even on a case-insensitive filesystem.
 func agentStateDir(dataDir, key string) string {
-	if !validAgentName(key) {
-		key = fmt.Sprintf("~%x", sha256.Sum256([]byte(key)))
-	}
-	return filepath.Join(dataDir, "agents", key)
+	return filepath.Join(dataDir, "agents", agentKeyDir(key))
 }
 
-// agentProfileDir holds the runtime's private configuration and sign-in.
+// agentKeyDir is the directory name that stands for an agent's state key.
+func agentKeyDir(key string) string {
+	if !validAgentName(key) {
+		return fmt.Sprintf("~%x", sha256.Sum256([]byte(key)))
+	}
+	return key
+}
+
+// agentProfileDir holds the runtime's private configuration and sign-in:
+// in the agent's state, or, for agents that run as a user of their own
+// (useAgentUser), in that user's home, out of the node's data directory.
 func agentProfileDir(dataDir, key string) string {
+	if a := agentUser.Load(); a != nil {
+		return filepath.Join(a.profiles, agentKeyDir(key))
+	}
 	return filepath.Join(agentStateDir(dataDir, key), "profile")
 }
 
@@ -283,8 +294,17 @@ func (s ownerSettings) get(name string) string {
 
 // configDir is the owner's configuration directory that variable names,
 // else defaultDir in the home directory.
+// With an agent user, the home directory is the agent user's, which the
+// agents run with.
 func (s ownerSettings) configDir(variable, defaultDir string) (string, error) {
-	return nodestate.RuntimeConfigDirOf(s.get(variable), defaultDir)
+	if v := s.get(variable); v != "" || agentUser.Load() == nil {
+		return nodestate.RuntimeConfigDirOf(v, defaultDir)
+	}
+	home, err := agentHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, defaultDir), nil
 }
 
 // environ is environ with each of s's variables as s has it, and no other
@@ -318,6 +338,7 @@ func (s ownerSettings) shown() string {
 func probe(env ownerSettings, path string, args ...string) ([]byte, error) {
 	cmd := exec.Command(path, args...)
 	cmd.Env = env.environ(os.Environ())
+	runproc.AsRunUser(cmd)
 	return cmd.Output()
 }
 
@@ -367,7 +388,10 @@ func (a agentConfig) ownerVars(pinned map[string]string) ownerSettings {
 // each task with its runtime in one configured directory.
 type agentService struct {
 	dir string
-	rt  runtime
+	// gate counts the agent's tasks for the node's idle stop; nil counts
+	// none.
+	gate *workGate
+	rt   runtime
 	// description, when set, replaces the runtime's on the card
 	// (-agent-description).
 	description string
@@ -991,10 +1015,14 @@ func (s *agentService) endTaskLocked(id a2a.TaskID) {
 }
 
 func (s *agentService) removeWaitLocked(id a2a.TaskID) {
-	if w := s.waiting[id]; w != nil && w.timer != nil {
+	w, ok := s.waiting[id]
+	if w != nil && w.timer != nil {
 		w.timer.Stop()
 	}
 	delete(s.waiting, id)
+	if ok {
+		s.gate.end()
+	}
 }
 
 // expireLocked releases an unanswered task and publishes its timeout once
@@ -1151,6 +1179,11 @@ func (s *agentService) wait(turn context.Context, id a2a.TaskID, w waitingTask) 
 			s.expireLocked(id)
 		}
 	})
+	// A task waiting for an answer is work: the node does not stop idle
+	// while one can still resume.
+	if _, ok := s.waiting[id]; !ok {
+		s.gate.add()
+	}
 	s.waiting[id] = wp
 	return wp, ""
 }
@@ -1207,6 +1240,17 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	if s.current != nil {
 		return nil, prior, "refused: a task is already running; try again when it ends", nil
 	}
+	// The node counts the task for its idle stop, and takes none once it
+	// has decided to stop.
+	if !s.gate.begin() {
+		return nil, prior, "refused: the node is stopping; try again", nil
+	}
+	counted := true
+	defer func() {
+		if counted {
+			s.gate.end()
+		}
+	}()
 	// A trigger task runs with the GitHub access its node made for it, or
 	// not at all: never in the agent's own directory instead of the
 	// repository's copy.
@@ -1233,6 +1277,7 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	// over its turns (endTask), which cancels what the task sent.
 	now := time.Now()
 	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now), release: s.network.holdRun(), github: github}
+	counted = false // finish ends it
 	return s.current, prior, "", nil
 }
 
@@ -1493,6 +1538,7 @@ func (s *agentService) finish(run *agentRun) {
 	defer s.mu.Unlock()
 	if s.current == run {
 		s.current = nil
+		s.gate.end()
 	}
 }
 

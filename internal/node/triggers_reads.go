@@ -518,11 +518,17 @@ func (g githubAPI) checkout(ctx context.Context, tok githubToken, sha string) (s
 		return "", err
 	}
 	defer resp.Body.Close()
-	dir, err := os.MkdirTemp("", "agentiscale-pr-")
+	dir, err := runTempDir("agentiscale-pr-")
 	if err != nil {
 		return "", err
 	}
 	if err := extractTarball(resp.Body, dir); err != nil {
+		os.RemoveAll(dir)
+		return "", err
+	}
+	// An agent that runs as a user of its own reads the copy, and may not
+	// change it.
+	if err := openToAgent(dir); err != nil {
 		os.RemoveAll(dir)
 		return "", err
 	}
