@@ -158,7 +158,8 @@ func (r *rules) list() []entry {
 }
 
 // pins are the directories between each protected path and the writable
-// path that holds it, that have no rule of their own. Each must not be
+// path that holds it, that have no rule of their own: each is writable
+// already, so a pin changes what the run may do nowhere. Each must not be
 // renamed or removed either, else the run could move the protected
 // path's parent aside, make a new one under the old name and write a
 // fresh file there: Linux makes each a mount point (renaming one fails
@@ -173,6 +174,9 @@ func (r *rules) pins() []string {
 		for a := filepath.Dir(p); a != p && !seen[a]; a = filepath.Dir(a) {
 			if _, ruled := r.kinds[a]; ruled {
 				break // the writable path that holds it, or a rule within
+			}
+			if k, _ := r.holder(a); k != ruleWrite {
+				break // above the writable path, which it replaced
 			}
 			seen[a] = true
 			out = append(out, a)
