@@ -236,8 +236,16 @@ func (p *Policy) profile(ports []int) string {
 			w("(deny file-write* (subpath %s))", sbplString(r))
 		case ruleWrite:
 			w("(allow file-read* file-write* (subpath %s))", sbplString(r))
-			// Refinements of this path's own rule, so that every deeper
-			// path's rule, which comes later, still holds over them.
+			// Refinements of this path's own rule. Each leaves out every
+			// deeper path with a rule of its own, so that the deeper rule
+			// holds there alone: a later rule doesn't override an earlier,
+			// more specific one in Seatbelt.
+			var deeper strings.Builder
+			for _, q := range paths {
+				if strings.HasPrefix(q, r+"/") {
+					fmt.Fprintf(&deeper, " (require-not (subpath %s))", sbplString(q))
+				}
+			}
 			for _, base := range doubleStarBases(p.ProtectNames) {
 				re := "^" + regexp.QuoteMeta(r) + "/" + nameRegex(base) + "/"
 				// Under a "**" prefix, such as .git/modules/**, Git's
@@ -245,8 +253,8 @@ func (p *Policy) profile(ports []int) string {
 				// refused is making or moving in a directory, which could
 				// bring a configuration with it, except inside objects,
 				// refs and logs, where Git makes its own.
-				w("(deny file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(re+".+$"))
-				w("(allow file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(re+"(.+/)?(objects|refs|logs)/.+$"))
+				w("(deny file-write-create (require-all (regex %s) (vnode-type DIRECTORY)%s))", sbplRegex(re+".+$"), deeper.String())
+				w("(allow file-write-create (require-all (regex %s) (vnode-type DIRECTORY)%s))", sbplRegex(re+"(.+/)?(objects|refs|logs)/.+$"), deeper.String())
 			}
 		case ruleDeny:
 			w("(deny file-read* file-write* (subpath %s))", sbplString(r))
