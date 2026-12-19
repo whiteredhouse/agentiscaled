@@ -45,9 +45,6 @@ func TestMain(m *testing.M) {
 	sandboxAvailable = func() error { return errNoTestSandbox }
 	// and the level rules of Linux, whatever this system is.
 	levelSystem = "linux"
-	// and the sandbox's placeholder registry in each test's data folder,
-	// not this machine's home.
-	placeholderRegistry = func() string { return "" }
 	// Tests see only Codex installed, whatever this machine has.
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this
@@ -95,8 +92,16 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "set up the fake ACP agent:", err)
 		os.Exit(1)
 	}
+	// The test binary owns the sandbox for its whole run, as one node
+	// does (ownSandbox); a test that runs a node claims it for that node.
+	sandboxState, err := os.MkdirTemp("", "node-sandbox-")
+	if err != nil {
+		panic(err)
+	}
+	sandbox.Recover(sandboxState)
 	code := m.Run()
 	cleanup()
+	os.RemoveAll(sandboxState)
 	os.Exit(code)
 }
 

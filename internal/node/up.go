@@ -709,14 +709,30 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 			return fmt.Errorf("agent %s: its definition: %w; give it again with 'agentiscaled agent set %s -definition FILE'", a.Name, err, a.Name)
 		}
 	}
-	// The runtime checks the rest, such as the agent's own sign-in.
-	if _, err = a.newRuntime(ctx, dataDir, env); err != nil {
+	profileDir := agentProfileDir(dataDir, a.stateKey())
+	// The runtime checks the rest, such as the agent's own sign-in: the
+	// node does, for an os agent, in its sandbox.
+	signedIn := func() bool {
+		return spec.signedIn == nil || spec.signedIn(a.Command, profileDir, policy, env)
+	}
+	if checkedInNode(*a, dataDir) {
+		check, err := askNodeCheck(ctx, dataDir, *a)
+		switch {
+		case errors.Is(err, errNoNodeToCheck):
+			// The node checks it as it starts it.
+			return nil
+		case err != nil:
+			return err
+		case check.Err != "":
+			return errors.New(check.Err)
+		}
+		signedIn = func() bool { return check.SignedIn }
+	} else if _, err = a.newRuntime(ctx, dataDir, env); err != nil {
 		return err
 	}
 	// A credential in this shell's environment does not reach the
 	// background service.
-	profileDir := agentProfileDir(dataDir, a.stateKey())
-	if service && spec.signedIn != nil && !spec.signedIn(a.Command, profileDir, policy, env) {
+	if service && !signedIn() {
 		_, shown := spec.login(context.Background(), a.Command, profileDir, policy, env)
 		return fmt.Errorf("%s is signed in only through this shell's environment, which the background service does not get: run\n  %s\nor use -foreground and start 'agentiscaled run' from this shell", a.Runtime, shown)
 	}

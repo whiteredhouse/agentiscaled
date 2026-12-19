@@ -240,47 +240,46 @@ type agentIsolation struct {
 	signIn sync.Mutex
 }
 
-// placeholderRegistry is where the sandbox records its placeholders, one
-// directory every process of this user shares, so that the node and a
-// command sharing its data folder, or another node, each tell the other's
-// placeholders from real paths: the user's state directory. Tests
-// replace it.
-var placeholderRegistry = func() string {
-	if d := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(d) {
-		return filepath.Join(d, "agentiscale", "sandbox")
-	}
-	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		return filepath.Join(h, ".local", "state", "agentiscale", "sandbox")
-	}
-	return ""
+// The node's own process alone owns the sandbox: it claims it as it
+// starts (claimSandbox), and prepares every run of an agent and every
+// sandboxed check of an agent's CLI. Any other process, such as agent add,
+// asks the node for those checks (askNodeCheck) and runs none itself.
+var sandboxOwner struct {
+	sync.Mutex
+	dataDir string
+	err     error
 }
 
-// recovered keeps sandbox.Recover to once per data folder in this
-// process.
-var recovered sync.Map
-
-// recoverPlaceholders makes the sandbox record this process's
-// placeholders, and remove those a node or command that ended without
-// closing its runs left, before the first run here. Where the user's
-// state directory can't hold the registry, the data folder does.
-func recoverPlaceholders(dataDir string) {
-	if _, done := recovered.LoadOrStore(dataDir, true); done {
-		return
-	}
-	if dir := placeholderRegistry(); dir != "" {
-		err := sandbox.Recover(dir)
-		if err == nil {
-			return
-		}
-		log.Print(err)
-	}
-	if err := sandbox.Recover(filepath.Join(dataDir, "sandbox")); err != nil {
-		log.Print(err)
-	}
+// claimSandbox makes this process, the node running from dataDir, the
+// sandbox's owner: it removes what a node that ended without closing its
+// runs left, and keeps a record of what each run leaves on the host.
+func claimSandbox(dataDir string) error {
+	err := sandbox.Recover(filepath.Join(dataDir, "sandbox"))
+	sandboxOwner.Lock()
+	defer sandboxOwner.Unlock()
+	sandboxOwner.dataDir, sandboxOwner.err = dataDir, err
+	return err
 }
+
+// sandboxOwned says whether this process is the node running from
+// dataDir, which owns the sandbox: nil, or why not.
+func sandboxOwned(dataDir string) error {
+	sandboxOwner.Lock()
+	defer sandboxOwner.Unlock()
+	switch {
+	case sandboxOwner.dataDir != dataDir:
+		return errChecksInNode
+	case sandboxOwner.err != nil:
+		return fmt.Errorf("the node's sandbox: %w", sandboxOwner.err)
+	}
+	return nil
+}
+
+// errChecksInNode refuses a sandboxed check of an agent's CLI in a process
+// that isn't the node: the command asks the node for it.
+var errChecksInNode = errors.New("an os agent's CLI runs only in the node's sandbox, which only the running node prepares")
 
 func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
-	recoverPlaceholders(dataDir)
 	state := agentStateDir(dataDir, a.stateKey())
 	iso := &agentIsolation{
 		agent:    a,
@@ -728,12 +727,11 @@ func (rs *runSandbox) command(ctx context.Context, cmd *exec.Cmd) (*exec.Cmd, er
 	if err != nil || path != rs.exe {
 		return nil, fmt.Errorf("the run may start only the agent's CLI %s, not %s", rs.exe, cmd.Path)
 	}
-	inner, err := rs.run.Command(rs.env(cmd.Env), append([]string{rs.exe}, cmd.Args[1:]...)...)
+	// The command the run gives, which it follows to stop it.
+	out, err := rs.run.CommandContext(ctx, rs.env(cmd.Env), append([]string{rs.exe}, cmd.Args[1:]...)...)
 	if err != nil {
 		return nil, err
 	}
-	out := exec.CommandContext(ctx, inner.Path, inner.Args[1:]...)
-	out.Env = inner.Env
 	out.Dir = cmd.Dir
 	out.Stdin, out.Stdout, out.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
 	return out, nil
@@ -775,7 +773,6 @@ func registerProbes(a agentConfig, dataDir string) {
 		probeSandboxes.Delete(profile)
 		return
 	}
-	recoverPlaceholders(dataDir)
 	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile})
 }
 
@@ -789,6 +786,9 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exe
 		return cmd, func() {}, nil
 	}
 	ps := v.(*probeSandbox)
+	if err := sandboxOwned(ps.dataDir); err != nil {
+		return nil, nil, err
+	}
 	exe, err := filepath.EvalSymlinks(cmd.Path)
 	if err != nil {
 		return nil, nil, err
@@ -843,13 +843,12 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exe
 	if ps.manifest.homeEnv != "" {
 		want = append(withoutEnv(want, []string{ps.manifest.homeEnv}), ps.manifest.homeEnv+"="+state)
 	}
-	inner, err := run.Command(rs.env(want), append([]string{exe}, cmd.Args[1:]...)...)
+	// The command the run gives, which it follows to stop it.
+	out, err := run.CommandContext(ctx, rs.env(want), append([]string{exe}, cmd.Args[1:]...)...)
 	if err != nil {
 		done()
 		return nil, nil, err
 	}
-	out := exec.CommandContext(ctx, inner.Path, inner.Args[1:]...)
-	out.Env = inner.Env
 	out.Dir = tmp
 	out.Stdin, out.Stdout, out.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
 	return out, done, nil

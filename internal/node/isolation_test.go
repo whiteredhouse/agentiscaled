@@ -224,6 +224,7 @@ func TestLoopbackForwards(t *testing.T) {
 func TestClaudeRunsInTheSandbox(t *testing.T) {
 	useMachineSandbox(t, "claude")
 	data := t.TempDir()
+	ownSandbox(t, data)
 	work := t.TempDir()
 	if err := os.WriteFile(filepath.Join(work, "README"), []byte("work file\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -379,6 +380,7 @@ func TestTokenSignIn(t *testing.T) {
 func TestCodexRunsInTheSandbox(t *testing.T) {
 	useMachineSandbox(t, "codex")
 	data, work := t.TempDir(), t.TempDir()
+	ownSandbox(t, data)
 	if err := os.WriteFile(filepath.Join(work, "README"), []byte("work file\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -463,6 +465,7 @@ func TestRealCodexInTheSandbox(t *testing.T) {
 	}
 	useMachineSandbox(t, "codex")
 	data, work := codexTempDir(t), codexTempDir(t)
+	ownSandbox(t, data)
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
 	profile := agentProfileDir(data, a.stateKey())
 	write(t, filepath.Join(profile, "auth.json"), `{"OPENAI_API_KEY": "agent-key"}`)
@@ -528,6 +531,7 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 	}
 	useMachineSandbox(t, "claude")
 	data, work := t.TempDir(), t.TempDir()
+	ownSandbox(t, data)
 	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, Dir: work}
 	profile := agentProfileDir(data, a.stateKey())
 	if err := os.MkdirAll(profile, 0o700); err != nil {
@@ -590,6 +594,7 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 func TestChecksRunInTheSandbox(t *testing.T) {
 	useMachineSandbox(t, "claude")
 	data := t.TempDir()
+	ownSandbox(t, data)
 	if err := os.WriteFile(filepath.Join(data, "node.key"), []byte("node secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -619,6 +624,10 @@ esac
 	}
 	if _, err := a.newRuntime(context.Background(), data, nil); err != nil {
 		t.Fatalf("checked in the sandbox: %v", err)
+	}
+	// What the node answers a command that checks the agent (checkPath).
+	if c := checkHere(context.Background(), a, data); c.Err != "" || !c.SignedIn {
+		t.Errorf("the node's check for a command: %+v", c)
 	}
 	if b, _ := os.ReadFile(filepath.Join(profile, ".claude.json")); string(b) != "{}" {
 		t.Errorf("the check changed the profile: %q", b)
@@ -659,6 +668,21 @@ func useMachineSandbox(t *testing.T, rt string) {
 	if err := isolationRefusal(agentConfig{Runtime: rt, OwnConfig: true}); err != nil {
 		t.Skip(err)
 	}
+}
+
+// ownSandbox makes the test the node running from data, which owns the
+// sandbox, as run makes the node (claimSandbox). The sandbox's own state
+// is the test binary's, which TestMain claims once.
+func ownSandbox(t *testing.T, data string) {
+	t.Helper()
+	sandboxOwner.Lock()
+	sandboxOwner.dataDir, sandboxOwner.err = data, nil
+	sandboxOwner.Unlock()
+	t.Cleanup(func() {
+		sandboxOwner.Lock()
+		sandboxOwner.dataDir, sandboxOwner.err = "", nil
+		sandboxOwner.Unlock()
+	})
 }
 
 // acceptAnyIsolation lets agents be added at any level on this machine, for

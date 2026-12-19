@@ -653,6 +653,11 @@ func run(ctx context.Context, c config) error {
 		return fmt.Errorf("open store: %w", err)
 	}
 	defer store.Close()
+	// This node, which holds the store, alone owns the sandbox. An os
+	// agent's checks and runs fail closed without it (sandboxOwned).
+	if err := claimSandbox(c.dataDir); err != nil {
+		log.Print(err)
+	}
 
 	// The agents as saved, which a reload compares with (agentHost).
 	savedAgents := slices.Clone(c.agents)

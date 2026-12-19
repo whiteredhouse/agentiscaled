@@ -76,18 +76,23 @@ func serveLocalHost(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mesh
 		activity: func() []agentActivity { return agentsActivity(host.services()) },
 		drains:   host.services,
 		reload:   host.reload,
+		check: func(ctx context.Context, a agentConfig) agentCheck {
+			return checkHere(ctx, a, dataDir)
+		},
 	}, dataDir)
 }
 
 // localAgentSource is what the local agent API serves: how it reaches each
 // agent, their names, what they do, the ones a drain waits for, and how
-// the node reloads them; a nil one is not served.
+// the node reloads them and checks an agent for a command; a nil one is
+// not served.
 type localAgentSource struct {
 	proxy    func(caller.AgentName) *httputil.ReverseProxy
 	names    func() []caller.AgentName
 	activity func() []agentActivity
 	drains   func() []*agentService
 	reload   func(reloadRequest) (reloadAnswer, error)
+	check    func(context.Context, agentConfig) agentCheck
 }
 
 // reloadRequest asks the node to serve Agents and save them as its
@@ -157,6 +162,10 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 		}
 		if r.Method == http.MethodPost && r.URL.Path == reloadPath && src.reload != nil {
 			serveReload(w, r, src.reload)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == checkPath && src.check != nil {
+			serveCheck(w, r, src.check)
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/agents" && activity != nil {

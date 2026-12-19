@@ -382,7 +382,7 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) e
 		command = spec.defaultCommand
 	}
 	profileDir := agentProfileDir(o.dataDir, o.config().stateKey())
-	if spec.login != nil && !spec.signedIn(command, profileDir, o.policy, env) {
+	if spec.login != nil && !w.signedIn(ctx, o, command, profileDir, env) {
 		cmd, shown := spec.login(ctx, command, profileDir, o.policy, env)
 		if spec.envSignedIn != nil && spec.envSignedIn(o.policy) {
 			fmt.Fprintf(w.out, "\nYour %s credential is only in this shell, which the agent's background service does not get; storing it:\n  %s\n", o.runtime, shown)
@@ -399,6 +399,37 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) e
 		}
 	}
 	return nil
+}
+
+// signedIn says whether the offered agent is signed in, which the node
+// checks for an os agent, in its sandbox (checkedInNode). With no node to
+// ask, the token such an agent keeps is all that tells; an os agent of a
+// runtime whose check runs its CLI and keeps no token is taken as signed
+// out.
+func (w *wizard) signedIn(ctx context.Context, o *agentOffer, command, profileDir string, env ownerSettings) bool {
+	spec := runtimes[o.runtime]
+	a := o.config()
+	if !checkedInNode(a, o.dataDir) {
+		return spec.signedIn(command, profileDir, o.policy, env)
+	}
+	if path, err := exec.LookPath(command); err == nil {
+		if abs, err := filepath.Abs(path); err == nil {
+			a.Command = abs
+		}
+	}
+	check, err := askNodeCheck(ctx, o.dataDir, a)
+	if err == nil {
+		return check.SignedIn
+	}
+	if !errors.Is(err, errNoNodeToCheck) {
+		fmt.Fprintf(w.out, "\nThe node could not check the agent's sign-in (%v); signing it in.\n", err)
+		return false
+	}
+	if t := osToken(profileDir); t != nil {
+		_, err := readToken(profileDir, t)
+		return err == nil
+	}
+	return spec.signedIn(command, profileDir, o.policy, env)
 }
 
 // keepToken asks for the token the agent's sign-in command printed and
