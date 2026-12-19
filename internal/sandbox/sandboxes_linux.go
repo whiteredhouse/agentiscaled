@@ -68,9 +68,10 @@ type sandboxWatch struct {
 	record   bool     // whether to record it before answering
 }
 
-// newSandboxWatch follows a command's sandbox. Only the owner records
-// sandboxes: a run outside it, as Available's, holds no path and needs
-// no record, as none of its paths is a placeholder (Run.hold).
+// newSandboxWatch follows a command's sandbox, recorded before it is
+// answered unless its run mounts no path of its own (record), as
+// Available's, which any process may start: none of its paths can be a
+// placeholder.
 func newSandboxWatch(record bool) (*sandboxWatch, error) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
