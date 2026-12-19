@@ -476,6 +476,58 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 	}
 }
 
+// TestChecksRunInTheSandbox: the node's checks of an os agent's CLI, its
+// version, help and sign-in, run in its sandbox, with a copy of its profile:
+// the fake says it is signed in only where it can't read the node's data
+// and finds the copy's sign-in, and what it writes there leaves the
+// profile as it was. An agent at none is checked as before.
+func TestChecksRunInTheSandbox(t *testing.T) {
+	if os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
+		t.Skip("set AGENTISCALE_TEST_SANDBOX=1")
+	}
+	if err := isolationRefusal(agentConfig{Runtime: "claude", OwnConfig: true}); err != nil {
+		t.Skip(err)
+	}
+	data := t.TempDir()
+	if err := os.WriteFile(filepath.Join(data, "node.key"), []byte("node secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command, _ := writeFakeCLI(t, fakeDir(t), fakeCLI{name: "claude", version: "9.9.9 (Claude Code)"}, fakeOutput{})
+	script := `#!/bin/sh
+case "$1" in
+--version) echo "9.9.9 (Claude Code)" ;;
+--help) echo "--restricted" ;;
+auth)
+  if cat ` + shellQuote(filepath.Join(data, "node.key")) + ` >/dev/null 2>&1; then echo '{"loggedIn":false,"why":"read the node key"}'; exit 1; fi
+  test -f "$CLAUDE_CONFIG_DIR/.credentials.json" || { echo '{"loggedIn":false}'; exit 1; }
+  echo changed > "$CLAUDE_CONFIG_DIR/.claude.json"
+  echo '{"loggedIn":true}' ;;
+esac
+`
+	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, Dir: t.TempDir(), Command: command}
+	profile := agentProfileDir(data, a.stateKey())
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(profile, ".credentials.json"), []byte("{}"), 0o600)
+	os.WriteFile(filepath.Join(profile, ".claude.json"), []byte("{}"), 0o600)
+	if _, err := a.newRuntime(context.Background(), data, nil); err != nil {
+		t.Fatalf("checked in the sandbox: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(profile, ".claude.json")); string(b) != "{}" {
+		t.Errorf("the check changed the profile: %q", b)
+	}
+	// At none the check runs as the owner would run it, so it reads the
+	// node's key, and the fake refuses.
+	a.Isolation = isolationNone
+	if _, err := a.newRuntime(context.Background(), data, nil); err == nil {
+		t.Error("an agent at none was checked in the sandbox")
+	}
+}
+
 // acceptAnyIsolation lets agents be added at any level on this machine, for
 // tests of adding and changing agents that run none of their turns.
 func acceptAnyIsolation(t *testing.T) {

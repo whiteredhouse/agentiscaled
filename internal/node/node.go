@@ -186,6 +186,8 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	if a.Runtime == "grok" {
 		return newGrokRuntime(ctx, a.Command, a.Dir, a.policy(), !a.NoNetwork, env)
 	}
+	// An os agent's CLI is checked in its sandbox (sandboxedProbe).
+	registerProbes(a, dataDir)
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
 

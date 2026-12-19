@@ -100,6 +100,12 @@ type isolationManifest struct {
 	// nestedOn are the systems where the CLI starts a sandbox of its own
 	// for the commands it runs inside the node's (sandbox.Policy.Nested).
 	nestedOn []string
+	// homeEnv is the variable that locates the CLI's configuration and
+	// sign-in, which a run's and a check's copy of the profile replaces.
+	homeEnv string
+	// install is what the CLI at exe reads besides itself, such as the
+	// files of its install, or nil.
+	install func(exe string) []string
 }
 
 // isolationManifests are the runtimes the node can hold at os. A runtime
@@ -113,6 +119,7 @@ var isolationManifests = map[string]isolationManifest{
 		// No telemetry or update checks: they would only be refused.
 		fixedEnv: []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"},
 		tmpEnv:   []string{"CLAUDE_CODE_TMPDIR"},
+		homeEnv:  "CLAUDE_CONFIG_DIR",
 	},
 	"codex": {
 		platforms: []string{"linux"},
@@ -126,6 +133,13 @@ var isolationManifests = map[string]isolationManifest{
 		// Codex holds the commands it runs in its own bubblewrap
 		// sandbox, read-only, inside the node's.
 		nestedOn: []string{"linux"},
+		homeEnv:  "CODEX_HOME",
+		install: func(exe string) []string {
+			if dir := codexInstallDir(exe); dir != "" {
+				return []string{dir}
+			}
+			return nil
+		},
 	},
 }
 
@@ -176,10 +190,8 @@ func (*claudeRuntime) sandboxReads() []string { return nil }
 
 // sandboxReads is Codex's install, whose bubblewrap and helpers it starts.
 func (r *codexRuntime) sandboxReads() []string {
-	if _, dir := r.executable(); dir != "" {
-		return []string{dir}
-	}
-	return nil
+	exe, _ := r.executable()
+	return isolationManifests["codex"].install(exe)
 }
 
 // agentIsolation is an os agent's sandbox setup: what each run of it is
@@ -564,4 +576,97 @@ func (rs *runSandbox) close() {
 		rs.run.Close()
 	}
 	os.RemoveAll(rs.tmp)
+}
+
+// The node's checks of an os agent's CLI, its version and sign-in, run in
+// a sandbox too (RT-LVL-2): the CLI's file, resolved once, with a copy of
+// the agent's profile it may change, no network, and nothing else of the
+// home folder. newRuntime registers the agent by its profile, where the
+// runtime's checks find it (sandboxedProbe).
+var probeSandboxes sync.Map // profile directory -> *probeSandbox
+
+type probeSandbox struct {
+	manifest isolationManifest
+	dataDir  string
+	profile  string
+}
+
+// registerProbes makes the checks of agent a's CLI run in its sandbox, or
+// undoes that when a doesn't run at os.
+func registerProbes(a agentConfig, dataDir string) {
+	profile := agentProfileDir(dataDir, a.stateKey())
+	if a.isolation() != isolationOS || checkIsolation(a) != nil {
+		probeSandboxes.Delete(profile)
+		return
+	}
+	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile})
+}
+
+// sandboxedProbe is cmd, bound by ctx, a check of the CLI of the agent whose profile is
+// profileDir, made to run in the node's sandbox when that agent runs at
+// os, and a function that ends the sandbox once cmd has. Otherwise it is
+// cmd unchanged.
+func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exec.Cmd, func(), error) {
+	v, ok := probeSandboxes.Load(profileDir)
+	if !ok {
+		return cmd, func() {}, nil
+	}
+	ps := v.(*probeSandbox)
+	exe, err := filepath.EvalSymlinks(cmd.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	tmp, err := os.MkdirTemp("", "agentiscale-check-")
+	if err != nil {
+		return nil, nil, err
+	}
+	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
+		os.RemoveAll(tmp)
+		return nil, nil, err
+	}
+	state := filepath.Join(tmp, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		os.RemoveAll(tmp)
+		return nil, nil, err
+	}
+	for _, name := range ps.manifest.stateFiles {
+		if err := copyRegular(filepath.Join(ps.profile, name), filepath.Join(state, name)); err != nil {
+			os.RemoveAll(tmp)
+			return nil, nil, fmt.Errorf("the check's copy of the agent's %s: %w", name, err)
+		}
+	}
+	read := []string{exe}
+	if ps.manifest.install != nil {
+		read = append(read, ps.manifest.install(exe)...)
+	}
+	deny := []string{ps.dataDir}
+	if home, _ := os.UserHomeDir(); home != "" {
+		deny = append(deny, filepath.Join(home, ".ssh"))
+	}
+	policy := &sandbox.Policy{Read: read, Write: []string{tmp}, Deny: deny, Dir: tmp,
+		Nested: slices.Contains(ps.manifest.nestedOn, goruntime.GOOS)}
+	run, err := policy.Prepare()
+	if err != nil {
+		os.RemoveAll(tmp)
+		return nil, nil, err
+	}
+	done := func() {
+		run.Close()
+		os.RemoveAll(tmp)
+	}
+	rs := &runSandbox{run: run, tmp: tmp, state: state, exe: exe, manifest: ps.manifest}
+	want := cmd.Env
+	if ps.manifest.homeEnv != "" {
+		want = append(withoutEnv(want, []string{ps.manifest.homeEnv}), ps.manifest.homeEnv+"="+state)
+	}
+	inner, err := run.Command(rs.env(want), append([]string{exe}, cmd.Args[1:]...)...)
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	out := exec.CommandContext(ctx, inner.Path, inner.Args[1:]...)
+	out.Env = inner.Env
+	out.Dir = tmp
+	out.Stdin, out.Stdout, out.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
+	return out, done, nil
 }

@@ -63,7 +63,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	if path, err = absCommand(path); err != nil {
 		return nil, err
 	}
-	out, err := probe(env, path, "--version")
+	out, err := probe(env, profileDir, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}

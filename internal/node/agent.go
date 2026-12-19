@@ -319,10 +319,17 @@ func (s ownerSettings) shown() string {
 
 // probe runs path with args, such as --version, as a runtime checks its
 // CLI, with the agent's configuration env, which a command that wraps the
-// CLI may read, and gives its output.
-func probe(env ownerSettings, path string, args ...string) ([]byte, error) {
+// CLI may read, and gives its output. profileDir is the agent's profile.
+func probe(env ownerSettings, profileDir, path string, args ...string) ([]byte, error) {
 	cmd := exec.Command(path, args...)
 	cmd.Env = env.environ(os.Environ())
+	// An os agent's CLI is checked in its sandbox, with the profile it
+	// runs with (sandboxedProbe).
+	cmd, done, err := sandboxedProbe(context.Background(), profileDir, cmd)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	return cmd.Output()
 }
 

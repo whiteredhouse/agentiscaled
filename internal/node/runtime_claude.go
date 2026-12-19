@@ -71,13 +71,13 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 	if err != nil {
 		return nil, fmt.Errorf("the Claude Code CLI %q was not found: %w", command, err)
 	}
-	out, err := probe(env, path, "--version")
+	out, err := probe(env, profileDir, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	version := strings.TrimSpace(string(out))
 	log.Printf("claude runtime uses %s", version)
-	help, err := probe(env, path, "--help")
+	help, err := probe(env, profileDir, path, "--help")
 	if err != nil {
 		return nil, fmt.Errorf("%s --help: %w", path, err)
 	}
@@ -149,6 +149,12 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), config)
 	}
+	cmd, done, err := sandboxedProbe(ctx, profileDir, cmd)
+	if err != nil {
+		log.Printf("check the Claude Code sign-in: %v", err)
+		return false
+	}
+	defer done()
 	// It may exit non-zero when signed out; the answer is in its output.
 	out, _ := cmd.Output()
 	var status struct {
