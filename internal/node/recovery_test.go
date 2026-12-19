@@ -45,6 +45,9 @@ func TestMain(m *testing.M) {
 	sandboxAvailable = func() error { return errNoTestSandbox }
 	// and the level rules of Linux, whatever this system is.
 	levelSystem = "linux"
+	// and the sandbox's placeholder registry in each test's data folder,
+	// not this machine's home.
+	placeholderRegistry = func() string { return "" }
 	// Tests see only Codex installed, whatever this machine has.
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this

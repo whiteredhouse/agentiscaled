@@ -240,16 +240,39 @@ type agentIsolation struct {
 	signIn sync.Mutex
 }
 
+// placeholderRegistry is where the sandbox records its placeholders, one
+// directory every process of this user shares, so that the node and a
+// command sharing its data folder, or another node, each tell the other's
+// placeholders from real paths: the user's state directory. Tests
+// replace it.
+var placeholderRegistry = func() string {
+	if d := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(d) {
+		return filepath.Join(d, "agentiscale", "sandbox")
+	}
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return filepath.Join(h, ".local", "state", "agentiscale", "sandbox")
+	}
+	return ""
+}
+
 // recovered keeps sandbox.Recover to once per data folder in this
 // process.
 var recovered sync.Map
 
-// recoverPlaceholders records this process's sandbox placeholders under
-// dataDir, and removes those a node or command that ended without closing
-// its runs left, before the first run here.
+// recoverPlaceholders makes the sandbox record this process's
+// placeholders, and remove those a node or command that ended without
+// closing its runs left, before the first run here. Where the user's
+// state directory can't hold the registry, the data folder does.
 func recoverPlaceholders(dataDir string) {
 	if _, done := recovered.LoadOrStore(dataDir, true); done {
 		return
+	}
+	if dir := placeholderRegistry(); dir != "" {
+		err := sandbox.Recover(dir)
+		if err == nil {
+			return
+		}
+		log.Print(err)
 	}
 	if err := sandbox.Recover(filepath.Join(dataDir, "sandbox")); err != nil {
 		log.Print(err)
