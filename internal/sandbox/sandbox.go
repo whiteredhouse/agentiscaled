@@ -41,10 +41,12 @@ type Policy struct {
 	Write []string
 	// Protect lists paths under Write that stay read-only, such as
 	// <dir>/.git/config. A path ending in a slash is a directory. On
-	// Linux a path missing at start gets an empty placeholder, held for
-	// every run of this process that needs it and removed when the last
-	// one closes if it is still empty, so it can't be created either;
-	// macOS refuses the path itself at every write.
+	// Linux a path missing at start gets an empty placeholder, so it
+	// can't be created either: every run that mounts over it, in any
+	// process, holds it, and it is removed when the last one closes if it
+	// is still empty (Recover removes those a process left when it ended
+	// without closing its runs). macOS refuses the path itself at every
+	// write.
 	Protect []string
 	// ProtectNames lists relative path patterns refused for writing under
 	// every Write path, at any depth, such as ".git/config". A segment "*"
@@ -56,13 +58,15 @@ type Policy struct {
 	// lie under Read or Write: the node's data folder, its sockets,
 	// ~/.ssh. A Read or Write path under a Deny path is visible again;
 	// nothing else under it is, a protected path included. A Deny path
-	// missing at start stays hidden when it is made during the run: on
-	// Linux it is taken as a directory and gets a placeholder as Protect
-	// paths do.
+	// missing at start stays hidden when it is made during the run. On
+	// Linux that takes a placeholder, as for Protect paths, so a missing
+	// one must be named as a directory (a trailing slash); a missing file
+	// or socket the run could see is refused, since a placeholder would
+	// take its place.
 	//
 	// At the same path the stricter rule wins (Deny, then Read, then
-	// Write), and a deeper path's rule wins over its parent's, on both
-	// platforms.
+	// Protect, then Write), and a deeper path's rule wins over its
+	// parent's, on both platforms: both translate the same rules.
 	Deny []string
 	// Dir is the working directory.
 	Dir string
@@ -190,27 +194,6 @@ var proxyKeys = []string{
 	"NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
 }
 
-// protectedUnder keeps the Protect paths that lie at or under a writable
-// root (at the same path the stricter rule wins, so one at the root holds
-// it read-only):
-// the rest are read-only already, and need no placeholder.
-func protectedUnder(protect, write []string) []string {
-	var out []string
-	for _, raw := range protect {
-		p := resolveMissing(raw)
-		for _, w := range write {
-			if under(p, w) {
-				if strings.HasSuffix(raw, "/") {
-					p += "/"
-				}
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	return out
-}
-
 // clean resolves symlinks in each path (Seatbelt matches resolved paths,
 // and a bind of a symlink binds its target), drops duplicates and sorts
 // parents before children, so that a child's rule lands on top of its
@@ -270,31 +253,6 @@ func exists(p string) bool {
 // under says whether p is root or lies under it.
 func under(p, root string) bool {
 	return p == root || root == "/" || strings.HasPrefix(p, root+"/")
-}
-
-// pins gives the directories between a protected path and the writable
-// root it lies in. Each must not be renamed or removed either, else the
-// run could move the protected path's parent aside, make a new one under
-// the old name and write a fresh file there: Linux makes each a mount
-// point (renaming one fails with EBUSY), macOS denies writes to each.
-func pins(protected []string, roots []string) []string {
-	var out []string
-	for _, p := range protected {
-		p = filepath.Clean(p)
-		var root string
-		for _, r := range roots {
-			if strings.HasPrefix(p, r+"/") && len(r) > len(root) {
-				root = r
-			}
-		}
-		if root == "" {
-			continue
-		}
-		for a := filepath.Dir(p); a != root && len(a) > len(root); a = filepath.Dir(a) {
-			out = append(out, a)
-		}
-	}
-	return out
 }
 
 // nameRegex turns a ProtectNames pattern into a regular expression over

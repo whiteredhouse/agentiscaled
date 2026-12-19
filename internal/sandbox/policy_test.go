@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -214,11 +215,32 @@ func TestPolicyCheck(t *testing.T) {
 	}
 }
 
-func TestProtectedUnderWriteOnly(t *testing.T) {
-	got := protectedUnder([]string{"/w/.git/config", "/w/.git/hooks/", "/r/.git/config", "/w"}, []string{"/w"})
-	want := []string{"/w/.git/config", "/w/.git/hooks/", "/w"}
-	if !slices.Equal(got, want) {
-		t.Errorf("got %q, want %q", got, want)
+func TestRulesKeepOnlyWhatHolds(t *testing.T) {
+	p := &Policy{
+		Read:    []string{"/r"},
+		Write:   []string{"/w", "/r/w"},
+		Deny:    []string{"/w/d", "/w/d/deeper", "/nowhere/d"},
+		Protect: []string{"/w/.git/config", "/w/.git/hooks/", "/r/.git/config", "/w", "/w/d/.git/config", "/w/.git/hooks/x"},
+	}
+	got := map[string]ruleKind{}
+	dirs := map[string]bool{}
+	for _, e := range newRules(p, nil, []planned{{"/r/w/.git", true}}).list() {
+		got[e.path] = e.kind
+		dirs[e.path] = e.dir
+	}
+	want := map[string]ruleKind{
+		"/r": ruleRead, "/w": ruleProtect, "/r/w": ruleWrite, "/w/d": ruleDeny, "/r/w/.git": ruleProtect,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if !dirs["/r/w/.git"] {
+		t.Error("a protected directory lost its slash")
+	}
+	p.Protect = []string{"/w/a/b/c/x", "/w/a/b/"}
+	rs := newRules(p, nil, nil)
+	if pins := rs.pins(); !slices.Equal(pins, []string{"/w/a"}) {
+		t.Errorf("pins %q, want only /w/a: /w/a/b holds what is under it", pins)
 	}
 }
 

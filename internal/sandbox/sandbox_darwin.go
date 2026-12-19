@@ -180,61 +180,22 @@ func (p *Policy) profile(ports []int) string {
 	w("(deny file-mount file-unmount)")
 	w(`(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.mapdb"))`)
 
-	// Read, write, protect and deny rules in one list, parents first:
-	// for the same operation the last matching rule wins, so a path's
-	// rule holds over its parent's, as a mount does on Linux. A read path
-	// refuses writes too, else a writable parent's allow would still hold
-	// under it. A protected path is kept only where the run may write,
-	// and there is read-only. At the same path the stricter rule wins.
-	const (
-		ruleWrite = iota
-		ruleProtect
-		ruleRead
-		ruleDeny
-	)
-	byPath := map[string]int{}
-	set := func(paths []string, kind int) {
-		for _, p := range clean(paths) {
-			if old, ok := byPath[p]; !ok || kind > old {
-				byPath[p] = kind
-			}
-		}
-	}
-	set(systemRead, ruleRead)
-	set(p.Read, ruleRead)
-	set(p.Write, ruleWrite)
-	set(p.Deny, ruleDeny)
-	write := clean(p.Write)
-	var protect []string
-	for _, r := range protectedUnder(p.Protect, write) {
-		r = strings.TrimSuffix(r, "/")
-		// The rule that holds it so far: a protected path under one
-		// that is read-only or hidden already is left out, as on Linux.
-		best, kind := "", -1
-		for q, k := range byPath {
-			if under(r, q) && len(q) >= len(best) {
-				best, kind = q, k
-			}
-		}
-		if kind == ruleWrite {
-			protect = append(protect, r)
-		}
-	}
-	set(protect, ruleProtect)
+	// The policy's rules, parents first: for the same operation the last
+	// matching rule wins, so a path's rule holds over its parent's, as a
+	// mount does on Linux. A read-only or protected path refuses writes
+	// too, else a writable parent's allow would still hold under it.
+	rs := newRules(p, systemRead, nil)
+	write := rs.write
+	list := rs.list()
 	var paths []string
-	for p := range byPath {
-		paths = append(paths, p)
+	for _, e := range list {
+		paths = append(paths, e.path)
 	}
-	sortByDepth(paths)
 	var denied []string
-	for _, r := range paths {
-		switch byPath[r] {
-		case ruleRead:
-			w("(allow file-read* (subpath %s))", sbplString(r))
-			w("(deny file-write* (subpath %s))", sbplString(r))
-		case ruleProtect:
-			// Read as its writable holder lets it, which at the same path
-			// it replaces.
+	for _, e := range list {
+		r := e.path
+		switch e.kind {
+		case ruleRead, ruleProtect:
 			w("(allow file-read* (subpath %s))", sbplString(r))
 			w("(deny file-write* (subpath %s))", sbplString(r))
 		case ruleWrite:
@@ -266,7 +227,7 @@ func (p *Policy) profile(ports []int) string {
 		// A path visible again under a denied one: its ancestors up to the
 		// denied one keep their names, so that a program can walk to it.
 		for _, d := range denied {
-			if byPath[r] != ruleDeny && strings.HasPrefix(r, d+"/") {
+			if e.kind != ruleDeny && strings.HasPrefix(r, d+"/") {
 				for a := filepath.Dir(r); len(a) >= len(d); a = filepath.Dir(a) {
 					w("(allow file-read-metadata (literal %s))", sbplString(a))
 				}
@@ -277,7 +238,7 @@ func (p *Policy) profile(ports []int) string {
 	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
 	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
 	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
-	for _, a := range clean(pins(protect, write)) {
+	for _, a := range rs.pins() {
 		w("(deny file-write* (literal %s))", sbplString(a))
 	}
 	for _, n := range p.ProtectNames {
@@ -330,3 +291,6 @@ func heldPlaceholder(string) bool { return false }
 func sbplRegex(re string) string {
 	return `#"` + strings.ReplaceAll(re, `"`, `\"`) + `"`
 }
+
+// Recover has nothing to do here: this platform makes no placeholders.
+func Recover(string) error { return nil }
