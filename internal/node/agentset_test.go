@@ -863,6 +863,62 @@ func TestAgentNetworkSetting(t *testing.T) {
 	}
 }
 
+// A change that stops an agent taking channel events says so, since the
+// console's rules for it then send it nothing; one that keeps it says nothing.
+func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	// The isolated agent's own Codex sign-in.
+	write(t, filepath.Join(agentStateDir(def, "helper"), "profile", "auth.json"), "{}")
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-owner-config=false", "-network=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); !takesTriggers(s.Agents[0]) {
+		t.Fatalf("an isolated codex agent without the network takes no events: %+v", s.Agents[0])
+	}
+	var out bytes.Buffer
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-dir-skills=false"}, &out); err != nil {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	if strings.Contains(out.String(), "no longer") {
+		t.Errorf("a change that keeps events:\n%s", &out)
+	}
+	out.Reset()
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-network"}, &out); err != nil {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	// The node runs in the foreground and is not running, so the change
+	// applies when it next starts.
+	if !strings.Contains(out.String(), `Agent "helper" will no longer take GitHub or Slack events when the node next starts`) {
+		t.Errorf("a change that stops events when the node next starts:\n%s", &out)
+	}
+}
+
+// The note names only the channels an agent lost, and none when it lost
+// none; until the node serves the change, it says the agent stops then.
+func TestLostTriggersNote(t *testing.T) {
+	both := []string{triggerGitHub, triggerSlack}
+	for _, tc := range []struct {
+		before, after []string
+		want, not     string
+	}{
+		{both, both, "", ""},
+		{nil, both, "", ""},
+		{both, nil, "no longer takes GitHub or Slack events", ""},
+		{both, []string{triggerSlack}, "no longer takes GitHub events", "Slack"},
+		{both, []string{triggerGitHub}, "Its Slack rules", "GitHub"},
+	} {
+		got := lostTriggersNote("helper", tc.before, tc.after, true)
+		if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) || tc.not != "" && strings.Contains(got, tc.not) {
+			t.Errorf("%v -> %v: %q, want %q without %q", tc.before, tc.after, got, tc.want, tc.not)
+		}
+	}
+	later := lostTriggersNote("helper", both, []string{triggerSlack}, false)
+	if !strings.Contains(later, `Agent "helper" will no longer take GitHub events when the node next starts`) || strings.Contains(later, "no longer takes") || strings.Contains(later, "Slack") {
+		t.Errorf("before the node serves the change: %q", later)
+	}
+}
+
 // -model is saved with the agent, which agent list shows, and agent set
 // changes or clears it; a runtime that cannot take one refuses it
 // (RT-CFG-4).

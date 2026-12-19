@@ -562,7 +562,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	s.id = a.UID
-	s.takesTriggers = takesTriggers(*a)
+	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description

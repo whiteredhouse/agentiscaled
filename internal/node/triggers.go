@@ -107,21 +107,35 @@ type triggerAgent struct {
 	Name string
 	// Busy says the agent runs a task, so it would refuse another now.
 	Busy bool
+	// Sources are the trigger sources whose events it takes (triggersOf).
+	Sources []string
 }
 
-// takesTriggers reports whether the node lets agent a take trigger events,
-// which the owner routes to it from the console (Settings > GitHub). A
-// trigger's task is written by people outside the node and its answer is
-// posted unattended, so only an agent that runs it read-only and confined
-// to its own directory, with none of the owner's tools, MCP servers or
-// sign-ins, and that calls no other agent, takes them: a codex or claude
-// agent (not over ACP) with the isolated configuration
-// (-owner-config=false), the only runtimes whose isolated configuration is
-// read-only, without the network (-network=false). The console names it by
-// its ID in the network, so an agent saved before IDs takes none until it
-// has one.
+// triggersOf are the trigger sources whose events the node lets agent a
+// take, which the owner routes to it from the console (Channels), or none.
+// A trigger's task is written by people outside the node and its answer is
+// posted unattended, so only an agent with its own configuration
+// (-owner-config=false), not over ACP and without the network
+// (-network=false), takes any, and only the sources whose rules its runtime
+// meets (channelRules, runtimeRules). The console names the agent by its ID
+// in the network, so an agent saved before IDs takes none until it has one.
+func triggersOf(a agentConfig) []string {
+	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" {
+		return nil
+	}
+	var sources []string
+	for _, source := range triggerSources {
+		if runtimeMeets(a.Runtime, channelRules[source]) {
+			sources = append(sources, source)
+		}
+	}
+	return sources
+}
+
+// takesTriggers reports whether the node lets agent a take the events of
+// any trigger source (triggersOf).
 func takesTriggers(a agentConfig) bool {
-	return (a.Runtime == "codex" || a.Runtime == "claude") && !a.ACP && !a.policy().OwnerConfig && a.NoNetwork && a.UID != ""
+	return len(triggersOf(a)) > 0
 }
 
 // --- The control service's inbox ---
@@ -925,10 +939,11 @@ func (h *agentHost) triggerAgents() []triggerAgent {
 	defer h.mu.RUnlock()
 	var out []triggerAgent
 	for _, r := range h.running {
-		if !takesTriggers(r.saved) || r.svc.drain() != nil {
+		sources := triggersOf(r.saved)
+		if len(sources) == 0 || r.svc.drain() != nil {
 			continue
 		}
-		out = append(out, triggerAgent{ID: r.saved.UID, Name: r.Name, Busy: r.svc.busy()})
+		out = append(out, triggerAgent{ID: r.saved.UID, Name: r.Name, Busy: r.svc.busy(), Sources: sources})
 	}
 	return out
 }

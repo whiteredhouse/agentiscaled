@@ -891,7 +891,11 @@ func TestTriggerTasksNeedTheAgentToTakeThem(t *testing.T) {
 	if refused := h.await(t, task.ID, a2a.TaskStateRejected); !strings.Contains(statusText(refused), "takes no trigger events") {
 		t.Fatalf("%q", statusText(refused))
 	}
-	h.svc.takesTriggers = true
+	// An agent that takes only Slack's events refuses a GitHub one.
+	h.svc.triggers = []string{triggerSlack}
+	task = h.send(t, "", "review", trigger("uid-1"))
+	h.await(t, task.ID, a2a.TaskStateRejected)
+	h.svc.triggers = triggerSources
 	for _, id := range []any{"uid-2", "", nil, 7} {
 		task := h.send(t, "", "review", trigger(id))
 		h.await(t, task.ID, a2a.TaskStateRejected)
