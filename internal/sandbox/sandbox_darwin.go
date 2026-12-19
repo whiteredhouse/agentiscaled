@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -179,13 +180,15 @@ func (p *Policy) profile(ports []int) string {
 	w("(deny file-mount file-unmount)")
 	w(`(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.mapdb"))`)
 
-	// Read, write and deny rules in one list, parents first: for the same
-	// operation the last matching rule wins, so a path's rule holds over
-	// its parent's, as a mount does on Linux. A read path refuses writes
-	// too, else a writable parent's allow would still hold under it. At
-	// the same path the stricter rule wins.
+	// Read, write, protect and deny rules in one list, parents first:
+	// for the same operation the last matching rule wins, so a path's
+	// rule holds over its parent's, as a mount does on Linux. A read path
+	// refuses writes too, else a writable parent's allow would still hold
+	// under it. A protected path only refuses writes, and only under a
+	// path the run may write. At the same path the stricter rule wins.
 	const (
 		ruleWrite = iota
+		ruleProtect
 		ruleRead
 		ruleDeny
 	)
@@ -201,6 +204,23 @@ func (p *Policy) profile(ports []int) string {
 	set(p.Read, ruleRead)
 	set(p.Write, ruleWrite)
 	set(p.Deny, ruleDeny)
+	write := clean(p.Write)
+	var protect []string
+	for _, r := range protectedUnder(p.Protect, write) {
+		r = strings.TrimSuffix(r, "/")
+		// The rule that holds it so far: a protected path under one
+		// that is read-only or hidden already is left out, as on Linux.
+		best, kind := "", -1
+		for q, k := range byPath {
+			if under(r, q) && len(q) >= len(best) {
+				best, kind = q, k
+			}
+		}
+		if kind == ruleWrite {
+			protect = append(protect, r)
+		}
+	}
+	set(protect, ruleProtect)
 	var paths []string
 	for p := range byPath {
 		paths = append(paths, p)
@@ -212,8 +232,22 @@ func (p *Policy) profile(ports []int) string {
 		case ruleRead:
 			w("(allow file-read* (subpath %s))", sbplString(r))
 			w("(deny file-write* (subpath %s))", sbplString(r))
+		case ruleProtect:
+			w("(deny file-write* (subpath %s))", sbplString(r))
 		case ruleWrite:
 			w("(allow file-read* file-write* (subpath %s))", sbplString(r))
+			// Refinements of this path's own rule, so that every deeper
+			// path's rule, which comes later, still holds over them.
+			for _, base := range doubleStarBases(p.ProtectNames) {
+				re := "^" + regexp.QuoteMeta(r) + "/" + nameRegex(base) + "/"
+				// Under a "**" prefix, such as .git/modules/**, Git's
+				// objects, refs, index and logs stay writable: what is
+				// refused is making or moving in a directory, which could
+				// bring a configuration with it, except inside objects,
+				// refs and logs, where Git makes its own.
+				w("(deny file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(re+".+$"))
+				w("(allow file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(re+"(.+/)?(objects|refs|logs)/.+$"))
+			}
 		case ruleDeny:
 			w("(deny file-read* file-write* (subpath %s))", sbplString(r))
 			denied = append(denied, r)
@@ -221,7 +255,7 @@ func (p *Policy) profile(ports []int) string {
 		// A path visible again under a denied one: its ancestors up to the
 		// denied one keep their names, so that a program can walk to it.
 		for _, d := range denied {
-			if byPath[r] != ruleDeny && strings.HasPrefix(r, d+"/") {
+			if byPath[r] != ruleDeny && byPath[r] != ruleProtect && strings.HasPrefix(r, d+"/") {
 				for a := filepath.Dir(r); len(a) >= len(d); a = filepath.Dir(a) {
 					w("(allow file-read-metadata (literal %s))", sbplString(a))
 				}
@@ -232,18 +266,9 @@ func (p *Policy) profile(ports []int) string {
 	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
 	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
 	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
-	write := clean(p.Write)
-	var protect []string
-	for _, r := range protectedUnder(p.Protect, write) {
-		protect = append(protect, strings.TrimSuffix(r, "/"))
-	}
-	for _, r := range protect {
-		w("(deny file-write* (subpath %s))", sbplString(r))
-	}
 	for _, a := range clean(pins(protect, write)) {
 		w("(deny file-write* (literal %s))", sbplString(a))
 	}
-	emitted := map[string]bool{}
 	for _, n := range p.ProtectNames {
 		parts := strings.Split(strings.Trim(n, "/"), "/")
 		for _, root := range write {
@@ -252,18 +277,7 @@ func (p *Policy) profile(ports []int) string {
 			// directory could be swapped in or out under the name.
 			for i := range parts {
 				if parts[i] == "**" {
-					// Under a "**" prefix, such as .git/modules/**, Git's
-					// objects, refs, index and logs stay writable: what is
-					// refused is making or moving in a directory, which
-					// could bring a configuration with it, except inside
-					// objects, refs and logs, where Git makes its own.
-					base := "^" + regexp.QuoteMeta(root) + "/" + nameRegex(strings.Join(parts[:i], "/")) + "/"
-					if !emitted[base] {
-						emitted[base] = true
-						w("(deny file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(base+".+$"))
-						w("(allow file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(base+"(.+/)?(objects|refs|logs)/.+$"))
-					}
-					continue
+					continue // held with the writable path's rule
 				}
 				re := "^" + regexp.QuoteMeta(root) + "/" + nameRegex(strings.Join(parts[:i+1], "/"))
 				if i == len(parts)-1 {
@@ -280,6 +294,27 @@ func (p *Policy) profile(ports []int) string {
 	}
 	return b.String()
 }
+
+// doubleStarBases are the prefixes of the ProtectNames patterns that end
+// before a "**" segment, such as .git/modules, each once.
+func doubleStarBases(names []string) []string {
+	var out []string
+	for _, n := range names {
+		parts := strings.Split(strings.Trim(n, "/"), "/")
+		for i, part := range parts {
+			if part == "**" && i > 0 {
+				if b := strings.Join(parts[:i], "/"); !slices.Contains(out, b) {
+					out = append(out, b)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// heldPlaceholder is false: Seatbelt refuses a missing path itself, so
+// macOS makes no placeholders.
+func heldPlaceholder(string) bool { return false }
 
 func sbplRegex(re string) string {
 	return `#"` + strings.ReplaceAll(re, `"`, `\"`) + `"`

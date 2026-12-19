@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"io/fs"
+	mathrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -262,14 +265,14 @@ func TestPlaceholderHeldByEveryRun(t *testing.T) {
 	}
 }
 
-// TestDenyMissingAtStartHeld: a denied path that isn't there when the run
-// starts stays hidden when it is made during the run.
+// TestDenyMissingAtStartHeld: a denied directory that isn't there when the
+// run starts stays hidden when it is made during the run.
 func TestDenyMissingAtStartHeld(t *testing.T) {
 	f := setup(t)
 	parent := realDir(t)
 	later := filepath.Join(parent, "later")
 	f.p.Read = []string{parent}
-	f.p.Deny = []string{later}
+	f.p.Deny = []string{later + "/"}
 	r, cmd := start(t, f.p, "/bin/sh", "-c", fmt.Sprintf(`sleep 1; cat %q/secret 2>&1 || echo hidden`, later))
 	var out syncBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -594,5 +597,218 @@ echo ok`)
 	if runtime.GOOS == "darwin" {
 		refused(t, f.p, "make a new submodule Git directory", `mkdir .git/modules/evil`)
 		refused(t, f.p, "move a directory in beside the submodule's data", `mkdir -p evil && echo "[core]" > evil/config && mv evil `+m+`/evil`)
+	}
+}
+
+// TestSubmoduleDataUnderStricterRules: Git's own directories in a
+// submodule's Git directory are writable only where the run may write:
+// under a read-only or denied path there, nothing is made.
+func TestSubmoduleDataUnderStricterRules(t *testing.T) {
+	f := setup(t)
+	lib := realDir(t)
+	git(t, lib, "init", "-q")
+	git(t, lib, "commit", "-q", "--allow-empty", "-m", "x")
+	git(t, f.work, "submodule", "add", "-q", lib, "vendor/lib")
+	f.p.Protect, f.p.ProtectNames = gitProtection(t, f.work, f.home)
+	m := filepath.Join(f.work, ".git", "modules", "vendor", "lib")
+	f.p.Read = []string{filepath.Join(m, "objects")}
+	f.p.Deny = []string{filepath.Join(m, "refs")}
+	refused(t, f.p, "make a directory in read-only objects", `mkdir `+filepath.Join(m, "objects", "zz"))
+	refused(t, f.p, "make a directory in denied refs", `mkdir `+filepath.Join(m, "refs", "zz"))
+	if _, err := os.Lstat(filepath.Join(m, "objects", "zz")); err == nil {
+		t.Error("a directory was made in read-only objects")
+	}
+	out, code := sh(t, f.p, `mkdir `+filepath.Join(m, "logs", "zz")+` && echo ok`)
+	if code != 0 || !strings.HasSuffix(out, "ok\n") {
+		t.Errorf("Git's logs, still writable: %d %q", code, out)
+	}
+}
+
+// TestMissingDenialsMakeNothingTheyNeedNot: a missing denied path not named
+// as a directory is refused where the run could see it once made, rather
+// than taken by a placeholder that would stop the service that makes it;
+// under a path hidden already it needs nothing. A protected path under a
+// read-only one gets no placeholder, and the host is left as it was.
+func TestMissingDenialsMakeNothingTheyNeedNot(t *testing.T) {
+	f := setup(t)
+	parent := realDir(t)
+	data := filepath.Join(parent, "data")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ro := filepath.Join(f.work, "ro")
+	if err := os.Mkdir(ro, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.p.Read = []string{parent, ro}
+	f.p.Deny = []string{filepath.Join(parent, "node.sock")}
+	if r, err := f.p.Prepare(); err == nil {
+		r.Close()
+		if runtime.GOOS == "linux" {
+			t.Error("a missing denied socket the run could see was accepted")
+		}
+	}
+	f.p.Deny = []string{data + "/", filepath.Join(data, "node.sock")}
+	f.p.Protect = append(f.p.Protect, filepath.Join(ro, "missing", ".git", "config"))
+	r, err := f.p.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	for _, p := range []string{filepath.Join(data, "node.sock"), filepath.Join(ro, "missing"), filepath.Join(parent, "node.sock")} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("%s was made", p)
+		}
+	}
+}
+
+// TestGitProtectionBesideAnotherRun: another run's placeholder for a
+// missing .git is no repository to Git discovery, so a second run in the
+// same directory still prepares.
+func TestGitProtectionBesideAnotherRun(t *testing.T) {
+	need(t)
+	dir := realDir(t)
+	protect, names := gitProtection(t, dir, "")
+	p := &Policy{Write: []string{dir}, Protect: protect, ProtectNames: names, Dir: dir}
+	first, err := p.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	again, _ := gitProtection(t, dir, "")
+	if !slices.Contains(again, filepath.Join(dir, ".git", "config")) {
+		t.Errorf("second discovery: %q", again)
+	}
+	second, err := (&Policy{Write: []string{dir}, Protect: again, ProtectNames: names, Dir: dir}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Close()
+}
+
+// modelAccess is what the policy says of path at the run's start, the one
+// precedence both platforms hold: the deepest rule whose path holds it,
+// the stricter one at the same path (Deny, then Read, then Write), and,
+// where that rule is Write, a protected path at or under it read-only.
+func modelAccess(p *Policy, path string) (read, write bool) {
+	best, kind := "", -1
+	consider := func(paths []string, k int) {
+		for _, q := range paths {
+			q = resolveMissing(strings.TrimSuffix(q, "/"))
+			if under(path, q) && (len(q) > len(best) || (len(q) == len(best) && k > kind)) {
+				best, kind = q, k
+			}
+		}
+	}
+	const (
+		write_ = iota
+		read_
+		deny_
+	)
+	consider(p.Write, write_)
+	consider(p.Read, read_)
+	consider(p.Deny, deny_)
+	switch kind {
+	case -1, deny_:
+		return false, false
+	case read_:
+		return true, false
+	}
+	for _, q := range p.Protect {
+		q = resolveMissing(strings.TrimSuffix(q, "/"))
+		if under(path, q) && len(q) >= len(best) {
+			return true, false
+		}
+	}
+	return true, true
+}
+
+// TestPoliciesMatchTheModel builds random overlapping policies over one
+// tree and checks, in a real run of each, that every file reads and
+// writes, and every directory takes a new file, exactly as modelAccess
+// says, and that the host is left as it was apart from what the run was
+// let write. It holds the Linux mount plan and the macOS profile to the
+// same model.
+func TestPoliciesMatchTheModel(t *testing.T) {
+	need(t)
+	seed := time.Now().UnixNano()
+	if s := os.Getenv("AGENTISCALE_TEST_SANDBOX_SEED"); s != "" {
+		fmt.Sscan(s, &seed)
+	}
+	t.Logf("seed %d (AGENTISCALE_TEST_SANDBOX_SEED)", seed)
+	rng := mathrand.New(mathrand.NewSource(seed))
+	root := realDir(t)
+	dirs := []string{"a", "a/b", "a/b/c", "a/d", "e", "e/f"}
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(root, d, "x"), "content\n")
+	}
+	pick := func(n int) []string {
+		var out []string
+		for i := 0; i < n; i++ {
+			out = append(out, filepath.Join(root, dirs[rng.Intn(len(dirs))]))
+		}
+		return out
+	}
+	listing := func() []string {
+		var out []string
+		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			out = append(out, p)
+			return nil
+		})
+		return out
+	}
+	runs := 24
+	if testing.Short() {
+		runs = 6
+	}
+	for i := 0; i < runs; i++ {
+		p := &Policy{Read: pick(rng.Intn(3)), Write: append([]string{root}, pick(rng.Intn(3))...), Deny: pick(rng.Intn(3))}
+		if rng.Intn(2) == 0 {
+			p.Write = p.Write[1:]
+			p.Read = append(p.Read, root)
+		}
+		for _, d := range pick(rng.Intn(3)) {
+			if rng.Intn(2) == 0 {
+				p.Protect = append(p.Protect, d+"/")
+			} else {
+				p.Protect = append(p.Protect, filepath.Join(d, "x"))
+			}
+		}
+		if p.check() != nil {
+			continue
+		}
+		var script strings.Builder
+		for _, d := range dirs {
+			dir := filepath.Join(root, d)
+			fmt.Fprintf(&script, "grep -q content %q 2>/dev/null && echo 'R %s'\n", filepath.Join(dir, "x"), d)
+			fmt.Fprintf(&script, "echo w >> %q 2>/dev/null && echo 'W %s'\n", filepath.Join(dir, "x"), d)
+			fmt.Fprintf(&script, "touch %q 2>/dev/null && echo 'C %s'\n", filepath.Join(dir, "new"), d)
+			fmt.Fprintf(&script, "rm -f %q 2>/dev/null\n", filepath.Join(dir, "new"))
+		}
+		before := listing()
+		out, _ := sh(t, p, script.String())
+		got := map[string]bool{}
+		for _, l := range strings.Split(out, "\n") {
+			got[l] = true
+		}
+		for _, d := range dirs {
+			dir := filepath.Join(root, d)
+			fr, fw := modelAccess(p, filepath.Join(dir, "x"))
+			_, dw := modelAccess(p, filepath.Join(dir, "new"))
+			for _, c := range []struct {
+				op   string
+				want bool
+			}{{"R", fr}, {"W", fw}, {"C", dw}} {
+				if got[c.op+" "+d] != c.want {
+					t.Errorf("policy %d %+v: %s %s: got %v, model %v", i, *p, c.op, d, got[c.op+" "+d], c.want)
+				}
+			}
+		}
+		if after := listing(); !slices.Equal(before, after) {
+			t.Errorf("policy %d %+v: the host changed:\nbefore %q\nafter  %q", i, *p, before, after)
+		}
 	}
 }

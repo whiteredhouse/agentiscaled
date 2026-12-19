@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -318,9 +319,11 @@ func (p *Policy) Prepare() (*Run, error) {
 // nothing bound later undoes one bound earlier: the system's directories
 // and Read read-only, Write writable, Deny hidden (a Read or Write path
 // under it visible again), and, under each writable path, the protected
-// paths read-only and the directories between them and it pinned. A
-// protected path or pin under a path that is read-only or hidden already
-// is left out, so that it can't bring back what that path hides.
+// paths read-only and the directories between them and it pinned. The
+// plan is filtered before anything is made on the host: a denial under a
+// path hidden already, and a protected path or pin under one that is
+// read-only or hidden, are left out, and only then do the paths left that
+// are missing get placeholders.
 func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
 	kinds := map[string]int{}
 	set := func(path string, kind int) {
@@ -337,51 +340,67 @@ func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
 	for _, m := range write {
 		set(m, mountWrite)
 	}
-	visible := append(append(append([]string{}, system...), read...), write...)
-	for _, d := range clean(p.Deny) {
-		// Only what the run could otherwise see needs covering.
-		seen := false
-		for _, v := range visible {
-			if under(d, v) {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			continue
-		}
-		// A denied path that isn't there yet gets a placeholder, so
-		// that what is made there during the run stays hidden too.
-		top, err := r.placeholder(d, true)
-		if err != nil {
-			return nil, fmt.Errorf("sandbox: placeholder for denied %s: %w", d, err)
-		}
-		set(top, mountDeny)
-	}
-	// The rule that holds a path: that of its nearest planned ancestor.
-	holder := func(path string) int {
+	// holder is the rule that holds a path: its nearest planned
+	// ancestor's, or its own; false where nothing makes it visible.
+	holder := func(path string) (int, bool) {
 		best, kind := "", -1
 		for q, k := range kinds {
-			if under(path, q) && len(q) > len(best) {
+			if under(path, q) && len(q) >= len(best) {
 				best, kind = q, k
 			}
 		}
-		return kind
+		return kind, kind >= 0
 	}
-	protect, err := r.protect(p, write)
+	for _, d := range denied(p.Deny) {
+		if k, seen := holder(d.path); !seen || k == mountDeny {
+			continue // invisible, or hidden already
+		}
+		there, err := present(d.path)
+		if err != nil {
+			return nil, err
+		}
+		if there {
+			set(d.path, mountDeny)
+			continue
+		}
+		// A missing denied path the run could see once it is made:
+		// only one the caller names as a directory gets a
+		// placeholder, so that whatever is made there stays hidden;
+		// any other would take the place of a file or socket a
+		// service is to make.
+		if !d.dir {
+			return nil, fmt.Errorf("sandbox: denied %s isn't there, and the run would see it once it is made: deny it as a directory (%s/) to hold its place, or deny what holds it", d.path, d.path)
+		}
+		top, err := r.placeholder(d.path, true)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: placeholder for denied %s: %w", d.path, err)
+		}
+		set(top, mountDeny)
+	}
+	candidates, err := protectCandidates(p, write)
 	if err != nil {
 		return nil, err
 	}
+	var protect []string
+	for _, c := range candidates {
+		if k, _ := holder(c.path); k != mountWrite {
+			continue // read-only or hidden already
+		}
+		top, err := r.placeholder(c.path, c.dir)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: placeholder for %s: %w", c.path, err)
+		}
+		protect = append(protect, top)
+	}
+	protect = clean(protect)
 	var extra []mount
 	for _, m := range clean(pins(protect, write)) {
-		if holder(m) == mountWrite {
+		if k, _ := holder(m); k == mountWrite {
 			extra = append(extra, mount{m, mountWrite})
 		}
 	}
 	for _, m := range protect {
-		if holder(m) == mountWrite {
-			extra = append(extra, mount{m, mountRead})
-		}
+		extra = append(extra, mount{m, mountRead})
 	}
 	for _, m := range extra {
 		set(m.path, m.kind)
@@ -396,6 +415,28 @@ func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
 		out[i] = mount{path, kinds[path]}
 	}
 	return out, nil
+}
+
+// planned is a path the plan holds, and whether the caller named it as a
+// directory (a trailing slash).
+type planned struct {
+	path string
+	dir  bool
+}
+
+// denied is the Deny list resolved, parents first.
+func denied(deny []string) []planned {
+	var out []planned
+	seen := map[string]bool{}
+	for _, raw := range deny {
+		p := resolveMissing(raw)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, planned{p, strings.HasSuffix(raw, "/")})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return depth(out[i].path) < depth(out[j].path) })
+	return out
 }
 
 // Command gives the command that runs argv inside the run's sandbox, with
@@ -427,42 +468,48 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-// protect gives the paths to bind read-only on top of the writable ones.
-// A Protect path that does not exist yet gets an empty placeholder (its
-// highest missing ancestor, so a missing .git stays missing as a whole),
-// removed once no run holds it and it is still empty. ProtectNames are
-// matched against what exists now.
-func (r *Run) protect(p *Policy, write []string) ([]string, error) {
-	var out []string
+// protectCandidates are the paths to hold read-only on top of the
+// writable ones: the Protect paths under a writable root, and what exists
+// now under one that a ProtectNames pattern matches. Nothing is made yet:
+// a missing Protect path gets its placeholder from plan, once plan has
+// kept it. A directory the walk can't read is an error, since a name in it
+// could not be held.
+func protectCandidates(p *Policy, write []string) ([]planned, error) {
+	var out []planned
 	for _, raw := range protectedUnder(p.Protect, write) {
-		dir := strings.HasSuffix(raw, "/")
-		top, err := r.placeholder(strings.TrimSuffix(raw, "/"), dir)
-		if err != nil {
-			return nil, fmt.Errorf("sandbox: placeholder for %s: %w", raw, err)
-		}
-		out = append(out, top)
+		out = append(out, planned{strings.TrimSuffix(raw, "/"), strings.HasSuffix(raw, "/")})
 	}
-	if len(p.ProtectNames) > 0 {
-		for _, w := range write {
-			filepath.WalkDir(w, func(path string, d fs.DirEntry, err error) error {
-				if err != nil || path == w {
+	if len(p.ProtectNames) == 0 {
+		return out, nil
+	}
+	for _, w := range write {
+		err := filepath.WalkDir(w, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					return nil // gone since it was listed
+				}
+				return err
+			}
+			if path == w {
+				return nil
+			}
+			rel := strings.TrimPrefix(path, w+"/")
+			for _, n := range p.ProtectNames {
+				if matchesName(rel, n) {
+					out = append(out, planned{path, d.IsDir()})
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
 					return nil
 				}
-				rel := strings.TrimPrefix(path, w+"/")
-				for _, n := range p.ProtectNames {
-					if matchesName(rel, n) {
-						out = append(out, path)
-						if d.IsDir() {
-							return filepath.SkipDir
-						}
-						return nil
-					}
-				}
-				return nil
-			})
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: protected names under %s: %w", w, err)
 		}
 	}
-	return clean(out), nil
+	return out, nil
 }
 
 // placeholders are the empty files and directories this process's runs
@@ -474,6 +521,14 @@ var placeholders = struct {
 	sync.Mutex
 	held map[string]int
 }{held: map[string]int{}}
+
+// heldPlaceholder says whether path is a placeholder a run of this
+// process holds: to the runs, a path that isn't there.
+func heldPlaceholder(path string) bool {
+	placeholders.Lock()
+	defer placeholders.Unlock()
+	return placeholders.held[path] > 0
+}
 
 // placeholder is the path to mount over to hold path, which the run then
 // holds until Close: path itself if it is there, else its highest missing
