@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -125,13 +126,19 @@ func (p *Policy) Prepare() (*Run, error) {
 // any it has. argv[0] must be an absolute path. A run may give any number
 // of commands, one after another or together.
 func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
+	return r.CommandContext(context.Background(), env, argv...)
+}
+
+// CommandContext is Command, killed as exec.CommandContext kills when ctx
+// is done.
+func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) (*exec.Cmd, error) {
 	if err := checkArgv(argv); err != nil {
 		return nil, err
 	}
 	if r.proxyEnv != nil {
 		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)
 	}
-	cmd := exec.Command(sandboxExec, append([]string{"-p", r.Profile, "--"}, argv...)...)
+	cmd := exec.CommandContext(ctx, sandboxExec, append([]string{"-p", r.Profile, "--"}, argv...)...)
 	cmd.Env = append([]string{}, env...)
 	cmd.Dir = r.dir
 	return cmd, nil

@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,11 +21,12 @@ import (
 //
 // Counting. Each placeholder counts the runs that mount it, as a denied
 // or protected path, or as any other path a run mounts (read-only,
-// writable or pinned). It is removed only when the count is back to zero
-// and every run that mounted it has stopped (Run.Close), and only while
-// it is still as made: empty, and the same file.
+// writable or pinned). A run leaves the counts only once each of its
+// sandboxes is seen to stop (sandboxes_linux.go); a run that isn't keeps
+// its counts. A placeholder is removed only when nobody counts it, and
+// only while it is still as made: empty, and the same file.
 //
-// Recording. The owner's journal, placeholders.json in its directory,
+// Recording. The owner's journal, journal.json in its directory,
 // records each placeholder it makes: the path it holds, the temporary name
 // it is made under and, once made, its file identity. The journal is
 // replaced whole (written aside, then renamed), so it is the old one or
@@ -36,13 +38,17 @@ import (
 //  3. record T's identity: T, recorded by name and identity.
 //  4. rename T to P, never over anything: P, recorded by identity.
 //
-// A failed step undoes the ones before it; what it can't undo, the record
-// still names.
+// A failed step undoes the ones before it. Its record goes only once
+// nothing it names is left as made; else it stays, for a later close or
+// start.
 //
-// Recovering. Recover, at the owner's start, removes what each record
-// names that is still as made, and keeps the record of any it can't, for
-// the next close or start. A record whose file is gone, replaced or has
-// something in it names no placeholder any more and goes.
+// Recovering. Recover, at the owner's start, first stops the sandboxes
+// the journal records (sandboxes_linux.go). Once none runs, it removes
+// what each placeholder record names that is still as made, and keeps
+// the record of any it can't, for the next close or start; while one may
+// still run, it removes nothing and holds every recorded placeholder. A
+// record whose file is gone, replaced or has something in it names no
+// placeholder any more and goes.
 var placeholders = map[string]*placeholder{} // by temporary name; owner held
 
 type placeholder struct {
@@ -89,50 +95,76 @@ func Recover(dir string) error {
 			return fmt.Errorf("sandbox: runs still hold placeholders recorded in %s", owner.dir)
 		}
 	}
+	if len(running) > 0 {
+		return fmt.Errorf("sandbox: sandboxes recorded in %s may still run", owner.dir)
+	}
 	if err := claim(dir); err != nil {
 		return err
 	}
 	clear(placeholders)
-	recs, err := readJournal(journalPath())
+	j, err := readJournal(journalPath())
 	if err != nil {
 		// What is on the host is unknown: no run until it is readable.
 		owner.lock.Close()
 		owner.dir, owner.lock = "", nil
 		return err
 	}
-	for _, rec := range recs {
-		if settle(rec) != settled {
+	deadline := time.Now().Add(stopWait)
+	for _, p := range j.Sandboxes {
+		if !recordedGone(p, deadline) {
+			running[p] = true
+		}
+	}
+	for _, rec := range j.Placeholders {
+		switch {
+		case len(running) > 0:
+			// A sandbox that may mount it still runs: held, for a
+			// later start.
+			placeholders[rec.Temp] = &placeholder{rec: rec, runs: 1}
+		case settle(rec) != settled:
 			placeholders[rec.Temp] = &placeholder{rec: rec}
 		}
 	}
 	return writeJournal()
 }
 
-func journalPath() string { return filepath.Join(owner.dir, "placeholders.json") }
+func journalPath() string { return filepath.Join(owner.dir, "journal.json") }
 
-func readJournal(name string) ([]record, error) {
-	b, err := os.ReadFile(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("sandbox: placeholder journal: %w", err)
-	}
-	var recs []record
-	if err := json.Unmarshal(b, &recs); err != nil {
-		return nil, fmt.Errorf("sandbox: placeholder journal %s: %w", name, err)
-	}
-	return recs, nil
+// journal is what the owner records in its directory.
+type journal struct {
+	Placeholders []record  `json:"placeholders"`
+	Sandboxes    []process `json:"sandboxes"`
 }
 
-// writeJournal replaces the journal with the placeholders recorded:
-// written aside, then renamed over it; owner held.
-func writeJournal() error {
-	recs := []record{}
-	for _, ph := range placeholders {
-		recs = append(recs, ph.rec)
+func readJournal(name string) (journal, error) {
+	var j journal
+	b, err := os.ReadFile(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return j, nil
 	}
-	b, _ := json.Marshal(recs)
+	if err != nil {
+		return j, fmt.Errorf("sandbox: journal: %w", err)
+	}
+	if err := json.Unmarshal(b, &j); err != nil {
+		return j, fmt.Errorf("sandbox: journal %s: %w", name, err)
+	}
+	return j, nil
+}
+
+// writeJournal replaces the journal with the placeholders and sandboxes
+// recorded: written aside, then renamed over it; owner held.
+func writeJournal() error {
+	if owner.lock == nil {
+		return errNotOwner
+	}
+	j := journal{Placeholders: []record{}, Sandboxes: []process{}}
+	for _, ph := range placeholders {
+		j.Placeholders = append(j.Placeholders, ph.rec)
+	}
+	for p := range running {
+		j.Sandboxes = append(j.Sandboxes, p)
+	}
+	b, _ := json.Marshal(j)
 	name := journalPath()
 	tmp := name + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
@@ -150,7 +182,7 @@ func writeJournal() error {
 	}
 	if err != nil {
 		os.Remove(tmp)
-		return fmt.Errorf("sandbox: placeholder journal: %w", err)
+		return fmt.Errorf("sandbox: journal: %w", err)
 	}
 	return nil
 }
@@ -184,6 +216,9 @@ var errWouldMake = errors.New("missing")
 func (r *Run) hold(path string, dir, mayMake bool) (string, error) {
 	owner.Lock()
 	defer owner.Unlock()
+	if owner.lock == nil {
+		return "", errNotOwner
+	}
 	missing := func(q string) (bool, error) {
 		ph, err := placeholderAt(q)
 		if err != nil {
@@ -257,9 +292,10 @@ func makePlaceholder(top string, dir bool) (*placeholder, error) {
 	rand.Read(b)
 	ph := &placeholder{rec: record{Path: top, Temp: filepath.Join(filepath.Dir(top), ".agentiscale-placeholder-"+hex.EncodeToString(b))}}
 	undo := func(err error) (*placeholder, error) {
-		os.Remove(ph.rec.Temp)
-		delete(placeholders, ph.rec.Temp)
-		writeJournal() // else the record stays, naming nothing
+		if settle(ph.rec) == settled {
+			delete(placeholders, ph.rec.Temp)
+			writeJournal() // else the record stays, naming nothing
+		} // else it stays, for a later close or start
 		return nil, err
 	}
 	placeholders[ph.rec.Temp] = ph
@@ -312,18 +348,20 @@ func renameNoReplace(from, to string) error {
 	return err
 }
 
-// release takes the run out of its placeholders' counts and, where the
-// run's processes are known to have stopped, removes each nobody counts,
-// and any other recorded one left over.
+// release takes the run out of its placeholders' counts where each of
+// its sandboxes is seen to stop (stopped), and then removes each
+// placeholder nobody counts, any other recorded one left over included.
+// A run whose sandboxes may still run keeps its counts.
 func (r *Run) release(stopped bool) {
 	owner.Lock()
 	defer owner.Unlock()
-	for _, ph := range r.placeholders {
-		ph.runs--
-	}
+	held := r.placeholders
 	r.placeholders = nil
 	if !stopped {
-		return // recorded, for a later close or start
+		return // counted and recorded, for a later start
+	}
+	for _, ph := range held {
+		ph.runs--
 	}
 	changed := false
 	for t, ph := range placeholders {
@@ -336,6 +374,9 @@ func (r *Run) release(stopped bool) {
 		writeJournal() // else the records stay, for a later close or start
 	}
 }
+
+// rmdir is unix.Rmdir, which tests make fail.
+var rmdir = unix.Rmdir
 
 // outcome is what settling a record came to.
 type outcome int
@@ -373,7 +414,7 @@ func remove(path string, id *fileID) outcome {
 	}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFDIR:
-		err = unix.Rmdir(path)
+		err = rmdir(path)
 		if errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST) {
 			return settled // something put in it: no placeholder any more
 		}

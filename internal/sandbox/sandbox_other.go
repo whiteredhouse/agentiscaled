@@ -2,7 +2,10 @@
 
 package sandbox
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
 // Run is one sandbox.
 type Run struct{}
@@ -24,6 +27,11 @@ func (p *Policy) Prepare() (*Run, error) { return nil, ErrUnsupported }
 
 // Command fails: this platform has no sandbox.
 func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) { return nil, ErrUnsupported }
+
+// CommandContext fails: this platform has no sandbox.
+func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) (*exec.Cmd, error) {
+	return nil, ErrUnsupported
+}
 
 // Credential makes nothing here.
 func Credential() string { return "" }
