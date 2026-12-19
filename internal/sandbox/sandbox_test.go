@@ -760,7 +760,7 @@ func TestPoliciesMatchTheModel(t *testing.T) {
 		})
 		return out
 	}
-	runs := 24
+	runs := 64
 	if testing.Short() {
 		runs = 6
 	}
