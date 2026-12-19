@@ -91,16 +91,23 @@ uses, go together like this:
 
 | Level | The owner's configuration (the default) | Its own (`-owner-config=false`) |
 | --- | --- | --- |
-| `off` | Yes: the default | No: an agent with its own configuration runs at `soft` (read-only) or above |
+| `off` | Yes: the default | Yes: its own sign-in and settings, and no level, unless its runs are read-only on a runtime that holds them (below) |
 | `soft` | Yes | Yes |
 | `hard` | No: the VM holds the agent's own sign-in only (RT-LVL-6) | Yes |
 
-An agent with `-owner-config=false` runs today at a narrower level named
-`soft` (read-only): RT-CFG-5 to RT-CFG-7 alone. It writes nothing, reads only
-its directory, and reaches nothing of the internet or the local network but
-the provider's search of its index (RT-CFG-7), so it needs no allowlist or
-proxy. Full `soft` is RT-LVL-1 to RT-LVL-5, and a
-runtime is at full `soft` only where those rows say Yes. At `soft` a CLI
+Read-only is a property of a run, apart from the level and from whose
+configuration the agent uses. A read-only run writes nothing, reads only its
+directory, and reaches nothing of the internet or the local network but the
+provider's search of its index (RT-CFG-6, RT-CFG-7), so it needs no allowlist
+or proxy. The node makes every run of an agent with `-owner-config=false`
+read-only today, and every channel task always. On a runtime whose RT-CFG-6
+and RT-CFG-7 rows say Yes, such a run is at `soft` (read-only). On any other,
+agy's for one, the node asks the CLI for read-only but can't promise it: the
+agent has its own configuration (RT-CFG-5) and no level. `soft` (read-only)
+is narrower than full `soft`, not a step below or above it: full `soft`
+(RT-LVL-1 to RT-LVL-5) lets the agent write in its directory and reach its
+allowlist, and a runtime is at full `soft` only where those rows say Yes. At
+`soft` a CLI
 that sandboxes itself keeps its own process outside the sandbox, holding its
 sign-in, while one the node starts in a sandbox is inside it; only at `hard`
 does the allowlist hold for the CLI's own requests whatever the runtime, which
@@ -112,7 +119,7 @@ the directory in a tool that runs its files.
 | --- | --- |
 | RT-LVL-1 | A runtime enforces the level the owner chose, or `agent add` refuses that level. The check is made again for each turn, and a turn whose CLI or machine can no longer enforce the level fails before the prompt. An agent never runs at a lower level than its own. |
 | RT-LVL-2 | At `soft` and `hard`, the limits hold for everything the agent acts through: the commands it runs and the processes they start, the CLI's built-in file and web tools, and the MCP servers, hooks and plugins the CLI starts. What the CLI can't confine is turned off for the run, except the node's own network server. The CLI's ways around its sandbox (unsandboxed retries, excluded commands, full-access modes) are off, and where the node's settings and the owner's configuration disagree, the node's win. |
-| RT-LVL-3 | At `soft` and `hard`, the agent writes only in its directory and the run's temporary folder, and reads only what the table above lists. The node's data folder and sockets, `~/.ssh`, the CLI's sign-in, and the directory's `.git/config` and `.git/hooks` are never writable, and the first four never readable, whatever the owner names. |
+| RT-LVL-3 | At `soft` and `hard`, the agent writes only in its directory and the run's temporary folder, and reads only what the table above lists. The node's data folder and sockets, `~/.ssh` and the CLI's sign-in are never readable or writable, whatever the owner names. In the directory, no file that Git reads as configuration or runs is writable, since Git runs the commands they name (`core.fsmonitor`, `core.hooksPath`, filter drivers) the next time the owner runs it, even for `git status`: under `.git`, `config`, `config.worktree`, the configuration of each worktree and submodule (`worktrees/*/`, `modules/**/`), `hooks` and `info`; and any file a Git configuration includes (`include.path`, `includeIf`). Git's objects, refs, index and logs stay writable for the commands the agent runs. |
 | RT-LVL-4 | At `soft` and `hard`, the commands the agent runs get only the core environment variables (`HOME`, `PATH`, `USER` and the like) and those the owner names at `agent add`. Where the CLI has to be started with its sign-in variables, they are unset for its commands. |
 | RT-LVL-5 | At `soft` and `hard`, network requests go through a proxy that allows only the agent's allowlist, which is empty unless the owner sets it at `agent add`. A deny list that no allowlist overrides covers loopback, link-local and private addresses, also when a name resolves to one, except the run's own network endpoint; cloud metadata names; and paste sites and webhook catchers. The CLI's built-in web tools follow the same allowlist or are off, and a web search the model provider runs serves cached results or is off. |
 | RT-LVL-6 | At `hard`, each agent has a microVM of its own, with only the agent's directory mounted and the agent's own sign-in inside. The allowlist also covers the CLI's requests, to which the node adds the model provider's endpoints of that runtime. From inside, the node is reachable only through the run's network endpoint, with the run's bearer. The agent's commands never read the CLI's sign-in (RT-LVL-3): inside the VM they are held as at `soft`, or the sign-in stays outside it, with a proxy that adds it to the requests to the model provider. A `hard` agent uses its own configuration, so `agent add` refuses it with `-owner-config`. |
@@ -134,8 +141,8 @@ the directory in a tool that runs its files.
 | RT-CFG-3 | `agent add` checks that the CLI is signed in and prints the exact command that signs it in, instead of letting the first task fail. |
 | RT-CFG-4 | The owner can choose the agent's model (`-model`). It reaches every run and wins over a definition's model, and it is never ignored: a runtime that can't pass it refuses it at `agent add`, and a run whose CLI can be seen not to take it fails before the prompt instead of running with another model. |
 | RT-CFG-5 | With `-owner-config=false` the agent has a configuration of its own: it signs in apart from the owner, and none of the owner's configuration, sign-ins, tools, skills, plugins or MCP servers reach its runs. |
-| RT-CFG-6 | With `-owner-config=false` a run is at `soft` (read-only) or above: it changes nothing and reads only its directory and the system files its tools need. The limits are set before the run starts, by the node in the CLI's own settings or in the sandbox it starts the CLI in, and nothing in the run can widen them. Every command the run may start runs in a sandbox that can neither write nor reach the network, and the CLI's file tools are held to the directory for every path as it is when it is read, including files made after the run began. An instruction in the prompt doesn't count. |
-| RT-CFG-7 | With `-owner-config=false` a run reaches nothing of the internet or the local network: no web page, and no request to localhost, the local network or cloud metadata. The one exception is a web search that the model's provider runs from its index of pages, set by the node, not left to a default: no live search, and no fetch of an address the run names, since a query to an address of the run's choosing can carry what the agent read. |
+| RT-CFG-6 | A read-only run, which the node makes every run of an agent with `-owner-config=false` and every channel task, changes nothing and reads only its directory and the system files its tools need. The limits are set before the run starts, by the node in the CLI's own settings or in the sandbox it starts the CLI in, and nothing in the run can widen them. Every command the run may start runs in a sandbox that can neither write nor reach the network, and the CLI's file tools are held to the directory for every path as it is when it is read, including files made after the run began. An instruction in the prompt doesn't count. |
+| RT-CFG-7 | A read-only run reaches nothing of the internet or the local network: no web page, and no request to localhost, the local network or cloud metadata. The one exception is a web search that the model's provider runs from its index of pages, set by the node, not left to a default: no live search, and no fetch of an address the run names, since a query to an address of the run's choosing can carry what the agent read. |
 | RT-CFG-8 | The runtime can run a turn in which the CLI starts none of the directory's MCP servers, hooks or plugins, as the node needs for a run in a copy of someone else's repository. |
 
 ## Tests
@@ -166,7 +173,7 @@ the status table, and the lists below against the code. A runtime that
 comes to meet a feature's rules gets the feature by updating its row and
 its entry, with nothing else to change.
 
-Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below, which runs it at `soft` (read-only) or above (RT-CFG-6, RT-CFG-7): the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
+Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below, which holds the read-only runs the node gives them at `soft` (read-only), as RT-CFG-6 and RT-CFG-7 ask: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
 
 - **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
 - **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
