@@ -355,29 +355,22 @@ func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
 		if k, seen := holder(d.path); !seen || k == mountDeny {
 			continue // invisible, or hidden already
 		}
-		there, err := present(d.path)
-		if err != nil {
-			return nil, err
-		}
-		if there {
-			set(d.path, mountDeny)
-			continue
-		}
 		// A missing denied path the run could see once it is made:
 		// only one the caller names as a directory gets a
 		// placeholder, so that whatever is made there stays hidden;
 		// any other would take the place of a file or socket a
-		// service is to make.
-		if !d.dir {
+		// service is to make. Another run's placeholder is missing
+		// too, and this run holds it as well.
+		top, err := r.hold(d.path, true, d.dir)
+		if errors.Is(err, errWouldMake) {
 			return nil, fmt.Errorf("sandbox: denied %s isn't there, and the run would see it once it is made: deny it as a directory (%s/) to hold its place, or deny what holds it", d.path, d.path)
 		}
-		top, err := r.placeholder(d.path, true)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: placeholder for denied %s: %w", d.path, err)
 		}
 		set(top, mountDeny)
 	}
-	candidates, err := protectCandidates(p, write)
+	candidates, err := protectCandidates(p, write, holder)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +382,7 @@ func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
 		if k, _ := holder(c.path); k != mountWrite {
 			continue // read-only or hidden already
 		}
-		top, err := r.placeholder(c.path, c.dir)
+		top, err := r.hold(c.path, c.dir, true)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: placeholder for %s: %w", c.path, err)
 		}
@@ -473,7 +466,7 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 // a missing Protect path gets its placeholder from plan, once plan has
 // kept it. A directory the walk can't read is an error, since a name in it
 // could not be held.
-func protectCandidates(p *Policy, write []string) ([]planned, error) {
+func protectCandidates(p *Policy, write []string, holder func(string) (int, bool)) ([]planned, error) {
 	var out []planned
 	for _, raw := range protectedUnder(p.Protect, write) {
 		out = append(out, planned{strings.TrimSuffix(raw, "/"), strings.HasSuffix(raw, "/")})
@@ -483,6 +476,16 @@ func protectCandidates(p *Policy, write []string) ([]planned, error) {
 	}
 	for _, w := range write {
 		err := filepath.WalkDir(w, func(path string, d fs.DirEntry, err error) error {
+			if path != w {
+				// Only what the run may write needs holding: a directory
+				// read-only or hidden from it is left unread.
+				if k, _ := holder(path); k != mountWrite {
+					if d != nil && d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {
 					return nil // gone since it was listed
@@ -529,18 +532,32 @@ func heldPlaceholder(path string) bool {
 	return placeholders.held[path] > 0
 }
 
-// placeholder is the path to mount over to hold path, which the run then
-// holds until Close: path itself if it is there, else its highest missing
+// errWouldMake is hold's answer for a missing path it may not make.
+var errWouldMake = errors.New("missing")
+
+// hold is the path to mount over to hold path, which the run then holds
+// until Close: path itself if it is there, else its highest missing
 // ancestor, made empty (a directory, or a file where path is the leaf and
 // not dir). Another run's placeholder counts as missing, so both runs
-// hold the same one.
-func (r *Run) placeholder(path string, dir bool) (string, error) {
+// hold the same one. Where path is missing and mayMake is false, it makes
+// nothing and returns errWouldMake. Whether path is there and taking the
+// hold are one step, under the lock every run takes.
+func (r *Run) hold(path string, dir, mayMake bool) (string, error) {
 	placeholders.Lock()
 	defer placeholders.Unlock()
-	missing := func(q string) bool { return !exists(q) || placeholders.held[q] > 0 }
-	if !missing(path) {
-		return path, nil
+	there := func(q string) (bool, error) {
+		ok, err := present(q)
+		return ok && placeholders.held[q] == 0, err
 	}
+	switch ok, err := there(path); {
+	case err != nil:
+		return "", err
+	case ok:
+		return path, nil
+	case !mayMake:
+		return "", errWouldMake
+	}
+	missing := func(q string) bool { ok, err := there(q); return !ok && err == nil }
 	top := path
 	for missing(filepath.Dir(top)) && filepath.Dir(top) != top {
 		top = filepath.Dir(top)
