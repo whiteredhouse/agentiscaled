@@ -240,11 +240,13 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if now, err := loadSettings(dataAbs); err != nil || !reflect.DeepEqual(now.Agents, s.Agents) {
 		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
 	}
-	// A new runtime, or the agent's own configuration in place of the
-	// owner's, may need a sign-in, which a terminal can take now.
-	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged) {
+	// A new runtime, the agent's own configuration in place of the
+	// owner's, or a new level (an os agent may sign in another way) may
+	// need a sign-in, which a terminal can take now.
+	isolationChanged := a.isolation() != old.isolation()
+	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged || isolationChanged) {
 		ask := &wizard{in: bufio.NewReader(os.Stdin), out: out}
-		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
+		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), isolation: a.Isolation, id: key}
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
 		}
