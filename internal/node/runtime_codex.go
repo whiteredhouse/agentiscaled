@@ -377,7 +377,13 @@ func (r *codexRuntime) skillRules() codexSkillRules {
 //     other. The run ends with an answer in turnSchema (--output-schema),
 //     and the caller's answer to a question resumes the session.
 func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
-	tmp, err := os.MkdirTemp("", "agentiscale-codex-")
+	// In the node's sandbox the run writes only its own temporary folder,
+	// and its CODEX_HOME is the task's copy of the agent's (RT-LVL-8).
+	home, tmpDir := r.home, ""
+	if sb := req.Sandbox; sb != nil {
+		home, tmpDir = sb.state, sb.tmp
+	}
+	tmp, err := os.MkdirTemp(tmpDir, "agentiscale-codex-")
 	if err != nil {
 		return turnResult{}, err
 	}
@@ -462,7 +468,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// live fetch a prompt could point at an address of its choosing
 		// (RT-CFG-7): pinned, not left to Codex's default.
 		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
-			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir),
+			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir, home),
 			"-c", `web_search="cached"`)
 	}
 	if d := r.def; d != nil {
@@ -492,7 +498,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// read-only (send_task, cancel_task) unless approved here: the
 		// token is what bounds them.
 		server := "mcp_servers." + networkServerName
-		args = append(args, "-c", server+".url="+tomlString(n.URL),
+		args = append(args, "-c", server+".url="+tomlString(req.Sandbox.url(n.URL)),
 			"-c", server+".bearer_token_env_var="+tomlString(networkTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
@@ -501,7 +507,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// ends, within what the node allows the task, which checks every
 		// call.
 		server := "mcp_servers." + githubServerName
-		args = append(args, "-c", server+".url="+tomlString(gh.URL),
+		args = append(args, "-c", server+".url="+tomlString(req.Sandbox.url(gh.URL)),
 			"-c", server+".bearer_token_env_var="+tomlString(githubTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
@@ -521,7 +527,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// variables of theirs, with this agent's CODEX_HOME.
 		cmd.Env = r.env.environ(os.Environ())
 	} else {
-		cmd.Env = codexEnv(os.Environ(), r.home)
+		cmd.Env = codexEnv(os.Environ(), home)
 	}
 	if req.GitHub != nil {
 		cmd.Env = append(withoutEnv(cmd.Env, []string{githubTokenEnv}), githubTokenEnv+"="+req.GitHub.Token)
@@ -552,6 +558,11 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	}}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
+	if req.Sandbox != nil {
+		if cmd, err = req.Sandbox.command(ctx, cmd); err != nil {
+			return turnResult{}, err
+		}
+	}
 	// Codex starts helpers; end the whole process group with it.
 	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
@@ -813,7 +824,7 @@ func isScript(path string) bool {
 // permissions is the run's permission profile, a TOML inline table. It
 // extends Codex's read-only profile, which writes nothing, and takes away
 // reads outside the agent's directory and installDir, Codex's install.
-func (r *codexRuntime) permissions(installDir string) string {
+func (r *codexRuntime) permissions(installDir, home string) string {
 	fs := `":root"="deny", ":minimal"="read", ":workspace_roots"="read"`
 	if installDir != "" {
 		fs += ", " + tomlString(installDir) + `="read"`
@@ -821,8 +832,8 @@ func (r *codexRuntime) permissions(installDir string) string {
 	// The agent's sign-in stays out of reach even if a granted directory
 	// contains it; the node also refuses an agent directory that overlaps
 	// its data directory (agentDirApart).
-	if r.home != "" {
-		fs += ", " + tomlString(r.home) + `="deny"`
+	if home != "" {
+		fs += ", " + tomlString(home) + `="deny"`
 	}
 	return `{extends=":read-only", filesystem={` + fs + `}}`
 }

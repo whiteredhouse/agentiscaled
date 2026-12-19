@@ -97,6 +97,9 @@ type isolationManifest struct {
 	fixedEnv []string
 	// tmpEnv name variables set to the run's temporary folder.
 	tmpEnv []string
+	// nestedOn are the systems where the CLI starts a sandbox of its own
+	// for the commands it runs inside the node's (sandbox.Policy.Nested).
+	nestedOn []string
 }
 
 // isolationManifests are the runtimes the node can hold at os. A runtime
@@ -110,6 +113,19 @@ var isolationManifests = map[string]isolationManifest{
 		// No telemetry or update checks: they would only be refused.
 		fixedEnv: []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"},
 		tmpEnv:   []string{"CLAUDE_CODE_TMPDIR"},
+	},
+	"codex": {
+		platforms: []string{"linux"},
+		// The API, ChatGPT's Codex backend for a ChatGPT sign-in, and
+		// the sign-in's refresh.
+		providerHosts: []string{"api.openai.com", "chatgpt.com", "auth.openai.com"},
+		// Its configuration is ignored (--ignore-user-config): the
+		// sign-in alone.
+		stateFiles: []string{"auth.json"},
+		env:        []string{"CODEX_HOME", networkTokenEnv, githubTokenEnv},
+		// Codex holds the commands it runs in its own bubblewrap
+		// sandbox, read-only, inside the node's.
+		nestedOn: []string{"linux"},
 	},
 }
 
@@ -151,10 +167,20 @@ func isolationRefusal(a agentConfig) error {
 // A sandboxedRuntime runs its turns through taskRequest.Sandbox when it is
 // set. Only such a runtime runs at os.
 type sandboxedRuntime interface {
-	runsInSandbox()
+	// sandboxReads are what its CLI reads besides its own file, such as
+	// the files of its install.
+	sandboxReads() []string
 }
 
-func (*claudeRuntime) runsInSandbox() {}
+func (*claudeRuntime) sandboxReads() []string { return nil }
+
+// sandboxReads is Codex's install, whose bubblewrap and helpers it starts.
+func (r *codexRuntime) sandboxReads() []string {
+	if _, dir := r.executable(); dir != "" {
+		return []string{dir}
+	}
+	return nil
+}
 
 // agentIsolation is an os agent's sandbox setup: what each run of it is
 // made from, and the state each of its tasks keeps.
@@ -165,6 +191,9 @@ type agentIsolation struct {
 	// profile is the agent's profile, the configuration and sign-in the
 	// node keeps; tasks is where its tasks' state goes.
 	profile, tasks string
+	// forwards are more of the node's loopback addresses its runs reach,
+	// for tests: a stand-in model.
+	forwards []string
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
@@ -313,7 +342,8 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	if iso == nil {
 		return nil, nil
 	}
-	if _, ok := s.rt.(sandboxedRuntime); !ok {
+	srt, ok := s.rt.(sandboxedRuntime)
+	if !ok {
 		return nil, fmt.Errorf("the %s runtime can't run in the node's sandbox", iso.agent.Runtime)
 	}
 	if err := isolationRefusal(iso.agent); err != nil {
@@ -336,19 +366,19 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		return nil, err
 	}
 	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest}
-	ok := false
+	ok = false
 	defer func() {
 		if !ok {
 			rs.close()
 		}
 	}()
-	var forward []string
+	forward := slices.Clone(iso.forwards)
 	for _, u := range []string{networkURL(req.Network), githubURL(req.GitHub)} {
 		if h := loopbackHost(u); h != "" {
 			forward = append(forward, h)
 		}
 	}
-	read := []string{dir, exe}
+	read := append([]string{dir, exe}, srt.sandboxReads()...)
 	for _, k := range []string{"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"} {
 		if v := os.Getenv(k); v != "" {
 			read = append(read, v)
@@ -377,10 +407,11 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		// Every run at os is read-only (RT-CFG-6): its directory is
 		// mounted read-only, and it writes only its temporary folder and
 		// its task's state (RT-LVL-3).
-		Read:  read,
-		Write: []string{tmp, state},
-		Deny:  deny,
-		Dir:   dir,
+		Read:   read,
+		Write:  []string{tmp, state},
+		Deny:   deny,
+		Dir:    dir,
+		Nested: slices.Contains(iso.manifest.nestedOn, goruntime.GOOS),
 		Network: &sandbox.Network{
 			Proxy: func(ln net.Listener) {
 				rs.endpoint, serveErr = egressProxy().Serve(ln, grant)
@@ -414,6 +445,11 @@ func (s *agentService) cliPath() (string, error) {
 }
 
 func (r *claudeRuntime) cli() string { return r.command }
+
+func (r *codexRuntime) cli() string {
+	exe, _ := r.executable()
+	return exe
+}
 
 func networkURL(n *networkAccess) string {
 	if n == nil {

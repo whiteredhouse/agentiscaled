@@ -3,16 +3,22 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/google/uuid"
 )
 
 func TestIsolationDefault(t *testing.T) {
@@ -46,7 +52,7 @@ func TestIsolationRefusal(t *testing.T) {
 		{"os with the owner's configuration", agentConfig{Runtime: "claude", Isolation: isolationOS}, "own configuration"},
 		{"vm", agentConfig{Runtime: "claude", OwnConfig: true, Isolation: isolationVM}, "vm yet"},
 		{"acp", agentConfig{Runtime: "acp", OwnConfig: true}, "ACP"},
-		{"a runtime without a manifest", agentConfig{Runtime: "codex", OwnConfig: true}, "-isolation none"},
+		{"a runtime without a manifest", agentConfig{Runtime: "opencode", OwnConfig: true}, "-isolation none"},
 		{"unknown", agentConfig{Runtime: "claude", OwnConfig: true, Isolation: "soft"}, "unknown isolation"},
 	} {
 		err := isolationRefusal(c.a)
@@ -259,6 +265,214 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 	}
 	if _, err := os.Stat(filepath.Join(work, "written")); err == nil {
 		t.Error("the run wrote its read-only directory")
+	}
+}
+
+// TestCodexRunsInTheSandbox runs the Codex runtime's turn through the node's
+// sandbox, nested on Linux, with a fake CLI: its CODEX_HOME is the task's
+// copy, its answer file is in the run's folder, and it can't write its
+// directory or read the node's data. The read-only permissions it gives
+// Codex's own sandbox deny that copy.
+func TestCodexRunsInTheSandbox(t *testing.T) {
+	if os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
+		t.Skip("set AGENTISCALE_TEST_SANDBOX=1")
+	}
+	if err := isolationRefusal(agentConfig{Runtime: "codex", OwnConfig: true}); err != nil {
+		t.Skip(err)
+	}
+	data, work := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "README"), []byte("work file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "node.key"), []byte("node secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
+	profile := agentProfileDir(data, a.stateKey())
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(profile, "auth.json"), []byte("{}"), 0o600)
+	command, _ := fakeCodex(t, fakeDir(t), fakeOutput{})
+	script := `#!/bin/sh
+cat > /dev/null
+prev=
+for a in "$@"; do
+  if [ "$prev" = --output-last-message ]; then last=$a; fi
+  case "$a" in *agentiscale-read-only=*) perms=$a ;; esac
+  prev=$a
+done
+{
+echo "pwd=$(pwd)"
+echo "codex_home=$CODEX_HOME"
+case "$last" in "$TMPDIR"/*) echo "answer in the run's folder" ;; esac
+case "$perms" in *"\"$CODEX_HOME\"=\"deny\""*) echo "copy denied to commands" ;; esac
+cat README
+echo x > written 2>/dev/null && echo "wrote the directory" || echo "directory read-only"
+cat ` + shellQuote(filepath.Join(data, "node.key")) + ` 2>/dev/null || echo "no node key"
+test -f "$CODEX_HOME/auth.json" && echo "has sign-in"
+} > "$TMPDIR/out" 2>&1
+echo '{"type":"thread.started","thread_id":"` + uuid.NewString() + `"}'
+printf done > "$last"
+`
+	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rt := &codexRuntime{command: command, home: profile, policy: a.policy()}
+	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data)}
+	req := taskRequest{Task: "task-1", Text: "go"}
+	sb, err := s.sandboxFor(context.Background(), work, &req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.close()
+	req.Sandbox = sb
+	if _, err := rt.Run(context.Background(), work, req); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(sb.tmp, "out"))
+	got := string(b)
+	t.Logf("in the sandbox:\n%s", got)
+	for _, want := range []string{"pwd=" + work, "codex_home=" + sb.state, "answer in the run's folder", "copy denied to commands", "work file", "directory read-only", "no node key", "has sign-in"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(work, "written")); err == nil {
+		t.Error("the run wrote its read-only directory")
+	}
+}
+
+// TestRealCodexInTheSandbox runs the real Codex CLI, given by
+// AGENTISCALE_TEST_CODEX, through the node's sandbox, nested on Linux,
+// against a stand-in model the run reaches through a forward: Codex must
+// call the network's tools over the run's forward and run a command in its
+// own sandbox inside the node's, which neither sees the token nor writes
+// the directory.
+//
+//	AGENTISCALE_TEST_SANDBOX=1 AGENTISCALE_TEST_CODEX=$(command -v codex) go test ./internal/node -run TestRealCodexInTheSandbox -v
+func TestRealCodexInTheSandbox(t *testing.T) {
+	command := os.Getenv("AGENTISCALE_TEST_CODEX")
+	if command == "" || os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
+		t.Skip("set AGENTISCALE_TEST_SANDBOX=1 and AGENTISCALE_TEST_CODEX to a Codex CLI to run")
+	}
+	if err := isolationRefusal(agentConfig{Runtime: "codex", OwnConfig: true}); err != nil {
+		t.Skip(err)
+	}
+	data, work := codexTempDir(t), codexTempDir(t)
+	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
+	profile := agentProfileDir(data, a.stateKey())
+	write(t, filepath.Join(profile, "auth.json"), `{"OPENAI_API_KEY": "agent-key"}`)
+	rt, err := newCodexRuntime(command, profile, a.policy(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex := rt.(*codexRuntime)
+
+	const token = "task-token-0123456789"
+	access, calls := fakeNodeNetwork(t, token)
+	model := &networkModel{probe: "echo token:$" + networkTokenEnv + ":end; touch written 2>&1 || echo directory read-only"}
+	ms := httptest.NewServer(model)
+	defer ms.Close()
+
+	iso := newAgentIsolation(a, data)
+	iso.forwards = []string{loopbackHost(ms.URL)}
+	s := &agentService{rt: codex, name: "helper", isolation: iso}
+	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
+	sb, err := s.sandboxFor(context.Background(), work, &req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.close()
+	req.Sandbox = sb
+	codex.extra = []string{
+		"-c", `model_provider="agentiscale-test"`,
+		"-c", fmt.Sprintf(`model_providers.agentiscale-test={name="agentiscale-test", base_url="%s/v1", wire_api="responses", requires_openai_auth=true}`, sb.url(ms.URL)),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := codex.Run(ctx, work, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != "done" {
+		t.Fatalf("answer %q", out.Text)
+	}
+	offered, outputs := model.seen()
+	t.Logf("tool outputs %q", outputs)
+	if !offered || len(outputs) < 3 {
+		t.Fatalf("offered %v, tool outputs %q", offered, outputs)
+	}
+	checkNodeCalls(t, calls(), token)
+	if !strings.Contains(outputs[1], "token:") || strings.Contains(outputs[1], token) {
+		t.Errorf("the command's output %q", outputs[1])
+	}
+	if _, err := os.Stat(filepath.Join(work, "written")); err == nil {
+		t.Error("the run wrote its read-only directory")
+	}
+}
+
+// TestRealClaudeInTheSandbox runs the real Claude Code CLI, given by
+// AGENTISCALE_TEST_CLAUDE, through the node's sandbox against a stand-in
+// model the run reaches through a forward: it must call the network's tools
+// over the run's forward, with its state in the task's copy.
+//
+//	AGENTISCALE_TEST_SANDBOX=1 AGENTISCALE_TEST_CLAUDE=$(command -v claude) go test ./internal/node -run TestRealClaudeInTheSandbox -v
+func TestRealClaudeInTheSandbox(t *testing.T) {
+	command := os.Getenv("AGENTISCALE_TEST_CLAUDE")
+	if command == "" || os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
+		t.Skip("set AGENTISCALE_TEST_SANDBOX=1 and AGENTISCALE_TEST_CLAUDE to a Claude Code CLI to run")
+	}
+	if err := isolationRefusal(agentConfig{Runtime: "claude", OwnConfig: true}); err != nil {
+		t.Skip(err)
+	}
+	data, work := t.TempDir(), t.TempDir()
+	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, Dir: work}
+	profile := agentProfileDir(data, a.stateKey())
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const token = "task-token-0123456789"
+	access, calls := fakeNodeNetwork(t, token)
+	model := &claudeModel{}
+	ms := httptest.NewServer(model)
+	defer ms.Close()
+	help, err := exec.Command(command, "--help").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &claudeRuntime{command: command, config: profile, policy: a.policy(), noPermissionPrompts: !strings.Contains(string(help), "--permission-prompts")}
+	iso := newAgentIsolation(a, data)
+	iso.forwards = []string{loopbackHost(ms.URL)}
+	s := &agentService{rt: rt, name: "helper", isolation: iso}
+	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
+	sb, err := s.sandboxFor(context.Background(), work, &req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.close()
+	req.Sandbox = sb
+	// The model's address and key reach Claude Code as its settings, since
+	// the run takes no variable of the node's.
+	settings, _ := json.Marshal(map[string]any{"env": map[string]string{"ANTHROPIC_BASE_URL": sb.url(ms.URL), "ANTHROPIC_API_KEY": "sk-ant-test"}})
+	rt.extra = []string{"--settings", string(settings)}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := rt.Run(ctx, work, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Text != "done" {
+		t.Fatalf("answer %q", out.Text)
+	}
+	results := model.seen()
+	t.Logf("tool results %q", results)
+	if len(results) < 2 {
+		t.Fatalf("tool results %q", results)
+	}
+	checkNodeCalls(t, calls(), token)
+	if _, err := os.Stat(filepath.Join(sb.state, ".claude.json")); err != nil {
+		t.Errorf("Claude Code kept no state in the task's copy: %v", err)
 	}
 }
 
