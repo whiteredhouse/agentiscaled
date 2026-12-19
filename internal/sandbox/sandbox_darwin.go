@@ -1,0 +1,286 @@
+package sandbox
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+// sandboxExec is fixed, as in Codex: one earlier in PATH is not trusted.
+const sandboxExec = "/usr/bin/sandbox-exec"
+
+// systemRead is what every run may read. Seatbelt matches resolved paths,
+// so /etc, /tmp and /var appear as /private/....
+var systemRead = []string{
+	"/usr", "/bin", "/sbin", "/System", "/Library", "/private/etc",
+	"/private/var/db/timezone", "/private/var/db/dyld", "/dev",
+	// The Security framework's message store, which TLS trust checks read.
+	"/private/var/db/mds",
+	"/opt/homebrew", "/usr/local",
+}
+
+// Run is one sandbox and what it holds open on the node. Make it with
+// Policy.Prepare, start the command Command gives, and Close the run
+// once the command has ended or is to be stopped.
+type Run struct {
+	// Profile is the run's Seatbelt profile.
+	Profile string
+	// proxyEnv is what the run needs to reach its proxy.
+	proxyEnv []string
+	dir      string
+	addrs    map[string]string
+	conns    conns
+}
+
+// Addr gives the address the run uses for a Forward target.
+func (r *Run) Addr(target string) string { return r.addrs[target] }
+
+// Close ends the run's hold on the node: its proxy listener, its forwards
+// and every connection on them. It doesn't stop the run's processes; the
+// launcher does.
+func (r *Run) Close() { r.conns.close() }
+
+// Main has nothing to do on macOS: sandbox-exec applies the profile.
+func Main() {}
+
+// Available says whether runs can start here. It fails when this process
+// already runs under Seatbelt, because a sandboxed process can apply no
+// other profile (sandbox_apply fails, sandbox-exec exits 71).
+func Available() error {
+	if _, err := os.Stat(sandboxExec); err != nil {
+		return &Unavailable{Reason: sandboxExec + " is missing"}
+	}
+	out, err := exec.Command(sandboxExec, "-p", "(version 1)(allow default)", "/usr/bin/true").CombinedOutput()
+	if err != nil {
+		return &Unavailable{
+			Reason: fmt.Sprintf("this process already runs in a sandbox (%v: %s)", err, strings.TrimSpace(string(out))),
+			Fix:    "run the node outside any sandbox; macOS lets a sandboxed process start no other",
+		}
+	}
+	return nil
+}
+
+// Prepare makes the run's profile and its network ends on the node.
+func (p *Policy) Prepare() (*Run, error) {
+	if err := p.check(); err != nil {
+		return nil, err
+	}
+	if p.Nested {
+		return nil, errors.New("sandbox: Seatbelt can't nest; leave the CLI's own sandbox off")
+	}
+	r := &Run{dir: p.Dir, addrs: map[string]string{}}
+	ok := false
+	defer func() {
+		if !ok {
+			r.Close()
+		}
+	}()
+	var ports []int
+	if n := p.Network; n != nil {
+		if n.Proxy != nil {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			if !r.conns.listen(ln) {
+				return nil, errors.New("sandbox: closed")
+			}
+			n.Proxy(ln)
+			ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+			r.proxyEnv = proxyEnv(n.Credential, ln.Addr().String())
+		}
+		for _, target := range n.Forward {
+			if _, _, err := net.SplitHostPort(target); err != nil {
+				return nil, fmt.Errorf("sandbox: forward %q: %w", target, err)
+			}
+			// A port of the run's own, so that its connections are the
+			// run's and Close ends them, rather than the server's own.
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			r.conns.forward(ln, target)
+			ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+			r.addrs[target] = ln.Addr().String()
+		}
+	}
+	r.Profile = p.profile(ports)
+	ok = true
+	return r, nil
+}
+
+// Command gives the command that runs argv inside the run's sandbox, with
+// env as its whole environment and the run's proxy variables in place of
+// any it has. argv[0] must be an absolute path. A run may give any number
+// of commands, one after another or together.
+func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
+	if err := checkArgv(argv); err != nil {
+		return nil, err
+	}
+	if r.proxyEnv != nil {
+		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)
+	}
+	cmd := exec.Command(sandboxExec, append([]string{"-p", r.Profile, "--"}, argv...)...)
+	cmd.Env = append([]string{}, env...)
+	cmd.Dir = r.dir
+	return cmd, nil
+}
+
+// Credential makes a random proxy credential for one run.
+func Credential() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func sbplString(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// profile is a (deny default) profile: start from nothing, as Pillar's
+// Antigravity escape showed an allow-default one cannot be closed.
+// Seatbelt checks every rule at every operation, so a file created after
+// the run starts is held like any other; for writes the last matching rule
+// wins, so the protect denies come after the write allows.
+func (p *Policy) profile(ports []int) string {
+	var b strings.Builder
+	w := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+	w("(version 1)")
+	w("(deny default)")
+	w("(allow process-exec process-fork)")
+	w("(allow signal (target same-sandbox))")
+	w("(allow process-info* (target same-sandbox))")
+	// Names and sizes of any path, so a program can walk to a file it may
+	// read (realpath, module lookup); not the contents.
+	w("(allow file-read-metadata)")
+	// Every process opens / itself at start and aborts if refused; that
+	// lists the top-level names, not what is under them.
+	w(`(allow file-read-data (literal "/"))`)
+	w("(allow sysctl-read)")
+	// dyld writes this one at every exec on Apple silicon (Codex allows it).
+	w(`(allow sysctl-write (sysctl-name "kern.grade_cputype"))`)
+	w(`(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))`)
+	w("(allow user-preference-read)")
+	w("(allow ipc-posix-sem ipc-posix-shm)")
+	w("(allow pseudo-tty)")
+	// What a TLS client and the user database lookup need. Apple's curl
+	// checks certificates it cannot place with TrustEvaluationAgent, and
+	// fails silently (no violation report) without it.
+	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.networkd") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.TrustEvaluationAgent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.PowerManagement.control"))`)
+	w("(deny file-mount file-unmount)")
+	w(`(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.mapdb"))`)
+
+	// Read, write and deny rules in one list, parents first: for the same
+	// operation the last matching rule wins, so a path's rule holds over
+	// its parent's, as a mount does on Linux. A read path refuses writes
+	// too, else a writable parent's allow would still hold under it. At
+	// the same path the stricter rule wins.
+	const (
+		ruleWrite = iota
+		ruleRead
+		ruleDeny
+	)
+	byPath := map[string]int{}
+	set := func(paths []string, kind int) {
+		for _, p := range clean(paths) {
+			if old, ok := byPath[p]; !ok || kind > old {
+				byPath[p] = kind
+			}
+		}
+	}
+	set(systemRead, ruleRead)
+	set(p.Read, ruleRead)
+	set(p.Write, ruleWrite)
+	set(p.Deny, ruleDeny)
+	var paths []string
+	for p := range byPath {
+		paths = append(paths, p)
+	}
+	sortByDepth(paths)
+	var denied []string
+	for _, r := range paths {
+		switch byPath[r] {
+		case ruleRead:
+			w("(allow file-read* (subpath %s))", sbplString(r))
+			w("(deny file-write* (subpath %s))", sbplString(r))
+		case ruleWrite:
+			w("(allow file-read* file-write* (subpath %s))", sbplString(r))
+		case ruleDeny:
+			w("(deny file-read* file-write* (subpath %s))", sbplString(r))
+			denied = append(denied, r)
+		}
+		// A path visible again under a denied one: its ancestors up to the
+		// denied one keep their names, so that a program can walk to it.
+		for _, d := range denied {
+			if byPath[r] != ruleDeny && strings.HasPrefix(r, d+"/") {
+				for a := filepath.Dir(r); len(a) >= len(d); a = filepath.Dir(a) {
+					w("(allow file-read-metadata (literal %s))", sbplString(a))
+				}
+			}
+		}
+	}
+	// The devices a program writes, after the read-only /dev.
+	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
+	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
+	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
+	write := clean(p.Write)
+	var protect []string
+	for _, r := range protectedUnder(p.Protect, write) {
+		protect = append(protect, strings.TrimSuffix(r, "/"))
+	}
+	for _, r := range protect {
+		w("(deny file-write* (subpath %s))", sbplString(r))
+	}
+	for _, a := range clean(pins(protect, write)) {
+		w("(deny file-write* (literal %s))", sbplString(a))
+	}
+	emitted := map[string]bool{}
+	for _, n := range p.ProtectNames {
+		parts := strings.Split(strings.Trim(n, "/"), "/")
+		for _, root := range write {
+			// The name itself and every prefix of it: creating, removing or
+			// renaming .git, or .git/hooks, is refused too, else a whole
+			// directory could be swapped in or out under the name.
+			for i := range parts {
+				if parts[i] == "**" {
+					// Under a "**" prefix, such as .git/modules/**, Git's
+					// objects, refs, index and logs stay writable: what is
+					// refused is making or moving in a directory, which
+					// could bring a configuration with it, except inside
+					// objects, refs and logs, where Git makes its own.
+					base := "^" + regexp.QuoteMeta(root) + "/" + nameRegex(strings.Join(parts[:i], "/")) + "/"
+					if !emitted[base] {
+						emitted[base] = true
+						w("(deny file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(base+".+$"))
+						w("(allow file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(base+"(.+/)?(objects|refs|logs)/.+$"))
+					}
+					continue
+				}
+				re := "^" + regexp.QuoteMeta(root) + "/" + nameRegex(strings.Join(parts[:i+1], "/"))
+				if i == len(parts)-1 {
+					re += "(/.*)?$"
+				} else {
+					re += "$"
+				}
+				w("(deny file-write* (regex %s))", sbplRegex(re))
+			}
+		}
+	}
+	for _, port := range ports {
+		w(`(allow network-outbound (remote ip "localhost:%d"))`, port)
+	}
+	return b.String()
+}
+
+func sbplRegex(re string) string {
+	return `#"` + strings.ReplaceAll(re, `"`, `\"`) + `"`
+}
