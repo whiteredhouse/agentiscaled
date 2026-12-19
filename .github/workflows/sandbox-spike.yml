@@ -1,0 +1,131 @@
+name: Sandbox spike
+
+# The node sandbox spike (internal/sandbox) on real Linux and macOS
+# runners: escape checks, egress through the node proxy, and Claude Code
+# and Codex inside the sandbox against stand-ins (no keys).
+
+on:
+  pull_request:
+    paths:
+      - internal/sandbox/**
+      - cmd/sandbox-spike/**
+      - .github/workflows/sandbox-spike.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CODEX_VERSION: 0.179.0
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      AGENTISCALE_TEST_SANDBOX: "1"
+      AGENTISCALE_TEST_SANDBOX_INTERNET: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Kernel and distribution
+        run: |
+          uname -a
+          grep PRETTY /etc/os-release
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          ls /etc/apparmor.d | grep -i -E 'bwrap|userns' || true
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+      - name: Build the test binary
+        run: go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
+      - name: Start with Ubuntu's default user-namespace restriction
+        # Expected to fail: Ubuntu 24.04 refuses unprivileged user
+        # namespaces to programs without an AppArmor profile that grants
+        # them. The node must refuse the os level here, not run without.
+        continue-on-error: true
+        run: |
+          "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v
+      - name: Grant bubblewrap user namespaces with an AppArmor profile
+        # What a Linux package of the node would ship, as Codex and Claude
+        # Code document for their own bubblewrap use.
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo tee /etc/apparmor.d/agentiscale-bwrap >/dev/null <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile agentiscale-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/agentiscale-bwrap>
+          }
+          PROFILE
+            sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
+          fi
+          "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v
+      - name: Install Claude Code and Codex
+        run: |
+          claude=$(.github/claude/install.sh "$RUNNER_TEMP/claude" 2>/dev/null || true)
+          if [ "$(uname -m)" = x86_64 ]; then
+            echo "AGENTISCALE_TEST_SANDBOX_CLAUDE=$claude" >> "$GITHUB_ENV"
+          fi
+          npm install --prefix "$RUNNER_TEMP/codex" --no-audit --no-fund "@openai/codex@$CODEX_VERSION"
+          echo "AGENTISCALE_TEST_SANDBOX_CODEX=$RUNNER_TEMP/codex/node_modules/.bin/codex" >> "$GITHUB_ENV"
+      - name: Test (unprivileged runner user)
+        run: go test -count=1 -v ./internal/sandbox
+      - name: Format and vet
+        run: |
+          test -z "$(gofmt -l internal/sandbox cmd/sandbox-spike)"
+          go vet ./internal/sandbox ./cmd/sandbox-spike
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    env:
+      AGENTISCALE_TEST_SANDBOX: "1"
+      AGENTISCALE_TEST_SANDBOX_INTERNET: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: System
+        run: sw_vers; uname -a
+      - name: Install Claude Code and Codex
+        run: |
+          . .github/claude/pin.env
+          dir="$RUNNER_TEMP/claude"
+          mkdir -p "$dir"
+          curl --fail --location --retry 3 --silent --show-error "$CLAUDE_DIST/$CLAUDE_PINNED/manifest.json" -o "$dir/manifest.json"
+          sum=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["platforms"]["darwin-arm64"]["checksum"])' "$dir/manifest.json")
+          curl --fail --location --retry 3 --silent --show-error "$CLAUDE_DIST/$CLAUDE_PINNED/darwin-arm64/claude" -o "$dir/claude"
+          printf '%s  %s\n' "$sum" "$dir/claude" | shasum -a 256 -c -
+          chmod +x "$dir/claude"
+          "$dir/claude" --version
+          echo "AGENTISCALE_TEST_SANDBOX_CLAUDE=$dir/claude" >> "$GITHUB_ENV"
+          npm install --prefix "$RUNNER_TEMP/codex" --no-audit --no-fund "@openai/codex@$CODEX_VERSION"
+          echo "AGENTISCALE_TEST_SANDBOX_CODEX=$RUNNER_TEMP/codex/node_modules/.bin/codex" >> "$GITHUB_ENV"
+      - name: Test
+        run: go test -count=1 -v ./internal/sandbox
