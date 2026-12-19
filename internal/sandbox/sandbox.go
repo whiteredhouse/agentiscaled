@@ -54,9 +54,6 @@ type Policy struct {
 	// lie under Read or Write: the node's data folder, its sockets,
 	// ~/.ssh. A Read or Write path under a Deny path is visible again.
 	Deny []string
-	// Env is the run's whole environment. The network variables are
-	// added.
-	Env []string
 	// Dir is the working directory.
 	Dir string
 	// Network is how the run reaches anything outside it. Nil means no

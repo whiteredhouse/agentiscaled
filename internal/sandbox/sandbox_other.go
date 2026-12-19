@@ -23,7 +23,7 @@ func Available() error { return ErrUnsupported }
 func (p *Policy) Prepare() (*Run, error) { return nil, ErrUnsupported }
 
 // Command fails: this platform has no sandbox.
-func (r *Run) Command(argv ...string) (*exec.Cmd, error) { return nil, ErrUnsupported }
+func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) { return nil, ErrUnsupported }
 
 // Credential makes nothing here.
 func Credential() string { return "" }

@@ -63,6 +63,8 @@ type Run struct {
 	bwrap   string
 	args    []string
 	cfg     initConfig
+	// proxyEnv is what the run needs to reach its proxy.
+	proxyEnv []string
 	addrs   map[string]string
 	conns   conns
 	cleanup []func()
@@ -124,12 +126,12 @@ func Available() error {
 			Fix:    "use Linux 5.13 or later with landlock in the kernel's lsm= list",
 		}
 	}
-	r, err := (&Policy{Env: []string{"PATH=/usr/bin:/bin"}}).Prepare()
+	r, err := (&Policy{}).Prepare()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	cmd, err := r.Command("/bin/true")
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/true")
 	if err != nil {
 		return err
 	}
@@ -285,7 +287,6 @@ func (p *Policy) Prepare() (*Run, error) {
 	}
 
 	r.cfg = initConfig{Landlock: !p.Nested || p.landlockNested, Nested: p.Nested, Read: read, Write: write}
-	env := append([]string{}, p.Env...)
 	if n := p.Network; n != nil && (n.Proxy != nil || len(n.Forward) > 0) {
 		dir, err := os.MkdirTemp("", "agentiscale-run-")
 		if err != nil {
@@ -304,7 +305,7 @@ func (p *Policy) Prepare() (*Run, error) {
 			n.Proxy(ln)
 			args = append(args, "--ro-bind", sock, insideSocket)
 			r.cfg.Proxy = true
-			env = append(withoutKeys(env, proxyKeys), proxyEnv(n.Credential, fmt.Sprintf("127.0.0.1:%d", insidePort))...)
+			r.proxyEnv = proxyEnv(n.Credential, fmt.Sprintf("127.0.0.1:%d", insidePort))
 		}
 		for i, target := range n.Forward {
 			_, port, err := net.SplitHostPort(target)
@@ -327,11 +328,7 @@ func (p *Policy) Prepare() (*Run, error) {
 			r.addrs[target] = fmt.Sprintf("127.0.0.1:%d", pn)
 		}
 	}
-	args = append(args, "--ro-bind", exe, insideInit, "--clearenv")
-	for _, kv := range env {
-		k, v, _ := strings.Cut(kv, "=")
-		args = append(args, "--setenv", k, v)
-	}
+	args = append(args, "--ro-bind", exe, insideInit)
 	if p.Dir != "" {
 		args = append(args, "--chdir", p.Dir)
 	}
@@ -358,16 +355,33 @@ func sortMounts(ms []mount) []mount {
 	return out
 }
 
-// Command gives the command that runs argv inside the run's sandbox.
-// argv[0] must be an absolute path.
-func (r *Run) Command(argv ...string) (*exec.Cmd, error) {
+// Command gives the command that runs argv inside the run's sandbox, with
+// env as its whole environment and the run's proxy variables in place of
+// any it has. argv[0] must be an absolute path. A run may give any number
+// of commands, one after another or together.
+func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 	if err := checkArgv(argv); err != nil {
 		return nil, err
 	}
 	b, _ := json.Marshal(r.cfg)
 	enc := base64.StdEncoding.EncodeToString(b)
-	args := append(append([]string{}, r.args...), "--", insideInit, initArg, enc, "--")
-	return exec.Command(r.bwrap, append(args, argv...)...), nil
+	args := append(append([]string{}, r.args...), "--clearenv")
+	if r.proxyEnv != nil {
+		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)
+	}
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		args = append(args, "--setenv", k, v)
+	}
+	args = append(args, "--", insideInit, initArg, enc, "--")
+	// bwrap's own environment carries nothing of the node's: --clearenv
+	// starts the run from the list above.
+	cmd := exec.Command(r.bwrap, append(args, argv...)...)
+	cmd.Env = []string{}
+	return cmd, nil
 }
 
 // protect gives the paths to bind read-only on top of the writable ones.

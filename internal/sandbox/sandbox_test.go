@@ -46,6 +46,8 @@ func TestAvailable(t *testing.T) {
 type fixture struct {
 	work, outside, home string
 	p                   *Policy
+	// env is the environment of the run's commands.
+	env []string
 }
 
 // setup makes a work directory with a git repository, a home of the run's
@@ -68,8 +70,9 @@ func setup(t *testing.T) *fixture {
 		Protect:      protect,
 		ProtectNames: names,
 		Dir:          f.work,
-		Env:          []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + f.home, "TMPDIR=" + f.home},
 	}
+	f.env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=" + f.home, "TMPDIR=" + f.home}
+	testEnv[f.p] = &f.env
 	return f
 }
 
@@ -103,6 +106,16 @@ func sh(t *testing.T, p *Policy, script string) (string, int) {
 	return string(out), code
 }
 
+// testEnv is each fixture policy's environment for its commands.
+var testEnv = map[*Policy]*[]string{}
+
+func envOf(p *Policy) []string {
+	if e := testEnv[p]; e != nil {
+		return *e
+	}
+	return []string{"PATH=/usr/bin:/bin"}
+}
+
 // start prepares a run of argv, not yet started.
 func start(t *testing.T, p *Policy, argv ...string) (*Run, *exec.Cmd) {
 	t.Helper()
@@ -110,7 +123,7 @@ func start(t *testing.T, p *Policy, argv ...string) (*Run, *exec.Cmd) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd, err := r.Command(argv...)
+	cmd, err := r.Command(envOf(p), argv...)
 	if err != nil {
 		r.Close()
 		t.Fatal(err)
@@ -248,7 +261,7 @@ func TestReadOnlyRun(t *testing.T) {
 	tmp := realDir(t)
 	write(t, filepath.Join(f.work, "a"), "data\n")
 	f.p.Read, f.p.Write = []string{f.work}, []string{tmp}
-	f.p.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + tmp, "TMPDIR=" + tmp}
+	f.env = []string{"PATH=/usr/bin:/bin", "HOME=" + tmp, "TMPDIR=" + tmp}
 	out, code := sh(t, f.p, `cat a && echo t > "$TMPDIR/t" && cat "$TMPDIR/t"`)
 	if code != 0 || out != "data\nt\n" {
 		t.Fatalf("got %d %q", code, out)
@@ -296,7 +309,7 @@ func TestRelativeCommandRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if _, err := r.Command("sh", "-c", "true"); err == nil {
+	if _, err := r.Command(f.env, "sh", "-c", "true"); err == nil {
 		t.Fatal("a command looked up on the run's PATH was accepted")
 	}
 }
@@ -373,7 +386,7 @@ func TestNetworkOnlyThroughTheRunsEnds(t *testing.T) {
 	if inside == "" {
 		t.Fatal("no address for the forward")
 	}
-	cmd, err := r.Command("/bin/sh", "-c", fmt.Sprintf(`curl -sS -m 10 http://example.test/x; echo; curl -sS -m 10 http://%s/`, inside))
+	cmd, err := r.Command(f.env, "/bin/sh", "-c", fmt.Sprintf(`curl -sS -m 10 http://example.test/x; echo; curl -sS -m 10 http://%s/`, inside))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,7 +426,7 @@ func TestCloseEndsTheRunsConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	host, port, _ := net.SplitHostPort(r.Addr(target))
-	cmd, err := r.Command("/bin/bash", "-c", fmt.Sprintf(`exec 3<>/dev/tcp/%s/%s && cat <&3`, host, port))
+	cmd, err := r.Command(f.env, "/bin/bash", "-c", fmt.Sprintf(`exec 3<>/dev/tcp/%s/%s && cat <&3`, host, port))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -437,5 +450,22 @@ func TestCloseEndsTheRunsConnections(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "hello") {
 		t.Fatalf("never connected: %q", out.String())
+	}
+}
+
+// TestEnvironmentIsTheCallers: the run gets the environment it is given,
+// and nothing of the node's own (RT-LVL-4).
+func TestEnvironmentIsTheCallers(t *testing.T) {
+	f := setup(t)
+	t.Setenv("AGENTISCALE_TEST_NODE_SECRET", "node-only")
+	out, code := sh(t, f.p, `env`)
+	if code != 0 {
+		t.Fatalf("env: %d %s", code, out)
+	}
+	if strings.Contains(out, "node-only") {
+		t.Fatalf("the node's environment reached the run:\n%s", out)
+	}
+	if !strings.Contains(out, "HOME="+f.home) {
+		t.Fatalf("the given environment is missing:\n%s", out)
 	}
 }

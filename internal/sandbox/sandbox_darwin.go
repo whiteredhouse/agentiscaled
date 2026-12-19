@@ -32,8 +32,9 @@ var systemRead = []string{
 type Run struct {
 	// Profile is the run's Seatbelt profile.
 	Profile string
-	env     []string
-	dir     string
+	// proxyEnv is what the run needs to reach its proxy.
+	proxyEnv []string
+	dir      string
 	addrs   map[string]string
 	conns   conns
 }
@@ -81,7 +82,6 @@ func (p *Policy) Prepare() (*Run, error) {
 			r.Close()
 		}
 	}()
-	env := append([]string{}, p.Env...)
 	var ports []int
 	if n := p.Network; n != nil {
 		if n.Proxy != nil {
@@ -94,7 +94,7 @@ func (p *Policy) Prepare() (*Run, error) {
 			}
 			n.Proxy(ln)
 			ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
-			env = append(withoutKeys(env, proxyKeys), proxyEnv(n.Credential, ln.Addr().String())...)
+			r.proxyEnv = proxyEnv(n.Credential, ln.Addr().String())
 		}
 		for _, target := range n.Forward {
 			if _, _, err := net.SplitHostPort(target); err != nil {
@@ -111,20 +111,24 @@ func (p *Policy) Prepare() (*Run, error) {
 			r.addrs[target] = ln.Addr().String()
 		}
 	}
-	r.env = env
 	r.Profile = p.profile(ports)
 	ok = true
 	return r, nil
 }
 
-// Command gives the command that runs argv inside the run's sandbox.
-// argv[0] must be an absolute path.
-func (r *Run) Command(argv ...string) (*exec.Cmd, error) {
+// Command gives the command that runs argv inside the run's sandbox, with
+// env as its whole environment and the run's proxy variables in place of
+// any it has. argv[0] must be an absolute path. A run may give any number
+// of commands, one after another or together.
+func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 	if err := checkArgv(argv); err != nil {
 		return nil, err
 	}
+	if r.proxyEnv != nil {
+		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)
+	}
 	cmd := exec.Command(sandboxExec, append([]string{"-p", r.Profile, "--"}, argv...)...)
-	cmd.Env = r.env
+	cmd.Env = append([]string{}, env...)
 	cmd.Dir = r.dir
 	return cmd, nil
 }
