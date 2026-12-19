@@ -64,19 +64,27 @@ func TestIsolationRefusal(t *testing.T) {
 			t.Errorf("%s: got %v, want it to say %q", c.what, err, c.want)
 		}
 	}
-	// Claude Code and Codex are held at os on Linux, and on no other
-	// system yet.
+	// Each runtime is held at os only on the systems its manifest names.
 	system := levelSystem
 	t.Cleanup(func() { levelSystem = system })
-	for _, rt := range []string{"claude", "codex"} {
-		a := agentConfig{Runtime: rt, OwnConfig: true}
-		levelSystem = "linux"
-		if err := isolationRefusal(a); err != nil {
-			t.Errorf("%s at os on linux: %v", rt, err)
-		}
-		levelSystem = "darwin"
-		if err := isolationRefusal(a); err == nil || !strings.Contains(err.Error(), "on darwin") {
-			t.Errorf("%s at os on darwin: %v", rt, err)
+	for _, c := range []struct {
+		rt, goos string
+		held     bool
+	}{
+		{"claude", "linux", true},
+		{"codex", "linux", true},
+		{"claude", "darwin", true},
+		{"codex", "darwin", true},
+		{"claude", "windows", false},
+		{"codex", "windows", false},
+	} {
+		levelSystem = c.goos
+		err := isolationRefusal(agentConfig{Runtime: c.rt, OwnConfig: true})
+		switch {
+		case c.held && err != nil:
+			t.Errorf("%s at os on %s: %v", c.rt, c.goos, err)
+		case !c.held && (err == nil || !strings.Contains(err.Error(), "on "+c.goos)):
+			t.Errorf("%s at os on %s: %v", c.rt, c.goos, err)
 		}
 	}
 	levelSystem = "linux"
@@ -273,10 +281,11 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 }
 
 // TestCodexRunsInTheSandbox runs the Codex runtime's turn through the node's
-// sandbox, nested on Linux, with a fake CLI: its CODEX_HOME is the task's
-// copy, its answer file is in the run's folder, and it can't write its
-// directory or read the node's data. The read-only permissions it gives
-// Codex's own sandbox deny that copy.
+// sandbox with a fake CLI: its CODEX_HOME is the task's copy, its answer
+// file is in the run's folder, and it can't write its directory or read the
+// node's data. Nested (Linux), the read-only permissions it gives Codex's
+// own sandbox deny that copy; as the only layer (macOS), Codex is told to
+// apply no sandbox of its own, which would exit on a nested one.
 func TestCodexRunsInTheSandbox(t *testing.T) {
 	useMachineSandbox(t, "codex")
 	data, work := t.TempDir(), t.TempDir()
@@ -298,7 +307,7 @@ cat > /dev/null
 prev=
 for a in "$@"; do
   if [ "$prev" = --output-last-message ]; then last=$a; fi
-  case "$a" in *agentiscale-read-only=*) perms=$a ;; esac
+  case "$a" in *agentiscale-read-only=*) perms=$a ;; sandbox_mode=*) mode=$a ;; esac
   prev=$a
 done
 {
@@ -306,6 +315,7 @@ echo "pwd=$(pwd)"
 echo "codex_home=$CODEX_HOME"
 case "$last" in "$TMPDIR"/*) echo "answer in the run's folder" ;; esac
 case "$perms" in *"\"$CODEX_HOME\"=\"deny\""*) echo "copy denied to commands" ;; esac
+echo "mode=$mode"
 cat README
 echo x > written 2>/dev/null && echo "wrote the directory" || echo "directory read-only"
 cat ` + shellQuote(filepath.Join(data, "node.key")) + ` 2>/dev/null || echo "no node key"
@@ -332,7 +342,13 @@ printf done > "$last"
 	b, _ := os.ReadFile(filepath.Join(sb.tmp, "out"))
 	got := string(b)
 	t.Logf("in the sandbox:\n%s", got)
-	for _, want := range []string{"pwd=" + work, "codex_home=" + sb.state, "answer in the run's folder", "copy denied to commands", "work file", "directory read-only", "no node key", "has sign-in"} {
+	wants := []string{"pwd=" + work, "codex_home=" + sb.state, "answer in the run's folder", "work file", "directory read-only", "no node key", "has sign-in"}
+	if sb.nested {
+		wants = append(wants, "copy denied to commands", "mode=\n")
+	} else {
+		wants = append(wants, `mode=sandbox_mode="danger-full-access"`)
+	}
+	for _, want := range wants {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q", want)
 		}
@@ -607,9 +623,9 @@ func TestChannelsNeedTheSandbox(t *testing.T) {
 		t.Errorf("an agent at none takes %q", got)
 	}
 	a.Isolation = ""
-	levelSystem = "darwin"
+	levelSystem = "windows"
 	if got := triggersOf(a); got != nil {
-		t.Errorf("claude on darwin, where os is refused, takes %q", got)
+		t.Errorf("claude on windows, where os is refused, takes %q", got)
 	}
 	// A node that can't hold the agent publishes no channel for it.
 	levelSystem = "linux"

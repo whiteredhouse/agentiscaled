@@ -112,7 +112,7 @@ type isolationManifest struct {
 // without one is refused os everywhere.
 var isolationManifests = map[string]isolationManifest{
 	"claude": {
-		platforms:     []string{"linux"},
+		platforms:     []string{"linux", "darwin"},
 		providerHosts: []string{"api.anthropic.com", "claude.ai", "platform.claude.com"},
 		stateFiles:    []string{".credentials.json", ".claude.json", "settings.json"},
 		env:           []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"},
@@ -122,7 +122,7 @@ var isolationManifests = map[string]isolationManifest{
 		homeEnv:  "CLAUDE_CONFIG_DIR",
 	},
 	"codex": {
-		platforms: []string{"linux"},
+		platforms: []string{"linux", "darwin"},
 		// The API, ChatGPT's Codex backend for a ChatGPT sign-in, and
 		// the sign-in's refresh.
 		providerHosts: []string{"api.openai.com", "chatgpt.com", "auth.openai.com"},
@@ -130,8 +130,10 @@ var isolationManifests = map[string]isolationManifest{
 		// sign-in alone.
 		stateFiles: []string{"auth.json"},
 		env:        []string{"CODEX_HOME", networkTokenEnv, githubTokenEnv},
-		// Codex holds the commands it runs in its own bubblewrap
-		// sandbox, read-only, inside the node's.
+		// On Linux Codex holds the commands it runs in its own
+		// bubblewrap sandbox, read-only, inside the node's. macOS lets
+		// a sandboxed process start no other sandbox, so there the
+		// node's is the only layer, for Codex and its commands alike.
 		nestedOn: []string{"linux"},
 		homeEnv:  "CODEX_HOME",
 		install: func(exe string) []string {
@@ -321,6 +323,9 @@ type runSandbox struct {
 	exe        string
 	manifest   isolationManifest
 	extraEnv   []string
+	// nested is whether the CLI keeps a sandbox of its own inside this
+	// one (isolationManifest.nestedOn).
+	nested bool
 }
 
 // egressProxy is the node's one proxy, which every run's endpoint shares.
@@ -377,7 +382,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		os.RemoveAll(tmp)
 		return nil, err
 	}
-	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest}
+	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: slices.Contains(iso.manifest.nestedOn, goruntime.GOOS)}
 	ok = false
 	defer func() {
 		if !ok {
@@ -423,7 +428,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		Write:  []string{tmp, state},
 		Deny:   deny,
 		Dir:    dir,
-		Nested: slices.Contains(iso.manifest.nestedOn, goruntime.GOOS),
+		Nested: rs.nested,
 		Network: &sandbox.Network{
 			Proxy: func(ln net.Listener) {
 				rs.endpoint, serveErr = egressProxy().Serve(ln, grant)

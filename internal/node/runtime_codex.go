@@ -463,13 +463,25 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	// descends from where it can see them.
 	args = append(args, "-c", `shell_environment_policy.inherit="core"`,
 		"-c", "shell_environment_policy.set."+caller.AgentRunEnv+`="1"`)
+	switch {
+	case r.policy.OwnerConfig:
+	case req.Sandbox != nil && !req.Sandbox.nested:
+		// The node's sandbox is the only layer (macOS, where a sandboxed
+		// process can start no other): Codex starts none of its own, and
+		// its commands share the node's, read-only like the run
+		// (RT-LVL-2, RT-CFG-6).
+		args = append(args, "-c", `sandbox_mode="danger-full-access"`)
+	default:
+		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
+			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir, home))
+	}
 	if !r.policy.OwnerConfig {
 		// Web search serves OpenAI's index of pages only (cached), never a
 		// live fetch a prompt could point at an address of its choosing
-		// (RT-CFG-7): pinned, not left to Codex's default.
-		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
-			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir, home),
-			"-c", `web_search="cached"`)
+		// (RT-CFG-7): pinned, not left to Codex's default. The sign-in is
+		// the profile's file, never the system keyring, which a run could
+		// not reach and the node could not copy.
+		args = append(args, "-c", `web_search="cached"`, "-c", `cli_auth_credentials_store="file"`)
 	}
 	if d := r.def; d != nil {
 		args = append(args, "-c", "developer_instructions="+tomlString(d.Instructions))
