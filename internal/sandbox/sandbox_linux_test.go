@@ -186,22 +186,14 @@ func TestProtectedNamesOnlyWhereWritable(t *testing.T) {
 		}
 	}
 	hidden, ro := filepath.Join(w, "hidden"), filepath.Join(w, "ro")
-	holder := func(path string) (int, bool) {
-		switch {
-		case under(path, hidden):
-			return mountDeny, true
-		case under(path, ro):
-			return mountRead, true
-		}
-		return mountWrite, true
-	}
 	if os.Getuid() != 0 {
 		if err := os.Chmod(hidden, 0); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { os.Chmod(hidden, 0o755) })
 	}
-	got, err := protectCandidates(&Policy{ProtectNames: []string{".git"}}, []string{w}, holder)
+	p := &Policy{Write: []string{w}, Read: []string{ro}, Deny: []string{hidden}, ProtectNames: []string{".git"}}
+	got, err := protectCandidates(p, newRules(p, nil, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +204,6 @@ func TestProtectedNamesOnlyWhereWritable(t *testing.T) {
 		return // root reads the unreadable directory anyway
 	}
 	need(t)
-	p := &Policy{Write: []string{w}, Deny: []string{hidden}, ProtectNames: []string{".git"}}
 	r, err := p.Prepare()
 	if err != nil {
 		t.Fatalf("a denied directory the node can't read stopped the run: %v", err)

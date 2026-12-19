@@ -15,7 +15,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -177,19 +176,6 @@ func bwrapPath() (string, error) {
 	}
 }
 
-// A mount plan entry's kind. At the same path the stricter one wins: a
-// denial over a read-only bind over a writable one.
-const (
-	mountWrite = iota
-	mountRead
-	mountDeny
-)
-
-type mount struct {
-	path string
-	kind int
-}
-
 // Prepare makes the run's sandbox: its mount plan, its placeholders, and
 // its network ends on the node.
 func (p *Policy) Prepare() (*Run, error) {
@@ -236,19 +222,18 @@ func (p *Policy) Prepare() (*Run, error) {
 			system = append(system, s)
 		}
 	}
-	read, write := clean(p.Read), clean(p.Write)
-	plan, err := r.plan(p, system, read, write)
+	plan, err := r.plan(p, system)
 	if err != nil {
 		return nil, err
 	}
 	var remount []string
 	for _, m := range plan {
 		switch m.kind {
-		case mountRead:
+		case ruleRead, ruleProtect:
 			args = append(args, "--ro-bind", m.path, m.path)
-		case mountWrite:
+		case ruleWrite:
 			args = append(args, "--bind", m.path, m.path)
-		case mountDeny:
+		case ruleDeny:
 			if fi, err := os.Stat(m.path); err == nil && fi.IsDir() {
 				// An empty directory in its place, read-only once
 				// whatever is visible again under it is bound in.
@@ -263,7 +248,7 @@ func (p *Policy) Prepare() (*Run, error) {
 		args = append(args, "--remount-ro", m)
 	}
 
-	r.cfg = initConfig{Landlock: !p.Nested || p.landlockNested, Nested: p.Nested, Read: read, Write: write}
+	r.cfg = initConfig{Landlock: !p.Nested || p.landlockNested, Nested: p.Nested, Read: clean(p.Read), Write: clean(p.Write)}
 	if n := p.Network; n != nil && (n.Proxy != nil || len(n.Forward) > 0) {
 		dir, err := os.MkdirTemp("", "agentiscale-run-")
 		if err != nil {
@@ -316,119 +301,46 @@ func (p *Policy) Prepare() (*Run, error) {
 
 // plan is the run's whole mount tree in one list, parents before
 // children, so that each path's rule lands on top of its parent's and
-// nothing bound later undoes one bound earlier: the system's directories
-// and Read read-only, Write writable, Deny hidden (a Read or Write path
-// under it visible again), and, under each writable path, the protected
-// paths read-only and the directories between them and it pinned. The
-// plan is filtered before anything is made on the host: a denial under a
-// path hidden already, and a protected path or pin under one that is
-// read-only or hidden, are left out, and only then do the paths left that
-// are missing get placeholders.
-func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
-	kinds := map[string]int{}
-	set := func(path string, kind int) {
-		if old, ok := kinds[path]; !ok || kind > old {
-			kinds[path] = kind
-		}
-	}
-	for _, m := range system {
-		set(m, mountRead)
-	}
-	for _, m := range read {
-		set(m, mountRead)
-	}
-	for _, m := range write {
-		set(m, mountWrite)
-	}
-	// holder is the rule that holds a path: its nearest planned
-	// ancestor's, or its own; false where nothing makes it visible.
-	holder := func(path string) (int, bool) {
-		best, kind := "", -1
-		for q, k := range kinds {
-			if under(path, q) && len(q) >= len(best) {
-				best, kind = q, k
-			}
-		}
-		return kind, kind >= 0
-	}
-	for _, d := range denied(p.Deny) {
-		if k, seen := holder(d.path); !seen || k == mountDeny {
-			continue // invisible, or hidden already
-		}
-		// A missing denied path the run could see once it is made:
-		// only one the caller names as a directory gets a
-		// placeholder, so that whatever is made there stays hidden;
-		// any other would take the place of a file or socket a
-		// service is to make. Another run's placeholder is missing
-		// too, and this run holds it as well.
-		top, err := r.hold(d.path, true, d.dir)
-		if errors.Is(err, errWouldMake) {
-			return nil, fmt.Errorf("sandbox: denied %s isn't there, and the run would see it once it is made: deny it as a directory (%s/) to hold its place, or deny what holds it", d.path, d.path)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("sandbox: placeholder for denied %s: %w", d.path, err)
-		}
-		set(top, mountDeny)
-	}
-	candidates, err := protectCandidates(p, write, holder)
+// nothing bound later undoes one bound earlier. It translates the
+// policy's rules: read-only and protected paths bound read-only, writable
+// ones writable, denied ones hidden, and the pins between protected paths
+// and their writable path bound in place. Only then are placeholders made
+// for the denied and protected paths that are missing.
+func (r *Run) plan(p *Policy, system []string) ([]entry, error) {
+	base := newRules(p, system, nil)
+	names, err := protectCandidates(p, base)
 	if err != nil {
 		return nil, err
 	}
-	// Parents first, each set as it is taken, so that a protected path
-	// under another is left out, and a pin is checked against them all.
-	sort.SliceStable(candidates, func(i, j int) bool { return depth(candidates[i].path) < depth(candidates[j].path) })
-	var protect []string
-	for _, c := range candidates {
-		if k, _ := holder(c.path); k != mountWrite {
-			continue // read-only or hidden already
-		}
-		top, err := r.hold(c.path, c.dir, true)
-		if err != nil {
-			return nil, fmt.Errorf("sandbox: placeholder for %s: %w", c.path, err)
-		}
-		protect = append(protect, top)
-		set(top, mountRead)
-	}
-	for _, m := range clean(pins(clean(protect), write)) {
-		if _, planned := kinds[m]; planned {
-			continue // a rule of its own already
-		}
-		if k, _ := holder(m); k == mountWrite {
-			set(m, mountWrite)
-		}
-	}
-	var paths []string
-	for path := range kinds {
-		paths = append(paths, path)
-	}
-	sortByDepth(paths)
-	out := make([]mount, len(paths))
-	for i, path := range paths {
-		out[i] = mount{path, kinds[path]}
-	}
-	return out, nil
-}
-
-// planned is a path the plan holds, and whether the caller named it as a
-// directory (a trailing slash).
-type planned struct {
-	path string
-	dir  bool
-}
-
-// denied is the Deny list resolved, parents first.
-func denied(deny []string) []planned {
-	var out []planned
-	seen := map[string]bool{}
-	for _, raw := range deny {
-		p := resolveMissing(raw)
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, planned{p, strings.HasSuffix(raw, "/")})
+	rs := newRules(p, system, names)
+	for _, e := range rs.list() {
+		switch e.kind {
+		case ruleDeny:
+			// A missing denied path the run could see once it is
+			// made: only one the caller names as a directory gets a
+			// placeholder, so that whatever is made there stays
+			// hidden; any other would take the place of a file or
+			// socket a service is to make.
+			top, err := r.hold(e.path, true, e.dir)
+			if errors.Is(err, errWouldMake) {
+				return nil, fmt.Errorf("sandbox: denied %s isn't there, and the run would see it once it is made: deny it as a directory (%s/) to hold its place, or deny what holds it", e.path, e.path)
+			}
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: placeholder for denied %s: %w", e.path, err)
+			}
+			rs.move(e.path, top)
+		case ruleProtect:
+			top, err := r.hold(e.path, e.dir, true)
+			if err != nil {
+				return nil, fmt.Errorf("sandbox: placeholder for %s: %w", e.path, err)
+			}
+			rs.move(e.path, top)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return depth(out[i].path) < depth(out[j].path) })
-	return out
+	for _, m := range rs.pins() {
+		rs.set(m, ruleWrite)
+	}
+	return rs.list(), nil
 }
 
 // Command gives the command that runs argv inside the run's sandbox, with
@@ -460,31 +372,21 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-// protectCandidates are the paths to hold read-only on top of the
-// writable ones: the Protect paths under a writable root, and what exists
-// now under one that a ProtectNames pattern matches. Nothing is made yet:
-// a missing Protect path gets its placeholder from plan, once plan has
-// kept it. A directory the walk can't read is an error, since a name in it
-// could not be held.
-func protectCandidates(p *Policy, write []string, holder func(string) (int, bool)) ([]planned, error) {
-	var out []planned
-	for _, raw := range protectedUnder(p.Protect, write) {
-		out = append(out, planned{strings.TrimSuffix(raw, "/"), strings.HasSuffix(raw, "/")})
-	}
+// protectCandidates are the paths under the Write paths that match
+// ProtectNames when the run starts. Only what the run may write is
+// searched: a directory read-only or hidden from it is left unread.
+func protectCandidates(p *Policy, rs *rules) ([]planned, error) {
 	if len(p.ProtectNames) == 0 {
-		return out, nil
+		return nil, nil
 	}
-	for _, w := range write {
+	var out []planned
+	for _, w := range rs.write {
 		err := filepath.WalkDir(w, func(path string, d fs.DirEntry, err error) error {
-			if path != w {
-				// Only what the run may write needs holding: a directory
-				// read-only or hidden from it is left unread.
-				if k, _ := holder(path); k != mountWrite {
-					if d != nil && d.IsDir() {
-						return filepath.SkipDir
-					}
-					return nil
+			if k, _ := rs.holder(path); k != ruleWrite {
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
 				}
+				return nil
 			}
 			if err != nil {
 				if errors.Is(err, fs.ErrNotExist) {

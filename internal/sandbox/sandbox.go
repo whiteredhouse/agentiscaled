@@ -190,27 +190,6 @@ var proxyKeys = []string{
 	"NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
 }
 
-// protectedUnder keeps the Protect paths that lie at or under a writable
-// root (at the same path the stricter rule wins, so one at the root holds
-// it read-only):
-// the rest are read-only already, and need no placeholder.
-func protectedUnder(protect, write []string) []string {
-	var out []string
-	for _, raw := range protect {
-		p := resolveMissing(raw)
-		for _, w := range write {
-			if under(p, w) {
-				if strings.HasSuffix(raw, "/") {
-					p += "/"
-				}
-				out = append(out, p)
-				break
-			}
-		}
-	}
-	return out
-}
-
 // clean resolves symlinks in each path (Seatbelt matches resolved paths,
 // and a bind of a symlink binds its target), drops duplicates and sorts
 // parents before children, so that a child's rule lands on top of its
@@ -270,31 +249,6 @@ func exists(p string) bool {
 // under says whether p is root or lies under it.
 func under(p, root string) bool {
 	return p == root || root == "/" || strings.HasPrefix(p, root+"/")
-}
-
-// pins gives the directories between a protected path and the writable
-// root it lies in. Each must not be renamed or removed either, else the
-// run could move the protected path's parent aside, make a new one under
-// the old name and write a fresh file there: Linux makes each a mount
-// point (renaming one fails with EBUSY), macOS denies writes to each.
-func pins(protected []string, roots []string) []string {
-	var out []string
-	for _, p := range protected {
-		p = filepath.Clean(p)
-		var root string
-		for _, r := range roots {
-			if strings.HasPrefix(p, r+"/") && len(r) > len(root) {
-				root = r
-			}
-		}
-		if root == "" {
-			continue
-		}
-		for a := filepath.Dir(p); a != root && len(a) > len(root); a = filepath.Dir(a) {
-			out = append(out, a)
-		}
-	}
-	return out
 }
 
 // nameRegex turns a ProtectNames pattern into a regular expression over

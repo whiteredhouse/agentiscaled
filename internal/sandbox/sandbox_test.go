@@ -723,6 +723,59 @@ func modelAccess(p *Policy, path string) (read, write bool) {
 	return true, true
 }
 
+// modelDirs is the tree random policies are drawn over.
+var modelDirs = []string{"a", "a/b", "a/b/c", "a/d", "e", "e/f"}
+
+// randomPolicy draws overlapping Read, Write, Deny and Protect lists over
+// dirs under root, with root itself readable or writable.
+func randomPolicy(rng *mathrand.Rand, root string, dirs []string) *Policy {
+	pick := func(n int) []string {
+		var out []string
+		for i := 0; i < n; i++ {
+			out = append(out, filepath.Join(root, dirs[rng.Intn(len(dirs))]))
+		}
+		return out
+	}
+	p := &Policy{Read: pick(rng.Intn(3)), Write: append([]string{root}, pick(rng.Intn(3))...), Deny: pick(rng.Intn(3))}
+	if rng.Intn(2) == 0 {
+		p.Write = p.Write[1:]
+		p.Read = append(p.Read, root)
+	}
+	for _, d := range pick(rng.Intn(3)) {
+		if rng.Intn(2) == 0 {
+			p.Protect = append(p.Protect, d+"/")
+		} else {
+			p.Protect = append(p.Protect, filepath.Join(d, "x"))
+		}
+	}
+	return p
+}
+
+// TestRulesMatchTheModel holds the rules both platforms translate to the
+// model, over many random policies: no sandbox needed.
+func TestRulesMatchTheModel(t *testing.T) {
+	seed := time.Now().UnixNano()
+	if s := os.Getenv("AGENTISCALE_TEST_SANDBOX_SEED"); s != "" {
+		fmt.Sscan(s, &seed)
+	}
+	t.Logf("seed %d (AGENTISCALE_TEST_SANDBOX_SEED)", seed)
+	rng := mathrand.New(mathrand.NewSource(seed))
+	root := "/model"
+	for i := 0; i < 20000; i++ {
+		p := randomPolicy(rng, root, modelDirs)
+		rs := newRules(p, nil, nil)
+		for _, d := range append([]string{""}, modelDirs...) {
+			for _, leaf := range []string{"x", "new"} {
+				path := filepath.Join(root, d, leaf)
+				mr, mw := modelAccess(p, path)
+				if r, w := rs.access(path); r != mr || w != mw {
+					t.Fatalf("policy %+v: %s: rules say read %v write %v, model %v %v", *p, path, r, w, mr, mw)
+				}
+			}
+		}
+	}
+}
+
 // TestPoliciesMatchTheModel builds random overlapping policies over one
 // tree and checks, in a real run of each, that every file reads and
 // writes, and every directory takes a new file, exactly as modelAccess
@@ -738,19 +791,12 @@ func TestPoliciesMatchTheModel(t *testing.T) {
 	t.Logf("seed %d (AGENTISCALE_TEST_SANDBOX_SEED)", seed)
 	rng := mathrand.New(mathrand.NewSource(seed))
 	root := realDir(t)
-	dirs := []string{"a", "a/b", "a/b/c", "a/d", "e", "e/f"}
+	dirs := modelDirs
 	for _, d := range dirs {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		write(t, filepath.Join(root, d, "x"), "content\n")
-	}
-	pick := func(n int) []string {
-		var out []string
-		for i := 0; i < n; i++ {
-			out = append(out, filepath.Join(root, dirs[rng.Intn(len(dirs))]))
-		}
-		return out
 	}
 	listing := func() []string {
 		var out []string
@@ -765,18 +811,7 @@ func TestPoliciesMatchTheModel(t *testing.T) {
 		runs = 6
 	}
 	for i := 0; i < runs; i++ {
-		p := &Policy{Read: pick(rng.Intn(3)), Write: append([]string{root}, pick(rng.Intn(3))...), Deny: pick(rng.Intn(3))}
-		if rng.Intn(2) == 0 {
-			p.Write = p.Write[1:]
-			p.Read = append(p.Read, root)
-		}
-		for _, d := range pick(rng.Intn(3)) {
-			if rng.Intn(2) == 0 {
-				p.Protect = append(p.Protect, d+"/")
-			} else {
-				p.Protect = append(p.Protect, filepath.Join(d, "x"))
-			}
-		}
+		p := randomPolicy(rng, root, dirs)
 		if p.check() != nil {
 			continue
 		}
