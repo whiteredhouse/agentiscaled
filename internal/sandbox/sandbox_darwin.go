@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // sandboxExec is fixed, as in Codex: one earlier in PATH is not trusted.
@@ -39,15 +40,25 @@ type Run struct {
 	dir      string
 	addrs    map[string]string
 	conns    conns
+	// mu guards state (runState).
+	mu    sync.Mutex
+	state runState
 }
 
 // Addr gives the address the run uses for a Forward target.
 func (r *Run) Addr(target string) string { return r.addrs[target] }
 
 // Close ends the run's hold on the node: its proxy listener, its forwards
-// and every connection on them. It doesn't stop the run's processes; the
-// launcher does.
-func (r *Run) Close() { r.conns.close() }
+// and every connection on them, and the run gives no command after. It
+// doesn't stop the run's processes; the launcher does. macOS needs no
+// placeholders, so nothing waits on them. Close may be called more than
+// once, from any goroutine.
+func (r *Run) Close() {
+	r.mu.Lock()
+	r.state = runClosed
+	r.mu.Unlock()
+	r.conns.close()
+}
 
 // Main has nothing to do on macOS: sandbox-exec applies the profile.
 func Main() {}
@@ -95,7 +106,7 @@ func (p *Policy) Prepare() (*Run, error) {
 				return nil, err
 			}
 			if !r.conns.listen(ln) {
-				return nil, errors.New("sandbox: closed")
+				return nil, errClosed
 			}
 			n.Proxy(ln)
 			ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
@@ -134,6 +145,12 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) (*exec.Cmd, error) {
 	if err := checkArgv(argv); err != nil {
 		return nil, err
+	}
+	r.mu.Lock()
+	closed := r.state != runOpen
+	r.mu.Unlock()
+	if closed {
+		return nil, errClosed
 	}
 	if r.proxyEnv != nil {
 		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)

@@ -61,7 +61,8 @@ type initConfig struct {
 
 // Run is one sandbox and what it holds open on the node. Make it with
 // Policy.Prepare, start the command Command gives, and Close the run
-// once the command has ended or is to be stopped.
+// once the command has ended or is to be stopped. Its methods may be
+// called from any goroutine; see state for how Close and Command meet.
 type Run struct {
 	bwrap string
 	args  []string
@@ -76,8 +77,12 @@ type Run struct {
 	// holdsNothing is a run that mounts no path of its own, as
 	// Available's: it needs no record of its sandboxes (prepare).
 	holdsNothing bool
+	// mu guards state and sandboxes.
+	mu    sync.Mutex
+	state runState
+	// closed is closed once Close has finished.
+	closed chan struct{}
 	// sandboxes are the commands it gave, each its own sandbox.
-	mu        sync.Mutex
 	sandboxes []*sandboxWatch
 }
 
@@ -89,27 +94,47 @@ func (r *Run) Addr(target string) string { return r.addrs[target] }
 // connection on them. Once each command's sandbox is seen to stop, it
 // removes the placeholders no other run counts; a run whose sandboxes
 // may still run keeps them, recorded for the owner's next start
-// (sandboxes_linux.go).
+// (sandboxes_linux.go). Close is done once: a later or concurrent call
+// returns when the first has finished.
 func (r *Run) Close() {
+	sandboxes, first := r.beginClose()
+	if !first {
+		<-r.closed
+		return
+	}
 	r.conns.close()
-	stopped := r.stop()
+	stopped := r.stop(sandboxes)
 	r.release(stopped)
 	for i := len(r.cleanup) - 1; i >= 0; i-- {
 		r.cleanup[i]()
 	}
 	r.cleanup = nil
+	r.mu.Lock()
+	r.state = runClosed
+	r.mu.Unlock()
+	close(r.closed)
+}
+
+// beginClose moves the run from open to closing, taking every sandbox it
+// gave: no command is given after. first is false where another Close
+// has begun.
+func (r *Run) beginClose() (sandboxes []*sandboxWatch, first bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != runOpen {
+		return nil, false
+	}
+	r.state = runClosing
+	sandboxes, r.sandboxes = r.sandboxes, nil
+	return sandboxes, true
 }
 
 // stopWait is how long Close waits for a sandbox to stop.
 var stopWait = 10 * time.Second
 
-// stop stops each command's sandbox: whether every one is seen to stop.
-// The record of each that is goes.
-func (r *Run) stop() bool {
-	r.mu.Lock()
-	sandboxes := r.sandboxes
-	r.sandboxes = nil
-	r.mu.Unlock()
+// stop stops each sandbox: whether every one is seen to stop. The record
+// of each that is goes.
+func (r *Run) stop(sandboxes []*sandboxWatch) bool {
 	all := true
 	deadline := time.Now().Add(stopWait)
 	for _, w := range sandboxes {
@@ -250,7 +275,7 @@ func (p *Policy) prepare() (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Run{bwrap: bwrap, addrs: map[string]string{}}
+	r := &Run{bwrap: bwrap, addrs: map[string]string{}, closed: make(chan struct{})}
 	ok := false
 	defer func() {
 		if !ok {
@@ -322,7 +347,7 @@ func (p *Policy) prepare() (*Run, error) {
 				return nil, err
 			}
 			if !r.conns.listen(ln) {
-				return nil, errors.New("sandbox: closed")
+				return nil, errClosed
 			}
 			n.Proxy(ln)
 			args = append(args, "--ro-bind", sock, insideSocket)
@@ -427,6 +452,13 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	if err := checkArgv(argv); err != nil {
 		return nil, err
 	}
+	// The command and its sandbox join the run, or the run is closing
+	// and gives none: Close stops every sandbox it took (beginClose).
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != runOpen {
+		return nil, errClosed
+	}
 	b, _ := json.Marshal(r.cfg)
 	enc := base64.StdEncoding.EncodeToString(b)
 	args := append(append([]string{}, r.args...), "--clearenv")
@@ -451,9 +483,7 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	cmd.Env = []string{}
 	// The sandbox's init stage hands the sandbox over on it (handoffFD).
 	cmd.ExtraFiles = []*os.File{w.child}
-	r.mu.Lock()
 	r.sandboxes = append(r.sandboxes, w)
-	r.mu.Unlock()
 	return cmd, nil
 }
 
