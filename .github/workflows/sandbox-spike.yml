@@ -129,6 +129,7 @@ jobs:
           echo "AGENTISCALE_TEST_SANDBOX_CODEX=$RUNNER_TEMP/codex/node_modules/.bin/codex" >> "$GITHUB_ENV"
       - name: Profile variants, crash reports and the sandbox's denials
         run: |
+          set +e
           go build -o "$RUNNER_TEMP/sandbox-spike" ./cmd/sandbox-spike
           cd "$RUNNER_TEMP"
           ./sandbox-spike -v -write "$RUNNER_TEMP" -- /usr/bin/true 2> prof.sb || echo "spike exit $?"
