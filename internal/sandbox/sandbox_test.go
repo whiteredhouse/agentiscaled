@@ -764,12 +764,20 @@ func TestRulesMatchTheModel(t *testing.T) {
 	for i := 0; i < 20000; i++ {
 		p := randomPolicy(rng, root, modelDirs)
 		rs := newRules(p, nil, nil)
+		// Linux binds each pin writable: that must change nothing.
+		pinned := newRules(p, nil, nil)
+		for _, m := range pinned.pins() {
+			pinned.set(m, ruleWrite)
+		}
 		for _, d := range append([]string{""}, modelDirs...) {
-			for _, leaf := range []string{"x", "new"} {
+			for _, leaf := range []string{"", "x", "new"} {
 				path := filepath.Join(root, d, leaf)
 				mr, mw := modelAccess(p, path)
 				if r, w := rs.access(path); r != mr || w != mw {
 					t.Fatalf("policy %+v: %s: rules say read %v write %v, model %v %v", *p, path, r, w, mr, mw)
+				}
+				if r, w := pinned.access(path); r != mr || w != mw {
+					t.Fatalf("policy %+v: %s: with pins read %v write %v, model %v %v", *p, path, r, w, mr, mw)
 				}
 			}
 		}
