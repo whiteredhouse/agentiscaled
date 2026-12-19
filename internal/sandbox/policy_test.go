@@ -271,4 +271,12 @@ func TestEmptyGitIsNoRepository(t *testing.T) {
 	if !slices.Contains(protect, filepath.Join(dir, ".git", "config")) {
 		t.Errorf("not held: %q", protect)
 	}
+	file := t.TempDir()
+	if err := os.WriteFile(filepath.Join(file, ".git"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	protect, _ = gitProtection(t, file, t.TempDir())
+	if !slices.Contains(protect, filepath.Join(file, ".git")) {
+		t.Errorf("an empty .git file not held: %q", protect)
+	}
 }

@@ -17,7 +17,9 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -68,22 +70,104 @@ type Run struct {
 	addrs    map[string]string
 	conns    conns
 	cleanup  []func()
-	// locks are the run's shared locks on the paths it mounts.
-	locks []lockedPath
+	// placeholders are those the run counts in (placeholders_linux.go).
+	placeholders []*placeholder
+	// sandboxes are the commands it gave, each its own sandbox.
+	mu        sync.Mutex
+	sandboxes []*sandboxWatch
 }
 
 // Addr gives the address the run uses for a Forward target.
 func (r *Run) Addr(target string) string { return r.addrs[target] }
 
-// Close ends the run's hold on the node: its proxy listener, its forwards
-// and every connection on them, and the placeholders the run left empty.
-// It doesn't stop the run's processes; the launcher does.
+// Close ends the run: it stops every process of each command the run
+// gave that is still running, its proxy listener, its forwards and every
+// connection on them. Once each command's sandbox is known to be empty,
+// it removes the placeholders no other run counts; where that can't be
+// known in time, they stay recorded for a later close or start.
 func (r *Run) Close() {
 	r.conns.close()
+	stopped := r.stop()
+	r.release(stopped)
 	for i := len(r.cleanup) - 1; i >= 0; i-- {
 		r.cleanup[i]()
 	}
 	r.cleanup = nil
+}
+
+// stopWait is how long Close waits for a sandbox to empty.
+var stopWait = 10 * time.Second
+
+// sandboxWatch follows one command's sandbox: bwrap reports the pid of
+// its PID namespace's init on infoR. When that init has exited, every
+// process of the sandbox has, nested sandboxes included: the kernel ends
+// a PID namespace's other processes before its init's exit completes.
+type sandboxWatch struct {
+	cmd          *exec.Cmd
+	infoR, infoW *os.File
+	done         chan struct{}
+	pidfd        int // -1 when there is nothing to wait for
+}
+
+func (w *sandboxWatch) read() {
+	defer close(w.done)
+	var info struct {
+		ChildPid int `json:"child-pid"`
+	}
+	if err := json.NewDecoder(w.infoR).Decode(&info); err != nil || info.ChildPid <= 0 {
+		return // bwrap ended before it made the sandbox, or never started
+	}
+	if fd, err := unix.PidfdOpen(info.ChildPid, 0); err == nil {
+		w.pidfd = fd
+	} // else gone already
+}
+
+// stop kills what still runs in each command's sandbox, and says whether
+// every sandbox is known to be empty.
+func (r *Run) stop() bool {
+	r.mu.Lock()
+	sandboxes := r.sandboxes
+	r.sandboxes = nil
+	r.mu.Unlock()
+	empty := true
+	deadline := time.Now().Add(stopWait)
+	for _, w := range sandboxes {
+		w.infoW.Close() // bwrap holds its own: the report ends with bwrap
+		if w.cmd.Process == nil {
+			w.infoR.Close() // never started
+			<-w.done
+			continue
+		}
+		select {
+		case <-w.done:
+		case <-time.After(time.Until(deadline)):
+			empty = false
+			w.infoR.Close()
+			continue
+		}
+		w.infoR.Close()
+		if w.pidfd < 0 {
+			continue
+		}
+		unix.PidfdSendSignal(w.pidfd, unix.SIGKILL, nil, 0)
+		fds := []unix.PollFd{{Fd: int32(w.pidfd), Events: unix.POLLIN}}
+		for {
+			ms := int(time.Until(deadline).Milliseconds())
+			if ms < 0 {
+				ms = 0
+			}
+			n, err := unix.Poll(fds, ms)
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil || n == 0 {
+				empty = false
+			}
+			break
+		}
+		unix.Close(w.pidfd)
+	}
+	return empty
 }
 
 // Main runs the sandbox's own stages when this process is one, and never
@@ -180,6 +264,9 @@ func bwrapPath() (string, error) {
 // Prepare makes the run's sandbox: its mount plan, its placeholders, and
 // its network ends on the node.
 func (p *Policy) Prepare() (*Run, error) {
+	if err := owned(); err != nil {
+		return nil, err
+	}
 	if err := p.check(); err != nil {
 		return nil, err
 	}
@@ -308,7 +395,6 @@ func (p *Policy) Prepare() (*Run, error) {
 // and their writable path bound in place. Only then are placeholders made
 // for the denied and protected paths that are missing.
 func (r *Run) plan(p *Policy, system []string) ([]entry, error) {
-	r.cleanup = append(r.cleanup, r.unlock)
 	base := newRules(p, system, nil)
 	names, err := protectCandidates(p, base)
 	if err != nil {
@@ -347,8 +433,8 @@ func (r *Run) plan(p *Policy, system []string) ([]entry, error) {
 	for _, e := range list {
 		paths = append(paths, e.path)
 	}
-	// Every path the run mounts, so that none is removed under it.
-	if err := r.lockMounts(paths); err != nil {
+	// A placeholder the run mounts in any way stays until it closes.
+	if err := r.countMounts(paths); err != nil {
 		return nil, err
 	}
 	return list, nil
@@ -375,11 +461,22 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 		}
 		args = append(args, "--setenv", k, v)
 	}
-	args = append(args, "--", insideInit, initArg, enc, "--")
+	infoR, infoW, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	// bwrap reports its sandbox's init on fd 3, so that Close can end it.
+	args = append(args, "--info-fd", "3", "--", insideInit, initArg, enc, "--")
 	// bwrap's own environment carries nothing of the node's: --clearenv
 	// starts the run from the list above.
 	cmd := exec.Command(r.bwrap, append(args, argv...)...)
 	cmd.Env = []string{}
+	cmd.ExtraFiles = []*os.File{infoW}
+	w := &sandboxWatch{cmd: cmd, infoR: infoR, infoW: infoW, done: make(chan struct{}), pidfd: -1}
+	go w.read()
+	r.mu.Lock()
+	r.sandboxes = append(r.sandboxes, w)
+	r.mu.Unlock()
 	return cmd, nil
 }
 

@@ -170,10 +170,17 @@ func (g *gitScan) checkout(dir string, depth int) error {
 	}
 	dotgit := filepath.Join(dir, ".git")
 	fi, err := os.Lstat(dotgit)
+	if err == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
+		// An empty .git file, such as another run's placeholder for one:
+		// no repository, and Git refuses to look past it. Held, so the
+		// run can't point it anywhere.
+		g.add(dotgit)
+		return nil
+	}
 	if errors.Is(err, os.ErrNotExist) || (err == nil && emptyEntry(dotgit, fi)) {
-		// No repository yet, or an empty .git, which Git takes for none,
-		// such as another run's placeholder: placeholders keep one from
-		// being made.
+		// No repository yet, or an empty .git directory, which Git takes
+		// for none, such as another run's placeholder: placeholders keep
+		// one from being made.
 		return g.gitDir(dotgit)
 	} else if err != nil {
 		return fmt.Errorf("sandbox: %w", err)
@@ -363,11 +370,8 @@ func resolveFrom(base, p string) string {
 	return filepath.Join(base, p)
 }
 
-// emptyEntry says whether path, as fi, is an empty directory or file.
+// emptyEntry says whether path, as fi, is an empty directory.
 func emptyEntry(path string, fi os.FileInfo) bool {
-	if fi.Mode().IsRegular() {
-		return fi.Size() == 0
-	}
 	if !fi.IsDir() {
 		return false
 	}

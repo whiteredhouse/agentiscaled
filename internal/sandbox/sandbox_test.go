@@ -27,7 +27,17 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && os.Args[1] == "sandbox-helper" {
 		helper(os.Args[2:])
 	}
-	os.Exit(m.Run())
+	// The test process owns the sandbox, as the node does.
+	dir, err := os.MkdirTemp("", "sandbox-owner-")
+	if err != nil {
+		panic(err)
+	}
+	if err := Recover(dir); err != nil && runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		panic(err)
+	}
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
 }
 
 // need runs a test only with AGENTISCALE_TEST_SANDBOX=1 (the sandbox
