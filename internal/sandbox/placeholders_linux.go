@@ -7,36 +7,52 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-// placeholders are the empty directories and files this process made to
-// hold a missing path, with how many prepared runs hold each.
+// Placeholders are the empty directories and files made to hold a
+// missing path a run mounts over, so that it can't be made during the
+// run either. The model, in every process of this package:
 //
-// Every run that mounts over a path, a placeholder or not, keeps a
-// shared lock on it until it closes, in any process. A placeholder is
-// removed only by the one that can then take the lock alone, so no run's
-// mount is taken from under it: on Linux, removing a mount point detaches
-// the mounts on it in every other namespace. The locks go with a process
-// that dies, and the journal Recover reads names what a dead one left, so
-// the next start removes it.
-var placeholders = struct {
+//   - A run takes a shared lock on every path it mounts, a placeholder or
+//     not, and keeps it until it closes.
+//   - A placeholder is removed only by whoever then takes its lock alone,
+//     without waiting: the last run to close, in any process, removes it,
+//     and no run's mount is taken from under it (on Linux, removing a
+//     mount point detaches the mounts on it in every namespace).
+//   - The registry, a directory the processes of one user share, names
+//     every placeholder by its path and file identity. Each process
+//     records the ones it makes, or takes over, in a journal of its own,
+//     beside a lock file it holds while it lives. So any process tells a
+//     placeholder from a real path, joins it, and removes it.
+//   - Recover takes over the journals of processes that have ended: what
+//     it can't remove yet goes into its own journal before the old one is
+//     deleted. A journal is replaced whole (written aside, then renamed),
+//     so an interruption leaves the old one or the new one.
+//   - No lock is waited for while another run could need the registry: a
+//     lock taken while a placeholder is being removed is tried again,
+//     outside it, for lockWait at most.
+var registry = struct {
 	sync.Mutex
-	held map[string]*placeholder
-	// journal is this process's own record of its placeholders, locked
-	// while the process lives.
-	journal     string
-	journalLock *os.File
-}{held: map[string]*placeholder{}}
+	// dir is the registry; empty until Recover, when only this process's
+	// own placeholders are known.
+	dir string
+	// lock is held exclusively while this process lives; journal is the
+	// file beside it.
+	lock    *os.File
+	journal string
+	// owned are the placeholders this process recorded.
+	owned map[string]fileID
+}{owned: map[string]fileID{}}
 
-type placeholder struct {
-	runs int
-	lock *os.File
-	id   fileID
-}
+// lockWait is how long a lock is tried for, while a placeholder at the
+// path is being removed.
+var lockWait = 2 * time.Second
 
 // fileID tells one file from another made later at the same path.
 type fileID struct {
@@ -49,48 +65,42 @@ type journalEntry struct {
 	fileID
 }
 
-// heldPlaceholder says whether path is a placeholder a run of this
-// process holds: to the runs, a path that isn't there.
-func heldPlaceholder(path string) bool {
-	placeholders.Lock()
-	defer placeholders.Unlock()
-	return placeholders.held[path] != nil
-}
-
-// Recover makes dir the place this process records its placeholders,
-// and removes those that processes which recorded them there left when
-// they ended without closing their runs, where they are still as made
-// and no run holds them. Each process records into a file of its own,
-// locked while it lives, so a recovery reads only the records of a
-// process that has ended. The node calls it at start, before any run.
+// Recover makes dir the registry of this process's placeholders, and
+// takes over the journals there of processes that have ended: it removes
+// what they left that no run holds and is still as made, and records the
+// rest as its own. The node calls it at start, before any run, with a
+// directory every process of the user shares.
 func Recover(dir string) error {
-	placeholders.Lock()
-	defer placeholders.Unlock()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("sandbox: placeholder journal: %w", err)
+	registry.Lock()
+	defer registry.Unlock()
+	if registry.dir != dir {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("sandbox: placeholder registry: %w", err)
+		}
+		lock, err := os.CreateTemp(dir, "proc-*.lock")
+		if err != nil {
+			return fmt.Errorf("sandbox: placeholder registry: %w", err)
+		}
+		if err := flock(lock, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+			lock.Close()
+			os.Remove(lock.Name())
+			return fmt.Errorf("sandbox: placeholder registry: %w", err)
+		}
+		old, oldJournal := registry.lock, registry.journal
+		registry.dir, registry.lock = dir, lock
+		registry.journal = strings.TrimSuffix(lock.Name(), ".lock") + ".json"
+		if err := writeJournal(); err != nil {
+			return err
+		}
+		if old != nil {
+			os.Remove(oldJournal)
+			os.Remove(old.Name())
+			old.Close()
+		}
 	}
-	own, err := os.CreateTemp(dir, "placeholders-*.json")
-	if err != nil {
-		return fmt.Errorf("sandbox: placeholder journal: %w", err)
-	}
-	if err := flock(own, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		own.Close()
-		os.Remove(own.Name())
-		return fmt.Errorf("sandbox: placeholder journal: %w", err)
-	}
-	// What this process recorded so far moves with it.
-	carried, err := readJournal()
-	if err != nil {
-		carried = nil
-	}
-	if placeholders.journalLock != nil {
-		os.Remove(placeholders.journal)
-		placeholders.journalLock.Close()
-	}
-	placeholders.journal, placeholders.journalLock = own.Name(), own
-	others, _ := filepath.Glob(filepath.Join(dir, "placeholders-*.json"))
-	for _, name := range others {
-		if name == own.Name() {
+	locks, _ := filepath.Glob(filepath.Join(dir, "proc-*.lock"))
+	for _, name := range locks {
+		if name == registry.lock.Name() {
 			continue
 		}
 		f, err := os.Open(name)
@@ -101,29 +111,29 @@ func Recover(dir string) error {
 			f.Close()
 			continue // its process lives
 		}
-		// One cut short as its process ended names nothing for sure.
-		entries, _ := readJournalFile(name)
+		journal := strings.TrimSuffix(name, ".lock") + ".json"
+		// One cut short as it was written names nothing for sure.
+		entries, _ := readJournal(journal)
 		for _, e := range entries {
-			if placeholders.held[e.Path] != nil || !removePlaceholder(e.Path, e.fileID) {
-				carried = append(carried, e) // a run still holds it: try again later
+			if !removePlaceholder(e.Path, e.fileID) {
+				registry.owned[e.Path] = e.fileID // a run holds it: later
 			}
 		}
+		// Kept first, then the old records go.
+		if err := writeJournal(); err != nil {
+			f.Close()
+			return err
+		}
+		os.Remove(journal)
 		os.Remove(name)
 		f.Close()
 	}
-	return writeJournal(carried)
+	return nil
 }
 
-func readJournal() ([]journalEntry, error) {
-	if placeholders.journal == "" {
-		return nil, nil
-	}
-	return readJournalFile(placeholders.journal)
-}
-
-func readJournalFile(name string) ([]journalEntry, error) {
+func readJournal(name string) ([]journalEntry, error) {
 	b, err := os.ReadFile(name)
-	if errors.Is(err, fs.ErrNotExist) || len(b) == 0 {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
@@ -136,152 +146,246 @@ func readJournalFile(name string) ([]journalEntry, error) {
 	return entries, nil
 }
 
-// writeJournal rewrites this process's journal in place: its lock is on
-// that file.
-func writeJournal(entries []journalEntry) error {
-	f := placeholders.journalLock
-	if f == nil {
+// writeJournal replaces this process's journal with what it owns: written
+// aside, then renamed over it.
+func writeJournal() error {
+	if registry.journal == "" {
 		return nil
 	}
-	if entries == nil {
-		entries = []journalEntry{}
+	entries := []journalEntry{}
+	for p, id := range registry.owned {
+		entries = append(entries, journalEntry{p, id})
 	}
 	b, _ := json.Marshal(entries)
-	if err := f.Truncate(0); err != nil {
-		return fmt.Errorf("sandbox: placeholder journal: %w", err)
+	tmp := registry.journal + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err == nil {
+		_, err = f.Write(b)
+		if err == nil {
+			err = f.Sync()
+		}
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
 	}
-	if _, err := f.WriteAt(b, 0); err != nil {
+	if err == nil {
+		err = os.Rename(tmp, registry.journal)
+	}
+	if err != nil {
+		os.Remove(tmp)
 		return fmt.Errorf("sandbox: placeholder journal: %w", err)
 	}
 	return nil
 }
 
-// record adds or drops path in the journal.
-func record(path string, id fileID, add bool) error {
-	entries, err := readJournal()
-	if err != nil {
-		return err
+// placeholderAt says whether path is a placeholder the registry names, and
+// its identity; registry held.
+func placeholderAt(path string) (fileID, bool, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return fileID{}, false, nil
+		}
+		return fileID{}, false, err
 	}
-	var out []journalEntry
-	for _, e := range entries {
-		if e.Path != path {
-			out = append(out, e)
+	id := fileID{uint64(st.Dev), st.Ino}
+	if registry.owned[path] == id {
+		return id, true, nil
+	}
+	if registry.dir == "" {
+		return id, false, nil
+	}
+	journals, _ := filepath.Glob(filepath.Join(registry.dir, "proc-*.json"))
+	for _, j := range journals {
+		entries, _ := readJournal(j)
+		for _, e := range entries {
+			if e.Path == path && e.fileID == id {
+				return id, true, nil
+			}
 		}
 	}
-	if add {
-		out = append(out, journalEntry{path, id})
-	}
-	return writeJournal(out)
+	return id, false, nil
 }
 
 // errWouldMake is hold's answer for a missing path it may not make.
 var errWouldMake = errors.New("missing")
 
-// errGone is lockShared's answer for a path removed while it waited.
-var errGone = errors.New("gone")
+// errBusy is lockShared's answer while a placeholder at the path is being
+// removed; errGone, when the path went or changed meanwhile.
+var (
+	errBusy = errors.New("busy")
+	errGone = errors.New("gone")
+)
 
-// hold is the path to mount over to hold path, which the run then holds
-// until Close: path itself if it is there, else its highest missing
-// ancestor, made empty (a directory, or a file where path is the leaf and
-// not dir). Another run's placeholder in this process counts as missing,
-// so both runs hold the same one; one another process made is there, and
-// the run's lock on it keeps that process from removing it. Where path is
-// missing and mayMake is false, it makes nothing and returns
-// errWouldMake. Whether path is there and taking the hold are one step,
-// under the lock every run of this process takes.
+// lockedPath is a path a run mounts, and its shared lock.
+type lockedPath struct {
+	path string
+	f    *os.File
+}
+
+// hold is the path to mount over to hold path, locked for the run: path
+// itself if it is there, else its highest missing ancestor, made empty (a
+// directory, or a file where path is the leaf and not dir) and recorded.
+// A placeholder already there, any process's, counts as missing, and the
+// run joins it. Where path is missing and mayMake is false, it makes
+// nothing and returns errWouldMake.
 func (r *Run) hold(path string, dir, mayMake bool) (string, error) {
-	placeholders.Lock()
-	defer placeholders.Unlock()
-	there := func(q string) (bool, error) {
-		ok, err := present(q)
-		return ok && placeholders.held[q] == nil, err
+	deadline := time.Now().Add(lockWait)
+	for {
+		top, err := r.tryHold(path, dir, mayMake)
+		if !errors.Is(err, errBusy) && !errors.Is(err, errGone) {
+			return top, err
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("sandbox: %s stayed busy for %s", path, lockWait)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	for attempt := 0; attempt < 5; attempt++ {
-		switch ok, err := there(path); {
-		case err != nil:
-			return "", err
-		case ok:
-			f, err := lockShared(path)
-			if errors.Is(err, errGone) {
-				continue
-			}
-			if err != nil {
-				return "", err
-			}
-			if f != nil {
-				r.cleanup = append(r.cleanup, func() { f.Close() })
-			}
-			return path, nil
-		case !mayMake:
-			return "", errWouldMake
-		}
-		missing := func(q string) bool { ok, err := there(q); return !ok && err == nil }
-		top := path
-		for missing(filepath.Dir(top)) && filepath.Dir(top) != top {
-			top = filepath.Dir(top)
-		}
-		if ph := placeholders.held[top]; ph != nil {
-			ph.runs++
-			r.cleanup = append(r.cleanup, func() { release(top) })
-			return top, nil
-		}
-		var err error
-		if top != path || dir {
-			err = os.Mkdir(top, 0o700)
-		} else {
-			var f *os.File
-			if f, err = os.OpenFile(top, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
-				f.Close()
-			}
-		}
-		if errors.Is(err, fs.ErrExist) {
-			continue // made meanwhile by another process: there now
-		}
+}
+
+func (r *Run) tryHold(path string, dir, mayMake bool) (string, error) {
+	registry.Lock()
+	defer registry.Unlock()
+	missing := func(q string) (bool, error) {
+		_, ph, err := placeholderAt(q)
 		if err != nil {
-			return "", err
+			return false, err
 		}
-		f, err := lockShared(top)
-		if err == nil && f == nil {
-			err = errors.New("not a directory or file")
+		return ph || !exists(q), nil
+	}
+	gone, err := missing(path)
+	if err != nil {
+		return "", err
+	}
+	if !gone {
+		return path, r.lock(path)
+	}
+	if !mayMake {
+		return "", errWouldMake
+	}
+	top := path
+	for parent := filepath.Dir(top); parent != top; parent = filepath.Dir(top) {
+		m, err := missing(parent)
+		if err != nil || !m {
+			break
 		}
-		if err != nil {
-			os.Remove(top)
-			return "", fmt.Errorf("sandbox: lock on placeholder %s: %w", top, err)
-		}
-		id, _ := idOf(f)
-		if err := record(top, id, true); err != nil {
+		top = parent
+	}
+	if exists(top) {
+		return top, r.lock(top) // a placeholder: join it
+	}
+	if top != path || dir {
+		err = os.Mkdir(top, 0o700)
+	} else {
+		var f *os.File
+		if f, err = os.OpenFile(top, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
 			f.Close()
-			os.Remove(top)
-			return "", err
 		}
-		placeholders.held[top] = &placeholder{runs: 1, lock: f, id: id}
-		r.cleanup = append(r.cleanup, func() { release(top) })
-		return top, nil
 	}
-	return "", fmt.Errorf("sandbox: %s keeps changing", path)
+	if errors.Is(err, fs.ErrExist) {
+		return "", errGone // made meanwhile by another process: look again
+	}
+	if err != nil {
+		return "", err
+	}
+	// Locked before it is recorded: nothing removes it in between.
+	if err := r.lock(top); err != nil {
+		os.Remove(top)
+		return "", err
+	}
+	id, _, err := placeholderAt(top)
+	if err == nil {
+		registry.owned[top] = id
+		if err = writeJournal(); err != nil {
+			delete(registry.owned, top)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return top, nil
 }
 
-// release drops one run's hold on a placeholder this process made, and
-// removes it after the last, unless a run of another process holds it
-// too. Then the journal keeps it, for a later Recover.
-func release(top string) {
-	placeholders.Lock()
-	defer placeholders.Unlock()
-	ph := placeholders.held[top]
-	if ph.runs--; ph.runs > 0 {
-		return
+// lock takes the run's shared lock on path, once. A path that can't be
+// a placeholder (not a directory or regular file, or one this process
+// can't open) needs none.
+func (r *Run) lock(path string) error {
+	for _, l := range r.locks {
+		if l.path == path {
+			return nil
+		}
 	}
-	delete(placeholders.held, top)
-	ph.lock.Close()
-	if removePlaceholder(top, ph.id) {
-		record(top, ph.id, false)
+	f, err := lockShared(path)
+	if err != nil {
+		return err
+	}
+	if f != nil {
+		r.locks = append(r.locks, lockedPath{path, f})
+	}
+	return nil
+}
+
+// lockMounts takes the run's lock on every path it mounts, each tried
+// again while busy, for lockWait at most.
+func (r *Run) lockMounts(paths []string) error {
+	deadline := time.Now().Add(lockWait)
+	for _, p := range paths {
+		for {
+			registry.Lock()
+			err := r.lock(p)
+			registry.Unlock()
+			if !errors.Is(err, errBusy) {
+				if errors.Is(err, errGone) {
+					return fmt.Errorf("sandbox: %s changed while the run was prepared", p)
+				}
+				if err != nil {
+					return err
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("sandbox: %s stayed busy for %s", p, lockWait)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+// unlock drops the run's locks, then removes each placeholder it mounted
+// that no run holds now, and any other this process owns.
+func (r *Run) unlock() {
+	locks := r.locks
+	r.locks = nil
+	for _, l := range locks {
+		l.f.Close()
+	}
+	registry.Lock()
+	defer registry.Unlock()
+	changed := false
+	for _, l := range locks {
+		if id, ph, err := placeholderAt(l.path); err == nil && ph && removePlaceholder(l.path, id) {
+			if _, ok := registry.owned[l.path]; ok {
+				delete(registry.owned, l.path)
+				changed = true
+			}
+		}
+	}
+	for p, id := range registry.owned {
+		if removePlaceholder(p, id) {
+			delete(registry.owned, p)
+			changed = true
+		}
+	}
+	if changed {
+		writeJournal()
 	}
 }
 
-// lockShared opens path and takes a shared lock on it, held until the file
-// is closed. It is nil for what can't be a placeholder (not a directory
-// or regular file, or one this process can't open), and errGone if path
-// was removed or replaced while it waited.
+// lockShared opens path and takes a shared lock on it without waiting,
+// held until the file is closed. It is nil for what can't be a
+// placeholder, errBusy while one is being removed, and errGone if path
+// went or changed meanwhile.
 func lockShared(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -295,8 +399,11 @@ func lockShared(path string) (*os.File, error) {
 		f.Close()
 		return nil, nil
 	}
-	if err := flock(f, unix.LOCK_SH); err != nil {
+	if err := flock(f, unix.LOCK_SH|unix.LOCK_NB); err != nil {
 		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, errBusy
+		}
 		return nil, err
 	}
 	if !samePath(f, path) {
@@ -308,7 +415,7 @@ func lockShared(path string) (*os.File, error) {
 
 // removePlaceholder removes the placeholder at path, made as id, if no
 // run holds it and it is still empty. It says whether path is no longer
-// one to remove: removed, gone, or no longer the one made (replaced, or
+// one to remove: removed, gone, or no longer as made (replaced, or
 // something put in it).
 func removePlaceholder(path string, id fileID) bool {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)

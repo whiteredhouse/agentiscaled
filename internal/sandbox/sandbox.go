@@ -43,10 +43,10 @@ type Policy struct {
 	// <dir>/.git/config. A path ending in a slash is a directory. On
 	// Linux a path missing at start gets an empty placeholder, so it
 	// can't be created either: every run that mounts over it, in any
-	// process, holds it, and it is removed when the last one closes if it
-	// is still empty (Recover removes those a process left when it ended
-	// without closing its runs). macOS refuses the path itself at every
-	// write.
+	// process sharing the registry Recover names, holds it, and the last
+	// one to close removes it if it is still empty (Recover removes those
+	// a process left when it ended without closing its runs). macOS
+	// refuses the path itself at every write.
 	Protect []string
 	// ProtectNames lists relative path patterns refused for writing under
 	// every Write path, at any depth, such as ".git/config". A segment "*"

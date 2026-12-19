@@ -28,8 +28,5 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) { return 
 // Credential makes nothing here.
 func Credential() string { return "" }
 
-// heldPlaceholder is false: no placeholders here.
-func heldPlaceholder(string) bool { return false }
-
 // Recover has nothing to do here: this platform makes no placeholders.
 func Recover(string) error { return nil }
