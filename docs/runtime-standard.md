@@ -63,6 +63,87 @@ with `-acp` included.
 | RT-ISO-2 | Every request on the node's sockets carries a token. A turn gets only its own, revoked when the turn ends. Admin requests need the operator: the caller's user when the node runs as its own user, else an operator token. |
 | RT-ISO-3 | Where the runtime's CLI has a sandbox of its own, the configuration the node writes for it denies the node's data folder and sockets. |
 
+## Isolation levels
+
+The owner chooses an isolation level for each agent with `agent add
+-isolation none|os|vm`. The level says what enforces the boundary between the
+agent and the rest of the machine: at `os` the node's sandbox holds the whole
+CLI, on the owner's machine and kernel; at `vm` the agent has a kernel of its own. The default is `os` for an agent with its own configuration
+(`-owner-config=false`) and `none` for one with the owner's. Two flags stay
+apart from the level: `-owner-config` says whose configuration and sign-in the
+agent uses, and `-read-only` says whether its runs may write. The level is
+also separate from `-network`,
+which says whether the agent reaches the other agents of the owner's
+agentiscale network; in this section and in RT-CFG-7, "network" means the
+internet and the local network instead. RT-ISO-1 to RT-ISO-3 hold at every
+level, `none` included: a level adds to them and never replaces them. An instruction in the prompt makes no level, and
+neither do permission rules for the commands a run starts unless a sandbox
+holds them: a command is a program the CLI no longer checks.
+
+| Level | Boundary | What the agent can write | What it can read | Network |
+| --- | --- | --- | --- | --- |
+| `none` | The owner's own configuration of the CLI, as when the owner runs it, plus RT-ISO-3 | What that configuration allows | What that configuration allows, except the node's data folder and sockets | What that configuration allows |
+| `os` | A sandbox the kernel enforces around the whole CLI, which the node starts the CLI in (Seatbelt on macOS, bubblewrap with Landlock and seccomp on Linux): the CLI's process and everything it starts, its file and web tools, MCP servers, hooks and commands | The agent's directory and the run's temporary folder | System files the tools need, the agent's directory, and folders the owner names as read-only. Nothing else in the home folder | Through the node's proxy, for the CLI's own requests too: the agent's allowlist, and never the deny list |
+| `vm` | A kernel of the agent's own: a microVM for the agent, with the CLI inside. A container counts only with a VM of its own for each agent (such as Kata Containers or Firecracker on Linux, or Apple's Containerization framework on macOS, which runs each Linux container in its own lightweight VM); containers that share a kernel, the machine's or one VM's as under Docker Desktop, are `os` at best | The agent's directory, mounted into the VM | What is in the VM, and the agent's directory | Through a proxy outside the VM, for the CLI too: the agent's allowlist, and never the deny list |
+
+`os` is whole-process isolation. A CLI's own sandbox, however the node
+configures it, holds only the commands the CLI starts, while the CLI's process,
+its file tools and its own requests stay outside, so it never makes `os` on its
+own; inside the node's sandbox it may stay on as a second layer for the
+commands, where the system allows one. A runtime whose CLI the node can't run
+inside its sandbox is refused `os` (RT-LVL-1); the status table says which.
+
+The level and `-owner-config`, which says whose settings and sign-in the agent
+uses, go together like this:
+
+| Level | The owner's configuration (the default) | Its own (`-owner-config=false`) |
+| --- | --- | --- |
+| `none` | Yes: the default | Yes: its own sign-in and settings, and no level; its read-only runs hold as far as its RT-CFG-6 and RT-CFG-7 rows say (below) |
+| `os` | No: a run in the sandbox would write the owner's configuration, which runs outside it later. A copy of owner settings the owner selects, read-only to the run, with credentials kept apart (RT-LVL-8), is the way to allow it | Yes |
+| `vm` | No: the VM uses the agent's own sign-in only (RT-LVL-6) | Yes |
+
+Read-only is a property of a run, apart from the level and from whose
+configuration the agent uses. A read-only run writes nothing, reads only its
+directory, and reaches nothing of the internet or the local network but the
+provider's search of its index and the node's own servers for the run
+(RT-CFG-6, RT-CFG-7). The owner makes an
+agent's runs read-only with `-read-only`, which is on by default with
+`-owner-config=false`; every
+channel task is read-only whatever the agent's setting. Without it, an `os` or
+`vm` agent writes in its directory as its level allows. Read-only is not a level: at
+`none`, RT-CFG-6 and RT-CFG-7 are held by the CLI's own settings and sandbox,
+as far as that runtime's rows say Yes, with the CLI's process outside any
+sandbox; at `os` and `vm` the node's sandbox holds the whole run read-only as
+well (RT-LVL-3). Where the node can't hold a runtime at `os`, `agent add`
+refuses the default `os` (RT-LVL-1), and the owner may choose `-isolation
+none`, with only what those rows promise. `vm` adds a kernel of the agent's
+own, which makes it the level for nodes on servers, in CI and in the cloud. At every level, what the agent writes
+is untrusted: the owner reviews it before running it, building it or opening
+the directory in a tool that runs its files.
+
+Each run's network policy is computed by the node from the level and whether
+the run is read-only, never from the run itself:
+
+| Run | At `none` | At `os` and `vm`, through the node's proxy (RT-LVL-5, RT-LVL-7) |
+| --- | --- | --- |
+| Writable | What the CLI's configuration allows | The model provider's endpoints of the runtime, the node's servers made for the run, and the agent's allowlist |
+| Read-only, channel tasks included | The CLI's own settings, as far as its RT-CFG-7 row says | The model provider's endpoints of the runtime and the node's servers made for the run; the agent's allowlist is not used |
+
+The provider's endpoints are named by the runtime, not by the owner, so an
+empty allowlist still reaches the model; a provider web search that serves an
+index only (RT-CFG-7) goes to those endpoints too.
+
+| ID | Rule |
+| --- | --- |
+| RT-LVL-1 | A runtime enforces the level the owner chose, or `agent add` refuses that level and says how to fix the machine (for example, install bubblewrap). The check is made again for each turn, and a turn whose CLI or machine can no longer enforce the level fails before the prompt. An agent never runs at a lower level than its own: where a CLI's own sandbox would fall back to running without it, silently or with a warning, the node turns that fallback off or checks that the sandbox holds before the turn. |
+| RT-LVL-2 | At `os` and `vm`, the limits hold for everything the agent acts through: the commands it runs and the processes they start, the CLI's built-in file and web tools, and the MCP servers, hooks and plugins the CLI starts. What the CLI can't confine is turned off for the run, except the node's own network server. The CLI's own sandbox may be off where the node's sandbox enforces the whole policy, as it must be where the system allows only one layer; where it stays on, its ways around it (unsandboxed retries, excluded commands) are off, and where the node's settings and the owner's configuration disagree, the node's win. This holds for every process the node starts for the agent, not only turns: the CLI's path, resolved once to a file the agent can't write; version and sign-in checks; an ACP process from its initialization, and while it is kept between turns; a resumed session; and the processes and background services the CLI starts. All of them start through one launcher that applies the agent's sandbox, and a stop or cancel ends the run's sandbox, proxy grant and network bearer together. A CLI that hands work to a service started outside the run is refused the level. The one exception is the owner's interactive sign-in at `agent add`, which writes only the agent's profile. |
+| RT-LVL-3 | At `os` and `vm`, the agent writes only in its directory and the run's temporary folder, and reads only what the table above lists. In a read-only run the directory is read-only too: the sandbox mounts it read-only (Linux) or grants it only reads (macOS), whatever the CLI's own settings say. What such a run can write is listed by name in the sandbox's policy: the run's temporary folder and the task's state (RT-LVL-8). The node's data folder and sockets and `~/.ssh` are never readable or writable, whatever the owner names, and the agent's profile is held as RT-LVL-8 says. In the directory, no file that Git reads as configuration or runs is writable, since Git runs the commands they name (`core.fsmonitor`, `core.hooksPath`, filter drivers) the next time the owner runs it, even for `git status`: under `.git`, `config`, `config.worktree`, the configuration of each worktree and submodule (`worktrees/*/`, `modules/**/`), `hooks` and `info`; and any file a Git configuration includes (`include.path`, `includeIf`). Git's objects, refs, index and logs stay writable for the commands the agent runs. |
+| RT-LVL-4 | At `os` and `vm`, every process that enters the sandbox, the CLI included, starts with an environment the node builds, not the node's own: the core variables (`HOME`, `PATH`, `USER` and the like), those the runtime names as needed to run its CLI, the run's own (its proxy and network endpoint), and those the owner names at `agent add`. Where the CLI has to be started with its sign-in variables, they are unset for its commands. |
+| RT-LVL-5 | At `os` and `vm`, network requests go through a proxy that allows only the run's network policy (the table above): the runtime's model provider endpoints, the node's servers made for the run, and, in a writable run, the agent's allowlist, which is empty unless the owner sets it at `agent add`. A deny list that no allowlist overrides covers loopback, link-local and private addresses, also when a name resolves to one, except the run's own network endpoint; and cloud metadata names. It names no kinds of sites, such as paste sites: no such list can be complete, and the empty allowlist already keeps them out. The CLI's built-in web tools follow the same allowlist or are off, and a web search the model provider runs serves cached results or is off. |
+| RT-LVL-6 | At `vm`, each agent has a microVM of its own, with only the agent's directory mounted. The agent's sign-in is never inside: the provider relay holds it outside the VM and adds it to the requests to the model provider (RT-LVL-8), so `vm` requires the relay. The run's network policy also covers the CLI's requests. From inside, the node is reachable only through the run's network endpoint, with the run's bearer. A `vm` agent uses its own configuration, so `agent add` refuses it with `-owner-config`. |
+| RT-LVL-7 | The node's proxy ties every connection to one run, and through it to its agent, task and allowlist, by where the connection arrives, never by what the request says: each run has a listener of its own (on Linux a socket mounted into that run's sandbox alone; on macOS a loopback port that only that run's profile may reach), and a credential made for that run, which must match the listener it arrives on. Each run owns every connection opened under it, both ends of each CONNECT tunnel and each forwarded request. When the run is revoked (it ends, its task is cancelled, its agent is removed or changed, or its allowlist changes), the proxy closes its listener and every one of those connections at once, and no tunnel outlives the run's deadline. The proxy resolves each name itself, once, checks every address against the allowlist and the deny list, and dials the address it checked, never the name again, so a second answer to the same name (DNS rebinding) can't swap another address in; it checks the address of the socket it actually connected as well. Behind an upstream proxy it sends that upstream the checked address, not the name. TLS stays end to end, so the CLI still checks the certificate against the name. |
+| RT-LVL-8 | At `os` and `vm`, the agent's profile is four parts, each with its own rule, so that one task can neither change what the next runs with nor leave it anything to read. **Configuration** (settings, instruction files, skills, MCP servers, hooks, plugins) is written only by the node, at `agent add` and `agent set`, and is read-only to every run, read-only or not. **Credentials** are kept by the node apart from the profile, the agent's directory and the task state. Where the agent is promised that it can't read its sign-in, the node's provider relay holds that sign-in outside the sandbox and adds it to the requests to the model provider, and no credential is inside; without the relay, the CLI's sign-in is in the sandbox, readable by the agent, and nothing promises otherwise, so the level requires that sign-in to be the agent's own, revocable without touching any other, and scoped to what the agent needs, and the docs say that the agent can read it. A sign-in the CLI refreshes inside comes from untrusted task state, so the node copies it back to its store only when all of these hold: it is a regular file, opened without following links and within a size limit; it parses as that runtime's sign-in with no other fields; it belongs to the same account as the stored sign-in, as the provider confirms, not as the file says: the node asks the provider's account endpoint with the new sign-in, from outside the sandbox, or checks a claim the provider signed against the provider's published keys, and a sign-in it can't confirm this way isn't copied back; and it replaces the stored one atomically (written to a new file with the store's permissions, synced, then renamed over it). Otherwise the stored sign-in stays, and the agent signs in again when it expires. **Task state** (the CLI's sessions, caches and temporary files) is a copy made for each task from the configuration, kept for its answer turns and resumed sessions, and deleted when the task ends. **Retained session data** is only what the runtime names as needed to continue that task later: kept for that task alone, until a set expiry, and never readable by another task. A writable agent's directory persists between tasks by design; the level doesn't keep tasks apart there. |
+
 ## Versions
 
 | ID | Rule |
@@ -80,8 +161,8 @@ with `-acp` included.
 | RT-CFG-3 | `agent add` checks that the CLI is signed in and prints the exact command that signs it in, instead of letting the first task fail. |
 | RT-CFG-4 | The owner can choose the agent's model (`-model`). It reaches every run and wins over a definition's model, and it is never ignored: a runtime that can't pass it refuses it at `agent add`, and a run whose CLI can be seen not to take it fails before the prompt instead of running with another model. |
 | RT-CFG-5 | With `-owner-config=false` the agent has a configuration of its own: it signs in apart from the owner, and none of the owner's configuration, sign-ins, tools, skills, plugins or MCP servers reach its runs. |
-| RT-CFG-6 | With `-owner-config=false` a run changes nothing and reads only its directory. Its permissions are set before it starts, in the CLI's own settings that the node writes, and nothing in the run can widen them: they deny writing and editing files and reading outside the directory, and any command the run may start runs in a sandbox that can neither write nor reach the network. An instruction in the prompt doesn't count. |
-| RT-CFG-7 | With `-owner-config=false` a run fetches nothing from the owner's machine: no web page, and no request to localhost or the local network. A web search that the model's provider runs is allowed. |
+| RT-CFG-6 | A read-only run changes nothing but its temporary folder and its task state (RT-LVL-8), and reads only its directory and the system files its tools need. The limits are set before the run starts, by the node in the CLI's own settings or in the sandbox it starts the CLI in, and nothing in the run can widen them. Every command the run may start runs in a sandbox that can neither write nor reach the network. Where the node's sandbox is the only layer (RT-LVL-2), the commands share it with the CLI, and may do only what the run itself may: read the CLI's sign-in where the provider relay doesn't hold it (RT-LVL-8), write its temporary folder and task state, and reach the run's network policy (the model provider's endpoints and the node's servers for the run) through the node's proxy; never the directory, the configuration, the credential store or any other host. The CLI's file tools are held to the directory for every path as it is when it is read, including files made after the run began. An instruction in the prompt doesn't count. |
+| RT-CFG-7 | A read-only run reaches nothing of the internet or the local network: no web page, and no request to localhost, the local network or cloud metadata, but the node's servers made for that run alone and reached with a token made for it (RT-NET-1, RT-NET-5), such as a channel's tools. The other exception is a web search that the model's provider runs from its index of pages, set by the node, not left to a default: no live search, and no fetch of an address the run names, since a query to an address of the run's choosing can carry what the agent read. |
 | RT-CFG-8 | The runtime can run a turn in which the CLI starts none of the directory's MCP servers, hooks or plugins, as the node needs for a run in a copy of someone else's repository. |
 
 ## Tests
@@ -112,7 +193,13 @@ the status table, and the lists below against the code. A runtime that
 comes to meet a feature's rules gets the feature by updating its row and
 its entry, with nothing else to change.
 
-Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
+Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below, which holds the read-only runs the node gives them, as RT-CFG-6 and RT-CFG-7 ask: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
+
+Channel tasks need enforced read-only execution and whole-process isolation
+(`os` or `vm`) on every runtime and platform that takes them. The level rules
+join the lists below in the same change that lets the node meet them, together
+with a status column for each platform and the node's check of it, so that no
+runtime loses its channels before one can meet them.
 
 - **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
 - **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
@@ -140,6 +227,14 @@ it.
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Partly: only with `-owner-config=false`, whose settings deny reads of the data folder | Not checked | Not checked | Up to the agent |
+| RT-LVL-1 | No: on macOS `os` is refused until Codex is checked inside the node's sandbox | No | No | No | No | No |
+| RT-LVL-2 | No | No | No | No | No: Grok Build 2 hands headless turns to a background service started outside the run | Up to the agent |
+| RT-LVL-3 | No | No | No | No | No | Up to the agent |
+| RT-LVL-4 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
+| RT-LVL-5 | No | No | No | No | No | Up to the agent |
+| RT-LVL-6 | No | No | No | No | No | No |
+| RT-LVL-7 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
+| RT-LVL-8 | No | No | No | No | No | No |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
@@ -148,10 +243,17 @@ it.
 | RT-CFG-3 | Yes | Yes | Partly: only with `-owner-config=false` | No | No | Up to the agent |
 | RT-CFG-4 | Yes | Yes | Partly: refused, agy has no way to take a model | Yes | Partly: refused in headless runs; with -acp, as acp | Yes |
 | RT-CFG-5 | Yes | Yes | Yes | No: opencode has no configuration of its own for an agent, so `-owner-config=false` is refused | No: grok has no configuration of its own for an agent, so `-owner-config=false` is refused | Up to the agent |
-| RT-CFG-6 | Yes | Yes | Partly: settings deny each entry beside the path to the run's directory as they are when the turn starts, so a file made outside it later can be read | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
-| RT-CFG-7 | Yes | Yes | Yes | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
+| RT-CFG-6 | Yes | Yes | Partly: settings deny each entry beside the path to the run's directory as they are when the turn starts, so a file made outside it later can be read; agy has no sandbox of its own and the node starts it in none yet | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
+| RT-CFG-7 | Yes | Yes | Partly: read_url and execute_url are denied, but agy's web search, which Google runs, has no setting, so whether it searches only an index isn't checked | No: `-owner-config=false` is refused | No: `-owner-config=false` is refused | Up to the agent |
 | RT-CFG-8 | Yes | Yes | No: agy starts the MCP servers, hooks and plugins of a workspace's `.agents`; the node could remove them from the copy first | No: opencode reads the directory's `opencode.json`, which can start MCP servers | Not checked | Up to the agent |
 | RT-TEST-1 | Partly | Partly | Partly | Partly | Yes | Partly |
 | RT-TEST-2 | Partly: pinned, no scheduled run or canary | Partly: pinned and a nightly canary, no scheduled run with a real model | Partly: pinned, with a stand-in model, only with `-owner-config=false`; with your configuration by hand; no scheduled run or canary | Partly: pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model | Yes | Partly: Claude Code's ACP adapter, pinned and a nightly canary, both with a stand-in model; no scheduled run with a real model |
 | RT-TEST-3 | Partly: a fake agent | No | No | No | Yes | No |
 | RT-DOC-1 | Partly | Partly | Partly | Partly | Partly | Partly |
+
+The RT-CFG-6 and RT-CFG-7 rows cover the runs the node makes read-only: every
+run of an agent with `-owner-config=false`, and every channel task. An agent
+definition that asks for read-only runs with the owner's configuration is only
+passed on to the CLI: Codex then runs its read-only sandbox, which reads the
+whole disk, with the owner's web search and MCP servers, so such a run meets
+neither rule.
