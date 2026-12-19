@@ -453,9 +453,11 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		}
 	}
 	home, _ := os.UserHomeDir()
-	deny := []string{iso.dataDir}
+	// Both are named as directories, so that a missing one is held by a
+	// placeholder rather than refused.
+	deny := []string{iso.dataDir + "/"}
 	if home != "" {
-		deny = append(deny, filepath.Join(home, ".ssh"))
+		deny = append(deny, filepath.Join(home, ".ssh")+"/")
 	}
 	grant := egress.Grant{
 		Run:   uuid.NewString(),
@@ -773,9 +775,9 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exe
 	if ps.manifest.install != nil {
 		read = append(read, ps.manifest.install(exe)...)
 	}
-	deny := []string{ps.dataDir}
+	deny := []string{ps.dataDir + "/"}
 	if home, _ := os.UserHomeDir(); home != "" {
-		deny = append(deny, filepath.Join(home, ".ssh"))
+		deny = append(deny, filepath.Join(home, ".ssh")+"/")
 	}
 	policy := &sandbox.Policy{Read: read, Write: []string{tmp}, Deny: deny, Dir: tmp,
 		Nested: slices.Contains(ps.manifest.nestedOn, goruntime.GOOS)}
