@@ -39,6 +39,30 @@ const (
 	isolationVM = "vm"
 )
 
+// isolationFlagUsage documents -isolation of agent add and agent set.
+const isolationFlagUsage = "Isolation level of the agent's runs: none runs its CLI as you would run it; os runs the whole CLI, and everything it starts, in a sandbox the node makes for each run, which reaches the network only through the node's proxy and needs -owner-config=false; vm runs the agent in a microVM of its own (default: os with -owner-config=false, none with your own configuration)"
+
+// checkIsolationLevel checks a level given to -isolation.
+func checkIsolationLevel(level string) error {
+	switch level {
+	case isolationNone, isolationOS, isolationVM:
+		return nil
+	}
+	return fmt.Errorf("-isolation %q: use none, os or vm", level)
+}
+
+// checkIsolation is isolationRefusal; tests that add agents but run none of
+// their turns replace it, so that they pass on every platform.
+var checkIsolation = isolationRefusal
+
+// agentIsolationError is checkIsolation for agent a, naming it, or nil.
+func agentIsolationError(a agentConfig) error {
+	if err := checkIsolation(a); err != nil {
+		return fmt.Errorf("agent %s can't run at -isolation %s: %w", caller.QuotedAgentName(a.effectiveName()), a.isolation(), err)
+	}
+	return nil
+}
+
 // isolation is the agent's level: the one its owner chose, else os for an
 // agent with its own configuration and none for one with the owner's.
 func (a agentConfig) isolation() string {

@@ -208,6 +208,7 @@ func TestUserDataDir(t *testing.T) {
 func TestWizardOfferOverridesSavedAnswers(t *testing.T) {
 	for _, defaults := range []bool{true, false} {
 		t.Run(fmt.Sprintf("defaults=%v", defaults), func(t *testing.T) {
+			acceptAnyIsolation(t)
 			dir := withDefaultDataDir(t)
 			workspace := t.TempDir()
 			if err := os.MkdirAll(dir, 0700); err != nil {

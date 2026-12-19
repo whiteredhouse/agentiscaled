@@ -569,9 +569,9 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		// An agent the node can't hold at its level still starts, so
 		// that the node's other agents do, and refuses each task until
 		// it can (sandboxFor).
-		if err := isolationRefusal(*a); err != nil {
-			s.isolationErr = fmt.Errorf("agent %s can't run at -isolation %s: %w", a.Name, a.isolation(), err)
-			log.Print(s.isolationErr)
+		if err := agentIsolationError(*a); err != nil {
+			s.isolationErr = err
+			log.Print(err)
 		} else {
 			s.isolation = newAgentIsolation(*a, dataDir)
 		}

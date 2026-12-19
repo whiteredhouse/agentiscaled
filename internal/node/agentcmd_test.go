@@ -147,7 +147,7 @@ func TestAgentAddListRemove(t *testing.T) {
 	}
 	// Another name joins it on the same node, which keeps its identity.
 	second := t.TempDir()
-	secondArgs := []string{"add", "codex", "-y", "-name", "second", "-dir", second, "-command", command, "-owner-config=false"}
+	secondArgs := []string{"add", "codex", "-y", "-name", "second", "-dir", second, "-command", command, "-owner-config=false", "-isolation", "none"}
 	write(t, filepath.Join(def, "codex", "auth.json"), "{}")
 	secondProfile := agentProfileDir(def, "second")
 	if err := RunAgent(ctx, secondArgs, io.Discard); err == nil || !strings.Contains(err.Error(), secondProfile) {
@@ -226,6 +226,7 @@ esac
 		{"prompt for profile", []string{"-dir-instructions=true", "-dir-skills=false"}, []string{owner}, "n", agentPolicy{DirInstructions: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			acceptAnyIsolation(t)
 			dir, ownerProfile := t.TempDir(), t.TempDir()
 			t.Setenv("CODEX_HOME", ownerProfile)
 			key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
@@ -375,10 +376,10 @@ func TestAgentListColumns(t *testing.T) {
 		return strings.Split(strings.TrimSpace(out.String()), "\n")
 	}
 	lines := list()
-	if got := strings.Fields(lines[0]); !slices.Equal(got, []string{"NAME", "RUNTIME", "DIRECTORY", "MODEL", "STATUS"}) {
+	if got := strings.Fields(lines[0]); !slices.Equal(got, []string{"NAME", "RUNTIME", "DIRECTORY", "MODEL", "ISOLATION", "STATUS"}) {
 		t.Fatalf("header: %q", lines[0])
 	}
-	if got := strings.Fields(lines[1]); !slices.Equal(got, []string{"helper", "codex", "~/…/example-org/a-long-project-name", "(default)", "node", "not", "running"}) {
+	if got := strings.Fields(lines[1]); !slices.Equal(got, []string{"helper", "codex", "~/…/example-org/a-long-project-name", "(default)", "none", "node", "not", "running"}) {
 		t.Fatalf("row: %q", lines[1])
 	}
 	if got := strings.Fields(list("-wide")[1]); len(got) < 3 || got[2] != "~/src/github.com/example-org/a-long-project-name" {

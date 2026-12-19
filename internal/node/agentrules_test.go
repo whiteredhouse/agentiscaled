@@ -178,7 +178,7 @@ func TestAgentSignInFollowsTheConfigRules(t *testing.T) {
 // both, as by the sign-in of agent add.
 func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 	def, command := agentSetNode(t)
-	private := agentConfig{Runtime: "codex", Name: "private", ID: "private", Dir: t.TempDir(), Command: command}
+	private := agentConfig{Runtime: "codex", Name: "private", ID: "private", Dir: t.TempDir(), Command: command, Isolation: isolationNone}
 	private.setPolicy(agentPolicy{DirInstructions: true, DirSkills: true})
 	write(t, filepath.Join(agentProfileDir(def, "private"), "auth.json"), "{}")
 	owner := agentConfig{Runtime: "codex", Name: "owner", ID: "owner", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}}

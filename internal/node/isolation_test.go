@@ -1,8 +1,10 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -257,5 +259,59 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 	}
 	if _, err := os.Stat(filepath.Join(work, "written")); err == nil {
 		t.Error("the run wrote its read-only directory")
+	}
+}
+
+// acceptAnyIsolation lets agents be added at any level on this machine, for
+// tests of adding and changing agents that run none of their turns.
+func acceptAnyIsolation(t *testing.T) {
+	t.Helper()
+	prev := checkIsolation
+	checkIsolation = func(agentConfig) error { return nil }
+	t.Cleanup(func() { checkIsolation = prev })
+}
+
+// agent add and agent set take -isolation, refuse a level this node can't
+// hold the agent at before saving it, and agent list shows the level.
+func TestIsolationFlag(t *testing.T) {
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	add := func(args ...string) error {
+		return RunAgent(ctx, append([]string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command}, args...), io.Discard)
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-isolation", "soft"}, `-isolation "soft": use none, os or vm`},
+		{[]string{"-isolation", "vm"}, "can't run an agent at -isolation vm"},
+		{[]string{"-isolation", "os"}, "needs the agent's own configuration"},
+	} {
+		if err := add(c.args...); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("add %v: %v, want %q", c.args, err, c.want)
+		}
+	}
+	if s, _ := loadSettings(def); len(s.Agents) != 0 {
+		t.Fatalf("a refused agent was saved: %+v", s.Agents)
+	}
+	if err := add(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-isolation", "os"}, io.Discard); err == nil || !strings.Contains(err.Error(), "needs the agent's own configuration") {
+		t.Fatalf("set -isolation os with the owner's configuration: %v", err)
+	}
+	write(t, filepath.Join(agentStateDir(def, "helper"), "profile", "auth.json"), "{}")
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-owner-config=false", "-isolation", "none"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); len(s.Agents) != 1 || s.Agents[0].Isolation != isolationNone || s.Agents[0].isolation() != isolationNone {
+		t.Fatalf("saved: %+v", s.Agents)
+	}
+	var out bytes.Buffer
+	if err := RunAgent(ctx, []string{"list", "-data-dir", def}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(out.String(), "\n"); len(lines) < 2 || strings.Fields(lines[1])[4] != "none" {
+		t.Fatalf("list:\n%s", &out)
 	}
 }
