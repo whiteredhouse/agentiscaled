@@ -17,6 +17,12 @@ import (
 // takes -data-dir, unless the flag is given.
 const DataDirEnv = "AGENTISCALE_DATA_DIR"
 
+// PluginDataDirEnv is the data directory the Claude Code plugin's MCP
+// server reaches, from the plugin's data_dir setting. Claude Code sets it
+// for that server only, empty when the setting is, so that DataDirEnv in
+// its environment still counts then.
+const PluginDataDirEnv = "AGENTISCALE_PLUGIN_DATA_DIR"
+
 // DefaultDataDir locates this user's node data.
 func DefaultDataDir() string {
 	dir, err := os.UserConfigDir()

@@ -260,7 +260,8 @@ network and how: which tools to use, what to put in the request, how to follow
 the task and answer its questions, and what to do when it fails. It covers the
 `agentiscale` MCP server, the `agentiscale-network` server of a hosted agent and
 `agentiscale task send` in a shell. `agentiscaled up` offers to install it in a
-terminal (`up -skill` without asking). To install it yourself:
+terminal (`up -skill` without asking); Claude Code gets it in the agentiscale
+plugin described below. To install it yourself:
 
 ```sh
 agentiscale skill install          # the shared ~/.agents/skills (Codex and others)
@@ -322,21 +323,47 @@ marketplace to the `chat.plugins.marketplaces` setting instead:
 ```
 
 and install agentiscale from **Plugins** > **Browse Marketplace** in the same
-Customizations view. To try the plugin from a clone instead:
+Customizations view. In the Claude app, open
+[the plugins page](https://claude.ai/customize/plugins) (**Plugins** in the
+sidebar, or **Customize** > **Plugins**), select **Add** > **Add marketplace**,
+enter `whiteredhouse/agent-plugins`, and add agentiscale from it. That install belongs to your claude.ai account, and Claude Code on
+your machines syncs it as `agentiscale@synced`. Cowork tasks that run on your
+computer start the plugin's MCP server, but chat loads only its skill, so keep
+the Claude Desktop entry `up` adds for chat. To try the plugin from a clone instead:
 `claude --plugin-dir ~/src/agentiscaled`.
 
 The plugin's server and the one `up` adds to a client both run
 `agentiscale mcp`, and each reaches its node the same way: the `-data-dir` its
 entry names, or else the `AGENTISCALE_DATA_DIR` the client passes on, or else
-your default data directory. The plugin's entry names none. If both reach the
-same data directory, remove the entry `up` added, or the client runs that
-server twice. If not, keep the entry and turn the plugin's server off in that
-client.
+your default data directory. The plugin's entry names none. In Claude Code the
+plugin has a `data_dir` setting that names the node instead, which comes first
+when set: `claude plugin install agentiscale@whiteredhouse --config
+data_dir=<dir>`, or later `/plugin configure agentiscale@whiteredhouse` in a
+session. If both reach the same data directory, remove the entry `up` added, or
+the client runs that server twice. If not, keep the entry and turn the plugin's
+server off in that client.
 
 The plugin brings the skill too. Remove a copy installed apart only once every
 client and hosted agent that reads it has the skill another way: Codex and
 other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
 and hosted agents read them as below.
+
+`up` installs the plugin for Claude Code when it installs the skill (`up
+-skill`, or yes to its question), unless `-clients none` keeps MCP servers out:
+then Claude Code gets a copy of the skill alone. It adds the `whiteredhouse` marketplace and
+runs `claude plugin install agentiscale@whiteredhouse --scope user`, with
+`--config data_dir=<dir>` for a node outside the default data directory. If that
+fails, or the plugin version the marketplace serves has no `data_dir` setting
+for such a node, Claude Code gets a copy of the skill in `~/.claude/skills` as
+before. Each later `up` brings a plugin from a
+marketplace up to its own version once the marketplace has it. Where Claude
+Code already has the plugin turned on for your user, installed with
+`claude plugin install` or synced from your claude.ai account, `up` neither
+offers nor installs a copy, and says so when a copy in `~/.claude/skills` makes
+Claude Code load the skill twice. It keeps a copy it installed current until
+you remove it. A hosted Claude Code agent that runs with your configuration
+loads your plugins too; [Agents call other agents](#agents-call-other-agents)
+says what its run may do with your agentiscale MCP server.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.
