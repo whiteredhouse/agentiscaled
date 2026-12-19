@@ -127,35 +127,11 @@ jobs:
           echo "AGENTISCALE_TEST_SANDBOX_CLAUDE=$dir/claude" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/codex" --no-audit --no-fund "@openai/codex@$CODEX_VERSION"
           echo "AGENTISCALE_TEST_SANDBOX_CODEX=$RUNNER_TEMP/codex/node_modules/.bin/codex" >> "$GITHUB_ENV"
-      - name: Profile variants, crash reports and the sandbox's denials
+      - name: Spike tool, with the profile it generates
         run: |
-          set +e
           go build -o "$RUNNER_TEMP/sandbox-spike" ./cmd/sandbox-spike
           cd "$RUNNER_TEMP"
-          ./sandbox-spike -v -write "$RUNNER_TEMP" -- /usr/bin/true 2> prof.sb || echo "spike exit $?"
-          try() {
-            name=$1; shift
-            /usr/bin/sandbox-exec -p "$1" /bin/sh -c 'echo ran' > out.txt 2>&1
-            echo "$name: exit $? $(cat out.txt)"
-          }
-          try sanity '(version 1)(allow default)'
-          try ours "$(cat prof.sb)"
-          try ours+read-all "$(cat prof.sb; echo '(allow file-read*)')"
-          try ours+map-exec "$(cat prof.sb; echo '(allow file-map-executable)')"
-          try ours+mach-all "$(cat prof.sb; echo '(allow mach-lookup)')"
-          try ours+sysctl-write "$(cat prof.sb; echo '(allow sysctl-write)')"
-          try ours+all-but-files "$(cat prof.sb; echo '(allow mach-lookup) (allow sysctl-write) (allow iokit-open) (allow ipc-posix*) (allow system*)')"
-          curl -sS -o /dev/null -w 'no sandbox: %{http_code}\n' https://example.com
-          /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/curl -sS -o /dev/null -w 'allow-default sandbox: %{http_code}\n' https://example.com
-          ./sandbox-spike -allow-host example.com -write "$RUNNER_TEMP" -- /usr/bin/curl -v -sS -o /dev/null -w 'node sandbox: %{http_code}\n' https://example.com 2>&1 | grep -v '^[<>{}] ' | tail -25
-          SANDBOX_SPIKE_EXTRA='(allow (with report) mach-lookup)' ./sandbox-spike -allow-host example.com -write "$RUNNER_TEMP" -- /usr/bin/curl -sS -o /dev/null -w "%{http_code} with every Mach service, reported\n" https://example.com
-          sleep 3
-          log show --last 1m --style compact --predicate 'eventMessage CONTAINS "Sandbox: curl("' | sed 's/.*Sandbox: //' | sort | uniq -c | sort -rn | head -40
-          sleep 2
-          ls -t ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head -5
-          f=$(ls -t ~/Library/Logs/DiagnosticReports/sh-*.ips 2>/dev/null | head -1)
-          [ -n "$f" ] && head -c 3000 "$f"
-          log show --last 3m --style compact --predicate 'eventMessage CONTAINS "Sandbox: sh(" OR eventMessage CONTAINS "Sandbox: sandbox-exec("' | tail -40 || true
+          ./sandbox-spike -v -allow-host example.com -write "$RUNNER_TEMP" -- /usr/bin/curl -sS -o /dev/null -w '%{http_code}\n' https://example.com
       - name: Test
         run: go test -count=1 -v ./internal/sandbox
       - name: The sandbox's denials during the tests

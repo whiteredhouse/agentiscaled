@@ -130,9 +130,10 @@ func (p *Policy) profile(port int) string {
 	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
 	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
 	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
-	// What a TLS client and the user database lookup need. A spike item is
-	// how little this can be (Codex allows these with network on).
-	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.networkd") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.PowerManagement.control"))`)
+	// What a TLS client and the user database lookup need. Apple's curl
+	// checks certificates it cannot place with TrustEvaluationAgent, and
+	// fails silently (no violation report) without it.
+	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.networkd") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.TrustEvaluationAgent") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.PowerManagement.control"))`)
 	w("(deny file-mount file-unmount)")
 	w(`(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.mapdb"))`)
 
