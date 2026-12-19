@@ -119,7 +119,7 @@ agy's for one, `agent add` refuses the default `os` (RT-LVL-1); with
 `-isolation none` the node asks the CLI for read-only but can't promise it:
 the agent has its own configuration (RT-CFG-5) and no level. `os` (read-only)
 is narrower than full `os`, not a step below or above it: full `os`
-(RT-LVL-1 to RT-LVL-5) lets the agent write in its directory and reach its
+(RT-LVL-1 to RT-LVL-5, with RT-LVL-7 for the proxy) lets the agent write in its directory and reach its
 allowlist, and a runtime is at full `os` only where those rows say Yes. At
 `os` a CLI
 that sandboxes itself keeps its own process outside the sandbox, holding its
@@ -137,6 +137,7 @@ the directory in a tool that runs its files.
 | RT-LVL-4 | At `os` and `vm`, the commands the agent runs get only the core environment variables (`HOME`, `PATH`, `USER` and the like) and those the owner names at `agent add`. Where the CLI has to be started with its sign-in variables, they are unset for its commands. |
 | RT-LVL-5 | At `os` and `vm`, network requests go through a proxy that allows only the agent's allowlist, which is empty unless the owner sets it at `agent add`. A deny list that no allowlist overrides covers loopback, link-local and private addresses, also when a name resolves to one, except the run's own network endpoint; and cloud metadata names. It names no kinds of sites, such as paste sites: no such list can be complete, and the empty allowlist already keeps them out. The CLI's built-in web tools follow the same allowlist or are off, and a web search the model provider runs serves cached results or is off. |
 | RT-LVL-6 | At `vm`, each agent has a microVM of its own, with only the agent's directory mounted and the agent's own sign-in inside. The allowlist also covers the CLI's requests, to which the node adds the model provider's endpoints of that runtime. From inside, the node is reachable only through the run's network endpoint, with the run's bearer. The agent's commands never read the CLI's sign-in (RT-LVL-3): inside the VM they are held as at `os`, or the sign-in stays outside it, with a proxy that adds it to the requests to the model provider. A `vm` agent uses its own configuration, so `agent add` refuses it with `-owner-config`. |
+| RT-LVL-7 | The node's proxy ties every connection to one run, and through it to its agent, task and allowlist, by where the connection arrives, never by what the request says: each run has a listener of its own (on Linux a socket mounted into that run's sandbox alone; on macOS a loopback port that only that run's profile may reach), and a credential made for that run, which must match the listener it arrives on. Each run owns every connection opened under it, both ends of each CONNECT tunnel and each forwarded request. When the run is revoked (it ends, its task is cancelled, its agent is removed or changed, or its allowlist changes), the proxy closes its listener and every one of those connections at once, and no tunnel outlives the run's deadline. The proxy resolves each name itself, once, checks every address against the allowlist and the deny list, and dials the address it checked, never the name again, so a second answer to the same name (DNS rebinding) can't swap another address in; it checks the address of the socket it actually connected as well. Behind an upstream proxy it sends that upstream the checked address, not the name. TLS stays end to end, so the CLI still checks the certificate against the name. |
 
 ## Versions
 
@@ -221,6 +222,7 @@ it.
 | RT-LVL-4 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
 | RT-LVL-5 | No | No | No | No | No | Up to the agent |
 | RT-LVL-6 | No | No | No | No | No | No |
+| RT-LVL-7 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
