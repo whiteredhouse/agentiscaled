@@ -17,7 +17,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -414,92 +413,6 @@ func protectCandidates(p *Policy, rs *rules) ([]planned, error) {
 		}
 	}
 	return out, nil
-}
-
-// placeholders are the empty files and directories this process's runs
-// made to hold a missing path, with how many prepared runs hold each. One
-// is removed only when the last run holding it closes, so that no run's
-// mount is taken from under it: on Linux, removing a mount point detaches
-// the mounts on it in every other namespace.
-var placeholders = struct {
-	sync.Mutex
-	held map[string]int
-}{held: map[string]int{}}
-
-// heldPlaceholder says whether path is a placeholder a run of this
-// process holds: to the runs, a path that isn't there.
-func heldPlaceholder(path string) bool {
-	placeholders.Lock()
-	defer placeholders.Unlock()
-	return placeholders.held[path] > 0
-}
-
-// errWouldMake is hold's answer for a missing path it may not make.
-var errWouldMake = errors.New("missing")
-
-// hold is the path to mount over to hold path, which the run then holds
-// until Close: path itself if it is there, else its highest missing
-// ancestor, made empty (a directory, or a file where path is the leaf and
-// not dir). Another run's placeholder counts as missing, so both runs
-// hold the same one. Where path is missing and mayMake is false, it makes
-// nothing and returns errWouldMake. Whether path is there and taking the
-// hold are one step, under the lock every run takes.
-func (r *Run) hold(path string, dir, mayMake bool) (string, error) {
-	placeholders.Lock()
-	defer placeholders.Unlock()
-	there := func(q string) (bool, error) {
-		ok, err := present(q)
-		return ok && placeholders.held[q] == 0, err
-	}
-	switch ok, err := there(path); {
-	case err != nil:
-		return "", err
-	case ok:
-		return path, nil
-	case !mayMake:
-		return "", errWouldMake
-	}
-	missing := func(q string) bool { ok, err := there(q); return !ok && err == nil }
-	top := path
-	for missing(filepath.Dir(top)) && filepath.Dir(top) != top {
-		top = filepath.Dir(top)
-	}
-	if placeholders.held[top] == 0 {
-		var err error
-		if top != path || dir {
-			err = os.Mkdir(top, 0o700)
-		} else {
-			var f *os.File
-			if f, err = os.OpenFile(top, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
-				f.Close()
-			}
-		}
-		if err != nil {
-			return "", err
-		}
-	}
-	placeholders.held[top]++
-	r.cleanup = append(r.cleanup, func() {
-		placeholders.Lock()
-		defer placeholders.Unlock()
-		if placeholders.held[top]--; placeholders.held[top] > 0 {
-			return
-		}
-		delete(placeholders.held, top)
-		removeIfEmpty(top)
-	})
-	return top, nil
-}
-
-// removeIfEmpty removes a placeholder the runs left as it was made.
-func removeIfEmpty(p string) {
-	fi, err := os.Lstat(p)
-	if err != nil {
-		return
-	}
-	if fi.IsDir() || (fi.Mode().IsRegular() && fi.Size() == 0) {
-		os.Remove(p) // fails, as it should, on a directory that is not empty
-	}
 }
 
 // Credential makes a random proxy credential for one run.

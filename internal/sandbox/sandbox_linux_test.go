@@ -1,9 +1,12 @@
 package sandbox
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -49,6 +52,25 @@ func helper(args []string) {
 		if err == nil {
 			c.Close()
 		}
+	case "hold-placeholder":
+		// journal, readable parent, denied path, then "crash" to end
+		// without closing the run, or "close" to close it once stdin
+		// ends.
+		if err = Recover(args[1]); err != nil {
+			break
+		}
+		var r *Run
+		if r, err = (&Policy{Read: []string{args[2]}, Deny: []string{args[3] + "/"}}).Prepare(); err != nil {
+			break
+		}
+		fmt.Println("held")
+		if args[4] == "crash" {
+			os.Exit(0)
+		}
+		io.Copy(io.Discard, os.Stdin)
+		r.Close()
+	case "recover":
+		err = Recover(args[1])
 	}
 	if err != nil {
 		fmt.Println(err)
@@ -209,4 +231,116 @@ func TestProtectedNamesOnlyWhereWritable(t *testing.T) {
 		t.Fatalf("a denied directory the node can't read stopped the run: %v", err)
 	}
 	r.Close()
+}
+
+// useJournal points this process's placeholder journal at a fresh
+// directory for one test, and back after it.
+func useJournal(t *testing.T) string {
+	t.Helper()
+	dir := realDir(t)
+	placeholders.Lock()
+	old := placeholders.journal
+	placeholders.Unlock()
+	if err := Recover(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		placeholders.Lock()
+		placeholders.journal = old
+		placeholders.Unlock()
+	})
+	return dir
+}
+
+// helperCmd runs this test binary's helper outside any sandbox.
+func helperCmd(args ...string) *exec.Cmd {
+	return exec.Command(os.Args[0], append([]string{"sandbox-helper"}, args...)...)
+}
+
+// TestPlaceholderLeftByACrashIsRemoved: a node that ends without closing
+// its runs leaves its placeholders recorded, and the next start removes
+// them.
+func TestPlaceholderLeftByACrashIsRemoved(t *testing.T) {
+	need(t)
+	journal, parent := realDir(t), realDir(t)
+	data := filepath.Join(parent, "data")
+	out, err := helperCmd("hold-placeholder", journal, parent, data, "crash").CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "held") {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Lstat(data); err != nil {
+		t.Fatalf("no placeholder after the crash: %v", err)
+	}
+	if out, err := helperCmd("recover", journal).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after the next start")
+	}
+}
+
+// TestPlaceholderHeldAcrossProcesses: a run of another process that
+// mounts over a placeholder keeps it, through the process that made it
+// closing and a recovery, until that run closes; then a recovery removes
+// it.
+func TestPlaceholderHeldAcrossProcesses(t *testing.T) {
+	need(t)
+	useJournal(t)
+	journal, parent := realDir(t), realDir(t)
+	data := filepath.Join(parent, "data")
+	other := helperCmd("hold-placeholder", journal, parent, data, "close")
+	stdin, _ := other.StdinPipe()
+	stdout, _ := other.StdoutPipe()
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if line, _ := bufio.NewReader(stdout).ReadString('\n'); line != "held\n" {
+		stdin.Close()
+		other.Wait()
+		t.Fatalf("other process: %q", line)
+	}
+	mine, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
+	if err != nil {
+		stdin.Close()
+		other.Wait()
+		t.Fatal(err)
+	}
+	stdin.Close()
+	if err := other.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(data); err != nil {
+		t.Fatalf("the other process removed the placeholder this run holds: %v", err)
+	}
+	if out, err := helperCmd("recover", journal).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Lstat(data); err != nil {
+		t.Fatalf("a recovery removed the placeholder this run holds: %v", err)
+	}
+	mine.Close()
+	if out, err := helperCmd("recover", journal).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed once no run held it")
+	}
+}
+
+// TestPlaceholderWithSomethingInItIsKept: recovery removes only what is
+// still as it was made.
+func TestPlaceholderWithSomethingInItIsKept(t *testing.T) {
+	need(t)
+	journal, parent := realDir(t), realDir(t)
+	data := filepath.Join(parent, "data")
+	if out, err := helperCmd("hold-placeholder", journal, parent, data, "crash").CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	write(t, filepath.Join(data, "made-since"), "x")
+	if out, err := helperCmd("recover", journal).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(data, "made-since")); err != nil {
+		t.Errorf("recovery removed what was made in the placeholder since: %v", err)
+	}
 }

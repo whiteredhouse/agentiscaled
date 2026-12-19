@@ -291,3 +291,6 @@ func heldPlaceholder(string) bool { return false }
 func sbplRegex(re string) string {
 	return `#"` + strings.ReplaceAll(re, `"`, `\"`) + `"`
 }
+
+// Recover has nothing to do here: this platform makes no placeholders.
+func Recover(string) error { return nil }
