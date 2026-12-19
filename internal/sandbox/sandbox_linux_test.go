@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -695,5 +696,89 @@ func TestRollbackKeepsWhatItCannotRemove(t *testing.T) {
 		if rec.Temp == temp {
 			t.Errorf("its record stayed: %+v", rec)
 		}
+	}
+}
+
+// TestCloseIsDoneOnce: Close runs once. A Close made while another runs
+// returns only once that one has finished, so the placeholder is still
+// held while the first waits for its sandbox; a closing run gives no
+// command; and a command given before Close fails to start after it.
+func TestCloseIsDoneOnce(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	data := filepath.Join(parent, "data")
+	r, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/sleep", "60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go cmd.Wait()
+	owner.Lock()
+	dir := owner.dir
+	owner.Unlock()
+	if err := waitRecorded(dir); err != nil {
+		t.Fatal(err)
+	}
+	late, err := r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	waitStopped = func(pidfd int, deadline time.Time) bool {
+		close(entered)
+		<-release
+		return killAndWait(pidfd, deadline)
+	}
+	t.Cleanup(func() { waitStopped = killAndWait })
+	first := make(chan struct{})
+	go func() { r.Close(); close(first) }()
+	<-entered
+	second := make(chan struct{})
+	go func() { r.Close(); close(second) }()
+	if _, err := r.Command(nil, "/bin/true"); !errors.Is(err, errClosed) {
+		t.Errorf("a closing run gave a command: %v", err)
+	}
+	select {
+	case <-second:
+		t.Error("a second Close returned while the first waited for its sandbox")
+	case <-time.After(300 * time.Millisecond):
+	}
+	if _, err := os.Lstat(data); err != nil {
+		t.Errorf("the placeholder went while the run's sandbox may run: %v", err)
+	}
+	close(release)
+	<-first
+	<-second
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after Close")
+	}
+	r.Close() // once more: returns at once
+	if err := late.Run(); err == nil {
+		t.Error("a command given before Close started after it")
+	}
+}
+
+// TestNoPlaceholderWithoutAtomicRename: where the file system can't
+// rename without replacing, no placeholder is made, rather than one put
+// in place by a check and a rename that could replace what was made in
+// between.
+func TestNoPlaceholderWithoutAtomicRename(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	data := filepath.Join(parent, "data")
+	renameat2 = func(int, string, int, string, uint) error { return unix.EINVAL }
+	t.Cleanup(func() { renameat2 = unix.Renameat2 })
+	_, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
+	if err == nil || !strings.Contains(err.Error(), "without replacing") {
+		t.Fatalf("prepared without an atomic rename: %v", err)
+	}
+	if left, _ := os.ReadDir(parent); len(left) != 0 {
+		t.Errorf("left on the host: %v", left)
 	}
 }

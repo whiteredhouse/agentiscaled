@@ -125,7 +125,15 @@ func Recover(dir string) error {
 			placeholders[rec.Temp] = &placeholder{rec: rec}
 		}
 	}
-	return writeJournal()
+	if err := writeJournal(); err != nil {
+		// What it found isn't recorded: no run until it can be.
+		clear(placeholders)
+		clear(running)
+		owner.lock.Close()
+		owner.dir, owner.lock = "", nil
+		return err
+	}
+	return nil
 }
 
 func journalPath() string { return filepath.Join(owner.dir, "journal.json") }
@@ -334,16 +342,13 @@ func makePlaceholder(top string, dir bool) (*placeholder, error) {
 }
 
 // renameNoReplace renames from to to, failing rather than replace
-// anything there.
+// anything there. A file system that can't refuse to replace in the
+// rename itself gets no placeholder: a check before a plain rename would
+// leave a moment in which something made at to is replaced.
 func renameNoReplace(from, to string) error {
-	err := unix.Renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	err := renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
 	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
-		// A file system without it: the owner alone makes placeholders,
-		// so only something else made since could be there.
-		if exists(to) {
-			return fs.ErrExist
-		}
-		return os.Rename(from, to)
+		return fmt.Errorf("the file system can't rename without replacing (%w): no placeholder can be made there", err)
 	}
 	return err
 }
@@ -375,8 +380,11 @@ func (r *Run) release(stopped bool) {
 	}
 }
 
-// rmdir is unix.Rmdir, which tests make fail.
-var rmdir = unix.Rmdir
+// rmdir and renameat2 are unix's, which tests make fail.
+var (
+	rmdir     = unix.Rmdir
+	renameat2 = unix.Renameat2
+)
 
 // outcome is what settling a record came to.
 type outcome int

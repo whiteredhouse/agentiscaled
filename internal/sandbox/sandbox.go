@@ -42,11 +42,11 @@ type Policy struct {
 	// Protect lists paths under Write that stay read-only, such as
 	// <dir>/.git/config. A path ending in a slash is a directory. On
 	// Linux a path missing at start gets an empty placeholder, so it
-	// can't be created either: every run that mounts over it, in any
-	// process sharing the registry Recover names, holds it, and the last
-	// one to close removes it if it is still empty (Recover removes those
-	// a process left when it ended without closing its runs). macOS
-	// refuses the path itself at every write.
+	// can't be created either: every run that mounts over it holds it,
+	// and the sandbox's owner removes it, if it is still as made, once
+	// no run holds it and every sandbox that mounted it is seen to stop
+	// (Recover does so for those an earlier owner left). macOS refuses
+	// the path itself at every write.
 	Protect []string
 	// ProtectNames lists relative path patterns refused for writing under
 	// every Write path, at any depth, such as ".git/config". A segment "*"
@@ -104,6 +104,25 @@ type Network struct {
 	// each. NO_PROXY covers them.
 	Forward []string
 }
+
+// runState is where a Run is in its life. Open, it gives commands. Close
+// moves it to closing, once: from then on it gives none, and Close stops
+// the sandboxes of those it gave, then releases what the run holds.
+// Closed, Close has finished; a later Close returns at once, and one
+// made while another runs waits for it. A command given before Close
+// must be started before it: on Linux, Close ends the run's side of each
+// sandbox, so one started after fails to start; on macOS it would run
+// with none of the run's network.
+type runState int
+
+const (
+	runOpen runState = iota
+	runClosing
+	runClosed
+)
+
+// errClosed refuses a command of a run that is closing or closed.
+var errClosed = errors.New("sandbox: the run is closed")
 
 // ErrUnsupported says this platform has no sandbox.
 var ErrUnsupported = errors.New("sandbox: not supported on this platform")
