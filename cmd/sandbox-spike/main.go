@@ -66,6 +66,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+	extraRules(r)
 	if *verbose {
 		printProfile(r)
 	}

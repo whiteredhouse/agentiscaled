@@ -148,6 +148,9 @@ jobs:
           curl -sS -o /dev/null -w 'no sandbox: %{http_code}\n' https://example.com
           /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/curl -sS -o /dev/null -w 'allow-default sandbox: %{http_code}\n' https://example.com
           ./sandbox-spike -allow-host example.com -write "$RUNNER_TEMP" -- /usr/bin/curl -v -sS -o /dev/null -w 'node sandbox: %{http_code}\n' https://example.com 2>&1 | grep -v '^[<>{}] ' | tail -25
+          for x in '(allow file-read*)' '(allow mach-lookup)' '(allow file-read* (subpath "/Users/runner/Library"))' '(allow user-preference-read) (allow file-read* (literal "/Users/runner/.CFUserTextEncoding"))' '(allow network-outbound)' '(allow system-socket)' '(allow file-read*) (allow mach-lookup)'; do
+            SANDBOX_SPIKE_EXTRA="$x" ./sandbox-spike -allow-host example.com -write "$RUNNER_TEMP" -- /usr/bin/curl -sS -o /dev/null -w "%{http_code} with $x\n" https://example.com 2>&1 | grep -v '^curl: (60)\|More details\|^$\|curl failed\|establish a secure\|how to fix'
+          done
           sleep 2
           ls -t ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head -5
           f=$(ls -t ~/Library/Logs/DiagnosticReports/sh-*.ips 2>/dev/null | head -1)
