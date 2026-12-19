@@ -73,9 +73,9 @@ type Run struct {
 	cleanup  []func()
 	// placeholders are those the run counts in (placeholders_linux.go).
 	placeholders []*placeholder
-	// unowned is a run prepared outside the owner, which holds no path
-	// (prepare).
-	unowned bool
+	// holdsNothing is a run that mounts no path of its own, as
+	// Available's: it needs no record of its sandboxes (prepare).
+	holdsNothing bool
 	// sandboxes are the commands it gave, each its own sandbox.
 	mu        sync.Mutex
 	sandboxes []*sandboxWatch
@@ -180,7 +180,7 @@ func Available() error {
 	if err != nil {
 		return err
 	}
-	r.unowned = owned() != nil
+	r.holdsNothing = true
 	defer r.Close()
 	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/true")
 	if err != nil {
@@ -440,7 +440,7 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 		}
 		args = append(args, "--setenv", k, v)
 	}
-	w, err := newSandboxWatch(!r.unowned)
+	w, err := newSandboxWatch(!r.holdsNothing)
 	if err != nil {
 		return nil, err
 	}
