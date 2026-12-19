@@ -240,7 +240,24 @@ type agentIsolation struct {
 	signIn sync.Mutex
 }
 
+// recovered keeps sandbox.Recover to once per data folder in this
+// process.
+var recovered sync.Map
+
+// recoverPlaceholders records this process's sandbox placeholders under
+// dataDir, and removes those a node or command that ended without closing
+// its runs left, before the first run here.
+func recoverPlaceholders(dataDir string) {
+	if _, done := recovered.LoadOrStore(dataDir, true); done {
+		return
+	}
+	if err := sandbox.Recover(filepath.Join(dataDir, "sandbox")); err != nil {
+		log.Print(err)
+	}
+}
+
 func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
+	recoverPlaceholders(dataDir)
 	state := agentStateDir(dataDir, a.stateKey())
 	iso := &agentIsolation{
 		agent:    a,
@@ -735,6 +752,7 @@ func registerProbes(a agentConfig, dataDir string) {
 		probeSandboxes.Delete(profile)
 		return
 	}
+	recoverPlaceholders(dataDir)
 	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile})
 }
 
