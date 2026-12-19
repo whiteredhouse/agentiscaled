@@ -35,8 +35,8 @@ type Run struct {
 	// proxyEnv is what the run needs to reach its proxy.
 	proxyEnv []string
 	dir      string
-	addrs   map[string]string
-	conns   conns
+	addrs    map[string]string
+	conns    conns
 }
 
 // Addr gives the address the run uses for a Forward target.

@@ -60,14 +60,14 @@ type initConfig struct {
 // Policy.Prepare, start the command Command gives, and Close the run
 // once the command has ended or is to be stopped.
 type Run struct {
-	bwrap   string
-	args    []string
-	cfg     initConfig
+	bwrap string
+	args  []string
+	cfg   initConfig
 	// proxyEnv is what the run needs to reach its proxy.
 	proxyEnv []string
-	addrs   map[string]string
-	conns   conns
-	cleanup []func()
+	addrs    map[string]string
+	conns    conns
+	cleanup  []func()
 }
 
 // Addr gives the address the run uses for a Forward target.
