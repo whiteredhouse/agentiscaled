@@ -152,3 +152,7 @@ jobs:
           log show --last 3m --style compact --predicate 'eventMessage CONTAINS "Sandbox: sh(" OR eventMessage CONTAINS "Sandbox: sandbox-exec("' | tail -40 || true
       - name: Test
         run: go test -count=1 -v ./internal/sandbox
+      - name: The sandbox's denials during the tests
+        if: always()
+        run: |
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox: curl(" OR eventMessage CONTAINS "Sandbox: claude(" OR eventMessage CONTAINS "Sandbox: codex(" OR eventMessage CONTAINS "Sandbox: node("' | grep -v 'file-read-data /private/var/folders/.*/T/Test.*/002\|deny(1) file-write.*/002/' | tail -80 || true

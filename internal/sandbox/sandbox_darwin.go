@@ -130,7 +130,7 @@ func (p *Policy) profile(port int) string {
 	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
 	// What a TLS client and the user database lookup need. A spike item is
 	// how little this can be (Codex allows these with network on).
-	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.PowerManagement.control"))`)
+	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.PowerManagement.control"))`)
 	w("(deny file-mount file-unmount)")
 	w(`(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.mapdb"))`)
 

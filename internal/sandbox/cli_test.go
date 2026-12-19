@@ -202,6 +202,9 @@ func runClaude(t *testing.T, f *fixture, claude string, standin *anthropicStandI
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
 		"DISABLE_AUTOUPDATER=1",
 		"SHELL=/bin/sh",
+		// Claude Code's own temporary directory is /tmp/claude-<uid>,
+		// shared by every run of that user, unless set.
+		"CLAUDE_CODE_TMPDIR="+f.home,
 		// Claude Code refuses to skip permissions as root unless told
 		// it is in a sandbox, which this is.
 		"IS_SANDBOX=1",
