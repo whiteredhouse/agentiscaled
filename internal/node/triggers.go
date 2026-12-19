@@ -115,12 +115,12 @@ type triggerAgent struct {
 // take, which the owner routes to it from the console (Channels), or none.
 // A trigger's task is written by people outside the node and its answer is
 // posted unattended, so only an agent with its own configuration
-// (-owner-config=false), not over ACP and without the network
-// (-network=false), takes any, and only the sources whose rules its runtime
-// meets (channelRules, runtimeRules). The console names the agent by its ID
+// (-owner-config=false), not over ACP, without the network (-network=false)
+// and at os or vm, takes any, and only the sources whose rules its runtime
+// meets on this system (channelRules, runtimeRules, platformRules). The console names the agent by its ID
 // in the network, so an agent saved before IDs takes none until it has one.
 func triggersOf(a agentConfig) []string {
-	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" {
+	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" || a.isolation() == isolationNone {
 		return nil
 	}
 	var sources []string

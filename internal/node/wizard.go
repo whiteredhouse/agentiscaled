@@ -362,6 +362,9 @@ func expandHome(path string) string {
 func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
 	a := o.config()
 	a.Env = agentOwnerEnv(o.runtime, o.policy)
+	// An os agent's sign-in is checked in its sandbox (sandboxedProbe);
+	// signing in is the owner's own, outside it.
+	registerProbes(a, o.dataDir)
 	pinned, err := agentPins(a, o.dataDir)
 	if err != nil {
 		return err

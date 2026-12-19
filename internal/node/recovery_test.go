@@ -43,6 +43,8 @@ func TestMain(m *testing.M) {
 	// at the default os is refused alike everywhere; the tests of the
 	// sandbox itself take the machine's (useMachineSandbox).
 	sandboxAvailable = func() error { return errNoTestSandbox }
+	// and the level rules of Linux, whatever this system is.
+	levelSystem = "linux"
 	// Tests see only Codex installed, whatever this machine has.
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this

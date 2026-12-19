@@ -578,7 +578,10 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 			s.isolation = newAgentIsolation(*a, dataDir)
 		}
 	}
-	s.triggers = triggersOf(*a)
+	// One the node can't hold at its level takes no channel's events.
+	if s.isolationErr == nil {
+		s.triggers = triggersOf(*a)
+	}
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description

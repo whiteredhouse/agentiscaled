@@ -64,16 +64,24 @@ func TestIsolationRefusal(t *testing.T) {
 			t.Errorf("%s: got %v, want it to say %q", c.what, err, c.want)
 		}
 	}
-	claude := agentConfig{Runtime: "claude", OwnConfig: true}
-	err := isolationRefusal(claude)
-	if goruntime.GOOS == "linux" && err != nil {
-		t.Errorf("claude at os on linux: %v", err)
+	// Claude Code and Codex are held at os on Linux, and on no other
+	// system yet.
+	system := levelSystem
+	t.Cleanup(func() { levelSystem = system })
+	for _, rt := range []string{"claude", "codex"} {
+		a := agentConfig{Runtime: rt, OwnConfig: true}
+		levelSystem = "linux"
+		if err := isolationRefusal(a); err != nil {
+			t.Errorf("%s at os on linux: %v", rt, err)
+		}
+		levelSystem = "darwin"
+		if err := isolationRefusal(a); err == nil || !strings.Contains(err.Error(), "on darwin") {
+			t.Errorf("%s at os on darwin: %v", rt, err)
+		}
 	}
-	if goruntime.GOOS != "linux" && err == nil {
-		t.Errorf("claude at os on %s: allowed", goruntime.GOOS)
-	}
+	levelSystem = "linux"
 	sandboxAvailable = func() error { return errors.New("bubblewrap is not installed: install it") }
-	if err := isolationRefusal(claude); err == nil || (goruntime.GOOS == "linux" && !strings.Contains(err.Error(), "install it")) {
+	if err := isolationRefusal(agentConfig{Runtime: "claude", OwnConfig: true}); err == nil || !strings.Contains(err.Error(), "install it") {
 		t.Errorf("a machine without the sandbox: %v", err)
 	}
 }
@@ -521,9 +529,9 @@ func useMachineSandbox(t *testing.T, rt string) {
 	if os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
 		t.Skip("set AGENTISCALE_TEST_SANDBOX=1")
 	}
-	prev := sandboxAvailable
-	sandboxAvailable = sandbox.Available
-	t.Cleanup(func() { sandboxAvailable = prev })
+	prev, prevSystem := sandboxAvailable, levelSystem
+	sandboxAvailable, levelSystem = sandbox.Available, goruntime.GOOS
+	t.Cleanup(func() { sandboxAvailable, levelSystem = prev, prevSystem })
 	if err := isolationRefusal(agentConfig{Runtime: rt, OwnConfig: true}); err != nil {
 		t.Skip(err)
 	}
@@ -580,5 +588,43 @@ func TestIsolationFlag(t *testing.T) {
 	}
 	if lines := strings.Split(out.String(), "\n"); len(lines) < 2 || strings.Fields(lines[1])[4] != "none" {
 		t.Fatalf("list:\n%s", &out)
+	}
+}
+
+// TestChannelsNeedTheSandbox: an agent takes a channel's events only at os
+// or vm, on a system where its runtime meets the level rules, and on a
+// machine that can hold it there.
+func TestChannelsNeedTheSandbox(t *testing.T) {
+	system := levelSystem
+	t.Cleanup(func() { levelSystem = system })
+	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, NoNetwork: true, UID: "x"}
+	levelSystem = "linux"
+	if got := triggersOf(a); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) && !slices.Equal(got, []string{triggerSlack, triggerGitHub}) {
+		t.Errorf("claude at os on linux takes %q", got)
+	}
+	a.Isolation = isolationNone
+	if got := triggersOf(a); got != nil {
+		t.Errorf("an agent at none takes %q", got)
+	}
+	a.Isolation = ""
+	levelSystem = "darwin"
+	if got := triggersOf(a); got != nil {
+		t.Errorf("claude on darwin, where os is refused, takes %q", got)
+	}
+	// A node that can't hold the agent publishes no channel for it.
+	levelSystem = "linux"
+	dir := t.TempDir()
+	a.Dir = dir
+	command, _ := writeFakeCLI(t, fakeDir(t), fakeCLI{name: "claude", version: "9.9.9 (Claude Code)",
+		commands: `--help) echo --restricted --permission-prompts ;;
+auth) echo '{"loggedIn": true}' ;;`}, fakeOutput{})
+	a.Command = command
+	data := t.TempDir()
+	s, err := newAgent(context.Background(), &a, data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.isolationErr == nil || s.triggers != nil {
+		t.Errorf("an agent the node can't hold: refusal %v, triggers %q", s.isolationErr, s.triggers)
 	}
 }

@@ -169,8 +169,8 @@ func isolationRefusal(a agentConfig) error {
 		return fmt.Errorf("this node can't hold an ACP agent's whole process in its sandbox yet: use -isolation none, which runs it without the sandbox")
 	}
 	m, ok := isolationManifests[a.Runtime]
-	if !ok || !slices.Contains(m.platforms, goruntime.GOOS) {
-		return fmt.Errorf("this node can't hold %s's whole process in its sandbox on %s yet: use -isolation none, which runs it without the sandbox", a.Runtime, goruntime.GOOS)
+	if !ok || !slices.Contains(m.platforms, levelSystem) {
+		return fmt.Errorf("this node can't hold %s's whole process in its sandbox on %s yet: use -isolation none, which runs it without the sandbox", a.Runtime, levelSystem)
 	}
 	if err := sandboxAvailable(); err != nil {
 		return fmt.Errorf("-isolation os: %w; or use -isolation none, which runs the agent without the sandbox", err)
