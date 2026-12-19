@@ -70,6 +70,9 @@ func Available() error {
 
 // Prepare makes the run's profile and its network ends on the node.
 func (p *Policy) Prepare() (*Run, error) {
+	if err := owned(); err != nil {
+		return nil, err
+	}
 	if err := p.check(); err != nil {
 		return nil, err
 	}
@@ -288,5 +291,11 @@ func sbplRegex(re string) string {
 	return `#"` + strings.ReplaceAll(re, `"`, `\"`) + `"`
 }
 
-// Recover has nothing to do here: this platform makes no placeholders.
-func Recover(string) error { return nil }
+// Recover makes this process the sandbox's owner, with its state in dir.
+// Only the owner prepares runs. macOS makes no placeholders, so there is
+// nothing to recover.
+func Recover(dir string) error {
+	owner.Lock()
+	defer owner.Unlock()
+	return claim(dir)
+}
