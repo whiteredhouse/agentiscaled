@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -77,11 +78,57 @@ func helper(args []string) {
 		}
 		io.Copy(io.Discard, os.Stdin)
 		r.Close()
+	case "run-crash", "unconfirmed-close":
+		// owner directory, readable parent, denied path: a run whose
+		// command, started, the owner has recorded; then end without
+		// closing it (run-crash), or close it unseen to stop, and a
+		// second run of the same policy after (unconfirmed-close).
+		if args[0] == "unconfirmed-close" {
+			waitStopped = func(int, time.Time) bool { return false }
+		}
+		if err = Recover(args[1]); err != nil {
+			break
+		}
+		policy := &Policy{Read: []string{args[2]}, Deny: []string{args[3] + "/"}}
+		var r *Run
+		if r, err = policy.Prepare(); err != nil {
+			break
+		}
+		var cmd *exec.Cmd
+		if cmd, err = r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/sleep", "60"); err != nil {
+			break
+		}
+		if err = cmd.Start(); err != nil {
+			break
+		}
+		if err = waitRecorded(args[1]); err != nil {
+			break
+		}
+		if args[0] == "run-crash" {
+			fmt.Println("running")
+			os.Exit(0)
+		}
+		r.Close()
+		if r, err = policy.Prepare(); err != nil {
+			break
+		}
+		r.Close()
+		j, _ := readJournal(filepath.Join(args[1], "journal.json"))
+		if _, serr := os.Lstat(args[3]); serr == nil && len(j.Sandboxes) == 1 && len(j.Placeholders) == 1 {
+			fmt.Println("kept")
+		}
+		os.Exit(0)
+	case "recover-unconfirmed":
+		recordedGone = func(process, time.Time) bool { return false }
+		err = Recover(args[1])
 	case "prepare":
 		// without Recover
 		_, err = (&Policy{Read: []string{args[1]}}).Prepare()
 	case "recover":
 		err = Recover(args[1])
+	case "available":
+		// without Recover: a command asks this too
+		err = Available()
 	}
 	if err != nil {
 		fmt.Println(err)
@@ -89,6 +136,17 @@ func helper(args []string) {
 	}
 	fmt.Println("allowed")
 	os.Exit(0)
+}
+
+// waitRecorded waits for the journal in dir to record a sandbox.
+func waitRecorded(dir string) error {
+	for range 200 {
+		if j, err := readJournal(filepath.Join(dir, "journal.json")); err == nil && len(j.Sandboxes) > 0 {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("no sandbox recorded")
 }
 
 // copyHelper puts this test binary where the run may execute it.
@@ -308,21 +366,22 @@ func TestPlaceholderLeftAtEveryStepIsRemoved(t *testing.T) {
 			if left, _ := os.ReadDir(parent); len(left) != 0 {
 				t.Errorf("left on the host: %v", left)
 			}
-			b, err := os.ReadFile(filepath.Join(dir, "placeholders.json"))
-			if err != nil || string(b) != "[]" {
-				t.Errorf("records left: %q %v", b, err)
-			}
+			checkJournalEmpty(t, dir)
 		})
 	}
 }
 
 // TestOnlyTheOwnerPrepares: a process that hasn't claimed the sandbox
-// prepares no run, and none claims it while the owner lives.
+// prepares no run, though it may ask whether runs can start here
+// (Available), and none claims it while the owner lives.
 func TestOnlyTheOwnerPrepares(t *testing.T) {
 	need(t)
 	out, err := helperCmd("prepare", realDir(t)).CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "doesn't own the sandbox") {
 		t.Errorf("a process without the sandbox prepared a run: %v %s", err, out)
+	}
+	if out, err := helperCmd("available").CombinedOutput(); err != nil {
+		t.Errorf("Available outside the owner: %v %s", err, out)
 	}
 	owner.Lock()
 	dir := owner.dir
@@ -337,7 +396,7 @@ func TestOnlyTheOwnerPrepares(t *testing.T) {
 // earlier one recorded prepares no run.
 func TestUnreadableJournalRefusesOwnership(t *testing.T) {
 	dir := realDir(t)
-	if err := os.Mkdir(filepath.Join(dir, "placeholders.json"), 0o700); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "journal.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	out, err := helperCmd("recover", dir).CombinedOutput()
@@ -403,5 +462,238 @@ func TestCloseStopsTheRunFirst(t *testing.T) {
 	}
 	if _, err := os.Lstat(data); err == nil {
 		t.Error("the placeholder stayed after the run stopped")
+	}
+}
+
+// checkJournalEmpty fails the test unless the journal in dir records
+// nothing.
+func checkJournalEmpty(t *testing.T, dir string) {
+	t.Helper()
+	j, err := readJournal(filepath.Join(dir, "journal.json"))
+	if err != nil || len(j.Placeholders) != 0 || len(j.Sandboxes) != 0 {
+		t.Errorf("records left: %+v %v", j, err)
+	}
+}
+
+// TestUnconfirmedStopKeepsThePlaceholder: a run whose sandbox isn't seen
+// to stop keeps its placeholder counted, so that no later run's close
+// removes it, and recorded; the next start, seeing the sandbox stopped,
+// removes it.
+func TestUnconfirmedStopKeepsThePlaceholder(t *testing.T) {
+	need(t)
+	dir, parent := realDir(t), realDir(t)
+	data := filepath.Join(parent, "data")
+	out, err := helperCmd("unconfirmed-close", dir, parent, data).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "kept") {
+		t.Fatalf("the placeholder or its records went: %v %s", err, out)
+	}
+	if out, err := helperCmd("recover", dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after the next start")
+	}
+	checkJournalEmpty(t, dir)
+}
+
+// TestRestartStopsTheLastOwnersSandboxes: an owner that ends with a run's
+// command running leaves its sandbox recorded; the next start ends that
+// sandbox before it removes the placeholder.
+func TestRestartStopsTheLastOwnersSandboxes(t *testing.T) {
+	need(t)
+	dir, parent := realDir(t), realDir(t)
+	data := filepath.Join(parent, "data")
+	out, err := helperCmd("run-crash", dir, parent, data).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "running") {
+		t.Fatalf("%v: %s", err, out)
+	}
+	j, err := readJournal(filepath.Join(dir, "journal.json"))
+	if err != nil || len(j.Sandboxes) != 1 {
+		t.Fatalf("recorded %+v %v", j, err)
+	}
+	if out, err := helperCmd("recover", dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if p := j.Sandboxes[0]; runs(p) {
+		t.Errorf("the last owner's sandbox runs after the next start: %+v", p)
+	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after the next start")
+	}
+	checkJournalEmpty(t, dir)
+}
+
+// runs says whether the recorded process p runs: it has the pid and has
+// not exited (a zombie has).
+func runs(p process) bool {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p.Pid))
+	if err != nil {
+		return false
+	}
+	start, err := startTime(p.Pid)
+	if err != nil || start != p.Start {
+		return false
+	}
+	i := strings.LastIndexByte(string(b), ')')
+	return i < 0 || !strings.HasPrefix(strings.TrimSpace(string(b[i+1:])), "Z")
+}
+
+// TestRestartKillsARecordedSandbox: a recorded sandbox that still runs at
+// the next start is killed and waited for; one the start can't see stop
+// keeps its record, and every recorded placeholder stays.
+func TestRestartKillsARecordedSandbox(t *testing.T) {
+	need(t)
+	dir, parent := realDir(t), realDir(t)
+	// A process standing for the sandbox's init.
+	sleep := exec.Command("/bin/sleep", "60")
+	if err := sleep.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- sleep.Wait() }()
+	t.Cleanup(func() { sleep.Process.Kill() })
+	start, err := startTime(sleep.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := bootID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := filepath.Join(parent, "data")
+	if err := os.Mkdir(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(data, &st); err != nil {
+		t.Fatal(err)
+	}
+	j := journal{
+		Placeholders: []record{{Path: data, Temp: filepath.Join(parent, ".agentiscale-placeholder-0"), ID: &fileID{uint64(st.Dev), st.Ino}}},
+		Sandboxes:    []process{{Boot: boot, Pid: sleep.Process.Pid, Start: start}},
+	}
+	b, _ := json.Marshal(j)
+	write(t, filepath.Join(dir, "journal.json"), string(b))
+
+	if out, err := helperCmd("recover-unconfirmed", dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if _, err := os.Lstat(data); err != nil {
+		t.Error("a placeholder went while a recorded sandbox may run")
+	}
+	if got, _ := readJournal(filepath.Join(dir, "journal.json")); len(got.Sandboxes) != 1 || len(got.Placeholders) != 1 {
+		t.Errorf("records went while a recorded sandbox may run: %+v", got)
+	}
+
+	if out, err := helperCmd("recover", dir).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the recorded sandbox still runs after the start")
+	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after its sandbox stopped")
+	}
+	checkJournalEmpty(t, dir)
+
+	// A record whose pid another process has now names a sandbox that
+	// has ended: that process is left alone.
+	other := exec.Command("/bin/sleep", "60")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { other.Process.Kill(); other.Wait() })
+	otherStart, _ := startTime(other.Process.Pid)
+	if !stopRecorded(process{Boot: boot, Pid: other.Process.Pid, Start: otherStart + 1}, time.Now().Add(time.Second)) {
+		t.Error("a record with another start time wasn't taken as ended")
+	}
+	if !stopRecorded(process{Boot: "another boot", Pid: other.Process.Pid, Start: otherStart}, time.Now().Add(time.Second)) {
+		t.Error("a record of another boot wasn't taken as ended")
+	}
+	if err := other.Process.Signal(unix.Signal(0)); err != nil {
+		t.Errorf("a process that isn't the recorded one was stopped: %v", err)
+	}
+}
+
+// TestUnansweredSandboxRunsNothing: a sandbox the owner can't identify
+// isn't answered, and its program never starts; with nothing of the run's
+// started, its placeholder goes at close.
+func TestUnansweredSandboxRunsNothing(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	data, marker := filepath.Join(parent, "data"), filepath.Join(parent, "ran")
+	identifyInit = func(int) (process, error) { return process{}, fmt.Errorf("cannot") }
+	t.Cleanup(func() { identifyInit = identify })
+	r, err := (&Policy{Write: []string{parent}, Deny: []string{data + "/"}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/touch", marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "didn't take the sandbox") {
+		t.Errorf("ran without the owner's answer: %v %s", err, out)
+	}
+	if _, err := os.Lstat(marker); err == nil {
+		t.Error("the program ran in a sandbox the owner didn't answer")
+	}
+	r.Close()
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed")
+	}
+}
+
+// TestRollbackKeepsWhatItCannotRemove: a placeholder whose making fails
+// and that can't be removed then keeps its record, and a later close
+// removes it.
+func TestRollbackKeepsWhatItCannotRemove(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	data := filepath.Join(parent, "data")
+	rmdir = func(string) error { return unix.EBUSY }
+	stepHook = func(s string) {
+		if s == "create-identified" {
+			os.WriteFile(data, nil, 0o600) // the rename finds it taken
+		}
+	}
+	t.Cleanup(func() { rmdir, stepHook = unix.Rmdir, nil })
+	if _, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare(); err == nil {
+		t.Fatal("prepared over a path made meanwhile")
+	}
+	owner.Lock()
+	j, _ := readJournal(journalPath())
+	owner.Unlock()
+	var temp string
+	for _, rec := range j.Placeholders {
+		if rec.Path == data {
+			temp = rec.Temp
+		}
+	}
+	if temp == "" {
+		t.Fatalf("the record of what the rollback couldn't remove went: %+v", j)
+	}
+	if _, err := os.Lstat(temp); err != nil {
+		t.Fatalf("no placeholder left: %v", err)
+	}
+	rmdir, stepHook = unix.Rmdir, nil
+	r, err := (&Policy{Read: []string{parent}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	if _, err := os.Lstat(temp); err == nil {
+		t.Error("the leftover stayed after a later close")
+	}
+	owner.Lock()
+	j, _ = readJournal(journalPath())
+	owner.Unlock()
+	for _, rec := range j.Placeholders {
+		if rec.Temp == temp {
+			t.Errorf("its record stayed: %+v", rec)
+		}
 	}
 }
