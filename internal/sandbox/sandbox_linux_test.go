@@ -146,3 +146,76 @@ func TestNoServiceManagerOutside(t *testing.T) {
 	refused(t, f.p, "the system bus", `test -e /run/dbus/system_bus_socket`)
 	refused(t, f.p, "systemd-run --user", `systemd-run --user --quiet true`)
 }
+
+// TestDeniedPlaceholderHeldByEveryRun: a run that denies the path another
+// run's placeholder holds takes a hold of its own, so the placeholder
+// stays until the last of them closes.
+func TestDeniedPlaceholderHeldByEveryRun(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	data := filepath.Join(parent, "data")
+	p := &Policy{Read: []string{parent}, Deny: []string{data + "/"}}
+	first, err := p.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := p.Prepare()
+	if err != nil {
+		first.Close()
+		t.Fatal(err)
+	}
+	first.Close()
+	if _, err := os.Lstat(data); err != nil {
+		t.Errorf("the placeholder went with the first run, under the second: %v", err)
+	}
+	second.Close()
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after the last run")
+	}
+}
+
+// TestProtectedNamesOnlyWhereWritable: the search for protected names
+// reads no directory the run can't write, so a denied directory the node
+// can't read either doesn't stop the run, and a name under a read-only or
+// denied one needs no hold.
+func TestProtectedNamesOnlyWhereWritable(t *testing.T) {
+	w := realDir(t)
+	for _, d := range []string{"ok/.git", "hidden/.git", "ro/.git"} {
+		if err := os.MkdirAll(filepath.Join(w, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hidden, ro := filepath.Join(w, "hidden"), filepath.Join(w, "ro")
+	holder := func(path string) (int, bool) {
+		switch {
+		case under(path, hidden):
+			return mountDeny, true
+		case under(path, ro):
+			return mountRead, true
+		}
+		return mountWrite, true
+	}
+	if os.Getuid() != 0 {
+		if err := os.Chmod(hidden, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(hidden, 0o755) })
+	}
+	got, err := protectCandidates(&Policy{ProtectNames: []string{".git"}}, []string{w}, holder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].path != filepath.Join(w, "ok", ".git") {
+		t.Errorf("got %v, want only %s", got, filepath.Join(w, "ok", ".git"))
+	}
+	if os.Getuid() == 0 {
+		return // root reads the unreadable directory anyway
+	}
+	need(t)
+	p := &Policy{Write: []string{w}, Deny: []string{hidden}, ProtectNames: []string{".git"}}
+	r, err := p.Prepare()
+	if err != nil {
+		t.Fatalf("a denied directory the node can't read stopped the run: %v", err)
+	}
+	r.Close()
+}
