@@ -172,9 +172,6 @@ func (p *Policy) profile(ports []int) string {
 	w("(allow user-preference-read)")
 	w("(allow ipc-posix-sem ipc-posix-shm)")
 	w("(allow pseudo-tty)")
-	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
-	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
-	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
 	// What a TLS client and the user database lookup need. Apple's curl
 	// checks certificates it cannot place with TrustEvaluationAgent, and
 	// fails silently (no violation report) without it.
@@ -183,11 +180,13 @@ func (p *Policy) profile(ports []int) string {
 	w(`(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.mapdb"))`)
 
 	// Read, write and deny rules in one list, parents first: for the same
-	// operation the last matching rule wins, so a path visible again
-	// under a denied one comes after the deny.
+	// operation the last matching rule wins, so a path's rule holds over
+	// its parent's, as a mount does on Linux. A read path refuses writes
+	// too, else a writable parent's allow would still hold under it. At
+	// the same path the stricter rule wins.
 	const (
-		ruleRead = iota
-		ruleWrite
+		ruleWrite = iota
+		ruleRead
 		ruleDeny
 	)
 	byPath := map[string]int{}
@@ -212,6 +211,7 @@ func (p *Policy) profile(ports []int) string {
 		switch byPath[r] {
 		case ruleRead:
 			w("(allow file-read* (subpath %s))", sbplString(r))
+			w("(deny file-write* (subpath %s))", sbplString(r))
 		case ruleWrite:
 			w("(allow file-read* file-write* (subpath %s))", sbplString(r))
 		case ruleDeny:
@@ -228,6 +228,10 @@ func (p *Policy) profile(ports []int) string {
 			}
 		}
 	}
+	// The devices a program writes, after the read-only /dev.
+	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
+	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
+	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
 	write := clean(p.Write)
 	var protect []string
 	for _, r := range protectedUnder(p.Protect, write) {
@@ -239,6 +243,7 @@ func (p *Policy) profile(ports []int) string {
 	for _, a := range clean(pins(protect, write)) {
 		w("(deny file-write* (literal %s))", sbplString(a))
 	}
+	emitted := map[string]bool{}
 	for _, n := range p.ProtectNames {
 		parts := strings.Split(strings.Trim(n, "/"), "/")
 		for _, root := range write {
@@ -246,6 +251,20 @@ func (p *Policy) profile(ports []int) string {
 			// renaming .git, or .git/hooks, is refused too, else a whole
 			// directory could be swapped in or out under the name.
 			for i := range parts {
+				if parts[i] == "**" {
+					// Under a "**" prefix, such as .git/modules/**, Git's
+					// objects, refs, index and logs stay writable: what is
+					// refused is making or moving in a directory, which
+					// could bring a configuration with it, except inside
+					// objects, refs and logs, where Git makes its own.
+					base := "^" + regexp.QuoteMeta(root) + "/" + nameRegex(strings.Join(parts[:i], "/")) + "/"
+					if !emitted[base] {
+						emitted[base] = true
+						w("(deny file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(base+".+$"))
+						w("(allow file-write-create (require-all (regex %s) (vnode-type DIRECTORY)))", sbplRegex(base+"(.+/)?(objects|refs|logs)/.+$"))
+					}
+					continue
+				}
 				re := "^" + regexp.QuoteMeta(root) + "/" + nameRegex(strings.Join(parts[:i+1], "/"))
 				if i == len(parts)-1 {
 					re += "(/.*)?$"

@@ -3,6 +3,7 @@ package sandbox
 import (
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,24 +20,58 @@ func mkfile(t *testing.T, path, s string) {
 	}
 }
 
+// git runs Git for a test, as the test's user, without this process's Git
+// variables.
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir, "-c", "protocol.file.allow=always", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"}, args...)...)
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return string(out)
+}
+
+func gitProtection(t *testing.T, dir, home string) (protect, names []string) {
+	t.Helper()
+	protect, names, err := GitProtection(dir, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return protect, names
+}
+
 func TestGitProtectionCoversWhatGitRuns(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
 	dir, _ := filepath.EvalSymlinks(t.TempDir())
 	home := filepath.Join(dir, "home")
+	git(t, dir, "init", "-q")
 	g := filepath.Join(dir, ".git")
-	mkfile(t, filepath.Join(g, "HEAD"), "ref: refs/heads/main\n")
-	mkfile(t, filepath.Join(g, "config"), "[core]\n\tbare = false\n[include]\n\tpath = extra.cfg ; a comment\n[includeIf \"gitdir:~/src/\"]\n\tpath = ~/work.cfg\n")
+	// Git's own grammar: a quoted value with a comment, a continued line,
+	// a condition no run state meets yet, and "~/".
+	mkfile(t, filepath.Join(g, "config"), "[core]\n\tbare = false\n\trepositoryformatversion = 0\n\thooksPath = .husky\n[include]\n\tpath = \"extra.cfg\" ; a comment\n[includeIf \"onbranch:never\"]\n\tpath = ~/work.cfg\n[include] path = cont\\\ninued.cfg\n")
 	mkfile(t, filepath.Join(g, "extra.cfg"), "[include]\n\tpath = /abs/more.cfg\n")
+	mkfile(t, filepath.Join(home, ".gitconfig"), "[include]\n\tpath = ~/global-extra.cfg\n")
 	mkfile(t, filepath.Join(g, "worktrees", "wt", "HEAD"), "x\n")
 	mkfile(t, filepath.Join(g, "modules", "sub", "HEAD"), "x\n")
 	mkfile(t, filepath.Join(g, "modules", "sub", "modules", "deep", "HEAD"), "x\n")
 	mkfile(t, filepath.Join(g, "modules", "sub", "objects", "ab", "HEAD"), "not a git dir\n")
+	mkfile(t, filepath.Join(g, "modules", "sub", "commondir"), "../../elsewhere\n")
 
-	protect, names := GitProtection(dir, home)
+	protect, names := gitProtection(t, dir, home)
 	for _, want := range []string{
 		g + "/config", g + "/config.worktree", g + "/hooks/", g + "/info/",
-		g + "/extra.cfg", "/abs/more.cfg", home + "/work.cfg",
-		g + "/worktrees/wt/config.worktree",
-		g + "/modules/sub/config", g + "/modules/sub/hooks/", g + "/modules/sub/info/",
+		g + "/extra.cfg", "/abs/more.cfg", home + "/work.cfg", g + "/continued.cfg",
+		home + "/.gitconfig", home + "/global-extra.cfg", dir + "/.husky/",
+		g + "/worktrees/wt/config.worktree", g + "/worktrees/wt/commondir",
+		g + "/modules/sub/config", g + "/modules/sub/hooks/", g + "/modules/sub/info/", g + "/modules/sub/commondir",
 		g + "/modules/sub/modules/deep/config",
 	} {
 		if !slices.Contains(protect, want) {
@@ -47,8 +82,11 @@ func TestGitProtectionCoversWhatGitRuns(t *testing.T) {
 		if strings.Contains(p, "/objects/") {
 			t.Errorf("protected inside objects: %s", p)
 		}
+		if p == g+"/commondir" {
+			t.Errorf("a missing commondir gets a placeholder, which would stop Git")
+		}
 	}
-	for _, rel := range []string{".git/config", "a/b/.git/hooks", ".git/modules/x/y/config", ".git/worktrees/w/config.worktree"} {
+	for _, rel := range []string{".git/config", "a/b/.git/hooks", ".git/modules/x/y/config", ".git/worktrees/w/config.worktree", ".git/commondir", ".git/modules/x/commondir"} {
 		ok := false
 		for _, n := range names {
 			ok = ok || matchesName(rel, n)
@@ -67,24 +105,89 @@ func TestGitProtectionCoversWhatGitRuns(t *testing.T) {
 }
 
 // TestGitProtectionLinkedCheckout: where .git is a file naming the real
-// Git directory, the file and that directory's configuration are held.
+// Git directory, the file, that directory's configuration and the common
+// directory's, with its other worktrees and submodules, are held.
 func TestGitProtectionLinkedCheckout(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
 	root, _ := filepath.EvalSymlinks(t.TempDir())
-	main := filepath.Join(root, "main", ".git")
-	wt := filepath.Join(main, "worktrees", "feature")
-	mkfile(t, filepath.Join(wt, "HEAD"), "x\n")
-	mkfile(t, filepath.Join(wt, "commondir"), "../..\n")
+	repo := filepath.Join(root, "main")
+	os.Mkdir(repo, 0o755)
+	git(t, repo, "init", "-q")
+	git(t, repo, "commit", "-q", "--allow-empty", "-m", "x")
 	checkout := filepath.Join(root, "feature")
-	mkfile(t, filepath.Join(checkout, ".git"), "gitdir: "+wt+"\n")
+	git(t, repo, "worktree", "add", "-q", checkout)
+	git(t, repo, "worktree", "add", "-q", filepath.Join(root, "other"))
+	main := filepath.Join(repo, ".git")
+	mkfile(t, filepath.Join(main, "modules", "s", "HEAD"), "x\n")
+	wt := filepath.Join(main, "worktrees", "feature")
 
-	protect, _ := GitProtection(checkout, "")
+	protect := mustProtect(t, checkout)
 	for _, want := range []string{
-		checkout + "/.git", wt + "/config", wt + "/config.worktree", wt + "/commondir",
+		checkout + "/.git", wt + "/config.worktree", wt + "/commondir",
 		main + "/config", main + "/hooks/",
+		main + "/worktrees/other/config.worktree", main + "/modules/s/config",
 	} {
 		if !slices.Contains(protect, want) {
 			t.Errorf("not protected: %s\n%q", want, protect)
 		}
+	}
+}
+
+func mustProtect(t *testing.T, dir string) []string {
+	t.Helper()
+	p, _ := gitProtection(t, dir, "")
+	return p
+}
+
+// TestGitProtectionSubmoduleCheckouts: each submodule checkout's .git file
+// is held, and the submodule's Git directory.
+func TestGitProtectionSubmoduleCheckouts(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	lib := filepath.Join(root, "lib")
+	os.Mkdir(lib, 0o755)
+	git(t, lib, "init", "-q")
+	git(t, lib, "commit", "-q", "--allow-empty", "-m", "x")
+	app := filepath.Join(root, "app")
+	os.Mkdir(app, 0o755)
+	git(t, app, "init", "-q")
+	git(t, app, "submodule", "add", "-q", lib, "vendor/lib")
+	protect := mustProtect(t, app)
+	for _, want := range []string{app + "/vendor/lib/.git", app + "/.git/modules/vendor/lib/config", app + "/.git/modules/vendor/lib/hooks/"} {
+		if !slices.Contains(protect, want) {
+			t.Errorf("not protected: %s\n%q", want, protect)
+		}
+	}
+}
+
+// TestGitProtectionFailsClosed: a configuration Git can't parse stops
+// the run's preparation, rather than leaving what it includes writable.
+func TestGitProtectionFailsClosed(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	git(t, dir, "init", "-q")
+	mkfile(t, filepath.Join(dir, ".git", "extra.cfg"), "[broken\n")
+	f, _ := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString("[include]\n\tpath = extra.cfg\n")
+	f.Close()
+	if _, _, err := GitProtection(dir, ""); err == nil {
+		t.Error("an unparsable included configuration was accepted")
+	}
+	t.Setenv("PATH", t.TempDir())
+	if _, _, err := GitProtection(dir, ""); err == nil || !strings.Contains(err.Error(), "install") {
+		t.Errorf("without Git: %v", err)
+	}
+	// With no repository, nothing needs Git: the placeholders keep one
+	// from being made.
+	empty := t.TempDir()
+	if p, _, err := GitProtection(empty, ""); err != nil || !slices.Contains(p, filepath.Join(empty, ".git", "config")) {
+		t.Errorf("no repository: %q %v", p, err)
 	}
 }
 

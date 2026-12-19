@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -175,16 +176,18 @@ func bwrapPath() (string, error) {
 	}
 }
 
+// A mount plan entry's kind. At the same path the stricter one wins: a
+// denial over a read-only bind over a writable one.
+const (
+	mountWrite = iota
+	mountRead
+	mountDeny
+)
+
 type mount struct {
 	path string
 	kind int
 }
-
-const (
-	mountRead = iota
-	mountWrite
-	mountDeny
-)
 
 // Prepare makes the run's sandbox: its mount plan, its placeholders, and
 // its network ends on the node.
@@ -220,7 +223,7 @@ func (p *Policy) Prepare() (*Run, error) {
 		args = append(args, "--disable-userns")
 	}
 	args = append(args, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
-	visible := []string{}
+	var system []string
 	for _, s := range systemRead {
 		fi, err := os.Lstat(s)
 		switch {
@@ -229,32 +232,16 @@ func (p *Policy) Prepare() (*Run, error) {
 			t, _ := os.Readlink(s)
 			args = append(args, "--symlink", t, s)
 		default:
-			args = append(args, "--ro-bind", s, s)
-			visible = append(visible, s)
+			system = append(system, s)
 		}
 	}
-
 	read, write := clean(p.Read), clean(p.Write)
-	var mounts []mount
-	for _, m := range read {
-		mounts = append(mounts, mount{m, mountRead})
+	plan, err := r.plan(p, system, read, write)
+	if err != nil {
+		return nil, err
 	}
-	for _, m := range write {
-		mounts = append(mounts, mount{m, mountWrite})
-	}
-	visible = append(append(visible, read...), write...)
-	for _, d := range clean(p.Deny) {
-		// Only what the run could otherwise see needs covering.
-		for _, v := range visible {
-			if under(d, v) && exists(d) {
-				mounts = append(mounts, mount{d, mountDeny})
-				break
-			}
-		}
-	}
-	mounts = sortMounts(mounts)
 	var remount []string
-	for _, m := range mounts {
+	for _, m := range plan {
 		switch m.kind {
 		case mountRead:
 			args = append(args, "--ro-bind", m.path, m.path)
@@ -270,17 +257,6 @@ func (p *Policy) Prepare() (*Run, error) {
 				args = append(args, "--ro-bind", "/dev/null", m.path)
 			}
 		}
-	}
-
-	protect, err := r.protect(p, write)
-	if err != nil {
-		return nil, err
-	}
-	for _, m := range clean(pins(protect, write)) {
-		args = append(args, "--bind", m, m)
-	}
-	for _, m := range protect {
-		args = append(args, "--ro-bind", m, m)
 	}
 	for _, m := range remount {
 		args = append(args, "--remount-ro", m)
@@ -337,22 +313,89 @@ func (p *Policy) Prepare() (*Run, error) {
 	return r, nil
 }
 
-// sortMounts puts parents before children, so that a path visible again
-// under a denied one is bound on top of it.
-func sortMounts(ms []mount) []mount {
-	paths := make([]string, len(ms))
-	byPath := map[string]mount{}
-	for i, m := range ms {
-		paths[i] = m.path
-		if old, ok := byPath[m.path]; !ok || m.kind > old.kind {
-			byPath[m.path] = m
+// plan is the run's whole mount tree in one list, parents before
+// children, so that each path's rule lands on top of its parent's and
+// nothing bound later undoes one bound earlier: the system's directories
+// and Read read-only, Write writable, Deny hidden (a Read or Write path
+// under it visible again), and, under each writable path, the protected
+// paths read-only and the directories between them and it pinned. A
+// protected path or pin under a path that is read-only or hidden already
+// is left out, so that it can't bring back what that path hides.
+func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
+	kinds := map[string]int{}
+	set := func(path string, kind int) {
+		if old, ok := kinds[path]; !ok || kind > old {
+			kinds[path] = kind
 		}
 	}
-	var out []mount
-	for _, p := range clean(paths) {
-		out = append(out, byPath[p])
+	for _, m := range system {
+		set(m, mountRead)
 	}
-	return out
+	for _, m := range read {
+		set(m, mountRead)
+	}
+	for _, m := range write {
+		set(m, mountWrite)
+	}
+	visible := append(append(append([]string{}, system...), read...), write...)
+	for _, d := range clean(p.Deny) {
+		// Only what the run could otherwise see needs covering.
+		seen := false
+		for _, v := range visible {
+			if under(d, v) {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			continue
+		}
+		// A denied path that isn't there yet gets a placeholder, so
+		// that what is made there during the run stays hidden too.
+		top, err := r.placeholder(d, true)
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: placeholder for denied %s: %w", d, err)
+		}
+		set(top, mountDeny)
+	}
+	// The rule that holds a path: that of its nearest planned ancestor.
+	holder := func(path string) int {
+		best, kind := "", -1
+		for q, k := range kinds {
+			if under(path, q) && len(q) > len(best) {
+				best, kind = q, k
+			}
+		}
+		return kind
+	}
+	protect, err := r.protect(p, write)
+	if err != nil {
+		return nil, err
+	}
+	var extra []mount
+	for _, m := range clean(pins(protect, write)) {
+		if holder(m) == mountWrite {
+			extra = append(extra, mount{m, mountWrite})
+		}
+	}
+	for _, m := range protect {
+		if holder(m) == mountWrite {
+			extra = append(extra, mount{m, mountRead})
+		}
+	}
+	for _, m := range extra {
+		set(m.path, m.kind)
+	}
+	var paths []string
+	for path := range kinds {
+		paths = append(paths, path)
+	}
+	sortByDepth(paths)
+	out := make([]mount, len(paths))
+	for i, path := range paths {
+		out[i] = mount{path, kinds[path]}
+	}
+	return out, nil
 }
 
 // Command gives the command that runs argv inside the run's sandbox, with
@@ -387,34 +430,16 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 // protect gives the paths to bind read-only on top of the writable ones.
 // A Protect path that does not exist yet gets an empty placeholder (its
 // highest missing ancestor, so a missing .git stays missing as a whole),
-// removed by Close if the run left it empty. ProtectNames are matched
-// against what exists now.
+// removed once no run holds it and it is still empty. ProtectNames are
+// matched against what exists now.
 func (r *Run) protect(p *Policy, write []string) ([]string, error) {
 	var out []string
 	for _, raw := range protectedUnder(p.Protect, write) {
 		dir := strings.HasSuffix(raw, "/")
-		path := strings.TrimSuffix(raw, "/")
-		if exists(path) {
-			out = append(out, path)
-			continue
-		}
-		top := path
-		for !exists(filepath.Dir(top)) {
-			top = filepath.Dir(top)
-		}
-		var err error
-		if top != path || dir {
-			err = os.Mkdir(top, 0o755)
-		} else {
-			var f *os.File
-			if f, err = os.OpenFile(top, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
-				f.Close()
-			}
-		}
+		top, err := r.placeholder(strings.TrimSuffix(raw, "/"), dir)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: placeholder for %s: %w", raw, err)
 		}
-		r.cleanup = append(r.cleanup, func() { removeIfEmpty(top) })
 		out = append(out, top)
 	}
 	if len(p.ProtectNames) > 0 {
@@ -440,7 +465,60 @@ func (r *Run) protect(p *Policy, write []string) ([]string, error) {
 	return clean(out), nil
 }
 
-// removeIfEmpty removes a placeholder the run left as it was made.
+// placeholders are the empty files and directories this process's runs
+// made to hold a missing path, with how many prepared runs hold each. One
+// is removed only when the last run holding it closes, so that no run's
+// mount is taken from under it: on Linux, removing a mount point detaches
+// the mounts on it in every other namespace.
+var placeholders = struct {
+	sync.Mutex
+	held map[string]int
+}{held: map[string]int{}}
+
+// placeholder is the path to mount over to hold path, which the run then
+// holds until Close: path itself if it is there, else its highest missing
+// ancestor, made empty (a directory, or a file where path is the leaf and
+// not dir). Another run's placeholder counts as missing, so both runs
+// hold the same one.
+func (r *Run) placeholder(path string, dir bool) (string, error) {
+	placeholders.Lock()
+	defer placeholders.Unlock()
+	missing := func(q string) bool { return !exists(q) || placeholders.held[q] > 0 }
+	if !missing(path) {
+		return path, nil
+	}
+	top := path
+	for missing(filepath.Dir(top)) && filepath.Dir(top) != top {
+		top = filepath.Dir(top)
+	}
+	if placeholders.held[top] == 0 {
+		var err error
+		if top != path || dir {
+			err = os.Mkdir(top, 0o700)
+		} else {
+			var f *os.File
+			if f, err = os.OpenFile(top, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644); err == nil {
+				f.Close()
+			}
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	placeholders.held[top]++
+	r.cleanup = append(r.cleanup, func() {
+		placeholders.Lock()
+		defer placeholders.Unlock()
+		if placeholders.held[top]--; placeholders.held[top] > 0 {
+			return
+		}
+		delete(placeholders.held, top)
+		removeIfEmpty(top)
+	})
+	return top, nil
+}
+
+// removeIfEmpty removes a placeholder the runs left as it was made.
 func removeIfEmpty(p string) {
 	fi, err := os.Lstat(p)
 	if err != nil {

@@ -1,8 +1,11 @@
 package sandbox
 
 import (
-	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -11,155 +14,287 @@ import (
 // ProtectNames patterns: at any depth under a writable directory, so a
 // repository the run makes itself is held too where the platform can
 // (RT-LVL-3). Git runs what they name (core.fsmonitor, core.hooksPath,
-// filter drivers) the next time the owner runs it, even for git status.
+// filter drivers) the next time the owner runs it, even for git status. A
+// commondir file points Git at another directory's configuration.
 var gitNames = []string{
-	".git/config", ".git/config.worktree", ".git/hooks", ".git/info",
-	".git/worktrees/*/config", ".git/worktrees/*/config.worktree",
-	".git/modules/**/config", ".git/modules/**/config.worktree",
+	".git/config", ".git/config.worktree", ".git/commondir", ".git/hooks", ".git/info",
+	".git/worktrees/*/config", ".git/worktrees/*/config.worktree", ".git/worktrees/*/commondir",
+	".git/modules/**/config", ".git/modules/**/config.worktree", ".git/modules/**/commondir",
 	".git/modules/**/hooks", ".git/modules/**/info",
 }
+
+// maxGitDepth bounds how deep GitProtection follows submodule checkouts
+// and included files, as Git bounds includes.
+const maxGitDepth = 10
 
 // GitProtection gives what a writable dir needs held read-only so that the
 // run can't change what Git reads as configuration or runs: the paths for
 // Policy.Protect and the patterns for Policy.ProtectNames. It covers the
 // repository at dir whether or not it exists yet (a missing .git stays
-// missing, so the run can't make one there), its worktrees and submodules,
-// and each file a Git configuration includes (include.path, includeIf).
-// Git's objects, refs, index and logs stay writable. home resolves "~/" in
-// include paths.
+// missing, so the run can't make one there); its Git directory and the
+// common one a linked checkout shares, with every worktree and submodule
+// Git directory under either; the .git file of each submodule checkout;
+// the hooks directory core.hooksPath names; and each file a configuration
+// includes, under any condition (include.path, includeIf). Git's objects,
+// refs, index and logs stay writable. home is the owner's home, where "~/"
+// in a configuration points and where the owner's own configuration is.
+//
+// Git itself reads the configuration and finds the Git directories, so
+// what is held is what Git would read. Where Git can't say, because it is
+// missing or a configuration doesn't parse, GitProtection fails: the run
+// must not start with a part of what Git reads left writable.
 //
 // On macOS, where the names are held at every write, the run can't add a
 // worktree or a submodule's Git directory either: a directory renamed in
 // under one of these names would bring a configuration with it.
-func GitProtection(dir, home string) (protect, names []string) {
-	seen := map[string]bool{}
-	add := func(p string) {
-		if !seen[p] {
-			seen[p] = true
-			protect = append(protect, p)
+func GitProtection(dir, home string) (protect, names []string, err error) {
+	g := &gitScan{home: home, seen: map[string]bool{}}
+	if err := g.checkout(dir, 0); err != nil {
+		return nil, nil, err
+	}
+	// The owner's own configuration and the system's, held where they
+	// lie under a writable path, and what they include.
+	if home != "" {
+		xdg := os.Getenv("XDG_CONFIG_HOME")
+		if xdg == "" {
+			xdg = filepath.Join(home, ".config")
+		}
+		for _, c := range []string{filepath.Join(home, ".gitconfig"), filepath.Join(xdg, "git", "config")} {
+			g.add(c)
+			g.configs = append(g.configs, c)
 		}
 	}
-	var configs []string
-	gitDir := func(g string) {
-		add(filepath.Join(g, "config"))
-		add(filepath.Join(g, "config.worktree"))
-		add(filepath.Join(g, "hooks") + "/")
-		add(filepath.Join(g, "info") + "/")
-		configs = append(configs, filepath.Join(g, "config"), filepath.Join(g, "config.worktree"))
+	// A system configuration Git can't read stops Git as well, so there
+	// is nothing of it to hold.
+	if out, _, err := g.run("config", "--system", "--list", "--show-origin", "--name-only", "-z"); err == nil {
+		for _, e := range strings.Split(string(out), "\x00") {
+			if c, ok := strings.CutPrefix(e, "file:"); ok && !g.seen[c] {
+				g.add(c)
+				g.configs = append(g.configs, c)
+			}
+		}
 	}
+	if err := g.includes(); err != nil {
+		return nil, nil, err
+	}
+	return g.protect, append([]string{}, gitNames...), nil
+}
 
-	dotgit := filepath.Join(dir, ".git")
-	gd := dotgit
-	if b, err := os.ReadFile(dotgit); err == nil {
-		// A worktree or submodule checkout: .git is a file naming the
-		// real Git directory. The file is protected too, else the run
-		// could point it at a directory of its own.
-		add(dotgit)
-		if p, ok := strings.CutPrefix(strings.TrimSpace(string(b)), "gitdir:"); ok {
-			gd = abs(dir, strings.TrimSpace(p))
+type gitScan struct {
+	home    string
+	seen    map[string]bool
+	protect []string
+	// configs are the configuration files whose includes are followed.
+	configs []string
+	git     string
+}
+
+func (g *gitScan) add(p string) {
+	if !g.seen[p] {
+		g.seen[p] = true
+		g.protect = append(g.protect, p)
+	}
+}
+
+// run runs Git, as the owner's Git would run, with nothing of this
+// process's Git variables and with home as its home. It never reads the
+// index, so no fsmonitor or hook can run.
+func (g *gitScan) run(args ...string) ([]byte, int, error) {
+	if g.git == "" {
+		p, err := exec.LookPath("git")
+		if err != nil {
+			return nil, 0, errors.New("sandbox: Git is needed to find what Git reads in the run's directory: install it")
+		}
+		g.git = p
+	}
+	cmd := exec.Command(g.git, args...)
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); !strings.HasPrefix(k, "GIT_") && k != "HOME" {
+			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	gitDir(gd)
-	if b, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {
-		add(filepath.Join(gd, "commondir"))
-		gitDir(abs(gd, strings.TrimSpace(string(b))))
+	if g.home != "" {
+		cmd.Env = append(cmd.Env, "HOME="+g.home)
 	}
-	for _, root := range []string{gd} {
-		if wts, err := os.ReadDir(filepath.Join(root, "worktrees")); err == nil {
-			for _, wt := range wts {
-				if wt.IsDir() {
-					w := filepath.Join(root, "worktrees", wt.Name())
-					add(filepath.Join(w, "config.worktree"))
-					add(filepath.Join(w, "config"))
-					add(filepath.Join(w, "commondir"))
-					configs = append(configs, filepath.Join(w, "config.worktree"))
+	cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return out, exit.ExitCode(), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return out, 0, err
+}
+
+// gitDir holds a Git directory's own configuration and the files that
+// lead Git elsewhere.
+func (g *gitScan) gitDir(d string) {
+	for _, n := range []string{"config", "config.worktree", "commondir"} {
+		p := filepath.Join(d, n)
+		// A commondir file that isn't there stays missing: an empty one
+		// would stop Git.
+		if n != "commondir" || exists(p) {
+			g.add(p)
+		}
+	}
+	g.add(filepath.Join(d, "hooks") + "/")
+	g.add(filepath.Join(d, "info") + "/")
+	g.configs = append(g.configs, filepath.Join(d, "config"), filepath.Join(d, "config.worktree"))
+}
+
+// checkout covers the repository whose worktree is dir.
+func (g *gitScan) checkout(dir string, depth int) error {
+	if depth > maxGitDepth {
+		return fmt.Errorf("sandbox: submodules nested over %d deep under %s", maxGitDepth, dir)
+	}
+	dotgit := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(dotgit)
+	if errors.Is(err, os.ErrNotExist) {
+		// No repository yet: placeholders keep it from being made.
+		g.gitDir(dotgit)
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("sandbox: %w", err)
+	}
+	if !fi.IsDir() {
+		// A linked worktree or a submodule checkout: .git is a file
+		// naming the real Git directory. The file is held too, else the
+		// run could point it at a directory of its own.
+		g.add(dotgit)
+	}
+	out, _, err := g.run("-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	if err != nil {
+		return fmt.Errorf("sandbox: can't find the Git directory of %s: %w", dir, err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 2 {
+		return fmt.Errorf("sandbox: git rev-parse in %s gave %q", dir, out)
+	}
+	roots := []string{filepath.Clean(lines[0])}
+	if c := filepath.Clean(lines[1]); c != roots[0] {
+		roots = append(roots, c)
+	}
+	for _, root := range roots {
+		g.gitDir(root)
+		g.gitDirsUnder(root)
+	}
+	// The hooks directory the configuration names, relative to the
+	// worktree's top as Git takes it.
+	if out, code, err := g.run("-C", dir, "config", "--null", "--type=path", "--get", "core.hooksPath"); err == nil {
+		if p := strings.TrimSuffix(string(out), "\x00"); p != "" {
+			g.add(resolveFrom(dir, p) + "/")
+		}
+	} else if code != 1 {
+		return fmt.Errorf("sandbox: %w", err)
+	}
+	// Each submodule checkout's own .git, and what it leads to.
+	modules := filepath.Join(dir, ".gitmodules")
+	if exists(modules) {
+		out, code, err := g.run("config", "--file", modules, "--null", "--get-regexp", `^submodule\..+\.path$`)
+		if err != nil && code != 1 {
+			return fmt.Errorf("sandbox: %w", err)
+		}
+		for _, kv := range nullEntries(out) {
+			p := resolveFrom(dir, kv)
+			if !under(p, dir) || p == dir {
+				continue
+			}
+			if exists(filepath.Join(p, ".git")) {
+				if err := g.checkout(p, depth+1); err != nil {
+					return err
 				}
 			}
 		}
-		filepath.WalkDir(filepath.Join(root, "modules"), func(p string, d os.DirEntry, err error) error {
-			if err != nil || !d.IsDir() {
-				return nil
-			}
-			if d.Name() == "objects" || d.Name() == "refs" || d.Name() == "logs" {
-				return filepath.SkipDir
-			}
-			if exists(filepath.Join(p, "HEAD")) {
-				gitDir(p)
-			}
-			return nil
-		})
 	}
+	return nil
+}
 
-	// Included files, followed as Git follows them.
-	for i := 0; i < len(configs); i++ {
-		for _, inc := range includes(configs[i], home) {
-			if !seen[inc] {
-				add(inc)
-				configs = append(configs, inc)
+// gitDirsUnder covers every worktree's and submodule's Git directory under
+// the Git directory root, at any depth of nested submodules.
+func (g *gitScan) gitDirsUnder(root string) {
+	if wts, err := os.ReadDir(filepath.Join(root, "worktrees")); err == nil {
+		for _, wt := range wts {
+			if wt.IsDir() {
+				w := filepath.Join(root, "worktrees", wt.Name())
+				g.add(filepath.Join(w, "config"))
+				g.add(filepath.Join(w, "config.worktree"))
+				g.add(filepath.Join(w, "commondir"))
+				g.configs = append(g.configs, filepath.Join(w, "config.worktree"))
 			}
 		}
 	}
-	return protect, append([]string{}, gitNames...)
+	filepath.WalkDir(filepath.Join(root, "modules"), func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.IsDir() {
+			return nil
+		}
+		if d.Name() == "objects" || d.Name() == "refs" || d.Name() == "logs" {
+			return filepath.SkipDir
+		}
+		if exists(filepath.Join(p, "HEAD")) {
+			g.gitDir(p)
+			if exists(filepath.Join(p, "worktrees")) {
+				g.gitDirsUnder(p)
+			}
+		}
+		return nil
+	})
 }
 
-func abs(base, p string) string {
+// includes follows every include.path and includeIf.<condition>.path of
+// the configuration files, whatever the condition, since the run could
+// make one true: Git parses each file, and "~/" and "%(prefix)/" are
+// resolved as Git resolves them, a relative path from the including file.
+// Each included file is held and followed in turn.
+func (g *gitScan) includes() error {
+	depth := map[string]int{}
+	for i := 0; i < len(g.configs); i++ {
+		c := g.configs[i]
+		if !exists(c) {
+			continue
+		}
+		out, code, err := g.run("config", "--file", c, "--null", "--type=path", "--get-regexp", `^include(if\..*)?\.path$`)
+		if err != nil {
+			if code == 1 {
+				continue // nothing included
+			}
+			return fmt.Errorf("sandbox: %w", err)
+		}
+		for _, v := range nullEntries(out) {
+			inc := resolveFrom(filepath.Dir(c), v)
+			if g.seen[inc] {
+				continue
+			}
+			if depth[c] >= maxGitDepth {
+				return fmt.Errorf("sandbox: Git configuration includes nested over %d deep from %s", maxGitDepth, c)
+			}
+			depth[inc] = depth[c] + 1
+			g.add(inc)
+			g.configs = append(g.configs, inc)
+		}
+	}
+	return nil
+}
+
+// nullEntries are the values of `git config --null --get-regexp` output:
+// each entry is the key, a newline and the value, ended by a NUL.
+func nullEntries(out []byte) []string {
+	var vals []string
+	for _, e := range strings.Split(string(out), "\x00") {
+		if e == "" {
+			continue
+		}
+		_, v, _ := strings.Cut(e, "\n")
+		if v != "" {
+			vals = append(vals, v)
+		}
+	}
+	return vals
+}
+
+func resolveFrom(base, p string) string {
 	if filepath.IsAbs(p) {
 		return filepath.Clean(p)
 	}
 	return filepath.Join(base, p)
-}
-
-// includes reads the include.path and includeIf.<condition>.path values
-// of a Git configuration file, resolved as Git resolves them: "~/" from
-// home, a relative path from the including file's directory.
-func includes(config, home string) []string {
-	f, err := os.Open(config)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	var out []string
-	inInclude := false
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "[") {
-			sect := strings.ToLower(strings.TrimSpace(strings.Trim(strings.SplitN(line, "]", 2)[0], "[")))
-			name, _, _ := strings.Cut(sect, " ")
-			inInclude = name == "include" || name == "includeif"
-			if _, rest, ok := strings.Cut(line, "]"); ok {
-				line = strings.TrimSpace(rest)
-			} else {
-				continue
-			}
-			if line == "" {
-				continue
-			}
-		}
-		if !inInclude {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(k), "path") {
-			continue
-		}
-		v = strings.TrimSpace(v)
-		if c := strings.IndexAny(v, "#;"); c >= 0 && !strings.HasPrefix(v, `"`) {
-			v = strings.TrimSpace(v[:c])
-		}
-		v = strings.Trim(v, `"`)
-		switch {
-		case v == "":
-			continue
-		case strings.HasPrefix(v, "~/"):
-			if home == "" {
-				continue
-			}
-			v = filepath.Join(home, v[2:])
-		case !filepath.IsAbs(v):
-			v = filepath.Join(filepath.Dir(config), v)
-		}
-		out = append(out, filepath.Clean(v))
-	}
-	return out
 }

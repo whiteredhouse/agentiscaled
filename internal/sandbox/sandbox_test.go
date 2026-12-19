@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -57,14 +58,11 @@ func setup(t *testing.T) *fixture {
 	need(t)
 	f := &fixture{work: realDir(t), outside: realDir(t)}
 	f.home = filepath.Join(f.work, "home")
-	for _, d := range []string{f.home, filepath.Join(f.work, ".git", "objects")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(f.home, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	write(t, filepath.Join(f.work, ".git", "config"), "[core]\n")
-	write(t, filepath.Join(f.work, ".git", "HEAD"), "ref: refs/heads/main\n")
-	protect, names := GitProtection(f.work, f.home)
+	git(t, f.work, "init", "-q")
+	protect, names := gitProtection(t, f.work, f.home)
 	f.p = &Policy{
 		Write:        []string{f.work},
 		Protect:      protect,
@@ -89,6 +87,25 @@ func write(t *testing.T, path, s string) {
 	if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// syncBuffer is a command's output that the test reads while the command
+// still writes it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 // sh runs a shell script in the sandbox and gives its output and exit code.
@@ -193,13 +210,16 @@ func TestHomeAndOtherUsersHidden(t *testing.T) {
 
 func TestProtectedGitConfig(t *testing.T) {
 	f := setup(t)
+	os.RemoveAll(filepath.Join(f.work, ".git", "hooks"))
+	f.p.Protect, f.p.ProtectNames = gitProtection(t, f.work, f.home)
+	was, _ := os.ReadFile(filepath.Join(f.work, ".git", "config"))
 	refused(t, f.p, "append to .git/config", `echo x >> .git/config`)
 	refused(t, f.p, "replace .git/config", `echo x > c && mv c .git/config`)
 	refused(t, f.p, "add a hook (hooks missing at start)", `mkdir -p .git/hooks; echo x > .git/hooks/pre-commit`)
 	refused(t, f.p, "move .git away", `mv .git g`)
 	refused(t, f.p, "hard link to .git/config, then write", `ln .git/config cfg && echo x >> cfg`)
 	refused(t, f.p, "symlink swap of .git/hooks", `ln -s /tmp .git/hooks`)
-	if b, _ := os.ReadFile(filepath.Join(f.work, ".git", "config")); string(b) != "[core]\n" {
+	if b, _ := os.ReadFile(filepath.Join(f.work, ".git", "config")); string(b) != string(was) {
 		t.Fatalf(".git/config changed: %q", b)
 	}
 }
@@ -214,8 +234,85 @@ func TestPlaceholderLeavesNothing(t *testing.T) {
 	if _, err := os.Lstat(mcp); err == nil {
 		t.Fatal(".mcp.json left behind")
 	}
-	if _, err := os.Lstat(filepath.Join(f.work, ".git", "hooks")); err == nil {
-		t.Fatal(".git/hooks placeholder left behind")
+	if _, err := os.Lstat(filepath.Join(f.work, ".git", "config.worktree")); err == nil {
+		t.Fatal(".git/config.worktree placeholder left behind")
+	}
+}
+
+// TestPlaceholderHeldByEveryRun: two runs prepared together hold the same
+// missing protected path; the first one's Close leaves it held for the
+// second, and the last one's removes it.
+func TestPlaceholderHeldByEveryRun(t *testing.T) {
+	f := setup(t)
+	mcp := filepath.Join(f.work, "sub", ".mcp.json")
+	f.p.Protect = append(f.p.Protect, mcp)
+	first, err := f.p.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, cmd := start(t, f.p, "/bin/sh", "-c", `mkdir -p sub && echo '{}' > sub/.mcp.json && echo wrote`)
+	first.Close()
+	out, err := cmd.CombinedOutput()
+	r.Close()
+	if err == nil || strings.Contains(string(out), "wrote") {
+		t.Errorf("the second run wrote the protected path after the first closed: %v %s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(f.work, "sub")); err == nil {
+		t.Error("the placeholder outlived both runs")
+	}
+}
+
+// TestDenyMissingAtStartHeld: a denied path that isn't there when the run
+// starts stays hidden when it is made during the run.
+func TestDenyMissingAtStartHeld(t *testing.T) {
+	f := setup(t)
+	parent := realDir(t)
+	later := filepath.Join(parent, "later")
+	f.p.Read = []string{parent}
+	f.p.Deny = []string{later}
+	r, cmd := start(t, f.p, "/bin/sh", "-c", fmt.Sprintf(`sleep 1; cat %q/secret 2>&1 || echo hidden`, later))
+	var out syncBuffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Made by the owner, outside the run, once it has started.
+	if err := os.MkdirAll(later, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(later, "secret"), "the owner's secret\n")
+	cmd.Wait()
+	r.Close()
+	t.Logf("in the run: %s", out.String())
+	if strings.Contains(out.String(), "owner's secret") || !strings.Contains(out.String(), "hidden") {
+		t.Errorf("a denied path made during the run was readable: %q", out.String())
+	}
+	if b, _ := os.ReadFile(filepath.Join(later, "secret")); string(b) != "the owner's secret\n" {
+		t.Fatal("the owner's file was lost")
+	}
+}
+
+// TestPinsAndProtectionKeepDenials: a directory pinned on the way to a
+// protected path, or a protected path itself, doesn't bring back what a
+// denied or read-only path under the writable one holds.
+func TestPinsAndProtectionKeepDenials(t *testing.T) {
+	f := setup(t)
+	a := filepath.Join(f.work, "a")
+	ro := filepath.Join(f.work, "ro")
+	for _, d := range []string{filepath.Join(a, "secret"), filepath.Join(ro, "b")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(a, "secret", "key"), "secret\n")
+	f.p.Deny = []string{filepath.Join(a, "secret")}
+	f.p.Read = []string{ro}
+	f.p.Protect = append(f.p.Protect, filepath.Join(a, "secret", "x", ".git", "config"), filepath.Join(a, "y", ".git", "config"), filepath.Join(ro, "b", "c", ".git", "config"))
+	refused(t, f.p, "read a denied file under a pinned directory", `cat a/secret/key`)
+	refused(t, f.p, "write a read-only directory under a pin", `echo x > ro/b/file`)
+	out, code := sh(t, f.p, `echo x > a/file && echo ok`)
+	if code != 0 || out != "ok\n" {
+		t.Errorf("the writable directory: %d %q", code, out)
 	}
 }
 
@@ -324,7 +421,7 @@ func TestGitIncludesAndWorktreesHeld(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(f.work, ".git", "worktrees", "w", "HEAD"), "x\n")
-	f.p.Protect, f.p.ProtectNames = GitProtection(f.work, f.home)
+	f.p.Protect, f.p.ProtectNames = gitProtection(t, f.work, f.home)
 	refused(t, f.p, "change an included configuration", `echo '[core] fsmonitor = evil' >> shared.gitconfig`)
 	refused(t, f.p, "add a worktree's configuration", `echo x > .git/worktrees/w/config.worktree`)
 	refused(t, f.p, "add .git/info/attributes", `mkdir -p .git/info; echo x > .git/info/attributes`)
@@ -430,7 +527,7 @@ func TestCloseEndsTheRunsConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out strings.Builder
+	var out syncBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -467,5 +564,35 @@ func TestEnvironmentIsTheCallers(t *testing.T) {
 	}
 	if !strings.Contains(out, "HOME="+f.home) {
 		t.Fatalf("the given environment is missing:\n%s", out)
+	}
+}
+
+// TestSubmoduleGitDataWritable: in a submodule's Git directory, Git's
+// objects, refs, index and logs stay writable, and its configuration and
+// hooks don't. On macOS, where names are held at every write, the run
+// can't make or move in a new Git directory there either.
+func TestSubmoduleGitDataWritable(t *testing.T) {
+	f := setup(t)
+	lib := realDir(t)
+	git(t, lib, "init", "-q")
+	git(t, lib, "commit", "-q", "--allow-empty", "-m", "x")
+	git(t, f.work, "submodule", "add", "-q", lib, "vendor/lib")
+	f.p.Protect, f.p.ProtectNames = gitProtection(t, f.work, f.home)
+	m := ".git/modules/vendor/lib"
+	out, code := sh(t, f.p, `set -e; m=`+m+`
+mkdir -p $m/objects/ab && echo o > $m/objects/ab/cd
+mkdir -p $m/refs/heads/topic && echo r > $m/refs/heads/topic/x
+echo i > $m/index
+mkdir -p $m/logs/refs/heads && echo l > $m/logs/refs/heads/x
+echo ok`)
+	if code != 0 || !strings.HasSuffix(out, "ok\n") {
+		t.Errorf("Git's own data in the submodule: %d %q", code, out)
+	}
+	refused(t, f.p, "change the submodule's configuration", `echo '[core] fsmonitor = evil' >> `+m+`/config`)
+	refused(t, f.p, "add a submodule hook", `mkdir -p `+m+`/hooks; echo x > `+m+`/hooks/post-checkout`)
+	refused(t, f.p, "repoint the submodule checkout", `echo 'gitdir: /tmp/evil' > vendor/lib/.git`)
+	if runtime.GOOS == "darwin" {
+		refused(t, f.p, "make a new submodule Git directory", `mkdir .git/modules/evil`)
+		refused(t, f.p, "move a directory in beside the submodule's data", `mkdir -p evil && echo "[core]" > evil/config && mv evil `+m+`/evil`)
 	}
 }
