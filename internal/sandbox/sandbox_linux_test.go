@@ -233,25 +233,6 @@ func TestProtectedNamesOnlyWhereWritable(t *testing.T) {
 	r.Close()
 }
 
-// useJournal points this process's placeholder journal at a fresh
-// directory for one test, and back after it.
-func useJournal(t *testing.T) string {
-	t.Helper()
-	dir := realDir(t)
-	placeholders.Lock()
-	old := placeholders.journal
-	placeholders.Unlock()
-	if err := Recover(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		placeholders.Lock()
-		placeholders.journal = old
-		placeholders.Unlock()
-	})
-	return dir
-}
-
 // helperCmd runs this test binary's helper outside any sandbox.
 func helperCmd(args ...string) *exec.Cmd {
 	return exec.Command(os.Args[0], append([]string{"sandbox-helper"}, args...)...)
@@ -279,13 +260,12 @@ func TestPlaceholderLeftByACrashIsRemoved(t *testing.T) {
 	}
 }
 
-// TestPlaceholderHeldAcrossProcesses: a run of another process that
-// mounts over a placeholder keeps it, through the process that made it
-// closing and a recovery, until that run closes; then a recovery removes
-// it.
+// TestPlaceholderHeldAcrossProcesses: a recovery leaves the records of a
+// process that lives alone, and a run of another process that mounts
+// over a placeholder keeps it, through the process that made it closing
+// and a recovery, until that run closes; then a recovery removes it.
 func TestPlaceholderHeldAcrossProcesses(t *testing.T) {
 	need(t)
-	useJournal(t)
 	journal, parent := realDir(t), realDir(t)
 	data := filepath.Join(parent, "data")
 	other := helperCmd("hold-placeholder", journal, parent, data, "close")
@@ -298,6 +278,15 @@ func TestPlaceholderHeldAcrossProcesses(t *testing.T) {
 		stdin.Close()
 		other.Wait()
 		t.Fatalf("other process: %q", line)
+	}
+	files, _ := filepath.Glob(filepath.Join(journal, "placeholders-*.json"))
+	if out, err := helperCmd("recover", journal).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for _, f := range files {
+		if _, err := os.Lstat(f); err != nil {
+			t.Errorf("a recovery took the journal of a process that lives: %v", err)
+		}
 	}
 	mine, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
 	if err != nil {

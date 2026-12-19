@@ -25,8 +25,11 @@ import (
 // the next start removes it.
 var placeholders = struct {
 	sync.Mutex
-	held    map[string]*placeholder
-	journal string
+	held map[string]*placeholder
+	// journal is this process's own record of its placeholders, locked
+	// while the process lives.
+	journal     string
+	journalLock *os.File
 }{held: map[string]*placeholder{}}
 
 type placeholder struct {
@@ -55,35 +58,72 @@ func heldPlaceholder(path string) bool {
 }
 
 // Recover makes dir the place this process records its placeholders,
-// and removes those a process that recorded them there left when it
-// ended without closing its runs, where they are still as it made them
-// and no run holds them. The node calls it at start, before any run.
+// and removes those that processes which recorded them there left when
+// they ended without closing their runs, where they are still as made
+// and no run holds them. Each process records into a file of its own,
+// locked while it lives, so a recovery reads only the records of a
+// process that has ended. The node calls it at start, before any run.
 func Recover(dir string) error {
 	placeholders.Lock()
 	defer placeholders.Unlock()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("sandbox: placeholder journal: %w", err)
 	}
-	placeholders.journal = filepath.Join(dir, "placeholders.json")
-	entries, err := readJournal()
+	own, err := os.CreateTemp(dir, "placeholders-*.json")
 	if err != nil {
-		return err
+		return fmt.Errorf("sandbox: placeholder journal: %w", err)
 	}
-	var keep []journalEntry
-	for _, e := range entries {
-		if placeholders.held[e.Path] != nil || !removePlaceholder(e.Path, e.fileID) {
-			keep = append(keep, e)
+	if err := flock(own, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		own.Close()
+		os.Remove(own.Name())
+		return fmt.Errorf("sandbox: placeholder journal: %w", err)
+	}
+	// What this process recorded so far moves with it.
+	carried, err := readJournal()
+	if err != nil {
+		carried = nil
+	}
+	if placeholders.journalLock != nil {
+		os.Remove(placeholders.journal)
+		placeholders.journalLock.Close()
+	}
+	placeholders.journal, placeholders.journalLock = own.Name(), own
+	others, _ := filepath.Glob(filepath.Join(dir, "placeholders-*.json"))
+	for _, name := range others {
+		if name == own.Name() {
+			continue
 		}
+		f, err := os.Open(name)
+		if err != nil {
+			continue
+		}
+		if flock(f, unix.LOCK_EX|unix.LOCK_NB) != nil {
+			f.Close()
+			continue // its process lives
+		}
+		// One cut short as its process ended names nothing for sure.
+		entries, _ := readJournalFile(name)
+		for _, e := range entries {
+			if placeholders.held[e.Path] != nil || !removePlaceholder(e.Path, e.fileID) {
+				carried = append(carried, e) // a run still holds it: try again later
+			}
+		}
+		os.Remove(name)
+		f.Close()
 	}
-	return writeJournal(keep)
+	return writeJournal(carried)
 }
 
 func readJournal() ([]journalEntry, error) {
 	if placeholders.journal == "" {
 		return nil, nil
 	}
-	b, err := os.ReadFile(placeholders.journal)
-	if errors.Is(err, fs.ErrNotExist) {
+	return readJournalFile(placeholders.journal)
+}
+
+func readJournalFile(name string) ([]journalEntry, error) {
+	b, err := os.ReadFile(name)
+	if errors.Is(err, fs.ErrNotExist) || len(b) == 0 {
 		return nil, nil
 	}
 	if err != nil {
@@ -91,24 +131,26 @@ func readJournal() ([]journalEntry, error) {
 	}
 	var entries []journalEntry
 	if err := json.Unmarshal(b, &entries); err != nil {
-		return nil, fmt.Errorf("sandbox: placeholder journal %s: %w", placeholders.journal, err)
+		return nil, fmt.Errorf("sandbox: placeholder journal %s: %w", name, err)
 	}
 	return entries, nil
 }
 
+// writeJournal rewrites this process's journal in place: its lock is on
+// that file.
 func writeJournal(entries []journalEntry) error {
-	if placeholders.journal == "" {
+	f := placeholders.journalLock
+	if f == nil {
 		return nil
 	}
 	if entries == nil {
 		entries = []journalEntry{}
 	}
 	b, _ := json.Marshal(entries)
-	tmp := placeholders.journal + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := f.Truncate(0); err != nil {
 		return fmt.Errorf("sandbox: placeholder journal: %w", err)
 	}
-	if err := os.Rename(tmp, placeholders.journal); err != nil {
+	if _, err := f.WriteAt(b, 0); err != nil {
 		return fmt.Errorf("sandbox: placeholder journal: %w", err)
 	}
 	return nil
