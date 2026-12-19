@@ -33,8 +33,8 @@ var levelRules = []string{"RT-LVL-1", "RT-LVL-2", "RT-LVL-3", "RT-LVL-4", "RT-LV
 // Where the node refuses os and vm, the runtime meets RT-LVL-1 by that
 // refusal alone.
 var platformRules = map[string]map[string][]string{
-	"codex":    {"linux": heldAtOS, "darwin": levelRefused},
-	"claude":   {"linux": heldAtOS, "darwin": levelRefused},
+	"codex":    {"linux": heldAtOS, "darwin": heldAtOS},
+	"claude":   {"linux": heldAtOS, "darwin": heldAtOS},
 	"agy":      {"linux": levelRefused, "darwin": levelRefused},
 	"opencode": {"linux": levelRefused, "darwin": levelRefused},
 	"grok":     {"linux": levelRefused, "darwin": levelRefused},

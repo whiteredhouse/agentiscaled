@@ -24,9 +24,9 @@ func TestRuntimesList(t *testing.T) {
 	t.Setenv("GROK_HOME", "")
 	t.Setenv("AGENTISCALED_TEST_MAIN", "1")
 	// Claude Code and Codex take channel events where the node holds
-	// them at os: on Linux.
+	// them at os: on Linux and macOS.
 	channels := "-"
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		channels = "github, slack"
 	}
 	for _, tc := range []struct {

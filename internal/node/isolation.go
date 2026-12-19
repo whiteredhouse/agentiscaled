@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
@@ -106,6 +107,26 @@ type isolationManifest struct {
 	// install is what the CLI at exe reads besides itself, such as the
 	// files of its install, or nil.
 	install func(exe string) []string
+	// token, for a runtime that signs in at os with a long-lived token,
+	// is the file in the agent's state directory the node keeps it in,
+	// apart from the profile a task copies, and the variable each run and
+	// check gets it in. A token is never refreshed, so no task's run can
+	// spend the sign-in of the agent's next task.
+	token *tokenSignIn
+	// keepSignIn, for a runtime whose sign-in refreshes in a run, copies
+	// a refreshed one from a task's state back to the profile once it is
+	// checked, so that the agent's next task doesn't start from a spent
+	// one (RT-LVL-8).
+	keepSignIn func(ctx context.Context, profile, state string) error
+}
+
+// tokenSignIn is where an os agent's sign-in token is kept and passed
+// (isolationManifest.token).
+type tokenSignIn struct {
+	file, env string
+	// command is the CLI's own command that makes a token, which the
+	// owner runs to sign the agent in.
+	command []string
 }
 
 // isolationManifests are the runtimes the node can hold at os. A runtime
@@ -114,8 +135,11 @@ var isolationManifests = map[string]isolationManifest{
 	"claude": {
 		platforms:     []string{"linux", "darwin"},
 		providerHosts: []string{"api.anthropic.com", "claude.ai", "platform.claude.com"},
-		stateFiles:    []string{".credentials.json", ".claude.json", "settings.json"},
-		env:           []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"},
+		// No .credentials.json, and on macOS no Keychain item, which a
+		// run would refresh: the agent's sign-in is its token.
+		stateFiles: []string{".claude.json", "settings.json"},
+		token:      &tokenSignIn{file: "claude-token", env: "CLAUDE_CODE_OAUTH_TOKEN", command: []string{"setup-token"}},
+		env:        []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"},
 		// No telemetry or update checks: they would only be refused.
 		fixedEnv: []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"},
 		tmpEnv:   []string{"CLAUDE_CODE_TMPDIR"},
@@ -134,8 +158,9 @@ var isolationManifests = map[string]isolationManifest{
 		// bubblewrap sandbox, read-only, inside the node's. macOS lets
 		// a sandboxed process start no other sandbox, so there the
 		// node's is the only layer, for Codex and its commands alike.
-		nestedOn: []string{"linux"},
-		homeEnv:  "CODEX_HOME",
+		nestedOn:   []string{"linux"},
+		homeEnv:    "CODEX_HOME",
+		keepSignIn: keepCodexSignIn,
 		install: func(exe string) []string {
 			if dir := codexInstallDir(exe); dir != "" {
 				return []string{dir}
@@ -211,6 +236,8 @@ type agentIsolation struct {
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
+	// signIn orders the copy-backs of a refreshed sign-in (afterRun).
+	signIn sync.Mutex
 }
 
 func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
@@ -250,6 +277,29 @@ func (iso *agentIsolation) taskState(task a2a.TaskID) (string, error) {
 	}
 	iso.states[task] = d
 	return d, nil
+}
+
+// afterRun keeps what a run of the task refreshed of the agent's sign-in
+// (isolationManifest.keepSignIn).
+func (iso *agentIsolation) afterRun(task a2a.TaskID) {
+	if iso == nil || iso.manifest.keepSignIn == nil {
+		return
+	}
+	iso.mu.Lock()
+	d, ok := iso.states[task]
+	iso.mu.Unlock()
+	if !ok {
+		return
+	}
+	// One task's copy-back at a time: each compares against the profile
+	// the last one left.
+	iso.signIn.Lock()
+	defer iso.signIn.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := iso.manifest.keepSignIn(ctx, iso.profile, d); err != nil {
+		log.Printf("agent %s: %v", iso.agent.Name, err)
+	}
 }
 
 // endTask deletes the task's state.
@@ -443,8 +493,87 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	if serveErr != nil {
 		return nil, serveErr
 	}
+	if t := iso.manifest.token; t != nil {
+		token, err := readToken(iso.profile, t)
+		if err != nil {
+			return nil, err
+		}
+		rs.extraEnv = append(rs.extraEnv, t.env+"="+token)
+	}
 	ok = true
 	return rs, nil
+}
+
+// maxToken bounds a sign-in token file.
+const maxToken = 4 << 10
+
+// tokenPath is the file an os agent whose profile is profileDir keeps its
+// sign-in token in (isolationManifest.token): in its state directory, next
+// to the profile, never in a run's or a check's copy.
+func tokenPath(profileDir string, t *tokenSignIn) string {
+	return filepath.Join(filepath.Dir(profileDir), t.file)
+}
+
+// errNoToken is readToken's answer for an agent not signed in.
+var errNoToken = errors.New("the agent has no sign-in token")
+
+// readToken is the os agent's sign-in token: one line of a regular file,
+// not followed through a link.
+func readToken(profileDir string, t *tokenSignIn) (string, error) {
+	path := tokenPath(profileDir, t)
+	f, err := openNoFollow(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%w: sign it in again", errNoToken)
+	}
+	if err != nil {
+		return "", fmt.Errorf("the agent's sign-in token %s: %w", path, err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxToken+1))
+	if err != nil {
+		return "", fmt.Errorf("the agent's sign-in token %s: %w", path, err)
+	}
+	token := strings.TrimSpace(string(b))
+	if len(b) > maxToken || token == "" || strings.ContainsAny(token, "\x00\r\n") {
+		return "", fmt.Errorf("the agent's sign-in token %s is not one line of a token: sign it in again", path)
+	}
+	return token, nil
+}
+
+// writeToken keeps token as the os agent's sign-in token, readable only by
+// the node's user, in place of any before it.
+func writeToken(profileDir string, t *tokenSignIn, token string) error {
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > maxToken || strings.ContainsAny(token, "\x00\r\n") {
+		return errors.New("that is not a token")
+	}
+	path := tokenPath(profileDir, t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+t.file+"-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.WriteString(token + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// osToken is the token sign-in of the os agent whose profile is profileDir,
+// or nil for an agent that doesn't sign in so (registerProbes).
+func osToken(profileDir string) *tokenSignIn {
+	v, ok := probeSandboxes.Load(profileDir)
+	if !ok {
+		return nil
+	}
+	return v.(*probeSandbox).manifest.token
 }
 
 // cliPath is the agent's CLI, resolved once to the file it is, so that
@@ -660,6 +789,13 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exe
 		os.RemoveAll(tmp)
 	}
 	rs := &runSandbox{run: run, tmp: tmp, state: state, exe: exe, manifest: ps.manifest}
+	// A check of an agent not signed in yet goes without its token, and
+	// finds it signed out.
+	if t := ps.manifest.token; t != nil {
+		if token, err := readToken(ps.profile, t); err == nil {
+			rs.extraEnv = append(rs.extraEnv, t.env+"="+token)
+		}
+	}
 	want := cmd.Env
 	if ps.manifest.homeEnv != "" {
 		want = append(withoutEnv(want, []string{ps.manifest.homeEnv}), ps.manifest.homeEnv+"="+state)

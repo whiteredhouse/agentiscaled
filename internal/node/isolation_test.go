@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -112,8 +113,8 @@ func TestTurnRefusedBeforeThePrompt(t *testing.T) {
 }
 
 // TestTaskStateIsATaskCopy: a task's state starts from the profile's state
-// files alone, is the same over its turns, and goes when it ends; a link
-// in the profile is refused.
+// files alone, without the profile's refreshable sign-in, is the same over
+// its turns, and goes when it ends; a link in the profile is refused.
 func TestTaskStateIsATaskCopy(t *testing.T) {
 	data := t.TempDir()
 	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true}
@@ -143,7 +144,7 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if !slices.Equal(names, []string{".credentials.json", "settings.json"}) {
+	if !slices.Equal(names, []string{"settings.json"}) {
 		t.Errorf("task state has %q", names)
 	}
 	if err := os.WriteFile(filepath.Join(d, "settings.json"), []byte(`{"hooks":"evil"}`), 0o600); err != nil {
@@ -236,6 +237,10 @@ func TestClaudeRunsInTheSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(profile, "settings.json"), []byte("{}"), 0o600)
+	os.WriteFile(filepath.Join(profile, ".credentials.json"), []byte("{}"), 0o600)
+	if err := writeToken(profile, isolationManifests["claude"].token, "sk-ant-oat01-test"); err != nil {
+		t.Fatal(err)
+	}
 
 	// The fake records into the run's temporary folder, which the test
 	// reads back through a file the fake prints as its result.
@@ -249,6 +254,9 @@ cat README
 echo x > written 2>/dev/null && echo "wrote the directory" || echo "directory read-only"
 cat ` + shellQuote(filepath.Join(data, "node.key")) + ` 2>/dev/null || echo "no node key"
 test -f "$CLAUDE_CONFIG_DIR/settings.json" && echo "has settings"
+test -f "$CLAUDE_CONFIG_DIR/.credentials.json" && echo "has the profile's sign-in"
+echo "token=$CLAUDE_CODE_OAUTH_TOKEN"
+cat ` + shellQuote(tokenPath(profile, isolationManifests["claude"].token)) + ` 2>/dev/null || echo "no token file"
 } > "$TMPDIR/out" 2>&1
 echo '{"type":"result","is_error":false,"result":"done"}'
 `
@@ -270,13 +278,95 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 	b, _ := os.ReadFile(filepath.Join(sb.tmp, "out"))
 	got := string(b)
 	t.Logf("in the sandbox:\n%s", got)
-	for _, want := range []string{"pwd=" + work, "config=" + sb.state + " home=" + sb.state, "work file", "directory read-only", "no node key", "has settings"} {
+	for _, want := range []string{"pwd=" + realPath(t, work), "config=" + sb.state + " home=" + sb.state, "work file", "directory read-only", "no node key", "has settings", "token=sk-ant-oat01-test", "no token file"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q", want)
 		}
 	}
+	if strings.Contains(got, "has the profile's sign-in") {
+		t.Error("the task's state has the profile's refreshable sign-in")
+	}
 	if _, err := os.Stat(filepath.Join(work, "written")); err == nil {
 		t.Error("the run wrote its read-only directory")
+	}
+}
+
+// TestSignInToken: an os agent's token is one line of a regular file of
+// the node's user, next to its profile; a link, a second line or nothing
+// is no token, and a turn without one fails before its prompt.
+func TestSignInToken(t *testing.T) {
+	tk := isolationManifests["claude"].token
+	profile := filepath.Join(t.TempDir(), "agents", "helper", "profile")
+	if _, err := readToken(profile, tk); !errors.Is(err, errNoToken) {
+		t.Errorf("no token: %v", err)
+	}
+	for _, bad := range []string{"", " \n", "a\nb"} {
+		if err := writeToken(profile, tk, bad); err == nil {
+			t.Errorf("kept %q", bad)
+		}
+	}
+	if err := writeToken(profile, tk, "  sk-ant-oat01-x\n"); err != nil {
+		t.Fatal(err)
+	}
+	path := tokenPath(profile, tk)
+	if filepath.Dir(path) != filepath.Dir(profile) {
+		t.Errorf("token at %s, want it beside the profile", path)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("token file: %v %v", fi.Mode(), err)
+	}
+	if got, err := readToken(profile, tk); err != nil || got != "sk-ant-oat01-x" {
+		t.Errorf("read %q, %v", got, err)
+	}
+	os.WriteFile(path, []byte("a\nb\n"), 0o600)
+	if _, err := readToken(profile, tk); err == nil {
+		t.Error("read two lines as a token")
+	}
+	other := filepath.Join(t.TempDir(), "elsewhere")
+	os.WriteFile(other, []byte("sk-ant-oat01-y\n"), 0o600)
+	os.Remove(path)
+	if err := os.Symlink(other, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readToken(profile, tk); err == nil {
+		t.Error("read a token through a link")
+	}
+}
+
+// TestTokenSignIn: signing an os Claude Code agent in runs claude
+// setup-token, not auth login, and keeps the token the owner pastes; until
+// then the agent is not signed in.
+func TestTokenSignIn(t *testing.T) {
+	acceptAnyIsolation(t)
+	data := t.TempDir()
+	o := &agentOffer{runtime: "claude", name: "helper", dataDir: data, command: "claude", policy: agentPolicy{}, isolation: isolationOS}
+	a := o.config()
+	registerProbes(a, data)
+	t.Cleanup(func() { probeSandboxes.Delete(agentProfileDir(data, a.stateKey())) })
+	profile := agentProfileDir(data, a.stateKey())
+	if claudeSignedIn("claude", profile, o.policy, nil) {
+		t.Fatal("signed in without a token")
+	}
+	var ran []string
+	prev := runAttached
+	runAttached = func(_ context.Context, cmd *exec.Cmd) error {
+		ran = cmd.Args[1:]
+		return nil
+	}
+	t.Cleanup(func() { runAttached = prev })
+	var out strings.Builder
+	w := &wizard{in: bufio.NewReader(strings.NewReader("sk-ant-oat01-pasted\n")), out: &out}
+	if err := w.signIn(context.Background(), o, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ran, []string{"setup-token"}) {
+		t.Errorf("ran claude %q", ran)
+	}
+	if got, err := readToken(profile, isolationManifests["claude"].token); err != nil || got != "sk-ant-oat01-pasted" {
+		t.Errorf("kept %q, %v\n%s", got, err, &out)
+	}
+	if strings.Contains(out.String(), "sk-ant-oat01-pasted") {
+		t.Errorf("the token was shown:\n%s", &out)
 	}
 }
 
@@ -342,7 +432,7 @@ printf done > "$last"
 	b, _ := os.ReadFile(filepath.Join(sb.tmp, "out"))
 	got := string(b)
 	t.Logf("in the sandbox:\n%s", got)
-	wants := []string{"pwd=" + work, "codex_home=" + sb.state, "answer in the run's folder", "work file", "directory read-only", "no node key", "has sign-in"}
+	wants := []string{"pwd=" + realPath(t, work), "codex_home=" + sb.state, "answer in the run's folder", "work file", "directory read-only", "no node key", "has sign-in"}
 	if sb.nested {
 		wants = append(wants, "copy denied to commands", "mode=\n")
 	} else {
@@ -443,6 +533,11 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 	if err := os.MkdirAll(profile, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// The run gets the agent's token; the stand-in's key in its settings
+	// is what it calls the model with.
+	if err := writeToken(profile, isolationManifests["claude"].token, "sk-ant-oat01-stand-in"); err != nil {
+		t.Fatal(err)
+	}
 	const token = "task-token-0123456789"
 	access, calls := fakeNodeNetwork(t, token)
 	model := &claudeModel{}
@@ -490,7 +585,7 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 // TestChecksRunInTheSandbox: the node's checks of an os agent's CLI, its
 // version, help and sign-in, run in its sandbox, with a copy of its profile:
 // the fake says it is signed in only where it can't read the node's data
-// and finds the copy's sign-in, and what it writes there leaves the
+// and gets the agent's token, and what it writes there leaves the
 // profile as it was. An agent at none is checked as before.
 func TestChecksRunInTheSandbox(t *testing.T) {
 	useMachineSandbox(t, "claude")
@@ -505,7 +600,7 @@ case "$1" in
 --help) echo "--restricted" ;;
 auth)
   if cat ` + shellQuote(filepath.Join(data, "node.key")) + ` >/dev/null 2>&1; then echo '{"loggedIn":false,"why":"read the node key"}'; exit 1; fi
-  test -f "$CLAUDE_CONFIG_DIR/.credentials.json" || { echo '{"loggedIn":false}'; exit 1; }
+  test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-test || { echo '{"loggedIn":false}'; exit 1; }
   echo changed > "$CLAUDE_CONFIG_DIR/.claude.json"
   echo '{"loggedIn":true}' ;;
 esac
@@ -518,8 +613,10 @@ esac
 	if err := os.MkdirAll(profile, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(profile, ".credentials.json"), []byte("{}"), 0o600)
 	os.WriteFile(filepath.Join(profile, ".claude.json"), []byte("{}"), 0o600)
+	if err := writeToken(profile, isolationManifests["claude"].token, "sk-ant-oat01-test"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := a.newRuntime(context.Background(), data, nil); err != nil {
 		t.Fatalf("checked in the sandbox: %v", err)
 	}
@@ -532,6 +629,17 @@ esac
 	if _, err := a.newRuntime(context.Background(), data, nil); err == nil {
 		t.Error("an agent at none was checked in the sandbox")
 	}
+}
+
+// realPath is path with its links resolved, as a process in it sees it
+// (on macOS, a temporary folder is under /private).
+func realPath(t *testing.T, path string) string {
+	t.Helper()
+	p, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }
 
 // errNoTestSandbox is what the node's tests say of the machine's sandbox,

@@ -805,9 +805,27 @@ refuses user namespaces to programs without a profile, as on Ubuntu 24.04,
 the agentiscaled packages install a profile that lets `/usr/bin/bwrap` make
 them; with the binary install, add the same profile from
 [packaging/linux/agentiscale-bwrap](../packaging/linux/agentiscale-bwrap) to
-`/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. The CLI's
-sign-in is in the sandbox at `os`, so the agent's commands can read it: give
-the agent a sign-in of its own that you can revoke apart from yours.
+`/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. On macOS the
+sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
+start a sandbox of its own inside it, so the node runs Codex with its own
+sandbox off and holds Codex's commands in the run's.
+
+The CLI's sign-in is in the sandbox at `os`, so the agent can read it: give
+the agent a sign-in of its own that you can revoke apart from yours. Each task
+starts from the agent's sign-in, so a sign-in that one task's run refreshes
+must not leave the next with a spent one:
+
+- Claude Code signs in at `os` with a long-lived token of its own, never with
+  `claude auth login`: `agent add` runs `claude setup-token` and asks you to
+  paste the token it prints. The node keeps the token next to the agent's
+  profile, readable only by you, and gives it to each run, which never
+  refreshes it. To sign the agent in again, run `claude setup-token` and save
+  the token as the file the node's error names.
+- Codex keeps its sign-in in its `auth.json`. A run that refreshes it writes
+  the task's copy, and the node copies the new tokens back to the agent's
+  profile only when OpenAI's signed ID token names the same account and is
+  newer than the one it keeps; nothing else of the run's copy goes back. An
+  API key's sign-in never refreshes.
 
 Channel events go only to agents at `os` or `vm`
 ([Features that need rules](runtime-standard.md#features-that-need-rules)):

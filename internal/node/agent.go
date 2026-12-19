@@ -829,6 +829,9 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			req.Sandbox = sb
 			out, err := s.rt.Run(runCtx, dir, req)
 			sb.close()
+			if sb != nil {
+				s.isolation.afterRun(a2a.TaskID(req.Task))
+			}
 			release()
 			done <- runOutcome{out, err}
 		}()
