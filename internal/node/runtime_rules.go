@@ -22,7 +22,7 @@ const (
 var runtimeRules = map[string][]string{
 	"codex":    {ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch, ruleNoDirectoryCode, ruleRunToolServer},
 	"claude":   {ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch, ruleNoDirectoryCode, ruleRunToolServer},
-	"agy":      {ruleOwnConfiguration, ruleNoLocalFetch},
+	"agy":      {ruleOwnConfiguration},
 	"opencode": nil,
 	"grok":     nil,
 	"acp":      nil,

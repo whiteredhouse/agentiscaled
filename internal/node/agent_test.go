@@ -535,6 +535,8 @@ func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 		" project_doc_max_bytes=0 ", ` shell_environment_policy.inherit="core" `,
 		" skills.include_instructions=false ", " skills.bundled.enabled=false ", ` skills.config=[{path="` + skill + `", enabled=false}`,
 		` default_permissions="agentiscale-read-only" `,
+		// Web search serves the index only, never a live fetch (RT-CFG-7).
+		` web_search="cached" `,
 		// The fake Codex is installed in dir, which it may read.
 		` permissions.agentiscale-read-only={extends=":read-only", filesystem={":root"="deny", ":minimal"="read", ":workspace_roots"="read", ` + tomlString(codexInstallDir(codex)) + `="read", "` + filepath.Join(dir, "agent-codex") + `"="deny"}} `,
 		" -C " + dir + " "} {
