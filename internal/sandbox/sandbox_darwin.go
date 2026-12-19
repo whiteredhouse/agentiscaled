@@ -115,6 +115,9 @@ func (p *Policy) profile(port int) string {
 	// Names and sizes of any path, so a program can walk to a file it may
 	// read (realpath, module lookup); not the contents.
 	w("(allow file-read-metadata)")
+	// Every process opens / itself at start and aborts if refused; that
+	// lists the top-level names, not what is under them.
+	w(`(allow file-read-data (literal "/"))`)
 	w("(allow sysctl-read)")
 	// dyld writes this one at every exec on Apple silicon (Codex allows it).
 	w(`(allow sysctl-write (sysctl-name "kern.grade_cputype"))`)
@@ -124,6 +127,7 @@ func (p *Policy) profile(port int) string {
 	w("(allow pseudo-tty)")
 	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
 	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
+	w(`(allow file-ioctl (literal "/dev/dtracehelper"))`)
 	// What a TLS client and the user database lookup need. A spike item is
 	// how little this can be (Codex allows these with network on).
 	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.PowerManagement.control"))`)
