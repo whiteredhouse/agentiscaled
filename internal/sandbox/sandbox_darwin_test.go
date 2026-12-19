@@ -26,7 +26,7 @@ func TestSeatbeltDoesNotNest(t *testing.T) {
 func TestProfileIsDenyDefault(t *testing.T) {
 	p := &Policy{Write: []string{"/tmp/x"}, ProtectNames: []string{".git/config"}}
 	prof := p.profile(1234)
-	for _, want := range []string{"(deny default)", `(remote ip "localhost:1234")`, `/\.git$`, `/\.git/config(/.*)?$`} {
+	for _, want := range []string{"(deny default)", `(remote ip "localhost:1234")`, `\.git$"`, `\.git/config(/.*)?$"`} {
 		if !strings.Contains(prof, want) {
 			t.Errorf("profile lacks %s:\n%s", want, prof)
 		}

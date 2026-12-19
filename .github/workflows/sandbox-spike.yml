@@ -127,5 +127,12 @@ jobs:
           echo "AGENTISCALE_TEST_SANDBOX_CLAUDE=$dir/claude" >> "$GITHUB_ENV"
           npm install --prefix "$RUNNER_TEMP/codex" --no-audit --no-fund "@openai/codex@$CODEX_VERSION"
           echo "AGENTISCALE_TEST_SANDBOX_CODEX=$RUNNER_TEMP/codex/node_modules/.bin/codex" >> "$GITHUB_ENV"
+      - name: Trivial run, then the sandbox's denials
+        run: |
+          go build -o "$RUNNER_TEMP/sandbox-spike" ./cmd/sandbox-spike
+          cd "$RUNNER_TEMP"
+          ./sandbox-spike -v -write "$RUNNER_TEMP" -- /bin/sh -c 'echo inside; ls /Users' || echo "exit $?"
+          sleep 2
+          log show --last 2m --style compact --predicate 'sender == "Sandbox" OR eventMessage CONTAINS "deny("' | grep -v 'kernel: (Sandbox) .*Violation:.*mDNSResponder' | tail -80 || true
       - name: Test
         run: go test -count=1 -v ./internal/sandbox

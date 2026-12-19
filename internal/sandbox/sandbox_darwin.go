@@ -116,13 +116,17 @@ func (p *Policy) profile(port int) string {
 	// read (realpath, module lookup); not the contents.
 	w("(allow file-read-metadata)")
 	w("(allow sysctl-read)")
+	// dyld writes this one at every exec on Apple silicon (Codex allows it).
+	w(`(allow sysctl-write (sysctl-name "kern.grade_cputype"))`)
+	w(`(allow iokit-open (iokit-registry-entry-class "RootDomainUserClient"))`)
+	w("(allow user-preference-read)")
 	w("(allow ipc-posix-sem ipc-posix-shm)")
 	w("(allow pseudo-tty)")
 	w(`(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))`)
 	w(`(allow file-write-data (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))`)
 	// What a TLS client and the user database lookup need. A spike item is
 	// how little this can be (Codex allows these with network on).
-	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.coreservices.launchservicesd"))`)
+	w(`(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd.agent") (global-name "com.apple.ocspd") (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.notification_center") (global-name "com.apple.logd") (global-name "com.apple.diagnosticd") (global-name "com.apple.sysmond") (global-name "com.apple.PowerManagement.control"))`)
 	w("(deny file-mount file-unmount)")
 	w(`(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.lsd.mapdb"))`)
 
