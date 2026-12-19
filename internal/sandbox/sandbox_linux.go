@@ -381,6 +381,9 @@ func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Parents first, each set as it is taken, so that a protected path
+	// under another is left out, and a pin is checked against them all.
+	sort.SliceStable(candidates, func(i, j int) bool { return depth(candidates[i].path) < depth(candidates[j].path) })
 	var protect []string
 	for _, c := range candidates {
 		if k, _ := holder(c.path); k != mountWrite {
@@ -391,19 +394,15 @@ func (r *Run) plan(p *Policy, system, read, write []string) ([]mount, error) {
 			return nil, fmt.Errorf("sandbox: placeholder for %s: %w", c.path, err)
 		}
 		protect = append(protect, top)
+		set(top, mountRead)
 	}
-	protect = clean(protect)
-	var extra []mount
-	for _, m := range clean(pins(protect, write)) {
-		if k, _ := holder(m); k == mountWrite {
-			extra = append(extra, mount{m, mountWrite})
+	for _, m := range clean(pins(clean(protect), write)) {
+		if _, planned := kinds[m]; planned {
+			continue // a rule of its own already
 		}
-	}
-	for _, m := range protect {
-		extra = append(extra, mount{m, mountRead})
-	}
-	for _, m := range extra {
-		set(m.path, m.kind)
+		if k, _ := holder(m); k == mountWrite {
+			set(m, mountWrite)
+		}
 	}
 	var paths []string
 	for path := range kinds {

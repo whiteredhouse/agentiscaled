@@ -184,8 +184,8 @@ func (p *Policy) profile(ports []int) string {
 	// for the same operation the last matching rule wins, so a path's
 	// rule holds over its parent's, as a mount does on Linux. A read path
 	// refuses writes too, else a writable parent's allow would still hold
-	// under it. A protected path only refuses writes, and only under a
-	// path the run may write. At the same path the stricter rule wins.
+	// under it. A protected path is kept only where the run may write,
+	// and there is read-only. At the same path the stricter rule wins.
 	const (
 		ruleWrite = iota
 		ruleProtect
@@ -233,6 +233,9 @@ func (p *Policy) profile(ports []int) string {
 			w("(allow file-read* (subpath %s))", sbplString(r))
 			w("(deny file-write* (subpath %s))", sbplString(r))
 		case ruleProtect:
+			// Read as its writable holder lets it, which at the same path
+			// it replaces.
+			w("(allow file-read* (subpath %s))", sbplString(r))
 			w("(deny file-write* (subpath %s))", sbplString(r))
 		case ruleWrite:
 			w("(allow file-read* file-write* (subpath %s))", sbplString(r))
@@ -263,7 +266,7 @@ func (p *Policy) profile(ports []int) string {
 		// A path visible again under a denied one: its ancestors up to the
 		// denied one keep their names, so that a program can walk to it.
 		for _, d := range denied {
-			if byPath[r] != ruleDeny && byPath[r] != ruleProtect && strings.HasPrefix(r, d+"/") {
+			if byPath[r] != ruleDeny && strings.HasPrefix(r, d+"/") {
 				for a := filepath.Dir(r); len(a) >= len(d); a = filepath.Dir(a) {
 					w("(allow file-read-metadata (literal %s))", sbplString(a))
 				}
