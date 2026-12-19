@@ -98,9 +98,12 @@ uses, go together like this:
 Read-only is a property of a run, apart from the level and from whose
 configuration the agent uses. A read-only run writes nothing, reads only its
 directory, and reaches nothing of the internet or the local network but the
-provider's search of its index (RT-CFG-6, RT-CFG-7), so it needs no allowlist
-or proxy. The node makes every run of an agent with `-owner-config=false`
-read-only today, and every channel task always. On a runtime whose RT-CFG-6
+provider's search of its index and the node's own servers for the run
+(RT-CFG-6, RT-CFG-7), so it needs no allowlist or proxy. Which runs are
+read-only is the node's choice, not one of these rules: today it makes every
+run of an agent with `-owner-config=false` read-only, and every channel task
+always, while a `soft` or `hard` agent with its own configuration may later
+write in its directory as its level allows. On a runtime whose RT-CFG-6
 and RT-CFG-7 rows say Yes, such a run is at `soft` (read-only). On any other,
 agy's for one, the node asks the CLI for read-only but can't promise it: the
 agent has its own configuration (RT-CFG-5) and no level. `soft` (read-only)
@@ -141,8 +144,8 @@ the directory in a tool that runs its files.
 | RT-CFG-3 | `agent add` checks that the CLI is signed in and prints the exact command that signs it in, instead of letting the first task fail. |
 | RT-CFG-4 | The owner can choose the agent's model (`-model`). It reaches every run and wins over a definition's model, and it is never ignored: a runtime that can't pass it refuses it at `agent add`, and a run whose CLI can be seen not to take it fails before the prompt instead of running with another model. |
 | RT-CFG-5 | With `-owner-config=false` the agent has a configuration of its own: it signs in apart from the owner, and none of the owner's configuration, sign-ins, tools, skills, plugins or MCP servers reach its runs. |
-| RT-CFG-6 | A read-only run, which the node makes every run of an agent with `-owner-config=false` and every channel task, changes nothing and reads only its directory and the system files its tools need. The limits are set before the run starts, by the node in the CLI's own settings or in the sandbox it starts the CLI in, and nothing in the run can widen them. Every command the run may start runs in a sandbox that can neither write nor reach the network, and the CLI's file tools are held to the directory for every path as it is when it is read, including files made after the run began. An instruction in the prompt doesn't count. |
-| RT-CFG-7 | A read-only run reaches nothing of the internet or the local network: no web page, and no request to localhost, the local network or cloud metadata. The one exception is a web search that the model's provider runs from its index of pages, set by the node, not left to a default: no live search, and no fetch of an address the run names, since a query to an address of the run's choosing can carry what the agent read. |
+| RT-CFG-6 | A read-only run changes nothing and reads only its directory and the system files its tools need. The limits are set before the run starts, by the node in the CLI's own settings or in the sandbox it starts the CLI in, and nothing in the run can widen them. Every command the run may start runs in a sandbox that can neither write nor reach the network, and the CLI's file tools are held to the directory for every path as it is when it is read, including files made after the run began. An instruction in the prompt doesn't count. |
+| RT-CFG-7 | A read-only run reaches nothing of the internet or the local network: no web page, and no request to localhost, the local network or cloud metadata, but the node's servers made for that run alone and reached with a token made for it (RT-NET-1, RT-NET-5), such as a channel's tools. The other exception is a web search that the model's provider runs from its index of pages, set by the node, not left to a default: no live search, and no fetch of an address the run names, since a query to an address of the run's choosing can carry what the agent read. |
 | RT-CFG-8 | The runtime can run a turn in which the CLI starts none of the directory's MCP servers, hooks or plugins, as the node needs for a run in a copy of someone else's repository. |
 
 ## Tests
