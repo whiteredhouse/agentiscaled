@@ -313,7 +313,7 @@ func lostTriggersNote(name string, before, after []string, live bool) string {
 		return ""
 	}
 	channels, rules := strings.Join(lost, " or "), strings.Join(lost, " and ")
-	const why = "an agent takes them only with -owner-config=false -network=false, on a runtime that meets what the runtime standard asks of them."
+	const why = "an agent takes them only with -owner-config=false -network=false, on a runtime that takes them (CHANNELS in 'agentiscaled runtime list')."
 	if !live {
 		return fmt.Sprintf("Agent %q will no longer take %s events when the node next starts: %s From then on its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
 	}

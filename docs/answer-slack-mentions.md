@@ -17,7 +17,8 @@ agentiscaled agent add claude -name helper -dir ~/slack/helper \
 ```
 
 The runtime must support Slack mentions: the [runtime standard](runtime-standard.md#features-that-need-rules)
-lists the rules it needs, and its status table which runtimes meet them.
+lists the rules it needs, and its status table which runtimes meet them;
+`agentiscaled runtime list` shows them under CHANNELS.
 Slack needs fewer than reviews do, so some runtimes answer mentions but
 don't review.
 
