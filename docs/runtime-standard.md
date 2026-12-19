@@ -73,8 +73,8 @@ so that a runtime's integration doesn't close it off.
 
 The owner chooses an isolation level for each agent with `agent add
 -isolation none|os|vm`. The level says what enforces the boundary between the
-agent and the rest of the machine: at `os` the CLI or the node enforces it on
-the owner's machine and kernel; at `vm` the agent has a kernel of its own. The default is `os` for an agent with its own configuration
+agent and the rest of the machine: at `os` the node's sandbox holds the whole
+CLI, on the owner's machine and kernel; at `vm` the agent has a kernel of its own. The default is `os` for an agent with its own configuration
 (`-owner-config=false`) and `none` for one with the owner's. Two flags stay
 apart from the level: `-owner-config` says whose configuration and sign-in the
 agent uses, and `-read-only` says whether its runs may write. The level is
@@ -89,19 +89,24 @@ holds them: a command is a program the CLI no longer checks.
 | Level | Boundary | What the agent can write | What it can read | Network |
 | --- | --- | --- | --- | --- |
 | `none` | The owner's own configuration of the CLI, as when the owner runs it, plus RT-ISO-3 | What that configuration allows | What that configuration allows, except the node's data folder and sockets | What that configuration allows |
-| `os` | The CLI's own sandbox and permission rules, configured by the node, or, for a CLI without a sandbox, one the node starts the CLI in. Commands run in a sandbox the kernel enforces (Seatbelt on macOS, bubblewrap or Landlock on Linux), or the run has none; the CLI's own tools are held by that sandbox or by the CLI | The agent's directory and the run's temporary folder | System files the tools need, the agent's directory, and folders the owner names as read-only. Nothing else in the home folder | Through a proxy, the CLI's or the node's: the agent's allowlist, and never the deny list |
+| `os` | A sandbox the kernel enforces around the whole CLI, which the node starts the CLI in (Seatbelt on macOS, bubblewrap with Landlock and seccomp on Linux): the CLI's process and everything it starts, its file and web tools, MCP servers, hooks and commands | The agent's directory and the run's temporary folder | System files the tools need, the agent's directory, and folders the owner names as read-only. Nothing else in the home folder | Through the node's proxy, for the CLI's own requests too: the agent's allowlist, and never the deny list |
 | `vm` | A kernel of the agent's own: a microVM for the agent, with the CLI inside. A container counts only with a VM of its own for each agent (such as Kata Containers or Firecracker on Linux, or Apple's Containerization framework on macOS, which runs each Linux container in its own lightweight VM); containers that share a kernel, the machine's or one VM's as under Docker Desktop, are `os` at best | The agent's directory, mounted into the VM | What is in the VM, and the agent's directory | Through a proxy outside the VM, for the CLI too: the agent's allowlist, and never the deny list |
 
-`os` holds the CLI's own tools by the sandbox or by the CLI's own checks, so
-for them it is as strong as that runtime's checks: the status table says which
-rules each runtime meets, and only a Yes counts.
+`os` is whole-process isolation. A CLI's own sandbox, however the node
+configures it, holds only the commands the CLI starts, while the CLI's process,
+its file tools and its own requests stay outside, so it never makes `os` on its
+own; inside the node's sandbox it may stay on as a second layer for the
+commands, where the system allows one. A runtime whose CLI the node can't run
+inside its sandbox is refused `os` (RT-LVL-1): Codex on macOS for now, since
+macOS refuses a second Seatbelt profile and Codex hasn't been checked to run
+without its own there.
 
 The level and `-owner-config`, which says whose settings and sign-in the agent
 uses, go together like this:
 
 | Level | The owner's configuration (the default) | Its own (`-owner-config=false`) |
 | --- | --- | --- |
-| `none` | Yes: the default | Yes: its own sign-in and settings, and no level, unless its runs are read-only on a runtime that holds them (below) |
+| `none` | Yes: the default | Yes: its own sign-in and settings, and no level; its read-only runs hold as far as its RT-CFG-6 and RT-CFG-7 rows say (below) |
 | `os` | Yes | Yes |
 | `vm` | No: the VM holds the agent's own sign-in only (RT-LVL-6) | Yes |
 
@@ -113,19 +118,14 @@ provider's search of its index and the node's own servers for the run
 agent's runs read-only with `-read-only`, which is on by default with
 `-owner-config=false`, as every run of such an agent is read-only today; every
 channel task is read-only whatever the agent's setting. Without it, an `os` or
-`vm` agent writes in its directory as its level allows. On a runtime whose RT-CFG-6
-and RT-CFG-7 rows say Yes, such a run is at `os` (read-only). On any other,
-agy's for one, `agent add` refuses the default `os` (RT-LVL-1); with
-`-isolation none` the node asks the CLI for read-only but can't promise it:
-the agent has its own configuration (RT-CFG-5) and no level. `os` (read-only)
-is narrower than full `os`, not a step below or above it: full `os`
-(RT-LVL-1 to RT-LVL-5, with RT-LVL-7 for the proxy) lets the agent write in its directory and reach its
-allowlist, and a runtime is at full `os` only where those rows say Yes. At
-`os` a CLI
-that sandboxes itself keeps its own process outside the sandbox, holding its
-sign-in, while one the node starts in a sandbox is inside it; only at `vm`
-does the allowlist hold for the CLI's own requests whatever the runtime, which
-makes it the level for nodes on servers, in CI and in the cloud. At every level, what the agent writes
+`vm` agent writes in its directory as its level allows. Read-only is not a level: at
+`none`, RT-CFG-6 and RT-CFG-7 are held by the CLI's own settings and sandbox,
+as far as that runtime's rows say Yes, with the CLI's process outside any
+sandbox; at `os` and `vm` the node's sandbox holds the whole run read-only as
+well (RT-LVL-3). Where the node can't hold a runtime at `os`, `agent add`
+refuses the default `os` (RT-LVL-1), and the owner may choose `-isolation
+none`, with only what those rows promise. `vm` adds a kernel of the agent's
+own, which makes it the level for nodes on servers, in CI and in the cloud. At every level, what the agent writes
 is untrusted: the owner reviews it before running it, building it or opening
 the directory in a tool that runs its files.
 
@@ -188,7 +188,7 @@ the status table, and the lists below against the code. A runtime that
 comes to meet a feature's rules gets the feature by updating its row and
 its entry, with nothing else to change.
 
-Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below, which holds the read-only runs the node gives them at `os` (read-only), as RT-CFG-6 and RT-CFG-7 ask: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
+Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below, which holds the read-only runs the node gives them, as RT-CFG-6 and RT-CFG-7 ask: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
 
 - **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
 - **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
@@ -216,7 +216,7 @@ it.
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Partly: only with `-owner-config=false`, whose settings deny reads of the data folder | Not checked | Not checked | Up to the agent |
-| RT-LVL-1 | No | No | No | No | No | No |
+| RT-LVL-1 | No: on macOS `os` is refused until Codex is checked inside the node's sandbox | No | No | No | No | No |
 | RT-LVL-2 | No | No | No | No | No | Up to the agent |
 | RT-LVL-3 | No | No | No | No | No | Up to the agent |
 | RT-LVL-4 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
