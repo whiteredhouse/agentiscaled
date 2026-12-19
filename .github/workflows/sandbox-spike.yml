@@ -145,6 +145,9 @@ jobs:
           try ours+mach-all "$(cat prof.sb; echo '(allow mach-lookup)')"
           try ours+sysctl-write "$(cat prof.sb; echo '(allow sysctl-write)')"
           try ours+all-but-files "$(cat prof.sb; echo '(allow mach-lookup) (allow sysctl-write) (allow iokit-open) (allow ipc-posix*) (allow system*)')"
+          curl -sS -o /dev/null -w 'no sandbox: %{http_code}\n' https://example.com
+          /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/curl -sS -o /dev/null -w 'allow-default sandbox: %{http_code}\n' https://example.com
+          ./sandbox-spike -allow-host example.com -write "$RUNNER_TEMP" -- /usr/bin/curl -v -sS -o /dev/null -w 'node sandbox: %{http_code}\n' https://example.com 2>&1 | grep -v '^[<>{}] ' | tail -25
           sleep 2
           ls -t ~/Library/Logs/DiagnosticReports/ 2>/dev/null | head -5
           f=$(ls -t ~/Library/Logs/DiagnosticReports/sh-*.ips 2>/dev/null | head -1)
