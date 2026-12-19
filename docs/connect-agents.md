@@ -13,37 +13,106 @@ directory. Only your user account can open that socket, so the client's
 configuration holds no token.
 
 Use the absolute path of your `agentiscale` binary, the client that the same
-package installs next to `agentiscaled`, in the examples below. If
-you run the node with `-data-dir`, use the same directory when you configure
-`agentiscale mcp`. Give the server its own name, such as `agentiscale-agent`,
-as `up` does.
+package installs next to `agentiscaled`, in the examples below. `agentiscale mcp`
+needs no other arguments: it reaches your current node (see below), as every
+other `agentiscale` command does.
 
-An integration that launches the CLI can set `AGENTISCALE_DATA_DIR` in the
-child process's environment. Set it to the absolute path of the running node's
-data directory. Every command that takes `-data-dir`, such as `network`, `task`,
-`mcp`, `agent` and `up`, uses the first configured directory in this list.
-`runtime check` uses the variable only with `-name`, when the directory is a
-node's; an unnamed check still starts from a new empty directory.
+### Choose the node agentiscale reaches
 
-1. The subcommand's `-data-dir` flag.
-2. A nonempty `AGENTISCALE_DATA_DIR`.
-3. The per-user default.
+`agentiscale` keeps one setting for your user account: the current node, which
+your shells, `agentiscale mcp` in Claude Desktop, Codex CLI and the Claude Code
+plugin, and the `agentiscaled` commands all use. It works like `docker context`
+or `kubectl config use-context`. Each node it knows is a context. The default
+node's context is `default`. `agentiscaled up` adds the node it brings up, named
+after its data directory (`agentiscale-reviewer` becomes `reviewer`). It makes it
+the current one only where that takes your apps from no working node:
 
-This command sets the variable for a single discovery call.
+- When nothing usable is current, as on your first `up` or when the current
+  node's directory no longer holds a node, `up` makes its node current.
+- When a working node is current, `up` asks in a terminal whether to switch
+  (yes by default for a node that has just joined, no for one set up before).
+- With `-y` or without a terminal, as in CI, it keeps the current node and
+  prints the `agentiscale context use` command that switches.
+- `up -use` switches and `up -use=false` keeps the current node, whatever the
+  rest.
+- If you switch with `agentiscale context use` while `up` starts its node, `up`
+  keeps your choice and prints the command that switches to its node.
 
 ```sh
-AGENTISCALE_DATA_DIR="/path/to/node data" /absolute/path/to/agentiscale network agent list
+agentiscale context            # the current context's name
+agentiscale context list       # every context; * marks the current one
+agentiscale context use NAME   # switch
+agentiscale context remove NAME
 ```
 
-If the launcher clears the environment, pass `-data-dir` immediately after
-the full subcommand. The command still needs permission to open the node's
+The setting is `client.json` in your agentiscale configuration directory
+(`~/Library/Application Support/agentiscale` on macOS, `~/.config/agentiscale` on
+Linux, even when `XDG_CONFIG_HOME` names another directory, since Codex starts its
+servers without that variable). It records its format's version; an older
+agentiscale refuses a file from a newer one rather than read or write it wrongly.
+A command that cannot read the file, because it is from a newer agentiscale or
+damaged, stops rather than act on the default node, which may not be the one you
+meant; `-data-dir` still names a node, and `client connect` and
+`client disconnect` leave your apps as they are.
+An agent app reads it when it starts its
+agentiscale server, so one that is running keeps its node until you restart it
+(or its server): switching mid-session would send a session's later calls, such
+as waiting for a task it sent, to a node that never sent it. A hosted agent's
+task cannot switch it.
+
+Commands that act on the current node without `-data-dir` say so (`up`, `down`
+and `reset` print `Node: <dir> (the current node, context "<name>")`). If the
+current node's directory no longer holds a node, such as a test node you
+deleted, a plain `agentiscaled up` refuses rather than set up a new node there,
+and commands that find no node say how to switch back with
+`agentiscale context use default`.
+
+Overrides name another node without changing the setting, by its context or by
+its data directory. Every command that takes `-data-dir`, such as `network`,
+`task`, `mcp`, `agent` and `up`, also takes `-context`, and uses the first in this
+list. `runtime check` uses `AGENTISCALE_DATA_DIR` only with `-name`, when the
+directory is a node's; an unnamed check still starts from a new empty directory.
+
+1. The subcommand's `-context NAME` or `-data-dir DIR` flag, for one command (not
+   both).
+2. A nonempty `AGENTISCALE_DATA_DIR`, the absolute path of the node's data
+   directory, for a shell or a process that an integration launches.
+3. A nonempty `AGENTISCALE_CONTEXT`, a context's name, for a shell or a
+   process, as `DOCKER_CONTEXT` does for docker.
+4. The current node.
+
+Prefer a context's name where you can: it stays right when a node moves, and a
+node that is not on this machine, such as a remote one, has no data directory. An
+unknown name in `-context` or `AGENTISCALE_CONTEXT` stops the command rather than
+reach another node; a flag still overrides an unknown `AGENTISCALE_CONTEXT`. `agentiscale context show` prints the context that
+`AGENTISCALE_CONTEXT` selects in this shell.
+
+This command picks a node for a single discovery call.
+
+```sh
+AGENTISCALE_CONTEXT=reviewer /absolute/path/to/agentiscale network agent list
+```
+
+If the launcher clears the environment, pass `-context` or `-data-dir`
+immediately after the full subcommand. The command still needs permission to open the node's
 Unix socket.
 
+`up` and `client connect` add an entry without `-data-dir`, named `agentiscale`,
+which reaches whichever node is current, even when the client already has an
+entry that names the current node's directory, such as one `up` added for a
+second node before it became current, since that one stays on its node when you
+switch. Both then start that node's server and the client lists its tools
+twice: `client connect` says so, and you remove the older entry. `client connect -data-dir <dir>` for a
+node that is not the current one adds an entry that names its directory instead,
+named after it, such as `agentiscale-reviewer`, which stays with that node.
 `client connect`, `client list` and `client disconnect` know which node an
-entry serves from its `-data-dir`, or from an `AGENTISCALE_DATA_DIR` the entry
-sets in its `env`. An entry without `-data-dir` that forwards the variable from
-the client's own environment, such as Codex's `env_vars = ["AGENTISCALE_DATA_DIR"]`,
-may serve any node, so these commands count it as no node's and never remove it.
+entry serves from its `-data-dir` or `-context`, or from an
+`AGENTISCALE_DATA_DIR` or `AGENTISCALE_CONTEXT` the entry sets in its `env`, or
+else as the current node. An entry that sets its own `HOME` reads other client
+settings, so only a `-data-dir` or `AGENTISCALE_DATA_DIR` says its node. An entry without `-data-dir`
+that forwards the variable from the client's own environment, such as Codex's
+`env_vars = ["AGENTISCALE_DATA_DIR"]`, may serve any node, so these commands
+count it as no node's and never remove it.
 
 ## Claude Desktop (macOS)
 
@@ -328,7 +397,8 @@ Customizations view. To try the plugin from a clone instead:
 The plugin's server and the one `up` adds to a client both run
 `agentiscale mcp`, and each reaches its node the same way: the `-data-dir` its
 entry names, or else the `AGENTISCALE_DATA_DIR` the client passes on, or else
-your default data directory. The plugin's entry names none. If both reach the
+your current node. The plugin's entry names none, so it follows
+`agentiscale context use` like the entry `up` adds. If both reach the
 same data directory, remove the entry `up` added, or the client runs that
 server twice. If not, keep the entry and turn the plugin's server off in that
 client.

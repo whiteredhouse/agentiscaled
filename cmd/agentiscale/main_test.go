@@ -73,3 +73,20 @@ func TestTurnRefusesOwnerCommands(t *testing.T) {
 		t.Errorf("version in a turn: %v\n%s", err, out)
 	}
 }
+
+// A command given no -data-dir or -context stops when the node it would
+// reach cannot be told, here from an unknown AGENTISCALE_CONTEXT, rather
+// than reach another node.
+func TestCommandsStopWithoutAKnownNode(t *testing.T) {
+	home := t.TempDir()
+	env := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + home + "/.config", "AGENTISCALE_DATA_DIR=", "AGENTISCALE_CONTEXT=nope"}
+	for _, args := range [][]string{
+		{"mcp"}, {"network", "agent", "list"}, {"network", "agent", "card", "x"}, {"network", "tool", "find", "x"},
+		{"task", "send", "x", "y"}, {"task", "wait", "x"}, {"task", "cancel", "x"},
+	} {
+		out, err := run(t, env, args...)
+		if err == nil || !strings.Contains(out, "AGENTISCALE_CONTEXT=nope") {
+			t.Errorf("%q: %v\n%s", args, err, out)
+		}
+	}
+}

@@ -100,11 +100,15 @@ tasks with that reason, without stopping anything.
 | `agentiscale task wait` | Wait for a task to end or ask a question, and print its answer ([Wait for a task](docs/connect-agents.md#wait-for-a-task)) |
 | `agentiscale task cancel` | Cancel tasks this node sent, so that their agents stop ([Cancel a task](docs/connect-agents.md#cancel-a-task)) |
 | `agentiscale network tool find\|describe\|call` | Find, describe and call the MCP tools that other nodes offer ([Call a remote MCP tool](docs/connect-agents.md#call-a-remote-mcp-tool-from-the-command-line)) |
+| `agentiscale context [list\|use <name>]` | Show or switch the node that `agentiscale` and your agent apps reach ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)) |
 | `agentiscale skill [install]` | Print the agentiscale skill, which teaches Claude Code, Codex and other agents to find and call your network's agents, or install it for them ([Teach your agents to call other agents](docs/connect-agents.md#teach-your-agents-to-call-other-agents)) |
 
 Run `agentiscaled <command> -h` or `agentiscale <command> -h` for its flags.
-Each `agentiscale` command reaches the node of the default data directory, or the one
-that `-data-dir` or `AGENTISCALE_DATA_DIR` names.
+Each `agentiscale` command, and `agentiscale mcp` in your agent apps, reaches the
+current node: the one `agentiscaled up` last brought up, or the one
+`agentiscale context use <name>` chose ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
+`-context` or `-data-dir` names another node for one command, and `AGENTISCALE_CONTEXT`
+or `AGENTISCALE_DATA_DIR` for one shell.
 
 ### Upgrading from a release before `agentiscale`
 
