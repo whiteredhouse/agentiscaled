@@ -190,14 +190,16 @@ var proxyKeys = []string{
 	"NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY",
 }
 
-// protectedUnder keeps the Protect paths that lie under a writable root:
+// protectedUnder keeps the Protect paths that lie at or under a writable
+// root (at the same path the stricter rule wins, so one at the root holds
+// it read-only):
 // the rest are read-only already, and need no placeholder.
 func protectedUnder(protect, write []string) []string {
 	var out []string
 	for _, raw := range protect {
 		p := resolveMissing(raw)
 		for _, w := range write {
-			if p != w && under(p, w) {
+			if under(p, w) {
 				if strings.HasSuffix(raw, "/") {
 					p += "/"
 				}

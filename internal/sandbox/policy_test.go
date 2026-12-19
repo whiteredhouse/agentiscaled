@@ -216,7 +216,7 @@ func TestPolicyCheck(t *testing.T) {
 
 func TestProtectedUnderWriteOnly(t *testing.T) {
 	got := protectedUnder([]string{"/w/.git/config", "/w/.git/hooks/", "/r/.git/config", "/w"}, []string{"/w"})
-	want := []string{"/w/.git/config", "/w/.git/hooks/"}
+	want := []string{"/w/.git/config", "/w/.git/hooks/", "/w"}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,18 +130,37 @@ func (g *gitScan) run(args ...string) ([]byte, int, error) {
 
 // gitDir holds a Git directory's own configuration and the files that
 // lead Git elsewhere.
-func (g *gitScan) gitDir(d string) {
+func (g *gitScan) gitDir(d string) error {
 	for _, n := range []string{"config", "config.worktree", "commondir"} {
 		p := filepath.Join(d, n)
 		// A commondir file that isn't there stays missing: an empty one
 		// would stop Git.
-		if n != "commondir" || exists(p) {
+		there, err := present(p)
+		if err != nil {
+			return err
+		}
+		if n != "commondir" || there {
 			g.add(p)
 		}
 	}
 	g.add(filepath.Join(d, "hooks") + "/")
 	g.add(filepath.Join(d, "info") + "/")
 	g.configs = append(g.configs, filepath.Join(d, "config"), filepath.Join(d, "config.worktree"))
+	return nil
+}
+
+// present says whether path is there; any error but its absence is an
+// error, since what can't be looked at can't be held.
+func present(path string) (bool, error) {
+	_, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	default:
+		return false, fmt.Errorf("sandbox: %w", err)
+	}
 }
 
 // checkout covers the repository whose worktree is dir.
@@ -150,10 +170,10 @@ func (g *gitScan) checkout(dir string, depth int) error {
 	}
 	dotgit := filepath.Join(dir, ".git")
 	fi, err := os.Lstat(dotgit)
-	if errors.Is(err, os.ErrNotExist) {
-		// No repository yet: placeholders keep it from being made.
-		g.gitDir(dotgit)
-		return nil
+	if errors.Is(err, os.ErrNotExist) || (err == nil && heldPlaceholder(dotgit)) {
+		// No repository yet, or only another run's placeholder for one:
+		// placeholders keep it from being made.
+		return g.gitDir(dotgit)
 	} else if err != nil {
 		return fmt.Errorf("sandbox: %w", err)
 	}
@@ -176,8 +196,12 @@ func (g *gitScan) checkout(dir string, depth int) error {
 		roots = append(roots, c)
 	}
 	for _, root := range roots {
-		g.gitDir(root)
-		g.gitDirsUnder(root)
+		if err := g.gitDir(root); err != nil {
+			return err
+		}
+		if err := g.gitDirsUnder(root); err != nil {
+			return err
+		}
 	}
 	// The hooks directory the configuration names, relative to the
 	// worktree's top as Git takes it.
@@ -190,7 +214,11 @@ func (g *gitScan) checkout(dir string, depth int) error {
 	}
 	// Each submodule checkout's own .git, and what it leads to.
 	modules := filepath.Join(dir, ".gitmodules")
-	if exists(modules) {
+	there, err := present(modules)
+	if err != nil {
+		return err
+	}
+	if there {
 		out, code, err := g.run("config", "--file", modules, "--null", "--get-regexp", `^submodule\..+\.path$`)
 		if err != nil && code != 1 {
 			return fmt.Errorf("sandbox: %w", err)
@@ -200,7 +228,11 @@ func (g *gitScan) checkout(dir string, depth int) error {
 			if !under(p, dir) || p == dir {
 				continue
 			}
-			if exists(filepath.Join(p, ".git")) {
+			sub, err := present(filepath.Join(p, ".git"))
+			if err != nil {
+				return err
+			}
+			if sub {
 				if err := g.checkout(p, depth+1); err != nil {
 					return err
 				}
@@ -211,34 +243,61 @@ func (g *gitScan) checkout(dir string, depth int) error {
 }
 
 // gitDirsUnder covers every worktree's and submodule's Git directory under
-// the Git directory root, at any depth of nested submodules.
-func (g *gitScan) gitDirsUnder(root string) {
-	if wts, err := os.ReadDir(filepath.Join(root, "worktrees")); err == nil {
-		for _, wt := range wts {
-			if wt.IsDir() {
-				w := filepath.Join(root, "worktrees", wt.Name())
-				g.add(filepath.Join(w, "config"))
-				g.add(filepath.Join(w, "config.worktree"))
-				g.add(filepath.Join(w, "commondir"))
-				g.configs = append(g.configs, filepath.Join(w, "config.worktree"))
-			}
-		}
+// the Git directory root, at any depth of nested submodules. A directory
+// it can't read is an error.
+func (g *gitScan) gitDirsUnder(root string) error {
+	if err := g.worktrees(root); err != nil {
+		return err
 	}
-	filepath.WalkDir(filepath.Join(root, "modules"), func(p string, d os.DirEntry, err error) error {
-		if err != nil || !d.IsDir() {
+	modules := filepath.Join(root, "modules")
+	err := filepath.WalkDir(modules, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			if p == modules && errors.Is(err, fs.ErrNotExist) {
+				return filepath.SkipDir
+			}
+			return err
+		}
+		if !d.IsDir() {
 			return nil
 		}
 		if d.Name() == "objects" || d.Name() == "refs" || d.Name() == "logs" {
 			return filepath.SkipDir
 		}
-		if exists(filepath.Join(p, "HEAD")) {
-			g.gitDir(p)
-			if exists(filepath.Join(p, "worktrees")) {
-				g.gitDirsUnder(p)
-			}
+		head, err := present(filepath.Join(p, "HEAD"))
+		if err != nil || !head {
+			return err
 		}
-		return nil
+		if err := g.gitDir(p); err != nil {
+			return err
+		}
+		return g.worktrees(p)
 	})
+	if err != nil {
+		return fmt.Errorf("sandbox: Git directories under %s: %w", root, err)
+	}
+	return nil
+}
+
+// worktrees covers the worktrees' Git directories of the Git directory
+// root.
+func (g *gitScan) worktrees(root string) error {
+	wts, err := os.ReadDir(filepath.Join(root, "worktrees"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("sandbox: %w", err)
+	}
+	for _, wt := range wts {
+		if wt.IsDir() {
+			w := filepath.Join(root, "worktrees", wt.Name())
+			g.add(filepath.Join(w, "config"))
+			g.add(filepath.Join(w, "config.worktree"))
+			// A worktree's Git directory has a commondir of its own, and
+			// one made by the run could lead Git to another's
+			// configuration, so a missing one is held too.
+			g.add(filepath.Join(w, "commondir"))
+			g.configs = append(g.configs, filepath.Join(w, "config.worktree"))
+		}
+	}
+	return nil
 }
 
 // includes follows every include.path and includeIf.<condition>.path of
@@ -250,7 +309,11 @@ func (g *gitScan) includes() error {
 	depth := map[string]int{}
 	for i := 0; i < len(g.configs); i++ {
 		c := g.configs[i]
-		if !exists(c) {
+		there, err := present(c)
+		if err != nil {
+			return err
+		}
+		if !there {
 			continue
 		}
 		out, code, err := g.run("config", "--file", c, "--null", "--type=path", "--get-regexp", `^include(if\..*)?\.path$`)

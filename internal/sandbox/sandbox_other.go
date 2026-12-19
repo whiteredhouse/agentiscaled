@@ -27,3 +27,6 @@ func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) { return 
 
 // Credential makes nothing here.
 func Credential() string { return "" }
+
+// heldPlaceholder is false: no placeholders here.
+func heldPlaceholder(string) bool { return false }
