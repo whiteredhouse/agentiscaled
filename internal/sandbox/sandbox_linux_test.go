@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"unsafe"
 
@@ -331,5 +333,179 @@ func TestPlaceholderWithSomethingInItIsKept(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(data, "made-since")); err != nil {
 		t.Errorf("recovery removed what was made in the placeholder since: %v", err)
+	}
+}
+
+// useRegistry makes dir this process's placeholder registry for one test,
+// and leaves none after it.
+func useRegistry(t *testing.T, dir string) {
+	t.Helper()
+	if err := Recover(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		registry.Lock()
+		defer registry.Unlock()
+		if registry.lock != nil {
+			os.Remove(registry.journal)
+			os.Remove(registry.lock.Name())
+			registry.lock.Close()
+		}
+		registry.dir, registry.lock, registry.journal = "", nil, ""
+	})
+}
+
+// lockedAlone says whether something else holds a lock on path.
+func lockedByOthers(t *testing.T, path string) bool {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	return err != nil
+}
+
+// TestEveryMountIsLocked: a run holds a lock on every path it mounts, read
+// only, writable, pinned, protected and denied alike, until it closes.
+func TestEveryMountIsLocked(t *testing.T) {
+	need(t)
+	read, work := realDir(t), realDir(t)
+	for _, d := range []string{filepath.Join(read, "d"), filepath.Join(work, "a", "b")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(work, "a", "b", "config"), "x")
+	p := &Policy{Read: []string{read}, Write: []string{work}, Deny: []string{filepath.Join(read, "d")}, Protect: []string{filepath.Join(work, "a", "b", "config")}}
+	r, err := p.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{read, work, filepath.Join(read, "d"), filepath.Join(work, "a"), filepath.Join(work, "a", "b", "config")}
+	for _, path := range paths {
+		if !lockedByOthers(t, path) {
+			t.Errorf("%s is mounted but not locked", path)
+		}
+	}
+	r.Close()
+	for _, path := range paths {
+		if lockedByOthers(t, path) {
+			t.Errorf("%s still locked after the run closed", path)
+		}
+	}
+}
+
+// TestRecoveryKeepsWhatItCannotRemoveYet: a journal left by a process that
+// ended names a placeholder a run still holds; recovery records it as its
+// own before it deletes the old journal, and removes it once nothing
+// holds it.
+func TestRecoveryKeepsWhatItCannotRemoveYet(t *testing.T) {
+	dir, parent := realDir(t), realDir(t)
+	ph := filepath.Join(parent, "held")
+	if err := os.Mkdir(ph, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := lockShared(ph)
+	if err != nil || holder == nil {
+		t.Fatalf("lock: %v", err)
+	}
+	id, _ := idOf(holder)
+	b, _ := json.Marshal([]journalEntry{{ph, id}})
+	write(t, filepath.Join(dir, "proc-ended.json"), string(b))
+	write(t, filepath.Join(dir, "proc-ended.lock"), "")
+	useRegistry(t, dir)
+	if _, err := os.Lstat(ph); err != nil {
+		t.Fatalf("recovery removed a placeholder a run holds: %v", err)
+	}
+	for _, old := range []string{"proc-ended.json", "proc-ended.lock"} {
+		if _, err := os.Lstat(filepath.Join(dir, old)); err == nil {
+			t.Errorf("%s stayed after recovery", old)
+		}
+	}
+	registry.Lock()
+	entries, err := readJournal(registry.journal)
+	registry.Unlock()
+	if err != nil || len(entries) != 1 || entries[0].Path != ph {
+		t.Fatalf("own journal: %v %v", entries, err)
+	}
+	holder.Close()
+	(&Run{}).unlock()
+	if _, err := os.Lstat(ph); err == nil {
+		t.Error("the placeholder stayed once nothing held it")
+	}
+}
+
+// TestLastRunAnywhereRemovesThePlaceholder: with one registry, a run of
+// this process that joined another process's placeholder removes it when
+// it closes last.
+func TestLastRunAnywhereRemovesThePlaceholder(t *testing.T) {
+	need(t)
+	dir, parent := realDir(t), realDir(t)
+	useRegistry(t, dir)
+	data := filepath.Join(parent, "data")
+	other := helperCmd("hold-placeholder", dir, parent, data, "close")
+	stdin, _ := other.StdinPipe()
+	stdout, _ := other.StdoutPipe()
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if line, _ := bufio.NewReader(stdout).ReadString('\n'); line != "held\n" {
+		stdin.Close()
+		other.Wait()
+		t.Fatalf("other process: %q", line)
+	}
+	mine, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
+	stdin.Close()
+	if werr := other.Wait(); werr != nil || err != nil {
+		t.Fatal(werr, err)
+	}
+	if _, err := os.Lstat(data); err != nil {
+		t.Fatalf("removed under this run: %v", err)
+	}
+	mine.Close()
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the last run to close left the placeholder")
+	}
+}
+
+// TestBusyLockStallsOnlyItsRun: a path whose placeholder is being removed
+// is tried again for lockWait, and other runs prepare meanwhile.
+func TestBusyLockStallsOnlyItsRun(t *testing.T) {
+	need(t)
+	old := lockWait
+	lockWait = time.Second
+	t.Cleanup(func() { lockWait = old })
+	busy, free := realDir(t), realDir(t)
+	f, err := os.Open(busy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	stalled := make(chan error, 1)
+	go func() {
+		r, err := (&Policy{Read: []string{busy}}).Prepare()
+		if err == nil {
+			r.Close()
+		}
+		stalled <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	r, err := (&Policy{Read: []string{free}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	select {
+	case err := <-stalled:
+		t.Fatalf("the busy run ended before the other prepared: %v", err)
+	default:
+	}
+	if err := <-stalled; err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Errorf("busy run: %v", err)
 	}
 }

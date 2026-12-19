@@ -284,10 +284,6 @@ func doubleStarBases(names []string) []string {
 	return out
 }
 
-// heldPlaceholder is false: Seatbelt refuses a missing path itself, so
-// macOS makes no placeholders.
-func heldPlaceholder(string) bool { return false }
-
 func sbplRegex(re string) string {
 	return `#"` + strings.ReplaceAll(re, `"`, `\"`) + `"`
 }

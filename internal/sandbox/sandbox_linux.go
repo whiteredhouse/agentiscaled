@@ -68,6 +68,8 @@ type Run struct {
 	addrs    map[string]string
 	conns    conns
 	cleanup  []func()
+	// locks are the run's shared locks on the paths it mounts.
+	locks []lockedPath
 }
 
 // Addr gives the address the run uses for a Forward target.
@@ -306,6 +308,7 @@ func (p *Policy) Prepare() (*Run, error) {
 // and their writable path bound in place. Only then are placeholders made
 // for the denied and protected paths that are missing.
 func (r *Run) plan(p *Policy, system []string) ([]entry, error) {
+	r.cleanup = append(r.cleanup, r.unlock)
 	base := newRules(p, system, nil)
 	names, err := protectCandidates(p, base)
 	if err != nil {
@@ -339,7 +342,16 @@ func (r *Run) plan(p *Policy, system []string) ([]entry, error) {
 	for _, m := range rs.pins() {
 		rs.set(m, ruleWrite)
 	}
-	return rs.list(), nil
+	list := rs.list()
+	var paths []string
+	for _, e := range list {
+		paths = append(paths, e.path)
+	}
+	// Every path the run mounts, so that none is removed under it.
+	if err := r.lockMounts(paths); err != nil {
+		return nil, err
+	}
+	return list, nil
 }
 
 // Command gives the command that runs argv inside the run's sandbox, with

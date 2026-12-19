@@ -255,3 +255,20 @@ func TestProxyEnvReplacesTheRunsOwn(t *testing.T) {
 		t.Errorf("got %q", env)
 	}
 }
+
+// TestEmptyGitIsNoRepository: an empty .git, such as another process's
+// placeholder, is no repository to Git, so discovery holds the place
+// instead of failing.
+func TestEmptyGitIsNoRepository(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	protect, _ := gitProtection(t, dir, t.TempDir())
+	if !slices.Contains(protect, filepath.Join(dir, ".git", "config")) {
+		t.Errorf("not held: %q", protect)
+	}
+}
