@@ -79,6 +79,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime (sign-in, skills, plugins, MCP servers, settings and permissions); =false uses an isolated read-only configuration in the node's data directory")
 	network := fs.Bool("network", true, networkFlagUsage("-owner-config"))
+	isolation := fs.String("isolation", "", isolationFlagUsage)
 	replace := fs.Bool("replace", false, "Replace the agent of the same name this machine offers, if any, with one set up from these flags alone; it keeps its state, such as its drain and private sign-in. 'agentiscaled agent set' changes only the settings it is given")
 	assumeYes := fs.Bool("y", false, "Ask nothing; take every default")
 	force := fs.Bool("force", false, "With -replace, replace the agent even while it has a task running or waiting for an answer, which the change cancels; and when the node must restart, which stops every agent, restart it even while one has")
@@ -95,6 +96,11 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	}
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if set["isolation"] {
+		if err := checkIsolationLevel(*isolation); err != nil {
+			return err
+		}
+	}
 
 	// Joining is up's job: a sign-in and a new node in the network should
 	// not happen as a side effect of offering an agent. Check before any
@@ -212,6 +218,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 
 	offer.noNetwork = !*network
 	offer.model = *model
+	offer.isolation = *isolation
 	if (offer.runtime == "acp" || offer.acp) && offer.command == "" {
 		if offer.command, offer.args, err = splitACPCommand(*command); err != nil {
 			return err
@@ -372,9 +379,9 @@ func runAgentList(args []string, out io.Writer) error {
 	// wide characters, so the table pads by display width.
 	var table cli.Table
 	if defined {
-		table.Row("NAME", "RUNTIME", "DIRECTORY", "MODEL", "DEFINITION", "STATUS")
+		table.Row("NAME", "RUNTIME", "DIRECTORY", "MODEL", "ISOLATION", "DEFINITION", "STATUS")
 	} else {
-		table.Row("NAME", "RUNTIME", "DIRECTORY", "MODEL", "STATUS")
+		table.Row("NAME", "RUNTIME", "DIRECTORY", "MODEL", "ISOLATION", "STATUS")
 	}
 	now := time.Now()
 	for _, a := range s.Agents {
@@ -388,14 +395,14 @@ func runAgentList(args []string, out io.Writer) error {
 		}
 		model := savedAgentModel(*dataDir, a)
 		if !defined {
-			table.Row(name, a.shownRuntime(), shown(a.Dir), model, status)
+			table.Row(name, a.shownRuntime(), shown(a.Dir), model, a.isolation(), status)
 			continue
 		}
 		def := "-"
 		if a.Definition != "" {
 			def = shown(definitionCopy(*dataDir, a.stateKey(), a.Definition))
 		}
-		table.Row(name, a.shownRuntime(), shown(a.Dir), model, def, status)
+		table.Row(name, a.shownRuntime(), shown(a.Dir), model, a.isolation(), def, status)
 	}
 	_, err = table.WriteTo(out)
 	return err

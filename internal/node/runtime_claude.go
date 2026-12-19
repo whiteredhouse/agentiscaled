@@ -71,13 +71,13 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 	if err != nil {
 		return nil, fmt.Errorf("the Claude Code CLI %q was not found: %w", command, err)
 	}
-	out, err := probe(env, path, "--version")
+	out, err := probe(env, profileDir, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	version := strings.TrimSpace(string(out))
 	log.Printf("claude runtime uses %s", version)
-	help, err := probe(env, path, "--help")
+	help, err := probe(env, profileDir, path, "--help")
 	if err != nil {
 		return nil, fmt.Errorf("%s --help: %w", path, err)
 	}
@@ -101,6 +101,9 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 	} else {
 		if err := os.MkdirAll(config, 0o700); err != nil {
 			return nil, err
+		}
+		if t := osToken(profileDir); t != nil && !claudeSignedIn(path, profileDir, policy, env) {
+			return nil, fmt.Errorf("the agent's Claude Code is not signed in. At -isolation os it signs in with a long-lived token of its own, which the node keeps and gives each run: run\n  %s %s\nand save the token it prints, readable only by you, as\n  %s", shellQuote(path), strings.Join(t.command, " "), shellQuote(tokenPath(profileDir, t)))
 		}
 		if !claudeSignedIn(path, profileDir, policy, env) {
 			return nil, fmt.Errorf("the agent's Claude Code is not signed in. With -agent-owner-config=false it signs in apart from your own Claude Code, so that a remote request cannot reach your Claude Code skills, plugins or settings: run\n  CLAUDE_CONFIG_DIR=%s %s auth login", shellQuote(config), shellQuote(path))
@@ -141,6 +144,11 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	if err != nil {
 		return false
 	}
+	if t := osToken(profileDir); t != nil {
+		if _, err := readToken(profileDir, t); err != nil {
+			return false
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, command, "auth", "status", "--json")
@@ -149,6 +157,12 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), config)
 	}
+	cmd, done, err := sandboxedProbe(ctx, profileDir, cmd)
+	if err != nil {
+		log.Printf("check the Claude Code sign-in: %v", err)
+		return false
+	}
+	defer done()
 	// It may exit non-zero when signed out; the answer is in its output.
 	out, _ := cmd.Output()
 	var status struct {
@@ -173,7 +187,8 @@ func claudeEnvSignedIn(policy agentPolicy) bool {
 
 // claudeLogin is `claude auth login`, Claude Code's own sign-in flow: the
 // owner's own with policy.OwnerConfig, else for the agent's own
-// CLAUDE_CONFIG_DIR, which it creates first.
+// CLAUDE_CONFIG_DIR, which it creates first. An os agent's is instead
+// `claude setup-token`, which prints a long-lived token for it.
 func claudeLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string) {
 	if policy.OwnerConfig {
 		cmd := exec.CommandContext(ctx, command, "auth", "login")
@@ -187,8 +202,16 @@ func claudeLogin(ctx context.Context, command, profileDir string, policy agentPo
 	if err != nil {
 		config = profileDir
 	}
+	env2 := append(withoutEnv(os.Environ(), append([]string{"CLAUDE_CONFIG_DIR"}, claudeEnvCredentials...)), "CLAUDE_CONFIG_DIR="+config)
+	// An os agent signs in with a token, which the owner gives the node
+	// once the command has printed it (wizard.signIn).
+	if t := osToken(profileDir); t != nil {
+		cmd := exec.CommandContext(ctx, command, t.command...)
+		cmd.Env = env2
+		return cmd, shellQuote(command) + " " + strings.Join(t.command, " ")
+	}
 	cmd := exec.CommandContext(ctx, command, "auth", "login")
-	cmd.Env = append(withoutEnv(os.Environ(), append([]string{"CLAUDE_CONFIG_DIR"}, claudeEnvCredentials...)), "CLAUDE_CONFIG_DIR="+config)
+	cmd.Env = env2
 	return cmd, "CLAUDE_CONFIG_DIR=" + shellQuote(config) + " " + shellQuote(command) + " auth login"
 }
 
@@ -350,7 +373,7 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 		args = append(args, "--tools", tools)
 	}
 	if req.Network != nil || req.GitHub != nil {
-		config, allowed, cleanup, err := claudeMCPConfig(req.Network, req.GitHub)
+		config, allowed, cleanup, err := claudeMCPConfig(req.Network, req.GitHub, req.Sandbox)
 		if err != nil {
 			return turnResult{}, err
 		}
@@ -378,9 +401,14 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	args = append(args, r.extra...)
 	cmd := exec.CommandContext(ctx, r.command, args...)
 	cmd.Dir = dir
-	if r.policy.OwnerConfig {
+	switch {
+	case r.policy.OwnerConfig:
 		cmd.Env = r.env.environ(os.Environ())
-	} else {
+	case req.Sandbox != nil:
+		// The task's own copy of the agent's configuration and sign-in
+		// (RT-LVL-8): nothing the run writes there reaches the next task.
+		cmd.Env = claudeEnv(os.Environ(), req.Sandbox.state)
+	default:
 		cmd.Env = claudeEnv(os.Environ(), r.config)
 	}
 	if !dirInstructions {
@@ -408,6 +436,12 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 	}}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
+	if req.Sandbox != nil {
+		var err error
+		if cmd, err = req.Sandbox.command(ctx, cmd); err != nil {
+			return turnResult{}, err
+		}
+	}
 	runErr := newAgentRun(cmd, runStopGrace).Run()
 	stdout.Close()
 	if ctx.Err() != nil {
@@ -555,7 +589,7 @@ func withoutEnv(environ, names []string) []string {
 // in a file of its own outside the run's directory, and names their tools
 // for --allowedTools. cleanup removes the file and revokes the network's
 // bearer.
-func claudeMCPConfig(n *networkAccess, gh *githubAccess) (path string, allowed []string, cleanup func(), err error) {
+func claudeMCPConfig(n *networkAccess, gh *githubAccess, sb *runSandbox) (path string, allowed []string, cleanup func(), err error) {
 	servers := map[string]any{}
 	revoke := func() {}
 	if n != nil {
@@ -565,17 +599,23 @@ func claudeMCPConfig(n *networkAccess, gh *githubAccess) (path string, allowed [
 		}
 		revoke = end
 		servers[networkServerName] = map[string]any{
-			"type": "http", "url": n.URL, "headers": map[string]string{"Authorization": "Bearer " + bearer},
+			"type": "http", "url": sb.url(n.URL), "headers": map[string]string{"Authorization": "Bearer " + bearer},
 		}
 		allowed = append(allowed, "mcp__"+networkServerName)
 	}
 	if gh != nil {
 		servers[githubServerName] = map[string]any{
-			"type": "http", "url": gh.URL, "headers": map[string]string{"Authorization": "Bearer " + gh.Token},
+			"type": "http", "url": sb.url(gh.URL), "headers": map[string]string{"Authorization": "Bearer " + gh.Token},
 		}
 		allowed = append(allowed, "mcp__"+githubServerName)
 	}
-	dir, err := os.MkdirTemp("", "agentiscale-claude-")
+	// In the run's own temporary folder when it has a sandbox, where the
+	// run can read it.
+	tmp := ""
+	if sb != nil {
+		tmp = sb.tmp
+	}
+	dir, err := os.MkdirTemp(tmp, "agentiscale-claude-")
 	if err != nil {
 		revoke()
 		return "", nil, nil, err

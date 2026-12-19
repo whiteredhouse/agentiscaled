@@ -91,7 +91,7 @@ configures it, holds only the commands the CLI starts, while the CLI's process,
 its file tools and its own requests stay outside, so it never makes `os` on its
 own; inside the node's sandbox it may stay on as a second layer for the
 commands, where the system allows one. A runtime whose CLI the node can't run
-inside its sandbox is refused `os` (RT-LVL-1); the status table says which.
+inside its sandbox is refused `os` (RT-LVL-1); the status by platform says which.
 
 The level and `-owner-config`, which says whose settings and sign-in the agent
 uses, go together like this:
@@ -186,28 +186,29 @@ these rules: Yes in the status table. Partly is not enough, since these
 rules keep what strangers write from reaching what you have, and a part met
 is a way in. The code keeps
 one record of the rules each runtime meets (`runtimeRules` in
-`internal/node/runtime_rules.go`) and of the rules each feature needs
-(`channelRules`), and turns a feature on from them, never from a runtime's
-name. A test (`internal/node/standard_test.go`) checks that record against
+`internal/node/runtime_rules.go`, and `platformRules` for the level rules on
+each system) and of the rules each feature needs (`channelRules`), and turns a
+feature on from them, never from a runtime's name. A test (`internal/node/standard_test.go`) checks that record against
 the status table, and the lists below against the code. A runtime that
 comes to meet a feature's rules gets the feature by updating its row and
 its entry, with nothing else to change.
 
 Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below, which holds the read-only runs the node gives them, as RT-CFG-6 and RT-CFG-7 ask: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
 
-Channel tasks need enforced read-only execution and whole-process isolation
-(`os` or `vm`) on every runtime and platform that takes them. The level rules
-join the lists below in the same change that lets the node meet them, together
-with a status column for each platform and the node's check of it, so that no
-runtime loses its channels before one can meet them.
+Channel tasks also need enforced read-only execution and whole-process
+isolation: the agent runs at `os` or `vm`, and its runtime meets the level
+rules in each channel's list on the system the node runs on, as the status by
+platform says. On a system where it doesn't, the agent takes no channel's
+events there. An agent at `none` takes none anywhere.
 
-- **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
-- **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
+- **Slack events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-LVL-1, RT-LVL-2, RT-LVL-3, RT-LVL-4, RT-LVL-5 and RT-LVL-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
+- **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8, RT-NET-5, RT-LVL-1, RT-LVL-2, RT-LVL-3, RT-LVL-4, RT-LVL-5 and RT-LVL-7. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
 
 ## Status
 
-Where each runtime stands. Update this table in the pull request that changes
-it.
+Where each runtime stands on the rules other than the isolation levels, which
+the status by platform gives. Update these tables in the pull request that
+changes them.
 
 | ID | codex | claude | agy | opencode | grok | acp |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -227,14 +228,6 @@ it.
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Partly: only with `-owner-config=false`, whose settings deny reads of the data folder | Not checked | Not checked | Up to the agent |
-| RT-LVL-1 | No: on macOS `os` is refused until Codex is checked inside the node's sandbox | No | No | No | No | No |
-| RT-LVL-2 | No | No | No | No | No: Grok Build 2 hands headless turns to a background service started outside the run | Up to the agent |
-| RT-LVL-3 | No | No | No | No | No | Up to the agent |
-| RT-LVL-4 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
-| RT-LVL-5 | No | No | No | No | No | Up to the agent |
-| RT-LVL-6 | No | No | No | No | No | No |
-| RT-LVL-7 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
-| RT-LVL-8 | No | No | No | No | No | No |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
@@ -257,3 +250,21 @@ definition that asks for read-only runs with the owner's configuration is only
 passed on to the CLI: Codex then runs its read-only sandbox, which reads the
 whole disk, with the owner's web search and MCP servers, so such a run meets
 neither rule.
+
+## Status by platform
+
+The isolation levels are held by the node's sandbox, which differs from one
+system to another, so where each runtime stands on the RT-LVL rules is given
+for each platform. RT-LVL-1 is met by refusing a level the node can't hold as
+well as by holding it.
+
+| ID | codex Linux | codex macOS | claude Linux | claude macOS | agy Linux | agy macOS | opencode Linux | opencode macOS | grok Linux | grok macOS | acp Linux | acp macOS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| RT-LVL-1 | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| RT-LVL-2 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused; Grok Build 2 hands headless turns to a background service started outside the run | No: `os` is refused; Grok Build 2 hands headless turns to a background service started outside the run | No: `os` is refused | No: `os` is refused |
+| RT-LVL-3 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-4 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-5 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-6 | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused |
+| RT-LVL-7 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-8 | Partly: a task's state starts as a copy of the profile's sign-in, which the run can change for that task's later turns; the sign-in is kept in the profile, not apart from it; a sign-in refreshed in a run is copied back only with a new ID token OpenAI signed for the same account | Partly: a task's state starts as a copy of the profile's sign-in, which the run can change for that task's later turns; the sign-in is kept in the profile, not apart from it; a sign-in refreshed in a run is copied back only with a new ID token OpenAI signed for the same account; the commands Codex runs share the node's sandbox with it and can read that copy | Partly: a task's state starts as a copy of the profile's settings, which the run can change for that task's later turns; the sign-in is a long-lived token the node keeps apart from the profile and gives each run, which never refreshes it | Partly: a task's state starts as a copy of the profile's settings, which the run can change for that task's later turns; the sign-in is a long-lived token the node keeps apart from the profile and gives each run, which never refreshes it | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |

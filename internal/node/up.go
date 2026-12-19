@@ -567,6 +567,11 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	if !savedEnv {
 		a.Env = agentOwnerEnv(a.Runtime, a.policy())
 	}
+	// An agent this node can't hold at its level is refused before it is
+	// saved; one saved earlier refuses its tasks instead (newAgent).
+	if err := agentIsolationError(a); err != nil {
+		return err
+	}
 	if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
 		return err
 	}

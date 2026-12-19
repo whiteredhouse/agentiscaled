@@ -1,0 +1,833 @@
+package node
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/egress"
+	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
+)
+
+// The isolation levels of the runtime standard (RT-LVL-1): what enforces
+// the boundary around an agent's runs.
+const (
+	// isolationNone runs the agent as its owner would run its CLI.
+	isolationNone = "none"
+	// isolationOS runs the agent's whole CLI, and everything it starts, in
+	// a sandbox the node makes for each run (internal/sandbox), reaching
+	// the network only through the node's proxy (internal/egress).
+	isolationOS = "os"
+	// isolationVM runs each agent in a microVM of its own.
+	isolationVM = "vm"
+)
+
+// isolationFlagUsage documents -isolation of agent add and agent set.
+const isolationFlagUsage = "Isolation level of the agent's runs: none runs its CLI as you would run it; os runs the whole CLI, and everything it starts, in a sandbox the node makes for each run, which reaches the network only through the node's proxy and needs -owner-config=false; vm runs the agent in a microVM of its own (default: os with -owner-config=false, none with your own configuration)"
+
+// checkIsolationLevel checks a level given to -isolation.
+func checkIsolationLevel(level string) error {
+	switch level {
+	case isolationNone, isolationOS, isolationVM:
+		return nil
+	}
+	return fmt.Errorf("-isolation %q: use none, os or vm", level)
+}
+
+// checkIsolation is isolationRefusal; tests that add agents but run none of
+// their turns replace it, so that they pass on every platform.
+var checkIsolation = isolationRefusal
+
+// agentIsolationError is checkIsolation for agent a, naming it, or nil.
+func agentIsolationError(a agentConfig) error {
+	if err := checkIsolation(a); err != nil {
+		return fmt.Errorf("agent %s can't run at -isolation %s: %w", caller.QuotedAgentName(a.effectiveName()), a.isolation(), err)
+	}
+	return nil
+}
+
+// isolation is the agent's level: the one its owner chose, else os for an
+// agent with its own configuration and none for one with the owner's.
+func (a agentConfig) isolation() string {
+	if a.Isolation != "" {
+		return a.Isolation
+	}
+	if a.policy().OwnerConfig {
+		return isolationNone
+	}
+	return isolationOS
+}
+
+// isolationManifest is what the node needs to hold a runtime's whole CLI in
+// its sandbox: what the run reaches, which of the CLI's state it keeps per
+// task, and the variables of the runtime's own it passes on.
+type isolationManifest struct {
+	// platforms are the systems (GOOS) where the node holds the runtime
+	// at os, each one checked by its tests. The runtime standard's status
+	// table says the same for each platform.
+	platforms []string
+	// providerHosts are the model provider's endpoints, which every run
+	// reaches through the proxy (RT-LVL-5).
+	providerHosts []string
+	// stateFiles are the files of the agent's profile a task's state
+	// starts from: its configuration and sign-in (RT-LVL-8). Everything
+	// else the CLI writes there during the task stays in the task's copy.
+	stateFiles []string
+	// env names the runtime's own variables that pass into the run, of
+	// those the runtime sets.
+	env []string
+	// fixedEnv are variables every run of the runtime gets.
+	fixedEnv []string
+	// tmpEnv name variables set to the run's temporary folder.
+	tmpEnv []string
+	// nestedOn are the systems where the CLI starts a sandbox of its own
+	// for the commands it runs inside the node's (sandbox.Policy.Nested).
+	nestedOn []string
+	// homeEnv is the variable that locates the CLI's configuration and
+	// sign-in, which a run's and a check's copy of the profile replaces.
+	homeEnv string
+	// install is what the CLI at exe reads besides itself, such as the
+	// files of its install, or nil.
+	install func(exe string) []string
+	// token, for a runtime that signs in at os with a long-lived token,
+	// is the file in the agent's state directory the node keeps it in,
+	// apart from the profile a task copies, and the variable each run and
+	// check gets it in. A token is never refreshed, so no task's run can
+	// spend the sign-in of the agent's next task.
+	token *tokenSignIn
+	// keepSignIn, for a runtime whose sign-in refreshes in a run, copies
+	// a refreshed one from a task's state back to the profile once it is
+	// checked, so that the agent's next task doesn't start from a spent
+	// one (RT-LVL-8).
+	keepSignIn func(ctx context.Context, profile, state string) error
+}
+
+// tokenSignIn is where an os agent's sign-in token is kept and passed
+// (isolationManifest.token).
+type tokenSignIn struct {
+	file, env string
+	// command is the CLI's own command that makes a token, which the
+	// owner runs to sign the agent in.
+	command []string
+}
+
+// isolationManifests are the runtimes the node can hold at os. A runtime
+// without one is refused os everywhere.
+var isolationManifests = map[string]isolationManifest{
+	"claude": {
+		platforms:     []string{"linux", "darwin"},
+		providerHosts: []string{"api.anthropic.com", "claude.ai", "platform.claude.com"},
+		// No .credentials.json, and on macOS no Keychain item, which a
+		// run would refresh: the agent's sign-in is its token.
+		stateFiles: []string{".claude.json", "settings.json"},
+		token:      &tokenSignIn{file: "claude-token", env: "CLAUDE_CODE_OAUTH_TOKEN", command: []string{"setup-token"}},
+		env:        []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"},
+		// No telemetry or update checks: they would only be refused.
+		fixedEnv: []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"},
+		tmpEnv:   []string{"CLAUDE_CODE_TMPDIR"},
+		homeEnv:  "CLAUDE_CONFIG_DIR",
+	},
+	"codex": {
+		platforms: []string{"linux", "darwin"},
+		// The API, ChatGPT's Codex backend for a ChatGPT sign-in, and
+		// the sign-in's refresh.
+		providerHosts: []string{"api.openai.com", "chatgpt.com", "auth.openai.com"},
+		// Its configuration is ignored (--ignore-user-config): the
+		// sign-in alone.
+		stateFiles: []string{"auth.json"},
+		env:        []string{"CODEX_HOME", networkTokenEnv, githubTokenEnv},
+		// On Linux Codex holds the commands it runs in its own
+		// bubblewrap sandbox, read-only, inside the node's. macOS lets
+		// a sandboxed process start no other sandbox, so there the
+		// node's is the only layer, for Codex and its commands alike.
+		nestedOn:   []string{"linux"},
+		homeEnv:    "CODEX_HOME",
+		keepSignIn: keepCodexSignIn,
+		install: func(exe string) []string {
+			if dir := codexInstallDir(exe); dir != "" {
+				return []string{dir}
+			}
+			return nil
+		},
+	},
+}
+
+// sandboxAvailable says whether the node's sandbox can start here; tests
+// replace it.
+var sandboxAvailable = sandbox.Available
+
+// isolationRefusal says why agent a can't run at its level on this
+// machine, and how to fix it, or nil when it can. The node checks it when
+// an agent is added or changed, when it starts the agent and before each
+// turn (RT-LVL-1): an agent never runs at a lower level than its own.
+func isolationRefusal(a agentConfig) error {
+	level := a.isolation()
+	switch level {
+	case isolationNone:
+		return nil
+	case isolationVM:
+		return errors.New("this node can't run an agent at -isolation vm yet: use -isolation os or none")
+	case isolationOS:
+	default:
+		return fmt.Errorf("unknown isolation level %q (have none, os, vm)", level)
+	}
+	if a.policy().OwnerConfig {
+		return errors.New("-isolation os needs the agent's own configuration: a run in the sandbox would write yours, which runs outside it later. Use -owner-config=false, or -isolation none")
+	}
+	if a.runsACP() {
+		return fmt.Errorf("this node can't hold an ACP agent's whole process in its sandbox yet: use -isolation none, which runs it without the sandbox")
+	}
+	m, ok := isolationManifests[a.Runtime]
+	if !ok || !slices.Contains(m.platforms, levelSystem) {
+		return fmt.Errorf("this node can't hold %s's whole process in its sandbox on %s yet: use -isolation none, which runs it without the sandbox", a.Runtime, levelSystem)
+	}
+	if err := sandboxAvailable(); err != nil {
+		return fmt.Errorf("-isolation os: %w; or use -isolation none, which runs the agent without the sandbox", err)
+	}
+	return nil
+}
+
+// A sandboxedRuntime runs its turns through taskRequest.Sandbox when it is
+// set. Only such a runtime runs at os.
+type sandboxedRuntime interface {
+	// sandboxReads are what its CLI reads besides its own file, such as
+	// the files of its install.
+	sandboxReads() []string
+}
+
+func (*claudeRuntime) sandboxReads() []string { return nil }
+
+// sandboxReads is Codex's install, whose bubblewrap and helpers it starts.
+func (r *codexRuntime) sandboxReads() []string {
+	exe, _ := r.executable()
+	return isolationManifests["codex"].install(exe)
+}
+
+// agentIsolation is an os agent's sandbox setup: what each run of it is
+// made from, and the state each of its tasks keeps.
+type agentIsolation struct {
+	agent    agentConfig
+	manifest isolationManifest
+	dataDir  string
+	// profile is the agent's profile, the configuration and sign-in the
+	// node keeps; tasks is where its tasks' state goes.
+	profile, tasks string
+	// forwards are more of the node's loopback addresses its runs reach,
+	// for tests: a stand-in model.
+	forwards []string
+
+	mu     sync.Mutex
+	states map[a2a.TaskID]string
+	// signIn orders the copy-backs of a refreshed sign-in (afterRun).
+	signIn sync.Mutex
+}
+
+// recovered keeps sandbox.Recover to once per data folder in this
+// process.
+var recovered sync.Map
+
+// recoverPlaceholders records this process's sandbox placeholders under
+// dataDir, and removes those a node or command that ended without closing
+// its runs left, before the first run here.
+func recoverPlaceholders(dataDir string) {
+	if _, done := recovered.LoadOrStore(dataDir, true); done {
+		return
+	}
+	if err := sandbox.Recover(filepath.Join(dataDir, "sandbox")); err != nil {
+		log.Print(err)
+	}
+}
+
+func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
+	recoverPlaceholders(dataDir)
+	state := agentStateDir(dataDir, a.stateKey())
+	iso := &agentIsolation{
+		agent:    a,
+		manifest: isolationManifests[a.Runtime],
+		dataDir:  dataDir,
+		profile:  agentProfileDir(dataDir, a.stateKey()),
+		tasks:    filepath.Join(state, "tasks"),
+		states:   map[a2a.TaskID]string{},
+	}
+	// Tasks of the node's last run ended with it.
+	os.RemoveAll(iso.tasks)
+	return iso
+}
+
+// taskState is the task's copy of the agent's state, made at its first
+// turn from the profile's state files and kept for its later turns: the
+// CLI's sessions, caches and any change to its settings stay in it, and
+// go with it when the task ends (endTask).
+func (iso *agentIsolation) taskState(task a2a.TaskID) (string, error) {
+	iso.mu.Lock()
+	defer iso.mu.Unlock()
+	if d, ok := iso.states[task]; ok {
+		return d, nil
+	}
+	d := filepath.Join(iso.tasks, fmt.Sprintf("%x", sha256.Sum256([]byte(task)))[:32])
+	if err := os.MkdirAll(d, 0o700); err != nil {
+		return "", err
+	}
+	for _, name := range iso.manifest.stateFiles {
+		if err := copyRegular(filepath.Join(iso.profile, name), filepath.Join(d, name)); err != nil {
+			os.RemoveAll(d)
+			return "", fmt.Errorf("the task's copy of the agent's %s: %w", name, err)
+		}
+	}
+	iso.states[task] = d
+	return d, nil
+}
+
+// afterRun keeps what a run of the task refreshed of the agent's sign-in
+// (isolationManifest.keepSignIn).
+func (iso *agentIsolation) afterRun(task a2a.TaskID) {
+	if iso == nil || iso.manifest.keepSignIn == nil {
+		return
+	}
+	iso.mu.Lock()
+	d, ok := iso.states[task]
+	iso.mu.Unlock()
+	if !ok {
+		return
+	}
+	// One task's copy-back at a time: each compares against the profile
+	// the last one left.
+	iso.signIn.Lock()
+	defer iso.signIn.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := iso.manifest.keepSignIn(ctx, iso.profile, d); err != nil {
+		log.Printf("agent %s: %v", iso.agent.Name, err)
+	}
+}
+
+// endTask deletes the task's state.
+func (iso *agentIsolation) endTask(task a2a.TaskID) {
+	iso.mu.Lock()
+	d, ok := iso.states[task]
+	delete(iso.states, task)
+	iso.mu.Unlock()
+	if ok {
+		os.RemoveAll(d)
+	}
+}
+
+// maxStateFile bounds a profile file a task's state copies.
+const maxStateFile = 16 << 20
+
+// copyRegular copies the regular file src, not following a link, to dst;
+// a src that isn't there is no error.
+func copyRegular(src, dst string) error {
+	fi, err := os.Lstat(src)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
+	if fi.Size() > maxStateFile {
+		return fmt.Errorf("%s is over %d bytes", src, maxStateFile)
+	}
+	in, err := openNoFollow(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, io.LimitReader(in, maxStateFile)); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// openNoFollow opens the regular file at path for reading, refusing a
+// link in its last part and never waiting on a pipe.
+func openNoFollow(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return f, nil
+}
+
+// runSandbox is one run's sandbox: its policy made into a sandbox, its
+// endpoint on the node's proxy, and its temporary folder. A runtime makes
+// its run's processes with command, and gives the run the node's servers
+// at the addresses url gives.
+type runSandbox struct {
+	run      *sandbox.Run
+	endpoint *egress.Endpoint
+	// tmp is the run's temporary folder, state the task's state.
+	tmp, state string
+	exe        string
+	manifest   isolationManifest
+	extraEnv   []string
+	// nested is whether the CLI keeps a sandbox of its own inside this
+	// one (isolationManifest.nestedOn).
+	nested bool
+}
+
+// egressProxy is the node's one proxy, which every run's endpoint shares.
+var egressProxy = sync.OnceValue(func() *egress.Proxy {
+	p := &egress.Proxy{Log: func(d egress.Decision) {
+		if !d.Allowed {
+			log.Printf("egress: %s", d)
+		}
+	}}
+	// The node's own way out, when it has one.
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+		if v := os.Getenv(k); v != "" {
+			if u, err := url.Parse(v); err == nil && u.Host != "" {
+				p.Upstream = u
+				break
+			}
+		}
+	}
+	return p
+})
+
+// sandboxFor makes the sandbox of one run of a turn in dir, or nothing for
+// an agent at none. A runtime that can't run in it, a machine that can't
+// make it, or anything missing fails the turn before its prompt
+// (RT-LVL-1).
+func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequest) (*runSandbox, error) {
+	if s.isolationErr != nil {
+		return nil, s.isolationErr
+	}
+	iso := s.isolation
+	if iso == nil {
+		return nil, nil
+	}
+	srt, ok := s.rt.(sandboxedRuntime)
+	if !ok {
+		return nil, fmt.Errorf("the %s runtime can't run in the node's sandbox", iso.agent.Runtime)
+	}
+	if err := isolationRefusal(iso.agent); err != nil {
+		return nil, err
+	}
+	exe, err := s.cliPath()
+	if err != nil {
+		return nil, err
+	}
+	state, err := iso.taskState(a2a.TaskID(req.Task))
+	if err != nil {
+		return nil, err
+	}
+	tmp, err := os.MkdirTemp("", "agentiscale-run-")
+	if err != nil {
+		return nil, err
+	}
+	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
+		os.RemoveAll(tmp)
+		return nil, err
+	}
+	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: slices.Contains(iso.manifest.nestedOn, goruntime.GOOS)}
+	ok = false
+	defer func() {
+		if !ok {
+			rs.close()
+		}
+	}()
+	forward := slices.Clone(iso.forwards)
+	for _, u := range []string{networkURL(req.Network), githubURL(req.GitHub)} {
+		if h := loopbackHost(u); h != "" {
+			forward = append(forward, h)
+		}
+	}
+	read := append([]string{dir, exe}, srt.sandboxReads()...)
+	for _, k := range []string{"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"} {
+		if v := os.Getenv(k); v != "" {
+			read = append(read, v)
+			rs.extraEnv = append(rs.extraEnv, k+"="+v)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	// Both are named as directories, so that a missing one is held by a
+	// placeholder rather than refused.
+	deny := []string{iso.dataDir + "/"}
+	if home != "" {
+		deny = append(deny, filepath.Join(home, ".ssh")+"/")
+	}
+	grant := egress.Grant{
+		Run:   uuid.NewString(),
+		Agent: string(s.name),
+		Task:  req.Task,
+		// A read-only run reaches its provider and the node's servers
+		// for it only (RT-LVL-5).
+		Allow:      iso.manifest.providerHosts,
+		Credential: sandbox.Credential(),
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		grant.Deadline = dl
+	}
+	var serveErr error
+	policy := &sandbox.Policy{
+		// Every run at os is read-only (RT-CFG-6): its directory is
+		// mounted read-only, and it writes only its temporary folder and
+		// its task's state (RT-LVL-3).
+		Read:   read,
+		Write:  []string{tmp, state},
+		Deny:   deny,
+		Dir:    dir,
+		Nested: rs.nested,
+		Network: &sandbox.Network{
+			Proxy: func(ln net.Listener) {
+				rs.endpoint, serveErr = egressProxy().Serve(ln, grant)
+			},
+			Credential: grant.Credential,
+			Forward:    forward,
+		},
+	}
+	if rs.run, err = policy.Prepare(); err != nil {
+		return nil, err
+	}
+	if serveErr != nil {
+		return nil, serveErr
+	}
+	if t := iso.manifest.token; t != nil {
+		token, err := readToken(iso.profile, t)
+		if err != nil {
+			return nil, err
+		}
+		rs.extraEnv = append(rs.extraEnv, t.env+"="+token)
+	}
+	ok = true
+	return rs, nil
+}
+
+// maxToken bounds a sign-in token file.
+const maxToken = 4 << 10
+
+// tokenPath is the file an os agent whose profile is profileDir keeps its
+// sign-in token in (isolationManifest.token): in its state directory, next
+// to the profile, never in a run's or a check's copy.
+func tokenPath(profileDir string, t *tokenSignIn) string {
+	return filepath.Join(filepath.Dir(profileDir), t.file)
+}
+
+// errNoToken is readToken's answer for an agent not signed in.
+var errNoToken = errors.New("the agent has no sign-in token")
+
+// readToken is the os agent's sign-in token: one line of a regular file,
+// not followed through a link.
+func readToken(profileDir string, t *tokenSignIn) (string, error) {
+	path := tokenPath(profileDir, t)
+	f, err := openNoFollow(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%w: sign it in again", errNoToken)
+	}
+	if err != nil {
+		return "", fmt.Errorf("the agent's sign-in token %s: %w", path, err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxToken+1))
+	if err != nil {
+		return "", fmt.Errorf("the agent's sign-in token %s: %w", path, err)
+	}
+	token := strings.TrimSpace(string(b))
+	if len(b) > maxToken || token == "" || strings.ContainsAny(token, "\x00\r\n") {
+		return "", fmt.Errorf("the agent's sign-in token %s is not one line of a token: sign it in again", path)
+	}
+	return token, nil
+}
+
+// writeToken keeps token as the os agent's sign-in token, readable only by
+// the node's user, in place of any before it.
+func writeToken(profileDir string, t *tokenSignIn, token string) error {
+	token = strings.TrimSpace(token)
+	if token == "" || len(token) > maxToken || strings.ContainsAny(token, "\x00\r\n") {
+		return errors.New("that is not a token")
+	}
+	path := tokenPath(profileDir, t)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+t.file+"-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.WriteString(token + "\n"); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// osToken is the token sign-in of the os agent whose profile is profileDir,
+// or nil for an agent that doesn't sign in so (registerProbes).
+func osToken(profileDir string) *tokenSignIn {
+	v, ok := probeSandboxes.Load(profileDir)
+	if !ok {
+		return nil
+	}
+	return v.(*probeSandbox).manifest.token
+}
+
+// cliPath is the agent's CLI, resolved once to the file it is, so that
+// only that file runs: a link on the way could be one the run changed.
+func (s *agentService) cliPath() (string, error) {
+	c, ok := s.rt.(interface{ cli() string })
+	if !ok {
+		return "", errors.New("the runtime names no CLI")
+	}
+	p, err := filepath.Abs(c.cli())
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(p)
+}
+
+func (r *claudeRuntime) cli() string { return r.command }
+
+func (r *codexRuntime) cli() string {
+	exe, _ := r.executable()
+	return exe
+}
+
+func networkURL(n *networkAccess) string {
+	if n == nil {
+		return ""
+	}
+	return n.URL
+}
+
+func githubURL(g *githubAccess) string {
+	if g == nil {
+		return ""
+	}
+	return g.URL
+}
+
+// loopbackHost is the host:port of an http URL on the node's loopback,
+// "" for any other.
+func loopbackHost(u string) string {
+	p, err := url.Parse(u)
+	if err != nil || p.Scheme != "http" {
+		return ""
+	}
+	if ip := net.ParseIP(p.Hostname()); ip == nil || !ip.IsLoopback() || p.Port() == "" {
+		return ""
+	}
+	return p.Host
+}
+
+// url is u as the run reaches it: a node server made for the run, at its
+// forward's address inside the sandbox.
+func (rs *runSandbox) url(u string) string {
+	h := loopbackHost(u)
+	if rs == nil || h == "" {
+		return u
+	}
+	inside := rs.run.Addr(h)
+	if inside == "" {
+		return u
+	}
+	p, _ := url.Parse(u)
+	p.Host = inside
+	return p.String()
+}
+
+// coreEnv are the variables of the node's own a run keeps (RT-LVL-4).
+var coreEnv = []string{"USER", "LOGNAME", "LANG", "TERM", "TZ"}
+
+// env is the whole environment of a process of the run: the core
+// variables, the runtime's own from want (the environment the runtime
+// made for its CLI), and the run's own: its home and temporary folder
+// (the task's state and the run's folder) and, from the sandbox, its proxy.
+// Nothing else of the node's environment, or of want, gets in.
+func (rs *runSandbox) env(want []string) []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(coreEnv, k) || strings.HasPrefix(k, "LC_") {
+			env = append(env, kv)
+		}
+	}
+	for _, kv := range want {
+		k, _, _ := strings.Cut(kv, "=")
+		if slices.Contains(rs.manifest.env, k) {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, rs.manifest.fixedEnv...)
+	env = append(env, rs.extraEnv...)
+	for _, k := range rs.manifest.tmpEnv {
+		env = append(env, k+"="+rs.tmp)
+	}
+	return append(env,
+		// What the node's own commands check to act for a turn, not
+		// as the owner (caller.InTurn).
+		caller.AgentRunEnv+"=1",
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME="+rs.state,
+		"TMPDIR="+rs.tmp,
+		"SHELL=/bin/sh",
+	)
+}
+
+// command makes cmd into the same command inside the run's sandbox: its
+// program must be the agent's CLI, and its environment is made anew
+// (env). Its input, output, directory and context stay cmd's.
+func (rs *runSandbox) command(ctx context.Context, cmd *exec.Cmd) (*exec.Cmd, error) {
+	path, err := filepath.EvalSymlinks(cmd.Path)
+	if err != nil || path != rs.exe {
+		return nil, fmt.Errorf("the run may start only the agent's CLI %s, not %s", rs.exe, cmd.Path)
+	}
+	inner, err := rs.run.Command(rs.env(cmd.Env), append([]string{rs.exe}, cmd.Args[1:]...)...)
+	if err != nil {
+		return nil, err
+	}
+	out := exec.CommandContext(ctx, inner.Path, inner.Args[1:]...)
+	out.Env = inner.Env
+	out.Dir = cmd.Dir
+	out.Stdin, out.Stdout, out.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
+	return out, nil
+}
+
+// close ends the run's hold on the node: its proxy endpoint and every
+// connection under it, its forwards and its temporary folder.
+func (rs *runSandbox) close() {
+	if rs == nil {
+		return
+	}
+	if rs.endpoint != nil {
+		rs.endpoint.Revoke()
+	}
+	if rs.run != nil {
+		rs.run.Close()
+	}
+	os.RemoveAll(rs.tmp)
+}
+
+// The node's checks of an os agent's CLI, its version and sign-in, run in
+// a sandbox too (RT-LVL-2): the CLI's file, resolved once, with a copy of
+// the agent's profile it may change, no network, and nothing else of the
+// home folder. newRuntime registers the agent by its profile, where the
+// runtime's checks find it (sandboxedProbe).
+var probeSandboxes sync.Map // profile directory -> *probeSandbox
+
+type probeSandbox struct {
+	manifest isolationManifest
+	dataDir  string
+	profile  string
+}
+
+// registerProbes makes the checks of agent a's CLI run in its sandbox, or
+// undoes that when a doesn't run at os.
+func registerProbes(a agentConfig, dataDir string) {
+	profile := agentProfileDir(dataDir, a.stateKey())
+	if a.isolation() != isolationOS || checkIsolation(a) != nil {
+		probeSandboxes.Delete(profile)
+		return
+	}
+	recoverPlaceholders(dataDir)
+	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile})
+}
+
+// sandboxedProbe is cmd, bound by ctx, a check of the CLI of the agent whose profile is
+// profileDir, made to run in the node's sandbox when that agent runs at
+// os, and a function that ends the sandbox once cmd has. Otherwise it is
+// cmd unchanged.
+func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exec.Cmd, func(), error) {
+	v, ok := probeSandboxes.Load(profileDir)
+	if !ok {
+		return cmd, func() {}, nil
+	}
+	ps := v.(*probeSandbox)
+	exe, err := filepath.EvalSymlinks(cmd.Path)
+	if err != nil {
+		return nil, nil, err
+	}
+	tmp, err := os.MkdirTemp("", "agentiscale-check-")
+	if err != nil {
+		return nil, nil, err
+	}
+	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
+		os.RemoveAll(tmp)
+		return nil, nil, err
+	}
+	state := filepath.Join(tmp, "state")
+	if err := os.Mkdir(state, 0o700); err != nil {
+		os.RemoveAll(tmp)
+		return nil, nil, err
+	}
+	for _, name := range ps.manifest.stateFiles {
+		if err := copyRegular(filepath.Join(ps.profile, name), filepath.Join(state, name)); err != nil {
+			os.RemoveAll(tmp)
+			return nil, nil, fmt.Errorf("the check's copy of the agent's %s: %w", name, err)
+		}
+	}
+	read := []string{exe}
+	if ps.manifest.install != nil {
+		read = append(read, ps.manifest.install(exe)...)
+	}
+	deny := []string{ps.dataDir + "/"}
+	if home, _ := os.UserHomeDir(); home != "" {
+		deny = append(deny, filepath.Join(home, ".ssh")+"/")
+	}
+	policy := &sandbox.Policy{Read: read, Write: []string{tmp}, Deny: deny, Dir: tmp,
+		Nested: slices.Contains(ps.manifest.nestedOn, goruntime.GOOS)}
+	run, err := policy.Prepare()
+	if err != nil {
+		os.RemoveAll(tmp)
+		return nil, nil, err
+	}
+	done := func() {
+		run.Close()
+		os.RemoveAll(tmp)
+	}
+	rs := &runSandbox{run: run, tmp: tmp, state: state, exe: exe, manifest: ps.manifest}
+	// A check of an agent not signed in yet goes without its token, and
+	// finds it signed out.
+	if t := ps.manifest.token; t != nil {
+		if token, err := readToken(ps.profile, t); err == nil {
+			rs.extraEnv = append(rs.extraEnv, t.env+"="+token)
+		}
+	}
+	want := cmd.Env
+	if ps.manifest.homeEnv != "" {
+		want = append(withoutEnv(want, []string{ps.manifest.homeEnv}), ps.manifest.homeEnv+"="+state)
+	}
+	inner, err := run.Command(rs.env(want), append([]string{exe}, cmd.Args[1:]...)...)
+	if err != nil {
+		done()
+		return nil, nil, err
+	}
+	out := exec.CommandContext(ctx, inner.Path, inner.Args[1:]...)
+	out.Env = inner.Env
+	out.Dir = tmp
+	out.Stdin, out.Stdout, out.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
+	return out, done, nil
+}

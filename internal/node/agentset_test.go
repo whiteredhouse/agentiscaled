@@ -866,6 +866,7 @@ func TestAgentNetworkSetting(t *testing.T) {
 // A change that stops an agent taking channel events says so, since the
 // console's rules for it then send it nothing; one that keeps it says nothing.
 func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
+	acceptAnyIsolation(t)
 	def, command := agentSetNode(t)
 	ctx := context.Background()
 	// The isolated agent's own Codex sign-in.

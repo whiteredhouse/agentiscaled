@@ -1,0 +1,160 @@
+name: Sandbox
+
+# The node's sandbox (internal/sandbox) on real Linux and macOS machines:
+# the escape tests need a kernel of their own, which the CI test job's
+# containers don't give. The agents' runs go through it too, with the real
+# Claude Code and Codex CLIs against stand-in models.
+
+on:
+  pull_request:
+    paths:
+      - internal/sandbox/**
+      - internal/egress/**
+      - internal/node/isolation*.go
+      - internal/node/runtime_claude.go
+      - internal/node/runtime_codex.go
+      - .github/claude/**
+      - go.mod
+      - go.sum
+      - .github/workflows/sandbox.yml
+  push:
+    branches: [main]
+    paths:
+      - internal/sandbox/**
+      - internal/egress/**
+      - internal/node/isolation*.go
+      - internal/node/runtime_claude.go
+      - internal/node/runtime_codex.go
+      - .github/claude/**
+      - go.mod
+      - go.sum
+      - .github/workflows/sandbox.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    env:
+      AGENTISCALE_TEST_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Kernel and distribution
+        run: |
+          uname -a
+          grep PRETTY /etc/os-release
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+      - name: Build the test binary
+        run: go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
+      - name: Refuse to start under Ubuntu's user-namespace restriction
+        # Ubuntu 24.04 refuses unprivileged user namespaces to programs
+        # without an AppArmor profile that grants them. The sandbox must
+        # say so, with the fix, rather than run without.
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 1 ]; then
+            echo "no restriction on this runner"; exit 0
+          fi
+          if "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v > "$RUNNER_TEMP/available.txt" 2>&1; then
+            cat "$RUNNER_TEMP/available.txt"; echo "the sandbox started without the AppArmor profile"; exit 1
+          fi
+          cat "$RUNNER_TEMP/available.txt"
+          grep -q 'install the node.s AppArmor profile' "$RUNNER_TEMP/available.txt"
+      - name: Grant bubblewrap user namespaces with an AppArmor profile
+        # What a Linux package of the node ships, as Codex and Claude Code
+        # document for their own bubblewrap use.
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo tee /etc/apparmor.d/agentiscale-bwrap >/dev/null <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile agentiscale-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/agentiscale-bwrap>
+          }
+          PROFILE
+            sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
+          fi
+      - name: Test (unprivileged runner user)
+        run: go test -count=1 -v ./internal/sandbox
+      - name: Install the real Codex and Claude Code CLIs
+        run: |
+          case "$(uname -m)" in
+            x86_64) target=x86_64-unknown-linux-musl sum=582646c6bf0561eb0de540f7fc85b9121b0091a826bc6e96830b7f1722122182 ;;
+            aarch64) target=aarch64-unknown-linux-musl sum=9d8ecf2d19d3e184877983902d6c85de48b3888dcb72c382a8a0c975845927fb ;;
+          esac
+          archive="$RUNNER_TEMP/codex.tar.gz"
+          install="$RUNNER_TEMP/codex"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-package-$target.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$sum" "$archive" | sha256sum -c -
+          mkdir -p "$install"
+          tar -xzf "$archive" -C "$install"
+          test "$("$install/bin/codex" --version)" = 'codex-cli 0.163.0'
+          echo "AGENTISCALE_TEST_CODEX=$install/bin/codex" >> "$GITHUB_ENV"
+          claude=$(.github/claude/install.sh "$RUNNER_TEMP/claude")
+          echo "AGENTISCALE_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
+      - name: Agent runs through the sandbox
+        run: go test -count=1 -v -run 'InTheSandbox|TurnRefusedBeforeThePrompt' ./internal/node
+      - name: Format and vet
+        run: |
+          test -z "$(gofmt -l internal/sandbox internal/egress)"
+          go vet ./internal/sandbox ./internal/egress
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    env:
+      AGENTISCALE_TEST_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: System
+        run: sw_vers; uname -a
+      - name: Test
+        run: go test -count=1 -v ./internal/sandbox
+      - name: Install the real Codex and Claude Code CLIs
+        run: |
+          archive="$RUNNER_TEMP/codex.tar.gz"
+          install="$RUNNER_TEMP/codex"
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-package-aarch64-apple-darwin.tar.gz \
+            -o "$archive"
+          printf '%s  %s\n' b0344fc2e41f15e0071147e5869008047b8ff4bf2c4a8897975d3bae3f103b34 "$archive" | shasum -a 256 -c -
+          mkdir -p "$install"
+          tar -xzf "$archive" -C "$install"
+          test "$("$install/bin/codex" --version)" = 'codex-cli 0.163.0'
+          echo "AGENTISCALE_TEST_CODEX=$install/bin/codex" >> "$GITHUB_ENV"
+          claude=$(.github/claude/install.sh "$RUNNER_TEMP/claude")
+          echo "AGENTISCALE_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
+      - name: Agent runs through the sandbox
+        run: go test -count=1 -v -run 'InTheSandbox|TurnRefusedBeforeThePrompt' ./internal/node
+      - name: The sandbox's denials during the tests
+        if: always()
+        run: |
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox: " AND eventMessage CONTAINS "deny"' | tail -80 || true

@@ -482,7 +482,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 			if err := writeExecutable(program, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir(), OwnConfig: true}
+			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir(), OwnConfig: true, Isolation: isolationNone}
 			c := config{dataDir: t.TempDir(), agents: []agentConfig{a}}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

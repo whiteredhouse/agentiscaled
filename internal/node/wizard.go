@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/term"
 	"io"
 	"os"
 	"os/exec"
@@ -192,6 +193,7 @@ type agentOffer struct {
 	policy      agentPolicy
 	noNetwork   bool   // agentConfig.NoNetwork
 	model       string // agentConfig.Model
+	isolation   string // agentConfig.Isolation
 	// id keys the agent's state (agentConfig.ID), picked before anything
 	// is saved there, such as its sign-in.
 	id string
@@ -199,7 +201,7 @@ type agentOffer struct {
 
 // config is the offered agent as the node keeps it.
 func (o *agentOffer) config() agentConfig {
-	a := agentConfig{Runtime: o.runtime, Name: o.name, ID: o.id, Dir: o.agentDir, Command: o.command, Args: o.args, ACP: o.acp, Description: o.description, Definition: o.definition, NoNetwork: o.noNetwork, Model: o.model}
+	a := agentConfig{Runtime: o.runtime, Name: o.name, ID: o.id, Dir: o.agentDir, Command: o.command, Args: o.args, ACP: o.acp, Description: o.description, Definition: o.definition, NoNetwork: o.noNetwork, Model: o.model, Isolation: o.isolation}
 	a.setPolicy(o.policy)
 	return a
 }
@@ -361,6 +363,9 @@ func expandHome(path string) string {
 func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
 	a := o.config()
 	a.Env = agentOwnerEnv(o.runtime, o.policy)
+	// An os agent's sign-in is checked in its sandbox (sandboxedProbe);
+	// signing in is the owner's own, outside it.
+	registerProbes(a, o.dataDir)
 	pinned, err := agentPins(a, o.dataDir)
 	if err != nil {
 		return err
@@ -389,8 +394,41 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) e
 		if err := runAttached(ctx, cmd); err != nil {
 			return fmt.Errorf("the agent's sign-in: %w", err)
 		}
+		if t := osToken(profileDir); t != nil {
+			return w.keepToken(profileDir, t)
+		}
 	}
 	return nil
+}
+
+// keepToken asks for the token the agent's sign-in command printed and
+// keeps it for the agent's runs (isolationManifest.token).
+func (w *wizard) keepToken(profileDir string, t *tokenSignIn) error {
+	fmt.Fprintf(w.out, "\nThe agent runs in the node's sandbox, which gives each run this token. Paste the token it printed: ")
+	token, err := readPasted(w)
+	fmt.Fprintln(w.out)
+	if err != nil {
+		return fmt.Errorf("the agent's sign-in token: %w", err)
+	}
+	if err := writeToken(profileDir, t, token); err != nil {
+		return fmt.Errorf("the agent's sign-in token: %w", err)
+	}
+	fmt.Fprintf(w.out, "Kept as %s.\n", tokenPath(profileDir, t))
+	return nil
+}
+
+// readPasted reads one line the owner types or pastes, not shown on a
+// terminal.
+var readPasted = func(w *wizard) (string, error) {
+	if interactive() {
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		return string(b), err
+	}
+	line, err := w.in.ReadString('\n')
+	if errors.Is(err, io.EOF) && line != "" {
+		err = nil
+	}
+	return line, err
 }
 
 // runAttached runs a command on this terminal, for steps that talk to the

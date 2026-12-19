@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -22,6 +23,12 @@ func TestRuntimesList(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("GROK_HOME", "")
 	t.Setenv("AGENTISCALED_TEST_MAIN", "1")
+	// Claude Code and Codex take channel events where the node holds
+	// them at os: on Linux and macOS.
+	channels := "-"
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		channels = "github, slack"
+	}
 	for _, tc := range []struct {
 		name, codexHome, claudeHome, wantCodex, wantClaude string
 	}{
@@ -45,10 +52,10 @@ func TestRuntimesList(t *testing.T) {
 			if got := strings.Join(strings.Fields(lines[2]), " "); got != "agy agy not found on PATH ~/.gemini/antigravity-cli -" {
 				t.Errorf("agy row: %s", lines[2])
 			}
-			if got := strings.Join(strings.Fields(lines[3]), " "); got != "claude claude not found on PATH "+tc.wantClaude+" github, slack" {
+			if got := strings.Join(strings.Fields(lines[3]), " "); got != "claude claude not found on PATH "+tc.wantClaude+" "+channels {
 				t.Errorf("Claude row: %s", lines[3])
 			}
-			if got := strings.Join(strings.Fields(lines[4]), " "); got != "codex codex "+codex+" "+tc.wantCodex+" github, slack" {
+			if got := strings.Join(strings.Fields(lines[4]), " "); got != "codex codex "+codex+" "+tc.wantCodex+" "+channels {
 				t.Errorf("Codex row: %s", lines[4])
 			}
 			if got := strings.Join(strings.Fields(lines[5]), " "); got != "grok grok not found on PATH ~/.grok -" {

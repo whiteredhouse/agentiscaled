@@ -166,6 +166,9 @@ type agentConfig struct {
 	// agents: the node gives its runs no agentiscale-network server and no
 	// token (-network=false). Other agents can still call it.
 	NoNetwork bool `json:"no_network,omitempty"`
+	// Isolation is the level the owner chose for the agent (-isolation):
+	// none, os or vm; "" for the default (agentConfig.isolation).
+	Isolation string `json:"isolation,omitempty"`
 	// Env locates the owner's configuration of the agent's runtime, such
 	// as CODEX_HOME, as `agent add` found it (agentOwnerEnv).
 	Env []string `json:"env,omitempty"`
@@ -183,6 +186,8 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	if a.Runtime == "grok" {
 		return newGrokRuntime(ctx, a.Command, a.Dir, a.policy(), !a.NoNetwork, env)
 	}
+	// An os agent's CLI is checked in its sandbox (sandboxedProbe).
+	registerProbes(a, dataDir)
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
 
@@ -562,7 +567,21 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	s.id = a.UID
-	s.triggers = triggersOf(*a)
+	if a.isolation() != isolationNone {
+		// An agent the node can't hold at its level still starts, so
+		// that the node's other agents do, and refuses each task until
+		// it can (sandboxFor).
+		if err := agentIsolationError(*a); err != nil {
+			s.isolationErr = err
+			log.Print(err)
+		} else {
+			s.isolation = newAgentIsolation(*a, dataDir)
+		}
+	}
+	// One the node can't hold at its level takes no channel's events.
+	if s.isolationErr == nil {
+		s.triggers = triggersOf(*a)
+	}
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description

@@ -768,6 +768,69 @@ its trusted `definition.md` or `definition.toml` in
 `<data-dir>/agents/<service-key>/` before starting it. Services named through
 `agent add` keep their existing definition and delivery-history paths.
 
+### Isolation levels
+
+`agent add` and `agent set` take `-isolation none|os|vm`, which says what holds
+the agent's runs apart from the rest of your machine:
+
+- `none` runs the agent's CLI as you would run it, held only by its own
+  settings and sandbox. It is the default for an agent with your
+  configuration.
+- `os` runs the agent's whole CLI, and everything it starts (its commands,
+  MCP servers and hooks), in a sandbox the node makes for each run. The run
+  reads its directory read-only and the system files its tools need, and
+  nothing else of your home folder; it writes only a temporary folder and its
+  task's copy of the agent's profile, which the node deletes when the task
+  ends; and it reaches the network only through the node's proxy, which lets
+  it reach its model provider and the node's servers for that run. It needs
+  `-owner-config=false`, and it is the default with it. The node checks the
+  CLI's version and sign-in in the same sandbox.
+- `vm` runs the agent in a microVM of its own. The node refuses it where it
+  can't start one.
+
+The node holds an agent at `os` only where it can: `agent add` refuses the
+level otherwise and says what to change, and an agent saved earlier fails
+each task before its prompt with the same message, while the node's other
+agents keep running. The [runtime standard's status by
+platform](runtime-standard.md#status-by-platform) says which runtimes the node
+holds at `os` on which systems; for the others, choose `-isolation none`:
+
+```
+agentiscaled agent set reviewer -isolation none
+```
+
+On Linux the sandbox is bubblewrap with Landlock and seccomp, so install the
+`bubblewrap` package (the agentiscaled packages recommend it). Where AppArmor
+refuses user namespaces to programs without a profile, as on Ubuntu 24.04,
+the agentiscaled packages install a profile that lets `/usr/bin/bwrap` make
+them; with the binary install, add the same profile from
+[packaging/linux/agentiscale-bwrap](../packaging/linux/agentiscale-bwrap) to
+`/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. On macOS the
+sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
+start a sandbox of its own inside it, so the node runs Codex with its own
+sandbox off and holds Codex's commands in the run's.
+
+The CLI's sign-in is in the sandbox at `os`, so the agent can read it: give
+the agent a sign-in of its own that you can revoke apart from yours. Each task
+starts from the agent's sign-in, so a sign-in that one task's run refreshes
+must not leave the next with a spent one:
+
+- Claude Code signs in at `os` with a long-lived token of its own, never with
+  `claude auth login`: `agent add` runs `claude setup-token` and asks you to
+  paste the token it prints. The node keeps the token next to the agent's
+  profile, readable only by you, and gives it to each run, which never
+  refreshes it. To sign the agent in again, run `claude setup-token` and save
+  the token as the file the node's error names.
+- Codex keeps its sign-in in its `auth.json`. A run that refreshes it writes
+  the task's copy, and the node copies the new tokens back to the agent's
+  profile only when OpenAI's signed ID token names the same account and is
+  newer than the one it keeps; nothing else of the run's copy goes back. An
+  API key's sign-in never refreshes.
+
+Channel events go only to agents at `os` or `vm`
+([Features that need rules](runtime-standard.md#features-that-need-rules)):
+an agent at `none` takes none. `agent list` shows each agent's level.
+
 ### Give an agent a subagent's role
 
 A project's subagent definitions, Claude Code's `.claude/agents/<name>.md`,
