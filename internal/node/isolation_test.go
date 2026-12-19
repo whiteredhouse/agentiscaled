@@ -19,6 +19,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 )
 
 func TestIsolationDefault(t *testing.T) {
@@ -204,12 +205,7 @@ func TestLoopbackForwards(t *testing.T) {
 // and home, reaches the node's network server through its forward, and
 // finds nothing of the node's data.
 func TestClaudeRunsInTheSandbox(t *testing.T) {
-	if os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
-		t.Skip("set AGENTISCALE_TEST_SANDBOX=1")
-	}
-	if err := isolationRefusal(agentConfig{Runtime: "claude", OwnConfig: true}); err != nil {
-		t.Skip(err)
-	}
+	useMachineSandbox(t, "claude")
 	data := t.TempDir()
 	work := t.TempDir()
 	if err := os.WriteFile(filepath.Join(work, "README"), []byte("work file\n"), 0o644); err != nil {
@@ -274,12 +270,7 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 // directory or read the node's data. The read-only permissions it gives
 // Codex's own sandbox deny that copy.
 func TestCodexRunsInTheSandbox(t *testing.T) {
-	if os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
-		t.Skip("set AGENTISCALE_TEST_SANDBOX=1")
-	}
-	if err := isolationRefusal(agentConfig{Runtime: "codex", OwnConfig: true}); err != nil {
-		t.Skip(err)
-	}
+	useMachineSandbox(t, "codex")
 	data, work := t.TempDir(), t.TempDir()
 	if err := os.WriteFile(filepath.Join(work, "README"), []byte("work file\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -353,12 +344,10 @@ printf done > "$last"
 //	AGENTISCALE_TEST_SANDBOX=1 AGENTISCALE_TEST_CODEX=$(command -v codex) go test ./internal/node -run TestRealCodexInTheSandbox -v
 func TestRealCodexInTheSandbox(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_CODEX")
-	if command == "" || os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
-		t.Skip("set AGENTISCALE_TEST_SANDBOX=1 and AGENTISCALE_TEST_CODEX to a Codex CLI to run")
+	if command == "" {
+		t.Skip("set AGENTISCALE_TEST_CODEX to a Codex CLI to run")
 	}
-	if err := isolationRefusal(agentConfig{Runtime: "codex", OwnConfig: true}); err != nil {
-		t.Skip(err)
-	}
+	useMachineSandbox(t, "codex")
 	data, work := codexTempDir(t), codexTempDir(t)
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
 	profile := agentProfileDir(data, a.stateKey())
@@ -420,12 +409,10 @@ func TestRealCodexInTheSandbox(t *testing.T) {
 //	AGENTISCALE_TEST_SANDBOX=1 AGENTISCALE_TEST_CLAUDE=$(command -v claude) go test ./internal/node -run TestRealClaudeInTheSandbox -v
 func TestRealClaudeInTheSandbox(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_CLAUDE")
-	if command == "" || os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
-		t.Skip("set AGENTISCALE_TEST_SANDBOX=1 and AGENTISCALE_TEST_CLAUDE to a Claude Code CLI to run")
+	if command == "" {
+		t.Skip("set AGENTISCALE_TEST_CLAUDE to a Claude Code CLI to run")
 	}
-	if err := isolationRefusal(agentConfig{Runtime: "claude", OwnConfig: true}); err != nil {
-		t.Skip(err)
-	}
+	useMachineSandbox(t, "claude")
 	data, work := t.TempDir(), t.TempDir()
 	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, Dir: work}
 	profile := agentProfileDir(data, a.stateKey())
@@ -482,12 +469,7 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 // and finds the copy's sign-in, and what it writes there leaves the
 // profile as it was. An agent at none is checked as before.
 func TestChecksRunInTheSandbox(t *testing.T) {
-	if os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
-		t.Skip("set AGENTISCALE_TEST_SANDBOX=1")
-	}
-	if err := isolationRefusal(agentConfig{Runtime: "claude", OwnConfig: true}); err != nil {
-		t.Skip(err)
-	}
+	useMachineSandbox(t, "claude")
 	data := t.TempDir()
 	if err := os.WriteFile(filepath.Join(data, "node.key"), []byte("node secret\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -525,6 +507,25 @@ esac
 	a.Isolation = isolationNone
 	if _, err := a.newRuntime(context.Background(), data, nil); err == nil {
 		t.Error("an agent at none was checked in the sandbox")
+	}
+}
+
+// errNoTestSandbox is what the node's tests say of the machine's sandbox,
+// unless a test takes it (useMachineSandbox).
+var errNoTestSandbox = errors.New("the node's tests use no sandbox here")
+
+// useMachineSandbox gives the test this machine's sandbox, and skips it
+// unless AGENTISCALE_TEST_SANDBOX=1 and the node can hold rt at os here.
+func useMachineSandbox(t *testing.T, rt string) {
+	t.Helper()
+	if os.Getenv("AGENTISCALE_TEST_SANDBOX") != "1" {
+		t.Skip("set AGENTISCALE_TEST_SANDBOX=1")
+	}
+	prev := sandboxAvailable
+	sandboxAvailable = sandbox.Available
+	t.Cleanup(func() { sandboxAvailable = prev })
+	if err := isolationRefusal(agentConfig{Runtime: rt, OwnConfig: true}); err != nil {
+		t.Skip(err)
 	}
 }
 

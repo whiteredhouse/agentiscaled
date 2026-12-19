@@ -39,6 +39,10 @@ import (
 func TestMain(m *testing.M) {
 	// A run's sandbox starts as the test binary re-executed.
 	sandbox.Main()
+	// Tests see no sandbox, whatever this machine has, so that an agent
+	// at the default os is refused alike everywhere; the tests of the
+	// sandbox itself take the machine's (useMachineSandbox).
+	sandboxAvailable = func() error { return errNoTestSandbox }
 	// Tests see only Codex installed, whatever this machine has.
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this
