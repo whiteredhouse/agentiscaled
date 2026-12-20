@@ -412,8 +412,20 @@ func settle(rec record) outcome {
 }
 
 // remove removes the placeholder at path if it is still as made: as id,
-// or, at a temporary name only a record uses, without one.
+// or, at a temporary name only a record uses, without one. Whatever it
+// finds there, it settles only once the directory holding path is
+// durable: a removal, its own or an earlier try's whose sync failed,
+// could else come back after a crash of the machine, with no record
+// naming it.
 func remove(path string, id *fileID) outcome {
+	if removeAt(path, id) == failed || syncParent(path) != nil {
+		return failed
+	}
+	return settled
+}
+
+// removeAt is remove without the sync.
+func removeAt(path string, id *fileID) outcome {
 	var st unix.Stat_t
 	err := unix.Lstat(path, &st)
 	if errors.Is(err, unix.ENOENT) {
@@ -445,10 +457,17 @@ func remove(path string, id *fileID) outcome {
 	if err != nil && !errors.Is(err, unix.ENOENT) {
 		return failed
 	}
-	// The record goes once the removal is durable: else a crash of the
-	// machine could bring back a placeholder no record names.
-	if sys.syncDir(filepath.Dir(path)) != nil {
-		return failed
-	}
 	return settled
+}
+
+// syncParent syncs the nearest directory above path that is there: where
+// the parent is gone too, syncing what held it makes that removal, and
+// so the ones inside it, durable.
+func syncParent(path string) error {
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		err := sys.syncDir(dir)
+		if !errors.Is(err, unix.ENOENT) || dir == "/" {
+			return err
+		}
+	}
 }

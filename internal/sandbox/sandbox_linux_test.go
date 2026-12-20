@@ -832,6 +832,25 @@ func TestNoPlaceholderBeforeItsRecordIsDurable(t *testing.T) {
 	if !kept {
 		t.Fatalf("the record went before the removal was durable: %+v", j)
 	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Fatal("the placeholder wasn't removed")
+	}
+	// A later try finds it gone, but its removal still isn't durable.
+	r, err = (&Policy{Read: []string{parent}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	owner.Lock()
+	j, _ = readJournal(journalPath())
+	owner.Unlock()
+	kept = false
+	for _, rec := range j.Placeholders {
+		kept = kept || rec.Path == data
+	}
+	if !kept {
+		t.Fatalf("a retry dropped the record of a removal that isn't durable: %+v", j)
+	}
 	sys = saved
 	r, err = (&Policy{Read: []string{parent}}).Prepare()
 	if err != nil {
