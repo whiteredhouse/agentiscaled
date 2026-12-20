@@ -476,7 +476,7 @@ func TestRealCodexInTheSandbox(t *testing.T) {
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
 	profile := agentProfileDir(data, a.stateKey())
 	write(t, filepath.Join(profile, "auth.json"), `{"OPENAI_API_KEY": "agent-key"}`)
-	rt, err := newCodexRuntime(command, profile, a.policy(), nil)
+	rt, err := newCodexRuntime(command, profile, a.checkedPolicy(data, nil), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
