@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -50,6 +51,8 @@ type forwardConfig struct {
 }
 
 type initConfig struct {
+	// Run is the run's runID: no two runs' configurations are the same.
+	Run      string          `json:"run"`
 	Proxy    bool            `json:"proxy,omitempty"`
 	Forwards []forwardConfig `json:"forwards,omitempty"`
 	Landlock bool            `json:"landlock,omitempty"`
@@ -66,6 +69,8 @@ type Run struct {
 	bwrap string
 	args  []string
 	cfg   initConfig
+	// enc is cfg as the init stage takes it, in each command's arguments.
+	enc string
 	// proxyEnv is what the run needs to reach its proxy.
 	proxyEnv []string
 	addrs    map[string]string
@@ -308,7 +313,7 @@ func (p *Policy) prepare() (*Run, error) {
 		args = append(args, "--remount-ro", m)
 	}
 
-	r.cfg = initConfig{Landlock: !p.Nested || p.landlockNested, Nested: p.Nested, Read: clean(p.Read), Write: clean(p.Write)}
+	r.cfg = initConfig{Run: runID(), Landlock: !p.Nested || p.landlockNested, Nested: p.Nested, Read: clean(p.Read), Write: clean(p.Write)}
 	if n := p.Network; n != nil && (n.Proxy != nil || len(n.Forward) > 0) {
 		dir, err := os.MkdirTemp("", "agentiscale-run-")
 		if err != nil {
@@ -355,6 +360,8 @@ func (p *Policy) prepare() (*Run, error) {
 		args = append(args, "--chdir", p.Dir)
 	}
 	r.args = args
+	b, _ := json.Marshal(r.cfg)
+	r.enc = base64.StdEncoding.EncodeToString(b)
 	ok = true
 	return r, nil
 }
@@ -430,8 +437,6 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	if err := r.life.join(func() error { return nil }); err != nil {
 		return nil, err
 	}
-	b, _ := json.Marshal(r.cfg)
-	enc := base64.StdEncoding.EncodeToString(b)
 	args := append(append([]string{}, r.args...), "--clearenv")
 	if r.proxyEnv != nil {
 		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)
@@ -443,7 +448,7 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 		}
 		args = append(args, "--setenv", k, v)
 	}
-	args = append(args, "--", insideInit, initArg, enc, "--")
+	args = append(args, "--", insideInit, initArg, r.enc, "--")
 	// bwrap's own environment carries nothing of the node's: --clearenv
 	// starts the run from the list above.
 	cmd := exec.CommandContext(ctx, r.bwrap, append(args, argv...)...)
@@ -451,13 +456,18 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	return cmd, nil
 }
 
-// Start starts cmd, a command the run gave, with start, or cmd.Start
-// where start is nil: a launcher that starts cmd its own way passes its
-// start. The run then follows cmd's sandbox, and Close stops it. A run
-// that is closing or closed starts none (errClosed), and a Close made
-// while Start runs waits for it. cmd must have no ExtraFiles: the
-// sandbox's first one is the run's (handoffFD).
+// Start starts cmd, a command the run gave, or a copy of one, with
+// start, or cmd.Start where start is nil: a launcher that starts cmd its
+// own way passes its start, which must not call the run's methods. The
+// run follows cmd's sandbox from before start is called, so Close stops
+// it whatever start does, a panic included. A run that is closing or
+// closed starts none (errClosed), and a Close made while Start runs waits
+// for it. A command another run gave is refused (errNotGiven). cmd must
+// have no ExtraFiles: the sandbox's first one is the run's (handoffFD).
 func (r *Run) Start(cmd *exec.Cmd, start func() error) error {
+	if !r.gave(cmd) {
+		return errNotGiven
+	}
 	if len(cmd.ExtraFiles) != 0 {
 		return errors.New("sandbox: the command has files of its own past standard error")
 	}
@@ -469,17 +479,32 @@ func (r *Run) Start(cmd *exec.Cmd, start func() error) error {
 		if err != nil {
 			return err
 		}
-		cmd.ExtraFiles = []*os.File{w.child}
-		err = start()
-		cmd.ExtraFiles = nil
-		// The sandbox has its own copy, if it started: the run's goes,
-		// so that the hand-over ends when the sandbox does.
-		w.child.Close()
-		// Followed even where start failed: Close stops whatever of it
-		// may have started.
 		r.sandboxes = append(r.sandboxes, w)
-		return err
+		cmd.ExtraFiles = []*os.File{w.child}
+		defer func() {
+			cmd.ExtraFiles = nil
+			// The sandbox has its own copy, if it started: the run's
+			// goes, so that the hand-over ends when the sandbox does.
+			w.child.Close()
+		}()
+		return start()
 	})
+}
+
+// gave says whether cmd is a command the run gave (CommandContext): its
+// bubblewrap with the run's mounts and the run's init configuration,
+// whatever environment and program it has.
+func (r *Run) gave(cmd *exec.Cmd) bool {
+	a := cmd.Args
+	n := len(r.args)
+	if cmd.Path != r.bwrap || len(a) < n+2 || !slices.Equal(a[1:n+1], r.args) || a[n+1] != "--clearenv" {
+		return false
+	}
+	i := n + 2
+	for i+2 < len(a) && a[i] == "--setenv" {
+		i += 3
+	}
+	return len(a) > i+4 && a[i] == "--" && a[i+1] == insideInit && a[i+2] == initArg && a[i+3] == r.enc && a[i+4] == "--"
 }
 
 // protectCandidates are the paths under the Write paths that match
