@@ -144,6 +144,20 @@ func TestGrantNeedsCredential(t *testing.T) {
 	}
 }
 
+func TestServeSnapshotsGrantAllowlist(t *testing.T) {
+	f := newFixture(nil)
+	grant := Grant{Allow: []string{"original.test"}, Credential: "c"}
+	e, _ := f.serve(t, grant)
+
+	grant.Allow[0] = "changed.test"
+	if !e.grant.allowed("original.test", "443") {
+		t.Error("changing the caller's allowlist removed an existing grant")
+	}
+	if e.grant.allowed("changed.test", "443") {
+		t.Error("changing the caller's allowlist changed the endpoint's policy")
+	}
+}
+
 // TestForwardAndTunnel: an allowed name reaches its site over plain HTTP
 // and over CONNECT, through the address the proxy checked.
 func TestForwardAndTunnel(t *testing.T) {

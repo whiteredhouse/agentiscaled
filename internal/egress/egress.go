@@ -57,6 +57,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -194,14 +195,16 @@ type Endpoint struct {
 	handling sync.WaitGroup
 }
 
-// Serve serves grant on ln, a listener made for that run alone, until the
-// endpoint is revoked. The endpoint owns ln from here on.
+// Serve snapshots grant, including its allowlist, and serves it on ln, a
+// listener made for that run alone, until the endpoint is revoked. The
+// endpoint owns ln from here on.
 func (p *Proxy) Serve(ln net.Listener, grant Grant) (*Endpoint, error) {
 	p.init()
 	if grant.Credential == "" {
 		ln.Close()
 		return nil, errors.New("egress: a grant needs a credential")
 	}
+	grant.Allow = slices.Clone(grant.Allow)
 	e := &Endpoint{p: p, grant: grant, ln: ln, done: make(chan struct{}), conns: map[net.Conn]bool{}}
 	if grant.Deadline.IsZero() {
 		e.life, e.end = context.WithCancel(context.Background())
