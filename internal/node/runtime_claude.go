@@ -157,14 +157,14 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), config)
 	}
-	cmd, done, err := sandboxedProbe(ctx, profileDir, cmd)
+	output, done, err := sandboxedProbe(ctx, profileDir, cmd)
 	if err != nil {
 		log.Printf("check the Claude Code sign-in: %v", err)
 		return false
 	}
 	defer done()
 	// It may exit non-zero when signed out; the answer is in its output.
-	out, _ := cmd.Output()
+	out, _ := output()
 	var status struct {
 		LoggedIn bool `json:"loggedIn"`
 	}
@@ -442,7 +442,7 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 			return turnResult{}, err
 		}
 	}
-	runErr := newAgentRun(cmd, runStopGrace).Run()
+	runErr := runAgent(cmd, runStopGrace, req.Sandbox)
 	stdout.Close()
 	if ctx.Err() != nil {
 		return turnResult{}, ctx.Err()

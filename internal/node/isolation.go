@@ -721,13 +721,13 @@ func (rs *runSandbox) env(want []string) []string {
 
 // command makes cmd into the same command inside the run's sandbox: its
 // program must be the agent's CLI, and its environment is made anew
-// (env). Its input, output, directory and context stay cmd's.
+// (env). Its input, output, directory and context stay cmd's. Run it with
+// runAgent, which starts it through the run.
 func (rs *runSandbox) command(ctx context.Context, cmd *exec.Cmd) (*exec.Cmd, error) {
 	path, err := filepath.EvalSymlinks(cmd.Path)
 	if err != nil || path != rs.exe {
 		return nil, fmt.Errorf("the run may start only the agent's CLI %s, not %s", rs.exe, cmd.Path)
 	}
-	// The command the run gives, which it follows to stop it.
 	out, err := rs.run.CommandContext(ctx, rs.env(cmd.Env), append([]string{rs.exe}, cmd.Args[1:]...)...)
 	if err != nil {
 		return nil, err
@@ -735,6 +735,23 @@ func (rs *runSandbox) command(ctx context.Context, cmd *exec.Cmd) (*exec.Cmd, er
 	out.Dir = cmd.Dir
 	out.Stdin, out.Stdout, out.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
 	return out, nil
+}
+
+// runAgent runs cmd through the common launcher (newAgentRun), and,
+// where sb is set, cmd being one sb.command made, starts it through the
+// run's sandbox (sandbox.Run.Start), which then follows it.
+func runAgent(cmd *exec.Cmd, grace time.Duration, sb *runSandbox) error {
+	ar := newAgentRun(cmd, grace)
+	var err error
+	if sb != nil {
+		err = sb.run.Start(cmd, ar.Start)
+	} else {
+		err = ar.Start()
+	}
+	if err != nil {
+		return err
+	}
+	return ar.Wait()
 }
 
 // close ends the run's hold on the node: its proxy endpoint and every
@@ -776,14 +793,14 @@ func registerProbes(a agentConfig, dataDir string) {
 	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile})
 }
 
-// sandboxedProbe is cmd, bound by ctx, a check of the CLI of the agent whose profile is
-// profileDir, made to run in the node's sandbox when that agent runs at
-// os, and a function that ends the sandbox once cmd has. Otherwise it is
-// cmd unchanged.
-func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exec.Cmd, func(), error) {
+// sandboxedProbe gives how to run cmd, bound by ctx, a check of the CLI
+// of the agent whose profile is profileDir, for its output, as
+// exec.Cmd.Output does: in the node's sandbox when that agent runs at os,
+// else as cmd is. done ends the sandbox once the check has run.
+func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (output func() ([]byte, error), done func(), err error) {
 	v, ok := probeSandboxes.Load(profileDir)
 	if !ok {
-		return cmd, func() {}, nil
+		return cmd.Output, func() {}, nil
 	}
 	ps := v.(*probeSandbox)
 	if err := sandboxOwned(ps.dataDir); err != nil {
@@ -827,7 +844,7 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exe
 		os.RemoveAll(tmp)
 		return nil, nil, err
 	}
-	done := func() {
+	done = func() {
 		run.Close()
 		os.RemoveAll(tmp)
 	}
@@ -843,7 +860,6 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exe
 	if ps.manifest.homeEnv != "" {
 		want = append(withoutEnv(want, []string{ps.manifest.homeEnv}), ps.manifest.homeEnv+"="+state)
 	}
-	// The command the run gives, which it follows to stop it.
 	out, err := run.CommandContext(ctx, rs.env(want), append([]string{exe}, cmd.Args[1:]...)...)
 	if err != nil {
 		done()
@@ -851,5 +867,5 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (*exe
 	}
 	out.Dir = tmp
 	out.Stdin, out.Stdout, out.Stderr = cmd.Stdin, cmd.Stdout, cmd.Stderr
-	return out, done, nil
+	return func() ([]byte, error) { return run.Output(out) }, done, nil
 }

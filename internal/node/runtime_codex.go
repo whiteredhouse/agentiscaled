@@ -576,7 +576,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		}
 	}
 	// Codex starts helpers; end the whole process group with it.
-	runErr := newAgentRun(cmd, runStopGrace).Run()
+	runErr := runAgent(cmd, runStopGrace, req.Sandbox)
 	stdout.Close()
 	if runErr != nil {
 		if ctx.Err() != nil {

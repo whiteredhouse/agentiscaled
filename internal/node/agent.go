@@ -325,12 +325,12 @@ func probe(env ownerSettings, profileDir, path string, args ...string) ([]byte, 
 	cmd.Env = env.environ(os.Environ())
 	// An os agent's CLI is checked in its sandbox, with the profile it
 	// runs with (sandboxedProbe).
-	cmd, done, err := sandboxedProbe(context.Background(), profileDir, cmd)
+	output, done, err := sandboxedProbe(context.Background(), profileDir, cmd)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	return cmd.Output()
+	return output()
 }
 
 // agentOwnerEnv is what `up` keeps of the runtime's ownerEnv: each variable
