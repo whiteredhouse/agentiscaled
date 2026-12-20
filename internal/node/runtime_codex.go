@@ -17,6 +17,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/uuid"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 // codexRuntime does tasks with the Codex CLI in the agent's directory, one
@@ -74,14 +75,14 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	}
 	if policy.OwnerConfig {
 		if !codexSignedIn(path, profileDir, policy, env) && !codexEnvSignedIn(policy) {
-			return nil, fmt.Errorf("your Codex is not signed in (CODEX_HOME %s): run\n  %s%s login", home, env.shown(), path)
+			return nil, fmt.Errorf("your Codex is not signed in (CODEX_HOME %s): run\n  %s", home, asAgentCommand(env.shown()+path+" login"))
 		}
 	} else {
-		if err := os.MkdirAll(filepath.Join(home, "home"), 0o700); err != nil {
+		if err := makeAgentDir(filepath.Join(home, "home")); err != nil {
 			return nil, err
 		}
 		if !codexSignedIn(path, profileDir, policy, env) {
-			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  CODEX_HOME=%s %s login", shellQuote(home), shellQuote(path))
+			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings%s\n  %s", signInLead(), asAgentCommand("CODEX_HOME="+shellQuote(home)+" "+shellQuote(path)+" login"))
 		}
 	}
 	r := &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}
@@ -93,6 +94,9 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 
 func (r *codexRuntime) setDefinition(d *agentDefinition) { r.def = d }
 func (r *codexRuntime) setModel(m string)                { r.model = m }
+
+// maxTurnMessage bounds the last message of a turn that the node reads.
+const maxTurnMessage = 16 << 20
 
 // codexHome is the run's CODEX_HOME: with policy.OwnerConfig the owner's,
 // as Codex finds it with the agent's configuration (env's CODEX_HOME, else
@@ -114,8 +118,8 @@ func codexSignedIn(_, profileDir string, policy agentPolicy, env ownerSettings) 
 	if err != nil {
 		return false
 	}
-	_, err = os.Stat(filepath.Join(home, "auth.json"))
-	return err == nil
+	// The agents must be able to read it, not only the node.
+	return agentCanRead(filepath.Join(home, "auth.json"))
 }
 
 // codexEnvSignedIn says whether the owner's Codex has an API key in the
@@ -143,14 +147,15 @@ func codexLogin(ctx context.Context, command, profileDir string, policy agentPol
 	}
 	home, err := codexHome(profileDir, policy, env)
 	if err == nil {
-		err = os.MkdirAll(home, 0o700)
+		err = makeAgentDir(home)
 	}
 	if err != nil {
 		home = profileDir
 	}
 	cmd := exec.CommandContext(ctx, command, "login")
 	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
-	return cmd, "CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login"
+	runproc.AsRunUser(cmd)
+	return cmd, asAgentCommand("CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login")
 }
 
 // codexInstallDir is the directory that holds the Codex executable at path
@@ -377,7 +382,7 @@ func (r *codexRuntime) skillRules() codexSkillRules {
 //     other. The run ends with an answer in turnSchema (--output-schema),
 //     and the caller's answer to a question resumes the session.
 func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
-	tmp, err := os.MkdirTemp("", "agentiscale-codex-")
+	tmp, err := runTempDir("agentiscale-codex-")
 	if err != nil {
 		return turnResult{}, err
 	}
@@ -400,6 +405,11 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	}
 	last, schema := filepath.Join(tmp, "last-message.txt"), filepath.Join(tmp, "turn-schema.json")
 	if err := os.WriteFile(schema, []byte(turnSchema), 0o600); err != nil {
+		return turnResult{}, err
+	}
+	// Codex writes its last message here, as the agent user if it runs as
+	// one.
+	if err := handToAgent(tmp); err != nil {
 		return turnResult{}, err
 	}
 	// A new task starts a session (codex exec); the caller's answer to the
@@ -566,7 +576,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		}
 		return turnResult{Usage: usage}, fmt.Errorf("codex exec: %v: %s", runErr, failureLines(stderr.String(), 3))
 	}
-	b, err := os.ReadFile(last)
+	// Codex wrote it as the agent user, if it runs as one, which could make
+	// it lead anywhere: read it as that user, as a regular file.
+	b, err := readAgentFile(last, maxTurnMessage)
 	if err != nil {
 		return turnResult{Usage: usage}, err
 	}

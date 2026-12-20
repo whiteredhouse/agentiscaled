@@ -74,13 +74,14 @@ type Run struct {
 }
 
 // New readies cmd, which must not have started, to run in a session of its
-// own. For a cmd made with exec.CommandContext, a cancel of the context
+// own, as the user runs start as (RunAs), if any. For a cmd made with exec.CommandContext, a cancel of the context
 // stops the run (Stop). Use Run, or Start and Wait, in place of cmd's own;
 // or, to watch for the agent's exit yourself (WaitExit), EndLeftovers and
 // then Reap.
 func New(cmd *exec.Cmd, grace time.Duration) *Run {
 	r := &Run{cmd: cmd, grace: grace, seen: map[int]uint64{}, asked: map[proc]bool{}}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	AsRunUser(cmd)
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error {
 			r.Stop()
