@@ -50,12 +50,18 @@ func (c *conns) untrack(conn net.Conn) {
 	conn.Close()
 }
 
+// connsClosing, for tests, runs as conns.close begins ending them.
+var connsClosing func()
+
 func (c *conns) close() {
 	c.mu.Lock()
 	c.closed = true
 	ls, open := c.listeners, c.open
 	c.listeners, c.open = nil, nil
 	c.mu.Unlock()
+	if connsClosing != nil {
+		connsClosing()
+	}
 	for _, ln := range ls {
 		ln.Close()
 	}

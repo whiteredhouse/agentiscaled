@@ -31,7 +31,8 @@ var systemRead = []string{
 
 // Run is one sandbox and what it holds open on the node. Make it with
 // Policy.Prepare, start the command Command gives, and Close the run
-// once the command has ended or is to be stopped.
+// once the command has ended or is to be stopped. Its methods may be
+// called from any goroutine; see runState for how Close and Command meet.
 type Run struct {
 	// Profile is the run's Seatbelt profile.
 	Profile string
@@ -43,6 +44,8 @@ type Run struct {
 	// mu guards state (runState).
 	mu    sync.Mutex
 	state runState
+	// closed is closed once Close has finished.
+	closed chan struct{}
 }
 
 // Addr gives the address the run uses for a Forward target.
@@ -52,12 +55,22 @@ func (r *Run) Addr(target string) string { return r.addrs[target] }
 // and every connection on them, and the run gives no command after. It
 // doesn't stop the run's processes; the launcher does. macOS needs no
 // placeholders, so nothing waits on them. Close may be called more than
-// once, from any goroutine.
+// once, from any goroutine: as on Linux, the first does the work, one
+// made meanwhile returns once it has finished, and a later one at once.
 func (r *Run) Close() {
+	r.mu.Lock()
+	if r.state != runOpen {
+		r.mu.Unlock()
+		<-r.closed
+		return
+	}
+	r.state = runClosing
+	r.mu.Unlock()
+	r.conns.close()
 	r.mu.Lock()
 	r.state = runClosed
 	r.mu.Unlock()
-	r.conns.close()
+	close(r.closed)
 }
 
 // Main has nothing to do on macOS: sandbox-exec applies the profile.
@@ -91,7 +104,7 @@ func (p *Policy) Prepare() (*Run, error) {
 	if p.Nested {
 		return nil, errors.New("sandbox: Seatbelt can't nest; leave the CLI's own sandbox off")
 	}
-	r := &Run{dir: p.Dir, addrs: map[string]string{}}
+	r := &Run{dir: p.Dir, addrs: map[string]string{}, closed: make(chan struct{})}
 	ok := false
 	defer func() {
 		if !ok {

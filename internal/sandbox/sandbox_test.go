@@ -865,3 +865,49 @@ func TestPoliciesMatchTheModel(t *testing.T) {
 		}
 	}
 }
+
+// TestConcurrentCloseWaitsForTheFirst: on every platform, a Close made
+// while another runs returns only once the first has ended the run's
+// listeners and connections, and a later one returns at once.
+func TestConcurrentCloseWaitsForTheFirst(t *testing.T) {
+	need(t)
+	accepted := make(chan net.Listener, 1)
+	r, err := (&Policy{Read: []string{realDir(t)}, Network: &Network{
+		Proxy:      func(ln net.Listener) { accepted <- ln },
+		Credential: Credential(),
+	}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := <-accepted
+	entered, release := make(chan struct{}), make(chan struct{})
+	connsClosing = func() {
+		close(entered)
+		<-release
+	}
+	t.Cleanup(func() { connsClosing = nil })
+	first := make(chan struct{})
+	go func() { r.Close(); close(first) }()
+	<-entered
+	second := make(chan struct{})
+	go func() { r.Close(); close(second) }()
+	select {
+	case <-second:
+		t.Error("a second Close returned while the first was ending the run's connections")
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	<-first
+	<-second
+	if _, err := ln.Accept(); err == nil {
+		t.Error("the run's listener is open after Close")
+	}
+	connsClosing = nil
+	done := make(chan struct{})
+	go func() { r.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("a Close after the run closed didn't return")
+	}
+}
