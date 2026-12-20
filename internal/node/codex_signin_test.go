@@ -2,73 +2,34 @@ package node
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
-	"math/big"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/coreos/go-oidc/v3/oidc"
-	"github.com/golang-jwt/jwt/v5"
 )
 
-// openAISignIn signs ID tokens as OpenAI's sign-in would, with keys it
-// serves where codexVerifier fetches them.
-type openAISignIn struct {
-	key, other *rsa.PrivateKey
-}
-
-func newOpenAIStandIn(t *testing.T) *openAISignIn {
-	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := &openAISignIn{key: key, other: other}
+// testJWT is an unsigned JWT with claims: the node reads a Codex token's
+// claims, and trusts it for coming from OpenAI over TLS, not for a
+// signature.
+func testJWT(claims map[string]any) string {
 	b64 := base64.RawURLEncoding.EncodeToString
-	jwks, _ := json.Marshal(map[string]any{"keys": []any{map[string]string{
-		"kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig",
-		"n": b64(key.N.Bytes()), "e": b64(big.NewInt(int64(key.E)).Bytes()),
-	}}})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.Write(jwks) }))
-	t.Cleanup(srv.Close)
-	prev := codexVerifier
-	codexVerifier = func() *oidc.IDTokenVerifier {
-		return oidc.NewVerifier(codexIssuer, oidc.NewRemoteKeySet(context.Background(), srv.URL), &oidc.Config{ClientID: codexClientID, SupportedSigningAlgs: []string{oidc.RS256}})
-	}
-	t.Cleanup(func() { codexVerifier = prev })
-	return s
+	payload, _ := json.Marshal(claims)
+	return b64([]byte(`{"alg":"none"}`)) + "." + b64(payload) + ".sig"
 }
 
-// idToken is an ID token for sub and account, issued at iat, signed with
-// key (the stand-in's own when nil).
-func (s *openAISignIn) idToken(t *testing.T, key *rsa.PrivateKey, sub, account string, iat time.Time) string {
-	t.Helper()
-	if key == nil {
-		key = s.key
-	}
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss": codexIssuer, "aud": []string{codexClientID}, "sub": sub,
-		"iat": iat.Unix(), "exp": iat.Add(time.Hour).Unix(),
-		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": account},
-	})
-	tok.Header["kid"] = "k1"
-	signed, err := tok.SignedString(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return signed
+func codexIDToken(sub, account string) string {
+	return testJWT(map[string]any{"sub": sub, "https://api.openai.com/auth": map[string]any{"chatgpt_account_id": account}})
+}
+
+func codexAccess(expires time.Time) string {
+	return testJWT(map[string]any{"exp": expires.Unix()})
 }
 
 func codexAuthJSON(idToken, access, refresh, account string, extra map[string]any) []byte {
@@ -84,108 +45,218 @@ func codexAuthJSON(idToken, access, refresh, account string, extra map[string]an
 	return b
 }
 
-// TestCodexSignInCopiedBack: a sign-in a run refreshed goes back to the
-// agent's profile only with a new ID token OpenAI signed, for the same
-// account, newer than the profile's; only its tokens go, never anything
-// else the run wrote.
-func TestCodexSignInCopiedBack(t *testing.T) {
-	s := newOpenAIStandIn(t)
-	now := time.Now()
-	kept := codexAuthJSON(s.idToken(t, nil, "user-1", "acct-1", now.Add(-time.Minute)), "old-access", "old-refresh", "acct-1", map[string]any{"auth_mode": "chatgpt"})
-	setup := func(t *testing.T, ran []byte) (profile, state string) {
-		profile, state = t.TempDir(), t.TempDir()
-		write(t, filepath.Join(profile, "auth.json"), string(kept))
-		if ran != nil {
-			write(t, filepath.Join(state, "auth.json"), string(ran))
+// openAITokens stands in for OpenAI's token endpoint over TLS, where the
+// node renews a sign-in, answering with answer.
+type openAITokens struct {
+	calls  atomic.Int32
+	bodies chan map[string]string
+}
+
+func newOpenAITokens(t *testing.T, answer func(w http.ResponseWriter, req map[string]string)) *openAITokens {
+	t.Helper()
+	o := &openAITokens{bodies: make(chan map[string]string, 16)}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		o.calls.Add(1)
+		var req map[string]string
+		b, _ := io.ReadAll(r.Body)
+		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || json.Unmarshal(b, &req) != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
 		}
-		return profile, state
+		o.bodies <- req
+		answer(w, req)
+	}))
+	t.Cleanup(srv.Close)
+	url, client := codexTokenURL, codexTokenClient
+	codexTokenURL, codexTokenClient = srv.URL+"/oauth/token", srv.Client()
+	t.Cleanup(func() { codexTokenURL, codexTokenClient = url, client })
+	return o
+}
+
+func renewed(id, access, refresh string) func(http.ResponseWriter, map[string]string) {
+	return func(w http.ResponseWriter, _ map[string]string) {
+		json.NewEncoder(w).Encode(map[string]string{"id_token": id, "access_token": access, "refresh_token": refresh})
 	}
-	profileAuth := func(t *testing.T, profile string) []byte {
-		b, err := os.ReadFile(filepath.Join(profile, "auth.json"))
+}
+
+func readAuth(t *testing.T, b []byte) (map[string]any, map[string]any) {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	tokens, _ := m["tokens"].(map[string]any)
+	return m, tokens
+}
+
+// TestCodexRunsCantRenewTheSignIn (rule I2): a run, or a check, gets the
+// agent's sign-in without its refresh token, so nothing in the sandbox
+// can renew or spend it; the node renews nothing while the access token
+// outlasts the turn.
+func TestCodexRunsCantRenewTheSignIn(t *testing.T) {
+	o := newOpenAITokens(t, renewed("", "", ""))
+	profile := t.TempDir()
+	kept := codexAuthJSON(codexIDToken("user-1", "acct-1"), codexAccess(time.Now().Add(24*time.Hour)), "the-refresh", "acct-1", map[string]any{"auth_mode": "chatgpt"})
+	write(t, filepath.Join(profile, "auth.json"), string(kept))
+	for _, until := range []time.Time{{}, time.Now().Add(15 * time.Minute)} {
+		files, err := codexRunSignIn(context.Background(), profile, until)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return b
+		m, tokens := readAuth(t, files["auth.json"])
+		if tokens["refresh_token"] != "" || tokens["access_token"] == "" || m["auth_mode"] != "chatgpt" || m["last_refresh"] != "2026-01-01T00:00:00Z" {
+			t.Errorf("the run's copy: %s", files["auth.json"])
+		}
 	}
+	if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(kept) {
+		t.Error("the profile changed")
+	}
+	if n := o.calls.Load(); n != 0 {
+		t.Errorf("renewed %d times", n)
+	}
+	// An API key's sign-in goes as it is: it never renews.
+	write(t, filepath.Join(profile, "auth.json"), `{"OPENAI_API_KEY":"sk-x"}`)
+	if files, err := codexRunSignIn(context.Background(), profile, time.Now()); err != nil || string(files["auth.json"]) != `{"OPENAI_API_KEY":"sk-x"}` {
+		t.Errorf("an API key's sign-in: %s, %v", files["auth.json"], err)
+	}
+	// Not signed in: nothing.
+	os.Remove(filepath.Join(profile, "auth.json"))
+	if files, err := codexRunSignIn(context.Background(), profile, time.Now()); err != nil || len(files) != 0 {
+		t.Errorf("signed out: %q, %v", files, err)
+	}
+}
 
-	t.Run("refreshed", func(t *testing.T) {
-		fresh := s.idToken(t, nil, "user-1", "acct-1", now)
-		profile, state := setup(t, codexAuthJSON(fresh, "new-access", "new-refresh", "acct-1", map[string]any{"OPENAI_API_KEY": "sk-run", "auth_mode": "apikey", "planted": true}))
-		if err := keepCodexSignIn(context.Background(), profile, state); err != nil {
+// TestNodeRenewsCodexSignIn (rule I2): the node renews a sign-in whose
+// access token would expire during the turn, straight from OpenAI, keeps
+// the renewal in the profile, and still gives the run no refresh token.
+// A renewal it can't trust, or that fails, changes nothing.
+func TestNodeRenewsCodexSignIn(t *testing.T) {
+	id := codexIDToken("user-1", "acct-1")
+	soon := codexAccess(time.Now().Add(time.Minute))
+	later := codexAccess(time.Now().Add(24 * time.Hour))
+	setup := func(t *testing.T, access string) (profile string, kept []byte) {
+		profile = t.TempDir()
+		kept = codexAuthJSON(id, access, "old-refresh", "acct-1", map[string]any{"auth_mode": "chatgpt"})
+		write(t, filepath.Join(profile, "auth.json"), string(kept))
+		return profile, kept
+	}
+	until := time.Now().Add(15 * time.Minute)
+
+	t.Run("renewed", func(t *testing.T) {
+		o := newOpenAITokens(t, renewed(codexIDToken("user-1", "acct-1"), later, "new-refresh"))
+		profile, _ := setup(t, soon)
+		files, err := codexRunSignIn(context.Background(), profile, until)
+		if err != nil {
 			t.Fatal(err)
 		}
-		var got map[string]any
-		json.Unmarshal(profileAuth(t, profile), &got)
-		tokens := got["tokens"].(map[string]any)
-		if tokens["id_token"] != fresh || tokens["access_token"] != "new-access" || tokens["refresh_token"] != "new-refresh" {
-			t.Errorf("tokens %v", tokens)
+		req := <-o.bodies
+		if req["grant_type"] != "refresh_token" || req["client_id"] != codexClientID || req["refresh_token"] != "old-refresh" {
+			t.Errorf("request %v", req)
 		}
-		if got["OPENAI_API_KEY"] != nil || got["auth_mode"] != "chatgpt" || got["planted"] != nil {
-			t.Errorf("the run's other fields got in: %v", got)
+		_, run := readAuth(t, files["auth.json"])
+		if run["access_token"] != later || run["refresh_token"] != "" {
+			t.Errorf("the run's copy: %v", run)
+		}
+		b, _ := os.ReadFile(filepath.Join(profile, "auth.json"))
+		m, kept := readAuth(t, b)
+		if kept["access_token"] != later || kept["refresh_token"] != "new-refresh" || m["auth_mode"] != "chatgpt" || m["last_refresh"] == "2026-01-01T00:00:00Z" {
+			t.Errorf("the profile: %s", b)
 		}
 		if fi, _ := os.Stat(filepath.Join(profile, "auth.json")); fi.Mode().Perm() != 0o600 {
 			t.Errorf("mode %v", fi.Mode())
 		}
+		// The next turn needs no renewal.
+		if _, err := codexRunSignIn(context.Background(), profile, until); err != nil || o.calls.Load() != 1 {
+			t.Errorf("renewed again: %d, %v", o.calls.Load(), err)
+		}
 	})
 
 	for _, c := range []struct {
-		what string
-		ran  func() []byte
-		want string // "" for nothing to copy, no error
+		what   string
+		access string
+		answer func(http.ResponseWriter, map[string]string)
+		want   string // the error, "" for the kept sign-in
 	}{
-		{"unchanged", func() []byte { return kept }, ""},
-		{"an API key's sign-in", func() []byte { return []byte(`{"OPENAI_API_KEY":"sk-x"}`) }, ""},
-		{"another account", func() []byte {
-			return codexAuthJSON(s.idToken(t, nil, "user-2", "acct-2", now), "a", "r", "acct-2", nil)
-		}, "another account"},
-		{"another workspace", func() []byte {
-			return codexAuthJSON(s.idToken(t, nil, "user-1", "acct-2", now), "a", "r", "acct-2", nil)
-		}, "another account"},
-		{"an account id unlike its token's", func() []byte {
-			return codexAuthJSON(s.idToken(t, nil, "user-1", "acct-1", now), "a", "r", "acct-9", nil)
-		}, "names another account"},
-		{"not signed by OpenAI", func() []byte {
-			return codexAuthJSON(s.idToken(t, s.other, "user-1", "acct-1", now), "a", "r", "acct-1", nil)
-		}, "signed by OpenAI"},
-		{"expired", func() []byte {
-			return codexAuthJSON(s.idToken(t, nil, "user-1", "acct-1", now.Add(-2*time.Hour)), "a", "r", "acct-1", nil)
-		}, "signed by OpenAI"},
-		{"older than the profile's", func() []byte {
-			return codexAuthJSON(s.idToken(t, nil, "user-1", "acct-1", now.Add(-30*time.Minute)), "a", "r", "acct-1", nil)
-		}, "not newer"},
-		{"new tokens without a new ID token", func() []byte {
-			var k codexAuthFile
-			json.Unmarshal(kept, &k)
-			return codexAuthJSON(k.Tokens.IDToken, "a", "r", "acct-1", nil)
-		}, "without a new ID token"},
+		{"for another account", codexAccess(time.Now().Add(-time.Minute)), renewed(codexIDToken("user-2", "acct-2"), later, "r"), "another account"},
+		{"for another workspace", codexAccess(time.Now().Add(-time.Minute)), renewed(codexIDToken("user-1", "acct-2"), later, "r"), "another account"},
+		{"expired at once", codexAccess(time.Now().Add(-time.Minute)), renewed("", codexAccess(time.Now().Add(-time.Second)), "r"), "has expired"},
+		{"not a token", codexAccess(time.Now().Add(-time.Minute)), renewed("", "opaque", "r"), "not a JWT"},
+		{"refused", codexAccess(time.Now().Add(-time.Minute)), func(w http.ResponseWriter, _ map[string]string) {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"code":"refresh_token_reused","message":"old-refresh was used"}}`))
+		}, "refresh_token_reused"},
+		// Still good for the turn's start: the run goes with it.
+		{"refused while the token works", codexAccess(time.Now().Add(12 * time.Minute)), func(w http.ResponseWriter, _ map[string]string) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}, ""},
 	} {
 		t.Run(c.what, func(t *testing.T) {
-			profile, state := setup(t, c.ran())
-			err := keepCodexSignIn(context.Background(), profile, state)
+			newOpenAITokens(t, c.answer)
+			profile, kept := setup(t, c.access)
+			files, err := codexRunSignIn(context.Background(), profile, until)
 			switch {
 			case c.want == "" && err != nil:
 				t.Errorf("error %v", err)
 			case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
 				t.Errorf("got %v, want it to say %q", err, c.want)
+			case err != nil && strings.Contains(err.Error(), "old-refresh"):
+				t.Errorf("the error shows the refresh token: %v", err)
+			case c.want == "":
+				if _, run := readAuth(t, files["auth.json"]); run["access_token"] != c.access || run["refresh_token"] != "" {
+					t.Errorf("the run's copy: %v", run)
+				}
 			}
-			if string(profileAuth(t, profile)) != string(kept) {
-				t.Error("the profile's sign-in changed")
+			if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(kept) {
+				t.Errorf("the profile changed: %s", b)
 			}
 		})
 	}
 
-	t.Run("a link", func(t *testing.T) {
-		profile, state := setup(t, nil)
-		elsewhere := filepath.Join(t.TempDir(), "auth.json")
-		write(t, elsewhere, string(codexAuthJSON(s.idToken(t, nil, "user-1", "acct-1", now), "a", "r", "acct-1", nil)))
-		if err := os.Symlink(elsewhere, filepath.Join(state, "auth.json")); err != nil {
+	t.Run("from another authority", func(t *testing.T) {
+		o := newOpenAITokens(t, renewed("", later, "r"))
+		profile := t.TempDir()
+		kept := codexAuthJSON(id, codexAccess(time.Now().Add(-time.Minute)), "old-refresh", "acct-1", nil)
+		var m map[string]any
+		json.Unmarshal(kept, &m)
+		m["tokens"].(map[string]any)["oauth_provenance"] = map[string]string{"issuer": "https://elsewhere.example", "client_id": codexClientID}
+		kept, _ = json.Marshal(m)
+		write(t, filepath.Join(profile, "auth.json"), string(kept))
+		if _, err := codexRunSignIn(context.Background(), profile, until); err == nil || o.calls.Load() != 0 {
+			t.Errorf("renewed at another authority: %d, %v", o.calls.Load(), err)
+		}
+	})
+
+	// The owner signs the agent in again while the node renews the old
+	// sign-in: the new one stands.
+	t.Run("signed in again meanwhile", func(t *testing.T) {
+		profile, _ := setup(t, soon)
+		again := codexAuthJSON(codexIDToken("user-1", "acct-1"), later, "owners-refresh", "acct-1", nil)
+		newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
+			write(t, filepath.Join(profile, "auth.json"), string(again))
+			renewed("", later, "new-refresh")(w, req)
+		})
+		files, err := codexRunSignIn(context.Background(), profile, until)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := keepCodexSignIn(context.Background(), profile, state); err == nil {
-			t.Error("followed a link")
+		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(again) {
+			t.Errorf("the profile: %s", b)
 		}
-		if string(profileAuth(t, profile)) != string(kept) {
-			t.Error("the profile's sign-in changed")
+		if _, run := readAuth(t, files["auth.json"]); run["refresh_token"] != "" {
+			t.Errorf("the run's copy: %v", run)
+		}
+	})
+
+	t.Run("a link", func(t *testing.T) {
+		newOpenAITokens(t, renewed("", later, "r"))
+		profile := t.TempDir()
+		elsewhere := filepath.Join(t.TempDir(), "auth.json")
+		write(t, elsewhere, string(codexAuthJSON(id, soon, "r", "acct-1", nil)))
+		if err := os.Symlink(elsewhere, filepath.Join(profile, "auth.json")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := codexRunSignIn(context.Background(), profile, until); err == nil {
+			t.Error("followed a link")
 		}
 	})
 }

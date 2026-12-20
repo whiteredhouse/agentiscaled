@@ -578,8 +578,12 @@ func activityText(activity map[string]agentActivity, running bool, name string, 
 		drain = a.Drain
 	}
 	var parts []string
-	if a.State == activityBusy {
+	switch a.State {
+	case activityBusy:
 		parts = append(parts, "busy"+caller.SinceText(a.Since, now))
+	case activityUnavailable:
+		// Its node couldn't start it: each task fails with why.
+		parts = append(parts, "unavailable: "+caller.UnavailableText(a.Unavailable))
 	}
 	switch {
 	case a.Waiting == 1:

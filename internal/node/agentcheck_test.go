@@ -115,7 +115,7 @@ func TestNoNodeLeavesTheCheckToTheNode(t *testing.T) {
 func TestOnlyTheNodeRunsSandboxedChecks(t *testing.T) {
 	data := t.TempDir()
 	a, record := osClaudeAgent(t)
-	registerProbes(a, data)
+	registerProbes(a, data, nil)
 	t.Cleanup(func() { probeSandboxes.Delete(agentProfileDir(data, a.stateKey())) })
 	if _, err := probe(nil, agentProfileDir(data, a.stateKey()), a.Command, "--version"); !errors.Is(err, errChecksInNode) {
 		t.Fatalf("a check outside the node: %v", err)

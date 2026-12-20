@@ -63,7 +63,8 @@ esac
 			// Reusing the same two service names after switching providers
 			// checks that the profile belongs to the service.
 			for _, name := range []string{"reviewer", "writer"} {
-				offer := agentOffer{runtime: provider.name, command: provider.command, name: name, dataDir: dataDir, agentDir: t.TempDir()}
+				// Its own profile, run outside the sandbox, which the tests lack.
+				offer := agentOffer{runtime: provider.name, command: provider.command, name: name, dataDir: dataDir, agentDir: t.TempDir(), isolation: isolationNone}
 				cfg := offer.config()
 				profile := filepath.Join(dataDir, "agents", name, "profile")
 				wantLogin := provider.env + "=" + shellQuote(profile) + " " + shellQuote(command) + " " + provider.login

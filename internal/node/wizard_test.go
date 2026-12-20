@@ -150,7 +150,8 @@ func TestSetUpAgentSignsInOnce(t *testing.T) {
 
 func o(t *testing.T) *agentOffer {
 	dir := filepath.Join(os.Getenv("HOME"), "repo")
-	return &agentOffer{runtime: "codex", name: "helper", agentDir: dir, dataDir: defaultDataDir(), policy: agentPolicy{DirInstructions: true, DirSkills: true}} // the agent's own config
+	// The agent's own config, at none: the tests have no sandbox.
+	return &agentOffer{runtime: "codex", name: "helper", agentDir: dir, dataDir: defaultDataDir(), policy: agentPolicy{DirInstructions: true, DirSkills: true}, isolation: isolationNone}
 }
 
 // With the owner's configuration, preparation signs in to their own Codex.

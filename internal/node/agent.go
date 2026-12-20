@@ -395,10 +395,13 @@ type agentService struct {
 	// trigger inbox sent claims (caller.TriggerGrantMetadataKey).
 	github *githubGrants
 	// isolation, for an agent at -isolation os, makes each run's
-	// sandbox; isolationErr, when set, is why the agent can't run at its
-	// level here, and every turn fails with it.
-	isolation    *agentIsolation
-	isolationErr error
+	// sandbox.
+	isolation *agentIsolation
+	// unavailable, when set, is why the node couldn't start the agent
+	// (unavailableAgent): it ran no process of the agent's CLI, every
+	// turn fails with it before its prompt, and every list shows the
+	// agent unavailable with it.
+	unavailable error
 
 	mu      sync.Mutex
 	current *agentRun
@@ -829,9 +832,6 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			req.Sandbox = sb
 			out, err := s.rt.Run(runCtx, dir, req)
 			sb.close()
-			if sb != nil {
-				s.isolation.afterRun(a2a.TaskID(req.Task))
-			}
 			release()
 			done <- runOutcome{out, err}
 		}()
@@ -1298,8 +1298,12 @@ func (s *agentService) fenceLocked(sender string, execCtx *a2asrv.ExecutorContex
 // list` shows it.
 type agentActivity struct {
 	Name string `json:"name"`
-	// State is busy while a turn of a task runs and idle otherwise.
+	// State is busy while a turn of a task runs, unavailable for an
+	// agent the node couldn't start, and idle otherwise.
 	State string `json:"state"`
+	// Unavailable, for an unavailable agent, is why: one line, at most
+	// caller.MaxUnavailableBytes.
+	Unavailable string `json:"unavailable,omitempty"`
 	// Since is when the running turn began.
 	Since *time.Time `json:"since,omitempty"`
 	// Waiting counts the tasks whose agent asked the caller a question and
@@ -1328,9 +1332,20 @@ type agentActivity struct {
 }
 
 const (
-	activityIdle = "idle"
-	activityBusy = "busy"
+	activityIdle        = "idle"
+	activityBusy        = "busy"
+	activityUnavailable = "unavailable"
 )
+
+// unavailableText is why, as lists and the network see it: one line,
+// with the home folder shown as ~ (caller.UnavailableText).
+func unavailableText(why error) string {
+	text := why.Error()
+	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
+		text = strings.ReplaceAll(text, home, "~")
+	}
+	return caller.UnavailableText(text)
+}
 
 // activity says what the agent is doing now.
 func (s *agentService) activity() agentActivity {
@@ -1370,6 +1385,11 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
 	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.triggers}
+	if s.unavailable != nil {
+		a.State = activityUnavailable
+		a.Unavailable = unavailableText(s.unavailable)
+		a.Triggers = nil
+	}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1389,7 +1409,7 @@ func (s *agentService) activityLocked(now time.Time) agentActivity {
 	// What callers see of the drain says whether work is left, so that
 	// every list tells draining from drained as agent list does.
 	if a.Drain != nil {
-		a.Drain.Drained = a.State == activityIdle && a.Waiting == 0
+		a.Drain.Drained = a.State != activityBusy && a.Waiting == 0
 	}
 	return a
 }
@@ -1398,8 +1418,12 @@ func (s *agentService) activityLocked(now time.Time) agentActivity {
 // which the owner's console shows. It carries no task content.
 func (a agentActivity) serviceStatus() *api.ServiceStatus {
 	st := &api.ServiceStatus{State: api.ServiceState_SERVICE_STATE_IDLE, InputRequired: uint32(a.Waiting)}
-	if a.State == activityBusy {
+	switch a.State {
+	case activityBusy:
 		st.State = api.ServiceState_SERVICE_STATE_BUSY
+	case activityUnavailable:
+		// Not ready for work: the service metadata says why.
+		st.State = api.ServiceState_SERVICE_STATE_UNSPECIFIED
 	}
 	if a.Since != nil {
 		st.Since = timestamppb.New(*a.Since)
@@ -1440,6 +1464,9 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	}
 	if a.Drain != nil {
 		md[caller.DrainMetadataKey] = a.Drain.Metadata()
+	}
+	if a.State == activityUnavailable {
+		md[caller.UnavailableMetadataKey] = caller.UnavailableText(a.Unavailable)
 	}
 	room := api.MaxServiceMetadataBytes - len(caller.SkillsMetadataKey)
 	for k, v := range md {

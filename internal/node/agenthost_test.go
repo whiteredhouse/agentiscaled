@@ -1536,7 +1536,8 @@ func TestReloadAnswersTheRevisionItSaved(t *testing.T) {
 }
 
 // An agent the node can't start, such as one whose CLI is gone, leaves the
-// node's other agents to start, and fails each of its tasks with why.
+// node's other agents to start, takes no events, and fails each of its
+// tasks with why (rule I3).
 func TestAnAgentThatCantStartLeavesTheOthers(t *testing.T) {
 	def, command := agentSetNode(t)
 	env := []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}
@@ -1557,6 +1558,12 @@ func TestAnAgentThatCantStartLeavesTheOthers(t *testing.T) {
 	gone := agents[1].svc
 	if gone.triggers != nil {
 		t.Errorf("an agent that can't start takes events: %q", gone.triggers)
+	}
+	if a := gone.activity(); a.State != activityUnavailable || !strings.Contains(a.Unavailable, "not found") {
+		t.Errorf("an agent that can't start shows as %s %q", a.State, a.Unavailable)
+	}
+	if a := agents[0].svc.activity(); a.State != activityIdle {
+		t.Errorf("the agent that can start shows as %s", a.State)
 	}
 	_, err = gone.rt.Run(t.Context(), gone.dir, taskRequest{Task: "t"})
 	if err == nil || !strings.Contains(err.Error(), "couldn't start") || !strings.Contains(err.Error(), "not found") {

@@ -64,6 +64,11 @@ func checkHere(ctx context.Context, a agentConfig, dataDir string) agentCheck {
 		return agentCheck{Err: err.Error()}
 	}
 	env := a.ownerVars(pinned)
+	// newRuntime refuses an agent the node can't hold at its level before
+	// any check of its CLI runs; then nothing else is checked either.
+	if err := agentIsolationError(a); err != nil {
+		return agentCheck{Err: err.Error()}
+	}
 	var check agentCheck
 	if _, err := a.newRuntime(ctx, dataDir, env); err != nil {
 		check.Err = err.Error()

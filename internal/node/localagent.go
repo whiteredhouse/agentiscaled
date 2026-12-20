@@ -150,6 +150,12 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 						}
 						info.Draining[name] = *a.Drain
 					}
+					if a.State == activityUnavailable {
+						if info.Unavailable == nil {
+							info.Unavailable = map[caller.AgentName]string{}
+						}
+						info.Unavailable[name] = a.Unavailable
+					}
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")

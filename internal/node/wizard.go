@@ -363,9 +363,14 @@ func expandHome(path string) string {
 func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
 	a := o.config()
 	a.Env = agentOwnerEnv(o.runtime, o.policy)
+	// No check of the CLI of an agent the node can't hold at its level.
+	if err := agentIsolationError(a); err != nil {
+		registerProbes(a, o.dataDir, err)
+		return err
+	}
 	// An os agent's sign-in is checked in its sandbox (sandboxedProbe);
 	// signing in is the owner's own, outside it.
-	registerProbes(a, o.dataDir)
+	registerProbes(a, o.dataDir, nil)
 	pinned, err := agentPins(a, o.dataDir)
 	if err != nil {
 		return err

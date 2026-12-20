@@ -19,7 +19,9 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/google/agentmesh/api"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 )
 
@@ -95,11 +97,11 @@ func TestIsolationRefusal(t *testing.T) {
 	}
 }
 
-// TestTurnRefusedBeforeThePrompt: an agent the node can't hold at its
-// level fails each turn without starting its runtime.
+// TestTurnRefusedBeforeThePrompt (rules I1, I5): an agent the node
+// couldn't start fails each turn without starting its runtime.
 func TestTurnRefusedBeforeThePrompt(t *testing.T) {
 	h := newAgentHarness(t, "peer-a")
-	h.svc.isolationErr = errors.New("agent helper can't run at -isolation os: no sandbox here")
+	h.svc.unavailable = errors.New("agent helper can't run at -isolation os: no sandbox here")
 	task := h.send(t, "", "do it", nil)
 	got := h.await(t, task.ID, a2a.TaskStateFailed)
 	if !strings.Contains(statusText(got), "no sandbox here") {
@@ -114,7 +116,8 @@ func TestTurnRefusedBeforeThePrompt(t *testing.T) {
 
 // TestTaskStateIsATaskCopy: a task's state starts from the profile's state
 // files alone, without the profile's refreshable sign-in, is the same over
-// its turns, and goes when it ends; a link in the profile is refused.
+// its turns, and goes when it ends; a link in the profile is refused
+// (rules I2, I4).
 func TestTaskStateIsATaskCopy(t *testing.T) {
 	data := t.TempDir()
 	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true}
@@ -139,7 +142,7 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	if _, err := os.Stat(stale); err == nil {
 		t.Error("a task's state from the node's last run was kept")
 	}
-	d, err := iso.taskState("t1")
+	d, err := iso.taskState(context.Background(), "t1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,13 +157,13 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(d, "settings.json"), []byte(`{"hooks":"evil"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if again, _ := iso.taskState("t1"); again != d {
+	if again, _ := iso.taskState(context.Background(), "t1"); again != d {
 		t.Errorf("a second turn got %s, want %s", again, d)
 	}
 	if b, _ := os.ReadFile(filepath.Join(profile, "settings.json")); string(b) != "{}" {
 		t.Errorf("the task's change reached the profile: %s", b)
 	}
-	other, _ := iso.taskState("t2")
+	other, _ := iso.taskState(context.Background(), "t2")
 	if b, _ := os.ReadFile(filepath.Join(other, "settings.json")); string(b) != "{}" {
 		t.Errorf("another task got the first one's change: %s", b)
 	}
@@ -175,7 +178,7 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", filepath.Join(profile, "settings.json")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := iso.taskState("t3"); err == nil {
+	if _, err := iso.taskState(context.Background(), "t3"); err == nil {
 		t.Error("a link in the profile was copied")
 	}
 }
@@ -346,7 +349,7 @@ func TestTokenSignIn(t *testing.T) {
 	data := t.TempDir()
 	o := &agentOffer{runtime: "claude", name: "helper", dataDir: data, command: "claude", policy: agentPolicy{}, isolation: isolationOS}
 	a := o.config()
-	registerProbes(a, data)
+	registerProbes(a, data, nil)
 	t.Cleanup(func() { probeSandboxes.Delete(agentProfileDir(data, a.stateKey())) })
 	profile := agentProfileDir(data, a.stateKey())
 	if claudeSignedIn("claude", profile, o.policy, nil) {
@@ -771,19 +774,26 @@ func TestChannelsNeedTheSandbox(t *testing.T) {
 		commands: `--help) echo --restricted --permission-prompts ;;
 auth) echo '{"loggedIn": true}' ;;`}, fakeOutput{})
 	a.Command = command
-	data := t.TempDir()
-	s, err := newAgent(context.Background(), &a, data, nil)
+	c := config{dataDir: t.TempDir(), agents: []agentConfig{a}}
+	agents, err := newAgents(context.Background(), &c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.isolationErr == nil || s.triggers != nil {
-		t.Errorf("an agent the node can't hold: refusal %v, triggers %q", s.isolationErr, s.triggers)
+	s := agents[0].svc
+	if s.unavailable == nil || s.triggers != nil || s.activity().Triggers != nil {
+		t.Errorf("an agent the node can't hold: unavailable %v, triggers %q", s.unavailable, s.triggers)
+	}
+	if md := s.activity().serviceMetadata(); md[caller.TriggersMetadataKey] != "" {
+		t.Errorf("an agent the node can't hold publishes channels: %q", md)
 	}
 }
 
-// A task that waited for an answer gets the agent's sign-in as it is now,
-// which another task may have refreshed meanwhile, at each turn.
+// A task that waited for an answer gets the node's copy of the agent's
+// sign-in at each turn, as it is now (another task's turn may have renewed
+// it meanwhile), over whatever the task's runs left in theirs, and none of
+// that reaches the profile (rule I2).
 func TestEachTurnGetsTheAgentsCurrentSignIn(t *testing.T) {
+	newOpenAITokens(t, renewed("", "", ""))
 	data := t.TempDir()
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
 	profile := agentProfileDir(data, a.stateKey())
@@ -791,25 +801,47 @@ func TestEachTurnGetsTheAgentsCurrentSignIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	auth := filepath.Join(profile, "auth.json")
-	write(t, auth, `{"refresh":"first"}`)
+	access := codexAccess(time.Now().Add(24 * time.Hour))
+	first := codexAuthJSON(codexIDToken("u", "a"), access, "first", "a", nil)
+	write(t, auth, string(first))
 	iso := newAgentIsolation(a, data)
-	d, err := iso.taskState("waiting")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	d, err := iso.taskState(ctx, "waiting")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Another task's run refreshed the sign-in, spending "first".
-	write(t, auth, `{"refresh":"second"}`)
-	if _, err := iso.taskState("waiting"); err != nil {
+	refresh := func() any {
+		b, err := os.ReadFile(filepath.Join(d, "auth.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tokens := readAuth(t, b)
+		return tokens["refresh_token"]
+	}
+	if got := refresh(); got != "" {
+		t.Errorf("the run got the refresh token %v", got)
+	}
+	// The run writes a sign-in of its own; another task's turn renews the
+	// agent's.
+	write(t, filepath.Join(d, "auth.json"), string(codexAuthJSON(codexIDToken("x", "y"), "planted", "planted", "y", nil)))
+	second := codexAuthJSON(codexIDToken("u", "a"), access, "second", "a", nil)
+	write(t, auth, string(second))
+	if _, err := iso.taskState(ctx, "waiting"); err != nil {
 		t.Fatal(err)
 	}
-	if b, _ := os.ReadFile(filepath.Join(d, "auth.json")); string(b) != `{"refresh":"second"}` {
+	b, _ := os.ReadFile(filepath.Join(d, "auth.json"))
+	if _, tokens := readAuth(t, b); tokens["access_token"] != access || tokens["refresh_token"] != "" {
 		t.Errorf("the answer's turn got the sign-in %s", b)
+	}
+	if b, _ := os.ReadFile(auth); string(b) != string(second) {
+		t.Errorf("the run's sign-in reached the profile: %s", b)
 	}
 	// Signed out: the task's copy goes too.
 	if err := os.Remove(auth); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := iso.taskState("waiting"); err != nil {
+	if _, err := iso.taskState(ctx, "waiting"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(d, "auth.json")); err == nil {
@@ -818,12 +850,12 @@ func TestEachTurnGetsTheAgentsCurrentSignIn(t *testing.T) {
 }
 
 // Stopping the agent ends the tasks that waited for an answer, and their
-// states go with them.
+// states go with them (rule I4).
 func TestShutdownRemovesTheStateOfWaitingTasks(t *testing.T) {
 	data := t.TempDir()
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
 	iso := newAgentIsolation(a, data)
-	d, err := iso.taskState("waiting")
+	d, err := iso.taskState(context.Background(), "waiting")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -831,5 +863,87 @@ func TestShutdownRemovesTheStateOfWaitingTasks(t *testing.T) {
 	s.shutdown()
 	if _, err := os.Stat(d); err == nil {
 		t.Error("the state of a task the stop cancelled stayed")
+	}
+}
+
+// TestAnAgentTheNodeCantHoldRunsNoCLI (rule I1): an agent whose level the
+// node can't hold here runs no process of its CLI at all, not even a
+// check of its version or sign-in: not as the node starts, not in a check
+// a command asks for, not as the wizard signs it in. It starts
+// unavailable, with why.
+func TestAnAgentTheNodeCantHoldRunsNoCLI(t *testing.T) {
+	ran := filepath.Join(t.TempDir(), "ran")
+	if err := os.Mkdir(ran, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cli := func(name string) string {
+		path := filepath.Join(fakeDir(t), name)
+		if err := writeExecutable(path, []byte("#!/bin/sh\ntouch "+shellQuote(filepath.Join(ran, name))+"-$$\necho 9.9.9\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cases := []agentConfig{
+		// The tests' machine has no sandbox (TestMain).
+		{Runtime: "claude", Name: "claude-os", Command: cli("claude")},
+		{Runtime: "codex", Name: "codex-os", Command: cli("codex")},
+		// Runtimes the node can't hold at os anywhere.
+		{Runtime: "agy", Name: "agy-os", Command: cli("agy")},
+		{Runtime: "opencode", Name: "opencode-os", Command: cli("opencode")},
+		{Runtime: "grok", Name: "grok-os", Command: cli("grok")},
+		{Runtime: "acp", Name: "acp-os", Command: cli("acp-agent")},
+		// A level the node can't hold at all.
+		{Runtime: "claude", Name: "claude-vm", Command: cli("claude-vm"), Isolation: isolationVM},
+	}
+	data := t.TempDir()
+	ownSandbox(t, data)
+	for i := range cases {
+		cases[i].OwnConfig = true
+		cases[i].Dir = t.TempDir()
+		cases[i].UID = cases[i].Name
+	}
+	c := config{dataDir: data, agents: slices.Clone(cases)}
+	agents, err := newAgents(t.Context(), &c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range agents {
+		a := h.svc.activity()
+		if a.State != activityUnavailable || !strings.Contains(a.Unavailable, "can't run at -isolation") {
+			t.Errorf("%s: %s %q", a.Name, a.State, a.Unavailable)
+		}
+		if md := a.serviceMetadata(); md[caller.UnavailableMetadataKey] == "" || md[caller.TriggersMetadataKey] != "" {
+			t.Errorf("%s: metadata %q", a.Name, md)
+		}
+		// Not ready for work: never idle (rule I3).
+		if st := a.serviceStatus().GetState(); st == api.ServiceState_SERVICE_STATE_IDLE {
+			t.Errorf("%s: catalog state %v", a.Name, st)
+		}
+		text := activityText(map[string]agentActivity{a.Name: a}, true, a.Name, time.Now(), nil)
+		if !strings.HasPrefix(text, "unavailable: ") || !strings.Contains(text, "can't run at -isolation") {
+			t.Errorf("%s: agent list says %q", a.Name, text)
+		}
+	}
+	for _, a := range cases {
+		if check := checkHere(t.Context(), a, data); check.Err == "" || check.SignedIn {
+			t.Errorf("%s: the node's check %+v", a.Name, check)
+		}
+	}
+	for _, a := range cases {
+		if a.Runtime == "acp" {
+			continue
+		}
+		o := &agentOffer{runtime: a.Runtime, command: a.Command, agentDir: a.Dir, name: a.Name, id: a.Name, dataDir: data, isolation: a.Isolation}
+		w := &wizard{out: io.Discard, in: bufio.NewReader(strings.NewReader(""))}
+		if err := w.prepareAgent(t.Context(), o); err == nil {
+			t.Errorf("%s: the wizard prepared it", a.Name)
+		}
+	}
+	if entries, _ := os.ReadDir(ran); len(entries) > 0 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("CLIs ran: %q", names)
 	}
 }

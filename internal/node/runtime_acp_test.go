@@ -115,7 +115,8 @@ func newACPFromLine(ctx context.Context, line, dataDir string, policy agentPolic
 	if err != nil {
 		return nil, err
 	}
-	a := agentConfig{Runtime: "acp", Name: runtimeDefaultName("acp", program), Command: program, Args: args, Dir: dataDir}
+	// At none: the node holds no ACP agent in its sandbox.
+	a := agentConfig{Runtime: "acp", Name: runtimeDefaultName("acp", program), Command: program, Args: args, Dir: dataDir, Isolation: isolationNone}
 	a.setPolicy(policy)
 	return a.newRuntime(ctx, dataDir, nil)
 }

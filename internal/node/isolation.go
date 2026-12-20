@@ -29,6 +29,31 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 )
 
+// The node's rules for isolated agents, which every path that starts an
+// agent's CLI, keeps its sign-in or shows its state follows; each test
+// that checks one names it:
+//
+//   - I1, whole process or none: every process of an os agent's CLI (its
+//     turns, resumed sessions, and checks of its version and sign-in)
+//     runs in a sandbox the node prepared for it. Where the node can't
+//     hold an agent at its level, no process of its CLI starts at all:
+//     newRuntime refuses it before any check, and the agent is
+//     unavailable. Only the owner's own sign-in, run in their terminal,
+//     is outside.
+//   - I2, the node keeps the sign-in: nothing a sandboxed process wrote
+//     reaches the agent's profile or its token. A run and a check get a
+//     sign-in that can't renew itself; a sign-in that renews is renewed
+//     by the node, outside the sandbox, from the provider itself.
+//   - I3, shown state is real: an agent the node couldn't start is
+//     unavailable, with why, in agent list, the local agent API, its
+//     service metadata and catalog status, and network agent list; it is
+//     never shown idle, and takes no channel's events.
+//   - I4, a task's state lives as long as its task: made at its first
+//     turn, removed when it ends or the node stops it, and what the
+//     node's last run left is removed as it starts.
+//   - I5, one check of the level: isolationRefusal, at agent add and set,
+//     as the node starts or reloads an agent, and before each turn.
+
 // The isolation levels of the runtime standard (RT-LVL-1): what enforces
 // the boundary around an agent's runs.
 const (
@@ -115,13 +140,16 @@ type isolationManifest struct {
 	// check gets it in. A token is never refreshed, so no task's run can
 	// spend the sign-in of the agent's next task.
 	token *tokenSignIn
-	// keepSignIn, for a runtime whose sign-in refreshes in a run, copies
-	// a refreshed one from a task's state back to the profile once it is
-	// checked, so that the agent's next task doesn't start from a spent
-	// one (RT-LVL-8).
-	keepSignIn func(ctx context.Context, profile, state string) error
-	// signInFiles, for such a runtime, are the state files that hold the
-	// sign-in: a task gets the profile's at each turn (syncSignIn).
+	// signIn, for a runtime whose sign-in is a file of the profile that
+	// renews, gives what of it a run or a check gets, by name among
+	// signInFiles: the node's copy, without what renews it, renewed by
+	// the node first where it would expire before until (zero: never).
+	// The node writes these files into a task's state at each turn
+	// (writeSignIn), and nothing of them comes back from a run (rule
+	// I2, RT-LVL-8).
+	signIn func(ctx context.Context, profile string, until time.Time) (map[string][]byte, error)
+	// signInFiles name the files signIn gives; a run's copy of one it
+	// leaves out goes.
 	signInFiles []string
 }
 
@@ -152,20 +180,19 @@ var isolationManifests = map[string]isolationManifest{
 	},
 	"codex": {
 		platforms: []string{"linux", "darwin"},
-		// The API, ChatGPT's Codex backend for a ChatGPT sign-in, and
-		// the sign-in's refresh.
-		providerHosts: []string{"api.openai.com", "chatgpt.com", "auth.openai.com"},
+		// The API and ChatGPT's Codex backend for a ChatGPT sign-in. Not
+		// the sign-in's renewal: only the node renews it.
+		providerHosts: []string{"api.openai.com", "chatgpt.com"},
 		// Its configuration is ignored (--ignore-user-config): the
-		// sign-in alone.
-		stateFiles: []string{"auth.json"},
-		env:        []string{"CODEX_HOME", networkTokenEnv, githubTokenEnv},
+		// sign-in alone, which signIn gives.
+		env: []string{"CODEX_HOME", networkTokenEnv, githubTokenEnv},
 		// On Linux Codex holds the commands it runs in its own
 		// bubblewrap sandbox, read-only, inside the node's. macOS lets
 		// a sandboxed process start no other sandbox, so there the
 		// node's is the only layer, for Codex and its commands alike.
 		nestedOn:    []string{"linux"},
 		homeEnv:     "CODEX_HOME",
-		keepSignIn:  keepCodexSignIn,
+		signIn:      codexRunSignIn,
 		signInFiles: []string{"auth.json"},
 		install: func(exe string) []string {
 			if dir := codexInstallDir(exe); dir != "" {
@@ -242,7 +269,8 @@ type agentIsolation struct {
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
-	// signIn orders the copy-backs of a refreshed sign-in (afterRun).
+	// signIn orders the node's renewals of the agent's sign-in
+	// (writeSignIn).
 	signIn sync.Mutex
 }
 
@@ -314,12 +342,16 @@ func clearTaskStates(dataDir string) {
 // turn from the profile's state files and kept for its later turns: the
 // CLI's sessions, caches and any change to its settings stay in it, and
 // go with it when the task ends (endTask). Its sign-in files are the
-// profile's at every turn (syncSignIn).
-func (iso *agentIsolation) taskState(task a2a.TaskID) (string, error) {
+// node's at every turn, good until the turn's deadline (writeSignIn).
+func (iso *agentIsolation) taskState(ctx context.Context, task a2a.TaskID) (string, error) {
+	until, ok := ctx.Deadline()
+	if !ok {
+		until = time.Now().Add(taskDeadline)
+	}
 	iso.mu.Lock()
 	defer iso.mu.Unlock()
 	if d, ok := iso.states[task]; ok {
-		if err := iso.syncSignIn(d); err != nil {
+		if err := iso.writeSignIn(ctx, d, until); err != nil {
 			return "", fmt.Errorf("the task's copy of the agent's sign-in: %w", err)
 		}
 		return d, nil
@@ -334,73 +366,56 @@ func (iso *agentIsolation) taskState(task a2a.TaskID) (string, error) {
 			return "", fmt.Errorf("the task's copy of the agent's %s: %w", name, err)
 		}
 	}
+	if err := iso.writeSignIn(ctx, d, until); err != nil {
+		os.RemoveAll(d)
+		return "", fmt.Errorf("the task's copy of the agent's sign-in: %w", err)
+	}
 	iso.states[task] = d
 	return d, nil
 }
 
-// syncSignIn gives the task's state d the profile's sign-in files, the
-// agent's trusted sign-in (signInFiles): another task may have refreshed
-// it, and spent the refresh token d's copy holds, while this task waited
-// for an answer. A file the profile lacks goes from d too. It holds the
-// copy-backs' lock, so that it never copies one half done.
-func (iso *agentIsolation) syncSignIn(d string) error {
-	if len(iso.manifest.signInFiles) == 0 {
+// writeSignIn gives the task's state d the node's sign-in files
+// (isolationManifest.signIn), good until until, over what the task's runs
+// left there: they may have changed d's copy, and another task's turn may
+// have renewed the sign-in meanwhile. Renewals are one at a time.
+func (iso *agentIsolation) writeSignIn(ctx context.Context, d string, until time.Time) error {
+	if iso.manifest.signIn == nil {
 		return nil
 	}
 	iso.signIn.Lock()
-	defer iso.signIn.Unlock()
-	for _, name := range iso.manifest.signInFiles {
-		if err := replaceRegular(filepath.Join(iso.profile, name), filepath.Join(d, name)); err != nil {
+	files, err := iso.manifest.signIn(ctx, iso.profile, until)
+	iso.signIn.Unlock()
+	if err != nil {
+		return err
+	}
+	return writeSignInFiles(d, iso.manifest.signInFiles, files)
+}
+
+// writeSignInFiles puts each of files, by name among names, in dir in one
+// step, over whatever is there, and removes the names files lacks.
+func writeSignInFiles(dir string, names []string, files map[string][]byte) error {
+	for _, name := range names {
+		dst := filepath.Join(dir, name)
+		b, ok := files[name]
+		if !ok {
+			if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			continue
+		}
+		r := make([]byte, 8)
+		rand.Read(r)
+		tmp := filepath.Join(dir, ".agentiscale-"+hex.EncodeToString(r))
+		if err := os.WriteFile(tmp, b, 0o600); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		if err := os.Rename(tmp, dst); err != nil {
+			os.Remove(tmp)
 			return err
 		}
 	}
 	return nil
-}
-
-// replaceRegular puts a copy of the regular file src at dst in one step,
-// over whatever dst is, or removes dst where src isn't there.
-func replaceRegular(src, dst string) error {
-	if _, err := os.Lstat(src); errors.Is(err, fs.ErrNotExist) {
-		if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	b := make([]byte, 8)
-	rand.Read(b)
-	tmp := filepath.Join(filepath.Dir(dst), ".agentiscale-"+hex.EncodeToString(b))
-	if err := copyRegular(src, tmp); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// afterRun keeps what a run of the task refreshed of the agent's sign-in
-// (isolationManifest.keepSignIn).
-func (iso *agentIsolation) afterRun(task a2a.TaskID) {
-	if iso == nil || iso.manifest.keepSignIn == nil {
-		return
-	}
-	iso.mu.Lock()
-	d, ok := iso.states[task]
-	iso.mu.Unlock()
-	if !ok {
-		return
-	}
-	// One task's copy-back at a time: each compares against the profile
-	// the last one left.
-	iso.signIn.Lock()
-	defer iso.signIn.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := iso.manifest.keepSignIn(ctx, iso.profile, d); err != nil {
-		log.Printf("agent %s: %v", iso.agent.Name, err)
-	}
 }
 
 // endTask deletes the task's state.
@@ -503,8 +518,8 @@ var egressProxy = sync.OnceValue(func() *egress.Proxy {
 // make it, or anything missing fails the turn before its prompt
 // (RT-LVL-1).
 func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequest) (*runSandbox, error) {
-	if s.isolationErr != nil {
-		return nil, s.isolationErr
+	if s.unavailable != nil {
+		return nil, unavailableError(s.unavailable)
 	}
 	iso := s.isolation
 	if iso == nil {
@@ -521,7 +536,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	if err != nil {
 		return nil, err
 	}
-	state, err := iso.taskState(a2a.TaskID(req.Task))
+	state, err := iso.taskState(ctx, a2a.TaskID(req.Task))
 	if err != nil {
 		return nil, err
 	}
@@ -842,17 +857,22 @@ type probeSandbox struct {
 	manifest isolationManifest
 	dataDir  string
 	profile  string
+	// refused, when set, is why the node can't hold the agent at its
+	// level: every check of its CLI is refused with it.
+	refused error
 }
 
 // registerProbes makes the checks of agent a's CLI run in its sandbox, or
-// undoes that when a doesn't run at os.
-func registerProbes(a agentConfig, dataDir string) {
+// undoes that when a runs at none. refused is why the node can't hold a
+// at its level (agentIsolationError), or nil: then every check of its CLI
+// is refused, never run outside the sandbox (rule I1).
+func registerProbes(a agentConfig, dataDir string, refused error) {
 	profile := agentProfileDir(dataDir, a.stateKey())
-	if a.isolation() != isolationOS || checkIsolation(a) != nil {
+	if a.isolation() == isolationNone {
 		probeSandboxes.Delete(profile)
 		return
 	}
-	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile})
+	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile, refused: refused})
 }
 
 // sandboxedProbe gives how to run cmd, bound by ctx, a check of the CLI
@@ -865,6 +885,9 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (outp
 		return cmd.Output, func() {}, nil
 	}
 	ps := v.(*probeSandbox)
+	if ps.refused != nil {
+		return nil, nil, ps.refused
+	}
 	if err := sandboxOwned(ps.dataDir); err != nil {
 		return nil, nil, err
 	}
@@ -889,6 +912,18 @@ func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (outp
 		if err := copyRegular(filepath.Join(ps.profile, name), filepath.Join(state, name)); err != nil {
 			os.RemoveAll(tmp)
 			return nil, nil, fmt.Errorf("the check's copy of the agent's %s: %w", name, err)
+		}
+	}
+	// A check gets the sign-in as a run does, without what renews it, and
+	// renews nothing.
+	if ps.manifest.signIn != nil {
+		files, err := ps.manifest.signIn(ctx, ps.profile, time.Time{})
+		if err == nil {
+			err = writeSignInFiles(state, ps.manifest.signInFiles, files)
+		}
+		if err != nil {
+			os.RemoveAll(tmp)
+			return nil, nil, fmt.Errorf("the check's copy of the agent's sign-in: %w", err)
 		}
 	}
 	read := []string{exe}

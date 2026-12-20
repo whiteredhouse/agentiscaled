@@ -67,7 +67,9 @@ func TestAgentConfigRules(t *testing.T) {
 				a.Env = []string{"CODEX_HOME=" + homes["saved"]}
 			}
 			if tc.private {
+				// Its private profile, at none: the tests have no sandbox.
 				a.setPolicy(agentPolicy{OwnerConfig: false, DirInstructions: true, DirSkills: true})
+				a.Isolation = isolationNone
 			}
 			if tc.pinned {
 				write(t, filepath.Join(data, agentEnvFile), "CODEX_HOME="+homes["pinned"]+"\n")
@@ -205,7 +207,7 @@ func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 		t.Fatalf("set on a node of private agents: %v", err)
 	}
 	w := &wizard{out: io.Discard}
-	o := &agentOffer{runtime: "codex", name: "second", id: "private", command: command, agentDir: t.TempDir(), dataDir: def, policy: agentPolicy{DirInstructions: true, DirSkills: true}}
+	o := &agentOffer{runtime: "codex", name: "second", id: "private", command: command, agentDir: t.TempDir(), dataDir: def, policy: agentPolicy{DirInstructions: true, DirSkills: true}, isolation: isolationNone}
 	if err := w.prepareAgent(context.Background(), o); err != nil {
 		t.Fatalf("the sign-in of a private agent: %v", err)
 	}

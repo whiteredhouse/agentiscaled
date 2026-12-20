@@ -821,11 +821,17 @@ must not leave the next with a spent one:
   profile, readable only by you, and gives it to each run, which never
   refreshes it. To sign the agent in again, run `claude setup-token` and save
   the token as the file the node's error names.
-- Codex keeps its sign-in in its `auth.json`. A run that refreshes it writes
-  the task's copy, and the node copies the new tokens back to the agent's
-  profile only when OpenAI's signed ID token names the same account and is
-  newer than the one it keeps; nothing else of the run's copy goes back. An
-  API key's sign-in never refreshes.
+- Codex keeps its sign-in in the agent's `auth.json`, which only you, when
+  you sign the agent in, and the node write. Each run gets a copy without
+  the refresh token, so it can use the sign-in but never renew it; before a
+  run whose access token would expire, the node renews the sign-in itself
+  from OpenAI, outside the sandbox, and keeps it only for the same account.
+  Nothing a run writes goes back. An API key's sign-in never renews.
+
+An agent the node can't start, such as one it can't hold at its level here
+or whose CLI is gone, runs nothing of its CLI. It stays on the network as
+unavailable: `agent list` and `network agent list` show it so, with why,
+and each task sent to it fails with that reason until the node starts it.
 
 Channel events go only to agents at `os` or `vm`
 ([Features that need rules](runtime-standard.md#features-that-need-rules)):

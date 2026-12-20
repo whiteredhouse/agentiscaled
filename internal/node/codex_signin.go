@@ -8,127 +8,268 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
+	"strings"
 	"time"
-
-	"github.com/coreos/go-oidc/v3/oidc"
 )
 
-// An os Codex agent's ChatGPT sign-in refreshes during a run, in the
-// task's copy of auth.json, and spends the refresh token the profile still
-// holds. The node copies a refreshed sign-in back to the profile only when
-// OpenAI's signed ID token says it is the same account's, newer than the
-// profile's (RT-LVL-8). Anything else a run writes there stays in its
-// task's copy.
+// An os Codex agent's ChatGPT sign-in is the node's alone (rule I2): the
+// profile's auth.json, which only the owner's sign-in and the node write.
+// Each run, and each check of the CLI, gets a copy without the refresh
+// token (codexRunSignIn), so nothing in the sandbox can renew the sign-in,
+// spend it, or hand anything back: the run's copy goes with its task. The
+// node renews the profile's sign-in itself, before a turn whose access
+// token would expire during it, by asking OpenAI over its own TLS
+// connection, outside any sandbox.
 
 // codexIssuer and codexClientID are OpenAI's sign-in issuer and Codex's
-// OAuth client there, which a refreshed ID token must name.
+// OAuth client there, which renew a ChatGPT sign-in.
 const (
 	codexIssuer   = "https://auth.openai.com"
 	codexClientID = "app_EMoamEEZ73f0CkXaXp7hrann"
 )
 
-// codexVerifier checks an ID token's signature, issuer, audience and
-// expiry. OpenAI's keys are fetched when first needed and kept.
-var codexVerifier = sync.OnceValue(func() *oidc.IDTokenVerifier {
-	keys := oidc.NewRemoteKeySet(context.Background(), codexIssuer+"/.well-known/jwks.json")
-	return oidc.NewVerifier(codexIssuer, keys, &oidc.Config{ClientID: codexClientID, SupportedSigningAlgs: []string{oidc.RS256}})
-})
+// codexTokenURL is where the node renews a sign-in; tests replace it and
+// codexTokenClient.
+var (
+	codexTokenURL    = codexIssuer + "/oauth/token"
+	codexTokenClient = &http.Client{Timeout: 45 * time.Second}
+)
+
+// codexExpiryMargin is how long before its expiry an access token is
+// renewed: Codex renews one itself within 5 minutes of it, which a run,
+// without a refresh token, can't.
+const codexExpiryMargin = 10 * time.Minute
 
 // codexAuthFile is what the node reads of a Codex auth.json.
 type codexAuthFile struct {
-	Tokens *struct {
-		IDToken      string `json:"id_token"`
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		AccountID    string `json:"account_id"`
-	} `json:"tokens"`
-	LastRefresh string `json:"last_refresh"`
+	Tokens *codexTokens `json:"tokens"`
 }
 
-// codexAccount is who an ID token is for, by its claims.
+type codexTokens struct {
+	IDToken      string `json:"id_token"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	Provenance   *struct {
+		Issuer   string `json:"issuer"`
+		ClientID string `json:"client_id"`
+	} `json:"oauth_provenance"`
+}
+
+// codexAccount is who a token is for, by its claims, and when it expires.
 type codexAccount struct {
-	Subject  string `json:"sub"`
-	IssuedAt int64  `json:"iat"`
-	Auth     struct {
+	Subject   string `json:"sub"`
+	ExpiresAt int64  `json:"exp"`
+	Auth      struct {
 		AccountID string `json:"chatgpt_account_id"`
 	} `json:"https://api.openai.com/auth"`
 }
 
-// keepCodexSignIn copies the sign-in a run refreshed in state's auth.json
-// back to profile's, if it is one; nil when there was nothing to copy.
-func keepCodexSignIn(ctx context.Context, profile, state string) error {
+// codexRunSignIn gives the auth.json a run or a check of the Codex agent
+// whose profile is profile gets, by name, or none when the agent isn't
+// signed in. With until set, the node first renews the profile's ChatGPT
+// sign-in where its access token would expire before until. The copy is
+// the profile's file without its refresh token; an API key's goes as it
+// is, since it never renews.
+func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[string][]byte, error) {
 	const name = "auth.json"
-	ran, err := readStateFile(filepath.Join(state, name))
-	if err != nil || ran == nil {
-		return err
-	}
-	kept, err := readStateFile(filepath.Join(profile, name))
+	path := filepath.Join(profile, name)
+	kept, err := readStateFile(path)
 	if err != nil || kept == nil {
-		return err
+		return nil, err
 	}
-	if bytes.Equal(ran, kept) {
-		return nil
+	var auth codexAuthFile
+	if err := json.Unmarshal(kept, &auth); err != nil {
+		return nil, fmt.Errorf("the agent's Codex sign-in %s: %w", path, err)
 	}
-	var r, k codexAuthFile
-	if json.Unmarshal(ran, &r) != nil || json.Unmarshal(kept, &k) != nil || r.Tokens == nil || k.Tokens == nil {
-		// An API key's sign-in, or not one the node reads: nothing
-		// refreshed.
-		return nil
+	if auth.Tokens == nil {
+		return map[string][]byte{name: kept}, nil
 	}
-	if r.Tokens.RefreshToken == k.Tokens.RefreshToken && r.Tokens.IDToken == k.Tokens.IDToken && r.Tokens.AccessToken == k.Tokens.AccessToken {
-		return nil
+	if !until.IsZero() {
+		if kept, err = renewCodexSignIn(ctx, path, kept, until); err != nil {
+			return nil, err
+		}
 	}
-	if r.Tokens.IDToken == k.Tokens.IDToken {
-		return errors.New("the run's sign-in changed without a new ID token, so it can't be checked: not kept")
-	}
-	if r.Tokens.RefreshToken == "" || r.Tokens.AccessToken == "" {
-		return errors.New("the run's sign-in lacks a token: not kept")
-	}
-	idt, err := codexVerifier().Verify(ctx, r.Tokens.IDToken)
-	if err != nil {
-		return fmt.Errorf("the run's sign-in has no ID token signed by OpenAI: not kept: %w", err)
-	}
-	var got codexAccount
-	if err := idt.Claims(&got); err != nil {
-		return fmt.Errorf("the run's ID token: not kept: %w", err)
-	}
-	// The profile's token is the node's own, from the owner's sign-in;
-	// it may have expired, so only its claims are read.
-	was, err := unverifiedClaims(k.Tokens.IDToken)
-	if err != nil {
-		return fmt.Errorf("the agent's kept ID token: %w", err)
-	}
-	switch {
-	case got.Subject == "" || got.Subject != was.Subject || got.Auth.AccountID != was.Auth.AccountID:
-		return errors.New("the run's sign-in is another account's: not kept")
-	case r.Tokens.AccountID != got.Auth.AccountID:
-		return errors.New("the run's sign-in names another account than its ID token: not kept")
-	case got.IssuedAt <= was.IssuedAt:
-		return errors.New("the run's sign-in is not newer than the agent's: not kept")
-	}
-	// The node writes the profile's file anew from its own, with only the
-	// checked tokens changed: nothing else the run wrote gets in.
 	var out map[string]any
 	if err := json.Unmarshal(kept, &out); err != nil {
-		return err
+		return nil, err
 	}
 	tokens, _ := out["tokens"].(map[string]any)
 	if tokens == nil {
-		return errors.New("the agent's kept sign-in has no tokens")
+		return nil, fmt.Errorf("the agent's Codex sign-in %s has no tokens", path)
 	}
-	tokens["id_token"] = r.Tokens.IDToken
-	tokens["access_token"] = r.Tokens.AccessToken
-	tokens["refresh_token"] = r.Tokens.RefreshToken
-	tokens["account_id"] = r.Tokens.AccountID
-	out["last_refresh"] = time.Now().UTC().Format(time.RFC3339)
+	tokens["refresh_token"] = ""
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return replaceFile(filepath.Join(profile, name), b)
+	return map[string][]byte{name: b}, nil
+}
+
+// renewCodexSignIn renews the ChatGPT sign-in kept, the profile's file at
+// path, when its access token expires before until with some margin, and
+// gives the file as it then is. A sign-in it can't renew but whose access
+// token still works goes as it is: the run may outlast it.
+func renewCodexSignIn(ctx context.Context, path string, kept []byte, until time.Time) ([]byte, error) {
+	var auth codexAuthFile
+	if err := json.Unmarshal(kept, &auth); err != nil || auth.Tokens == nil {
+		return kept, err
+	}
+	t := auth.Tokens
+	access, _ := unverifiedClaims(t.AccessToken)
+	expires := time.Unix(access.ExpiresAt, 0)
+	if access.ExpiresAt != 0 && expires.After(until.Add(codexExpiryMargin)) {
+		return kept, nil
+	}
+	renewed, err := requestCodexRenewal(ctx, t)
+	if err == nil {
+		err = checkCodexRenewal(t, renewed)
+	}
+	if err != nil {
+		if access.ExpiresAt != 0 && expires.After(time.Now().Add(codexExpiryMargin)) {
+			log.Printf("the agent's Codex sign-in: %v; it works until %s", err, expires.Format(time.RFC3339))
+			return kept, nil
+		}
+		return nil, fmt.Errorf("the agent's Codex sign-in has expired and the node couldn't renew it: %w; sign the agent in again", err)
+	}
+	// The owner may have signed the agent in again meanwhile: that sign-in
+	// stands, and this renewal of the old one goes.
+	now, err := readStateFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(now, kept) {
+		if now == nil {
+			return nil, errors.New("the agent's Codex sign-in was removed")
+		}
+		return now, nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal(kept, &out); err != nil {
+		return nil, err
+	}
+	tokens, _ := out["tokens"].(map[string]any)
+	tokens["access_token"] = renewed.AccessToken
+	if renewed.IDToken != "" {
+		tokens["id_token"] = renewed.IDToken
+	}
+	if renewed.RefreshToken != "" {
+		tokens["refresh_token"] = renewed.RefreshToken
+	}
+	out["last_refresh"] = time.Now().UTC().Format(time.RFC3339Nano)
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := replaceFile(path, b); err != nil {
+		return nil, fmt.Errorf("keep the agent's renewed Codex sign-in: %w", err)
+	}
+	return b, nil
+}
+
+// codexRenewal is OpenAI's answer to a renewal.
+type codexRenewal struct {
+	IDToken      string `json:"id_token"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+}
+
+// maxCodexRenewal bounds OpenAI's answer to a renewal.
+const maxCodexRenewal = 1 << 20
+
+// requestCodexRenewal asks OpenAI to renew the sign-in t, as Codex does:
+// the node's own request, over TLS to OpenAI's sign-in, so the answer is
+// OpenAI's.
+func requestCodexRenewal(ctx context.Context, t *codexTokens) (codexRenewal, error) {
+	if p := t.Provenance; p != nil && (strings.TrimRight(p.Issuer, "/") != codexIssuer || p.ClientID != codexClientID) {
+		return codexRenewal{}, fmt.Errorf("it is from %s, which the node doesn't renew", p.Issuer)
+	}
+	if t.RefreshToken == "" {
+		return codexRenewal{}, errors.New("it has no refresh token")
+	}
+	body, err := json.Marshal(map[string]string{"grant_type": "refresh_token", "client_id": codexClientID, "refresh_token": t.RefreshToken})
+	if err != nil {
+		return codexRenewal{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, codexTokenURL, bytes.NewReader(body))
+	if err != nil {
+		return codexRenewal{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := codexTokenClient.Do(req)
+	if err != nil {
+		return codexRenewal{}, fmt.Errorf("renew it: %w", err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxCodexRenewal+1))
+	if err != nil {
+		return codexRenewal{}, fmt.Errorf("renew it: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		// Only OpenAI's error code: the rest may echo the token.
+		var e struct {
+			Error any `json:"error"`
+		}
+		code := ""
+		if json.Unmarshal(b, &e) == nil {
+			switch v := e.Error.(type) {
+			case string:
+				code = v
+			case map[string]any:
+				code, _ = v["code"].(string)
+			}
+		}
+		if !validOAuthCode(code) {
+			code = ""
+		}
+		return codexRenewal{}, fmt.Errorf("renew it: OpenAI answered %s %s", resp.Status, code)
+	}
+	if len(b) > maxCodexRenewal {
+		return codexRenewal{}, errors.New("renew it: OpenAI's answer is too long")
+	}
+	var r codexRenewal
+	if err := json.Unmarshal(b, &r); err != nil {
+		return codexRenewal{}, fmt.Errorf("renew it: %w", err)
+	}
+	return r, nil
+}
+
+// validOAuthCode reports whether code can be an OAuth error code worth
+// showing: a short word of letters, digits and _.-
+func validOAuthCode(code string) bool {
+	return len(code) <= 64 && !strings.ContainsFunc(code, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.')
+	})
+}
+
+// checkCodexRenewal checks that OpenAI renewed the sign-in t into one that
+// works, for the same account: the node keeps only the agent's own.
+func checkCodexRenewal(t *codexTokens, r codexRenewal) error {
+	access, err := unverifiedClaims(r.AccessToken)
+	if err != nil {
+		return fmt.Errorf("the renewed access token: %w", err)
+	}
+	if access.ExpiresAt != 0 && !time.Unix(access.ExpiresAt, 0).After(time.Now()) {
+		return errors.New("the renewed access token has expired")
+	}
+	if r.IDToken == "" {
+		return nil
+	}
+	was, err := unverifiedClaims(t.IDToken)
+	if err != nil {
+		return fmt.Errorf("the agent's ID token: %w", err)
+	}
+	got, err := unverifiedClaims(r.IDToken)
+	if err != nil {
+		return fmt.Errorf("the renewed ID token: %w", err)
+	}
+	if got.Subject == "" || got.Subject != was.Subject || got.Auth.AccountID != was.Auth.AccountID {
+		return errors.New("OpenAI renewed it for another account")
+	}
+	return nil
 }
 
 // readStateFile is the regular file at path, not followed through a link
@@ -155,11 +296,11 @@ func readStateFile(path string) ([]byte, error) {
 // unverifiedClaims reads a JWT's claims without checking it.
 func unverifiedClaims(jwt string) (codexAccount, error) {
 	var c codexAccount
-	parts := bytes.Split([]byte(jwt), []byte("."))
+	parts := strings.Split(jwt, ".")
 	if len(parts) != 3 {
 		return c, errors.New("not a JWT")
 	}
-	payload, err := base64.RawURLEncoding.DecodeString(string(parts[1]))
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
 		return c, err
 	}
@@ -167,7 +308,8 @@ func unverifiedClaims(jwt string) (codexAccount, error) {
 }
 
 // replaceFile puts b at path in one step, readable only by the node's
-// user.
+// user, and makes it last: written, synced, renamed over path, and the
+// folder synced, since a renewal spends the refresh token it replaces.
 func replaceFile(path string, b []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
 	if err != nil {
@@ -185,5 +327,13 @@ func replaceFile(path string, b []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

@@ -3,6 +3,9 @@ package caller
 import (
 	"encoding/json"
 	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // AgentIDMetadataKey is the service metadata key under which a node says
@@ -201,4 +204,47 @@ func SkillsFromMetadata(md map[string]string) *Skills {
 		return nil
 	}
 	return &s
+}
+
+// UnavailableMetadataKey is the service metadata key under which a node
+// says that it couldn't start one of its agents, such as one whose CLI is
+// missing or that the node can't hold at its isolation level: the agent
+// is on the network, but each task sent to it fails. Its value is why, one
+// line (UnavailableText).
+const UnavailableMetadataKey = "agentiscale.unavailable"
+
+// MaxUnavailableBytes bounds why an agent is unavailable, so that it
+// always fits in the agent's service metadata.
+const MaxUnavailableBytes = 300
+
+// UnavailableText is why an agent is unavailable as one line of printable
+// text, at most MaxUnavailableBytes; "unavailable" when why is empty.
+func UnavailableText(why string) string {
+	why = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == utf8.RuneError {
+			return ' '
+		}
+		return r
+	}, why)), " ")
+	if why == "" {
+		return "unavailable"
+	}
+	if len(why) > MaxUnavailableBytes {
+		cut := MaxUnavailableBytes - len("…")
+		for cut > 0 && !utf8.RuneStart(why[cut]) {
+			cut--
+		}
+		why = why[:cut] + "…"
+	}
+	return why
+}
+
+// UnavailableFromMetadata reads why an agent is unavailable from its
+// service metadata, and whether it is.
+func UnavailableFromMetadata(md map[string]string) (string, bool) {
+	v, ok := md[UnavailableMetadataKey]
+	if !ok {
+		return "", false
+	}
+	return UnavailableText(v), true
 }

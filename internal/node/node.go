@@ -178,6 +178,13 @@ type agentConfig struct {
 // newRuntime makes the agent's runtime, which checks that it can run, with
 // the agent's own configuration of it (env, agentConfig.ownerVars).
 func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSettings) (runtime, error) {
+	// No process of the agent's CLI starts, not even a check of its
+	// version, unless the node can hold the agent at its level (rule
+	// I1, isolation.go).
+	if err := agentIsolationError(a); err != nil {
+		registerProbes(a, dataDir, err)
+		return nil, err
+	}
 	if a.runsACP() {
 		return newACPRuntime(ctx, a, dataDir, "", env)
 	}
@@ -188,7 +195,7 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 		return newGrokRuntime(ctx, a.Command, a.Dir, a.policy(), !a.NoNetwork, env)
 	}
 	// An os agent's CLI is checked in its sandbox (sandboxedProbe).
-	registerProbes(a, dataDir)
+	registerProbes(a, dataDir, nil)
 	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
 }
 
@@ -540,11 +547,12 @@ func unavailableAgent(a *agentConfig, dataDir string, why error) (*agentService,
 	s.id = a.UID
 	s.runtimeName = a.Runtime
 	s.description = a.Description
+	s.unavailable = why
 	return s, nil
 }
 
 // unavailableRuntime runs no turn: each fails with why the agent couldn't
-// start.
+// start (agentService.unavailable fails it first, before its prompt).
 type unavailableRuntime struct{ why error }
 
 func (unavailableRuntime) Describe(card *a2a.AgentCard) {
@@ -552,7 +560,13 @@ func (unavailableRuntime) Describe(card *a2a.AgentCard) {
 }
 
 func (r unavailableRuntime) Run(context.Context, string, taskRequest) (turnResult, error) {
-	return turnResult{}, fmt.Errorf("the agent couldn't start when its node did: %w; restart the node once that is fixed", r.why)
+	return turnResult{}, unavailableError(r.why)
+}
+
+// unavailableError is the failure of each task of an agent the node
+// couldn't start, for why.
+func unavailableError(why error) error {
+	return fmt.Errorf("the agent couldn't start when its node did: %w; restart the node once that is fixed", why)
 }
 
 // newAgent makes the service of one agent, whose runtime must be able to
@@ -608,20 +622,9 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	}
 	s.id = a.UID
 	if a.isolation() != isolationNone {
-		// An agent the node can't hold at its level still starts, so
-		// that the node's other agents do, and refuses each task until
-		// it can (sandboxFor).
-		if err := agentIsolationError(*a); err != nil {
-			s.isolationErr = err
-			log.Print(err)
-		} else {
-			s.isolation = newAgentIsolation(*a, dataDir)
-		}
+		s.isolation = newAgentIsolation(*a, dataDir)
 	}
-	// One the node can't hold at its level takes no channel's events.
-	if s.isolationErr == nil {
-		s.triggers = triggersOf(*a)
-	}
+	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
 	s.description = a.Description

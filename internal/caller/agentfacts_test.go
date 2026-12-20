@@ -1,9 +1,14 @@
 package caller
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/google/agentmesh/api"
 )
 
 // The value lists the first names that fit in its room and counts them
@@ -91,5 +96,41 @@ func TestModelFromMetadata(t *testing.T) {
 		if got := ShownModel(model); got != want {
 			t.Errorf("ShownModel = %q, want %q", got, want)
 		}
+	}
+}
+
+// Why an agent is unavailable is one printable line that fits its room,
+// whatever the node's error says.
+func TestUnavailableTextIsOneBoundedLine(t *testing.T) {
+	for _, why := range []string{"", "a\nb\tc\x1b[31m", strings.Repeat("é", 400), "\xff" + strings.Repeat("x", 500)} {
+		got := UnavailableText(why)
+		if got == "" || len(got) > MaxUnavailableBytes || !utf8.ValidString(got) || strings.ContainsFunc(got, unicode.IsControl) {
+			t.Errorf("%q -> %q", why, got)
+		}
+		if UnavailableText(got) != got {
+			t.Errorf("%q is not stable", got)
+		}
+	}
+	if got := UnavailableText("no CLI\n  run: x"); got != "no CLI run: x" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// An agent its node couldn't start shows as unavailable, with why, in the
+// list of the network's agents, local or not.
+func TestUnavailableAgentsAreListed(t *testing.T) {
+	const peerA, peerB = "12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN", "12D3KooWGzBzqRrA8YpA8pMvx8tmfJQ43t9NVkKG4dcaSvtTMuV3"
+	providers := []*api.DiscoveredProvider{
+		{SrvName: "helper", PeerId: peerA, SrvMetadata: map[string]string{UnavailableMetadataKey: "agent helper can't run at -isolation os"}},
+		{SrvName: "helper", PeerId: peerB},
+	}
+	list := ListedAgents(LocalInfo{Services: []AgentName{"local"}, Unavailable: map[AgentName]string{"local": "its CLI is missing"}}, "", providers)
+	got := map[string]string{}
+	for _, row := range list.Agents {
+		got[row.Service.String()+"@"+row.PeerID] = row.Unavailable
+	}
+	want := map[string]string{"local@": "its CLI is missing", "helper@" + peerA: "agent helper can't run at -isolation os", "helper@" + peerB: ""}
+	if !maps.Equal(got, want) {
+		t.Errorf("rows %q", got)
 	}
 }
