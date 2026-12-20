@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 )
 
 // sandboxExec is fixed, as in Codex: one earlier in PATH is not trusted.
@@ -41,11 +40,7 @@ type Run struct {
 	dir      string
 	addrs    map[string]string
 	conns    conns
-	// mu guards state (runState).
-	mu    sync.Mutex
-	state runState
-	// closed is closed once Close has finished.
-	closed chan struct{}
+	life     lifecycle
 }
 
 // Addr gives the address the run uses for a Forward target.
@@ -58,19 +53,7 @@ func (r *Run) Addr(target string) string { return r.addrs[target] }
 // once, from any goroutine: as on Linux, the first does the work, one
 // made meanwhile returns once it has finished, and a later one at once.
 func (r *Run) Close() {
-	r.mu.Lock()
-	if r.state != runOpen {
-		r.mu.Unlock()
-		<-r.closed
-		return
-	}
-	r.state = runClosing
-	r.mu.Unlock()
-	r.conns.close()
-	r.mu.Lock()
-	r.state = runClosed
-	r.mu.Unlock()
-	close(r.closed)
+	r.life.close(nil, r.conns.close)
 }
 
 // Main has nothing to do on macOS: sandbox-exec applies the profile.
@@ -104,7 +87,7 @@ func (p *Policy) Prepare() (*Run, error) {
 	if p.Nested {
 		return nil, errors.New("sandbox: Seatbelt can't nest; leave the CLI's own sandbox off")
 	}
-	r := &Run{dir: p.Dir, addrs: map[string]string{}, closed: make(chan struct{})}
+	r := &Run{dir: p.Dir, addrs: map[string]string{}}
 	ok := false
 	defer func() {
 		if !ok {
@@ -159,11 +142,8 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	if err := checkArgv(argv); err != nil {
 		return nil, err
 	}
-	r.mu.Lock()
-	closed := r.state != runOpen
-	r.mu.Unlock()
-	if closed {
-		return nil, errClosed
+	if err := r.life.join(func() error { return nil }); err != nil {
+		return nil, err
 	}
 	if r.proxyEnv != nil {
 		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)

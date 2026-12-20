@@ -881,11 +881,12 @@ func TestConcurrentCloseWaitsForTheFirst(t *testing.T) {
 	}
 	ln := <-accepted
 	entered, release := make(chan struct{}), make(chan struct{})
-	connsClosing = func() {
-		close(entered)
-		<-release
-	}
-	t.Cleanup(func() { connsClosing = nil })
+	useSys(t, func(s *sysCalls) {
+		s.connsClosing = func() {
+			close(entered)
+			<-release
+		}
+	})
 	first := make(chan struct{})
 	go func() { r.Close(); close(first) }()
 	<-entered
@@ -902,7 +903,7 @@ func TestConcurrentCloseWaitsForTheFirst(t *testing.T) {
 	if _, err := ln.Accept(); err == nil {
 		t.Error("the run's listener is open after Close")
 	}
-	connsClosing = nil
+	sys.connsClosing = nil
 	done := make(chan struct{})
 	go func() { r.Close(); close(done) }()
 	select {

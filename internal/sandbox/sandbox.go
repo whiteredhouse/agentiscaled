@@ -27,6 +27,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Policy says what one run may reach.
@@ -110,8 +111,9 @@ type Network struct {
 // the sandboxes of those it gave, then releases what the run holds.
 // Closed, Close has finished; a later Close returns at once, and one
 // made while another runs waits for it. A command given before Close
-// must be started before it: on Linux, Close ends the run's side of each
-// sandbox, so one started after fails to start; on macOS it would run
+// must be started before Close begins, not while it runs or after: on
+// Linux, Close ends and closes the run's side of each sandbox's
+// hand-over, so one started then runs no program; on macOS it would run
 // with none of the run's network.
 type runState int
 
@@ -120,6 +122,58 @@ const (
 	runClosing
 	runClosed
 )
+
+// lifecycle keeps a Run's runState, the same on every platform: join is
+// how a command enters the run, close how the run ends. Both take one
+// lock, so a command either joins before Close takes what the run gave,
+// or is refused.
+type lifecycle struct {
+	mu    sync.Mutex
+	state runState
+	// done is closed once the first close has finished. Made on first
+	// use, so that the zero lifecycle is an open run.
+	done chan struct{}
+}
+
+// join runs add while the run is open, under the lock close takes to
+// begin; it refuses with errClosed once the run is closing or closed.
+func (l *lifecycle) join(add func() error) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.state != runOpen {
+		return errClosed
+	}
+	return add()
+}
+
+// close ends the run once. The first call moves it to closing and runs
+// take under the lock, so that take sees every command join added and
+// none is added after; it then runs work outside the lock, and the run is
+// closed when work returns (or panics). Any other call waits until then.
+func (l *lifecycle) close(take, work func()) {
+	l.mu.Lock()
+	if l.done == nil {
+		l.done = make(chan struct{})
+	}
+	done := l.done
+	if l.state != runOpen {
+		l.mu.Unlock()
+		<-done
+		return
+	}
+	l.state = runClosing
+	if take != nil {
+		take()
+	}
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.state = runClosed
+		l.mu.Unlock()
+		close(done)
+	}()
+	work()
+}
 
 // errClosed refuses a command of a run that is closing or closed.
 var errClosed = errors.New("sandbox: the run is closed")
