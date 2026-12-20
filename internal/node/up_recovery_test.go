@@ -234,9 +234,7 @@ func TestUpRestoresServiceAfterSettingsSaveFailure(t *testing.T) {
 	supervisor := installTestSupervisor(t, dir, true)
 	supervisor.onStop = func() {
 		supervisor.onStop = nil
-		if err := os.Mkdir(filepath.Join(dir, settingsFile+".tmp"), 0700); err != nil {
-			t.Fatal(err)
-		}
+		failRenamesTo(t, filepath.Join(dir, settingsFile))
 	}
 	err := RunUp(context.Background(), []string{"-y", "-clients", "none", "-log-level", "debug"}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "save settings") {

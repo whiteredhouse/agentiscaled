@@ -67,6 +67,12 @@ import (
 //     and never changed after, or held by one lock for the whole
 //     read-decide-write; each rule that shares anything has a test that
 //     runs it at once.
+//   - I7, a crash brings nothing back: a sign-in, the settings (each
+//     agent's level), a definition, a drain or the API token, once
+//     replaced or removed, stays so after a crash at any point. The node
+//     changes those files only through the durable steps (durable.go),
+//     each synced before the step that relies on it.
+//     (TestStateFilesChangeOnlyDurably)
 
 // The isolation levels of the runtime standard (RT-LVL-1): what enforces
 // the boundary around an agent's runs.
@@ -696,29 +702,10 @@ func writeToken(profileDir string, t *tokenSignIn, token string) error {
 		return errors.New("that is not a token")
 	}
 	path := tokenPath(profileDir, t)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := durableMkdirAll(filepath.Dir(path)); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), "."+t.file+"-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err := f.WriteString(token + "\n"); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
+	return replaceFile(path, []byte(token+"\n"))
 }
 
 // osToken is the token sign-in of the os agent whose policy is policy, or

@@ -114,15 +114,11 @@ func copyDefinition(dataDir, key, source string) (string, error) {
 		return "", err
 	}
 	dst := definitionCopy(dataDir, key, source)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+	if err := durableMkdirAll(filepath.Dir(dst)); err != nil {
 		return "", err
 	}
 	removeDefinitionCopies(dataDir, key)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := replaceFile(dst, b); err != nil {
 		return "", err
 	}
 	return dst, nil
@@ -132,7 +128,7 @@ func copyDefinition(dataDir, key, source string) (string, error) {
 // format, from the state of the agent with key.
 func removeDefinitionCopies(dataDir, key string) {
 	for _, ext := range definitionExts {
-		_ = os.Remove(filepath.Join(agentStateDir(dataDir, key), "definition"+ext))
+		_ = durableRemove(filepath.Join(agentStateDir(dataDir, key), "definition"+ext))
 	}
 }
 
@@ -162,7 +158,7 @@ func keepDefinitionCopies(dataDir, key string) (restore func() error) {
 				path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
 				b, ok := kept[path]
 				if !ok {
-					if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+					if err := durableRemove(path); err != nil {
 						errs = append(errs, err)
 					}
 					continue
@@ -179,22 +175,12 @@ func keepDefinitionCopies(dataDir, key string) (restore func() error) {
 	}
 }
 
-// writeFileAtomic replaces path with b in one step: a rename over it of a
-// file written next to it, which it removes when that fails.
+// writeFileAtomic replaces path with b in one step, lasting (rule I7).
 func writeFileAtomic(path string, b []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := durableMkdirAll(filepath.Dir(path)); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return replaceFile(path, b)
 }
 
 // parseClaudeDefinition reads a Claude Code or OpenCode agent file: YAML

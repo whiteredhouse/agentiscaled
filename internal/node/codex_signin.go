@@ -310,10 +310,9 @@ func takeOwnerSignIn(profile, name string) (bool, error) {
 	// A sign-in claimed when the node stopped goes back first, unless the
 	// owner has given a newer one.
 	if _, err := os.Lstat(claimed); err == nil {
-		if err := os.Link(claimed, given); err != nil && !errors.Is(err, os.ErrExist) {
-			return false, fmt.Errorf("put back the agent's new Codex sign-in: %w", err)
+		if err := putBackSignIn(claimed, given); err != nil {
+			return false, err
 		}
-		os.Remove(claimed)
 	}
 	b, err := readStateFile(given)
 	if err != nil {
@@ -328,27 +327,37 @@ func takeOwnerSignIn(profile, name string) (bool, error) {
 	// lost, and take it only as it was read: a file that changed since is
 	// a newer sign-in, which goes back for the next read unless the owner
 	// has given yet another.
-	if err := os.Rename(given, claimed); err != nil {
+	//
+	// Each step lasts before the next (rule I7): the claim before the
+	// profile changes, else the owner's file could come back after a crash
+	// and be taken again over a later renewal; the profile before the claim
+	// goes; the claim's removal before any renewal.
+	if err := durableRename(given, claimed); err != nil {
 		return false, fmt.Errorf("take the agent's new Codex sign-in: %w", err)
 	}
 	now, err := readStateFile(claimed)
 	if err != nil || !bytes.Equal(now, b) {
-		if err := os.Link(claimed, given); err != nil && !errors.Is(err, os.ErrExist) {
-			return false, fmt.Errorf("put back the agent's new Codex sign-in: %w", err)
-		}
-		os.Remove(claimed)
-		return false, nil
+		return false, putBackSignIn(claimed, given)
 	}
-	if err := os.MkdirAll(profile, 0o700); err != nil {
+	if err := durableMkdirAll(profile); err != nil {
 		return false, err
 	}
 	if err := replaceFile(filepath.Join(profile, name), b); err != nil {
 		return false, fmt.Errorf("take the agent's new Codex sign-in: %w", err)
 	}
-	if err := os.Remove(claimed); err != nil {
-		return true, err
+	if err := durableRemove(claimed); err != nil {
+		return true, fmt.Errorf("take the agent's new Codex sign-in: %w", err)
 	}
 	return true, nil
+}
+
+// putBackSignIn returns a claimed sign-in to the owner's file for the next read,
+// unless the owner has given a newer one, which stays.
+func putBackSignIn(claimed, given string) error {
+	if err := durableLink(claimed, given); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("put back the agent's new Codex sign-in: %w", err)
+	}
+	return durableRemove(claimed)
 }
 
 // readStateFile is the regular file at path, not followed through a link
@@ -384,40 +393,4 @@ func unverifiedClaims(jwt string) (codexAccount, error) {
 		return c, err
 	}
 	return c, json.Unmarshal(payload, &c)
-}
-
-// replaceFile puts b at path in one step, readable only by the node's
-// user, and makes it last: written, synced, renamed over path, and the
-// folder synced, since a renewal spends the refresh token it replaces.
-func replaceFile(path string, b []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	return syncDir(filepath.Dir(path))
-}
-
-// syncDir makes the last renames in dir last.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }

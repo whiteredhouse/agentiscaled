@@ -797,7 +797,7 @@ func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
 		if slices.Contains(args, "restart") || slices.Contains(args, "bootstrap") {
 			starts++
 			// The restore's write of the old copy fails from here on.
-			write(t, filepath.Join(copied+".tmp", "blocked"), "")
+			failRenamesTo(t, copied)
 			_ = os.Remove(copied)
 		}
 		return supervised(ctx, name, args...)

@@ -96,11 +96,7 @@ func keepSettingsFile(dataDir string) (restore func() error) {
 		if now, err := os.ReadFile(path); err == nil && bytes.Equal(now, kept) {
 			return nil
 		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, kept, 0o600); err != nil {
-			return err
-		}
-		return os.Rename(tmp, path)
+		return replaceFile(path, kept)
 	}
 }
 
@@ -120,12 +116,9 @@ func saveSettings(dataDir string, s settings) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(dataDir, settingsFile)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	// The settings hold each agent's isolation level: a crash must never
+	// bring back older ones (rule I7).
+	return replaceFile(filepath.Join(dataDir, settingsFile), append(b, '\n'))
 }
 
 func (s settings) config(dataDir string) config {

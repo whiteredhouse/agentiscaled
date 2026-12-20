@@ -1221,19 +1221,7 @@ func apiTokenFor(c config) (string, error) {
 	token := hex.EncodeToString(b)
 	// A new file replaces whatever is there, so the token never inherits
 	// looser permissions from an existing empty file.
-	tmp, err := os.CreateTemp(c.dataDir, ".api-token-*")
-	if err != nil {
-		return "", fmt.Errorf("write API token: %w", err)
-	}
-	_, err = tmp.WriteString(token + "\n")
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), path)
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
+	if err := replaceFile(path, []byte(token+"\n")); err != nil {
 		return "", fmt.Errorf("write API token: %w", err)
 	}
 	log.Printf("generated the node API token in %s", path)
