@@ -33,6 +33,9 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	return nil, ErrUnsupported
 }
 
+// Start fails: this platform has no sandbox.
+func (r *Run) Start(cmd *exec.Cmd, start func() error) error { return ErrUnsupported }
+
 // Credential makes nothing here.
 func Credential() string { return "" }
 

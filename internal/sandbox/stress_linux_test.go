@@ -41,7 +41,7 @@ func TestRunsKeepTheInvariant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	if err := r.Start(cmd, nil); err != nil {
 		t.Fatal(err)
 	}
 	seen := false
@@ -195,7 +195,7 @@ func stressRun(rng *mathrand.Rand, parent string) error {
 		if rng.Intn(4) == 0 {
 			continue // given, never started
 		}
-		if err := cmd.Start(); err != nil {
+		if err := r.Start(cmd, nil); err != nil {
 			return err
 		}
 		started = append(started, cmd)
@@ -207,11 +207,15 @@ func stressRun(rng *mathrand.Rand, parent string) error {
 		wg.Add(1)
 		go func() { defer wg.Done(); r.Close() }()
 	}
-	// A command asked for while the run closes joins before Close takes
-	// the run's sandboxes, or is refused. Joined, it is left unstarted:
-	// a command is started before Close begins, never during it.
+	// A command given and started while the run closes starts before
+	// Close takes the run's sandboxes, or is refused.
 	go func() {
-		_, err := r.Command(env, "/bin/true")
+		cmd, err := r.Command(env, "/bin/sleep", "0.05")
+		if err == nil {
+			if err = r.Start(cmd, nil); err == nil {
+				cmd.Wait()
+			}
+		}
 		if errors.Is(err, errClosed) {
 			err = nil
 		}

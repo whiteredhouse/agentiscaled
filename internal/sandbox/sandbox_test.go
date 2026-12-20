@@ -126,7 +126,7 @@ func sh(t *testing.T, p *Policy, script string) (string, int) {
 	t.Helper()
 	r, cmd := start(t, p, "/bin/sh", "-c", script)
 	defer r.Close()
-	out, err := cmd.CombinedOutput()
+	out, err := r.CombinedOutput(cmd)
 	code := 0
 	if ee, ok := err.(*exec.ExitError); ok {
 		code = ee.ExitCode()
@@ -199,7 +199,7 @@ func TestFileCreatedMidRunHeld(t *testing.T) {
 	defer r.Close()
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
+	if err := r.Start(cmd, nil); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -265,7 +265,7 @@ func TestPlaceholderHeldByEveryRun(t *testing.T) {
 	}
 	r, cmd := start(t, f.p, "/bin/sh", "-c", `mkdir -p sub && echo '{}' > sub/.mcp.json && echo wrote`)
 	first.Close()
-	out, err := cmd.CombinedOutput()
+	out, err := r.CombinedOutput(cmd)
 	r.Close()
 	if err == nil || strings.Contains(string(out), "wrote") {
 		t.Errorf("the second run wrote the protected path after the first closed: %v %s", err, out)
@@ -286,7 +286,7 @@ func TestDenyMissingAtStartHeld(t *testing.T) {
 	r, cmd := start(t, f.p, "/bin/sh", "-c", fmt.Sprintf(`sleep 1; cat %q/secret 2>&1 || echo hidden`, later))
 	var out syncBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
+	if err := r.Start(cmd, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Made by the owner, outside the run, once it has started.
@@ -500,7 +500,7 @@ func TestNetworkOnlyThroughTheRunsEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := cmd.CombinedOutput()
+	b, err := r.CombinedOutput(cmd)
 	if out := string(b); err != nil || out != "site\nnode" {
 		t.Fatalf("got %v %q", err, out)
 	}
@@ -542,7 +542,7 @@ func TestCloseEndsTheRunsConnections(t *testing.T) {
 	}
 	var out syncBuffer
 	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
+	if err := r.Start(cmd, nil); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)

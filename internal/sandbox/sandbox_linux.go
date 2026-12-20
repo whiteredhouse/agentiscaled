@@ -59,9 +59,9 @@ type initConfig struct {
 }
 
 // Run is one sandbox and what it holds open on the node. Make it with
-// Policy.Prepare, start the command Command gives, and Close the run
+// Policy.Prepare, start each command Command gives with Start, and Close the run
 // once the command has ended or is to be stopped. Its methods may be
-// called from any goroutine; see runState for how Close and Command meet.
+// called from any goroutine; see runState for how Close and Start meet.
 type Run struct {
 	bwrap string
 	args  []string
@@ -186,7 +186,7 @@ func Available() error {
 	if err != nil {
 		return err
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := r.CombinedOutput(cmd); err != nil {
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
 			Fix:    usernsFix(),
@@ -414,17 +414,20 @@ func (r *Run) plan(p *Policy, system []string) ([]entry, error) {
 
 // Command gives the command that runs argv inside the run's sandbox, with
 // env as its whole environment and the run's proxy variables in place of
-// any it has. argv[0] must be an absolute path. A run may give any number
-// of commands, one after another or together.
+// any it has. argv[0] must be an absolute path. Start it with Run.Start:
+// started any other way, its sandbox runs no program. A run may give any
+// number of commands, one after another or together.
 func (r *Run) Command(env []string, argv ...string) (*exec.Cmd, error) {
 	return r.CommandContext(context.Background(), env, argv...)
 }
 
 // CommandContext is Command, killed as exec.CommandContext kills when ctx
-// is done. Run the command as it is given: the run follows its sandbox
-// through it.
+// is done.
 func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) (*exec.Cmd, error) {
 	if err := checkArgv(argv); err != nil {
+		return nil, err
+	}
+	if err := r.life.join(func() error { return nil }); err != nil {
 		return nil, err
 	}
 	b, _ := json.Marshal(r.cfg)
@@ -445,23 +448,38 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	// starts the run from the list above.
 	cmd := exec.CommandContext(ctx, r.bwrap, append(args, argv...)...)
 	cmd.Env = []string{}
-	// The command and its sandbox join the run, or the run is closing
-	// and gives none: Close stops every sandbox it took.
-	err := r.life.join(func() error {
+	return cmd, nil
+}
+
+// Start starts cmd, a command the run gave, with start, or cmd.Start
+// where start is nil: a launcher that starts cmd its own way passes its
+// start. The run then follows cmd's sandbox, and Close stops it. A run
+// that is closing or closed starts none (errClosed), and a Close made
+// while Start runs waits for it. cmd must have no ExtraFiles: the
+// sandbox's first one is the run's (handoffFD).
+func (r *Run) Start(cmd *exec.Cmd, start func() error) error {
+	if len(cmd.ExtraFiles) != 0 {
+		return errors.New("sandbox: the command has files of its own past standard error")
+	}
+	if start == nil {
+		start = cmd.Start
+	}
+	return r.life.join(func() error {
 		w, err := newSandboxWatch(!r.holdsNothing)
 		if err != nil {
 			return err
 		}
-		// The sandbox's init stage hands the sandbox over on it
-		// (handoffFD).
 		cmd.ExtraFiles = []*os.File{w.child}
+		err = start()
+		cmd.ExtraFiles = nil
+		// The sandbox has its own copy, if it started: the run's goes,
+		// so that the hand-over ends when the sandbox does.
+		w.child.Close()
+		// Followed even where start failed: Close stops whatever of it
+		// may have started.
 		r.sandboxes = append(r.sandboxes, w)
-		return nil
+		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	return cmd, nil
 }
 
 // protectCandidates are the paths under the Write paths that match
