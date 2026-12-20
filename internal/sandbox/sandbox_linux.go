@@ -62,7 +62,7 @@ type initConfig struct {
 // Run is one sandbox and what it holds open on the node. Make it with
 // Policy.Prepare, start the command Command gives, and Close the run
 // once the command has ended or is to be stopped. Its methods may be
-// called from any goroutine; see state for how Close and Command meet.
+// called from any goroutine; see runState for how Close and Command meet.
 type Run struct {
 	bwrap string
 	args  []string
