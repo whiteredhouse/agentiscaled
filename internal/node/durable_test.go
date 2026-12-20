@@ -228,7 +228,7 @@ func TestStateFilesChangeOnlyDurably(t *testing.T) {
 
 	// The code that holds sign-ins changes files only through the steps.
 	direct := map[string]bool{"Rename": true, "Link": true, "Remove": true, "RemoveAll": true, "Mkdir": true, "MkdirAll": true, "WriteFile": true, "Chmod": true, "Symlink": true, "Truncate": true}
-	allowed := map[string]bool{"dropTemp": true, "keepAside": true}
+	allowed := map[string]bool{"dropTemp": true, "keepAside": true, "dropLeftovers": true}
 	for file, funcs := range map[string][]string{
 		"codex_signin.go": nil,
 		"durable.go":      nil,
@@ -316,5 +316,42 @@ func TestStateWritesFailWhole(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// A file a step made and a crash left goes when the node next starts, once
+// it is old enough not to be one a command is writing.
+func TestNodeDropsWhatACrashLeft(t *testing.T) {
+	data := t.TempDir()
+	old := time.Now().Add(-time.Hour)
+	left := []string{
+		filepath.Join(data, ".agentiscaled.json"+newMark+"123"),
+		filepath.Join(data, "agents", "helper", ".claude-token"+keptMark+"ab"),
+		filepath.Join(data, "agents", "helper", "profile", ".auth.json"+newMark+"9"),
+		filepath.Join(data, "agents", "helper", "sign-in", ".auth.json"+keptMark+"cd"),
+	}
+	for _, p := range left {
+		write(t, p, "old sign-in")
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writing := filepath.Join(data, ".agentiscaled.json"+newMark+"456")
+	write(t, writing, "being written")
+	kept := filepath.Join(data, "agents", "helper", "profile", ".codex-state")
+	write(t, kept, "Codex's own")
+	if err := os.Chtimes(kept, old, old); err != nil {
+		t.Fatal(err)
+	}
+	dropLeftovers(data)
+	for _, p := range left {
+		if _, err := os.Lstat(p); err == nil {
+			t.Errorf("%s stayed", p)
+		}
+	}
+	for _, p := range []string{writing, kept} {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s went: %v", p, err)
+		}
 	}
 }

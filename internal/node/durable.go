@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // The node's changes to the files whose older contents must never come
@@ -171,7 +172,7 @@ func keepAside(path string) (string, error) {
 		if _, err := rand.Read(b); err != nil {
 			return "", err
 		}
-		name := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".kept-"+hex.EncodeToString(b))
+		name := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+keptMark+hex.EncodeToString(b))
 		err := os.Link(path, name)
 		if !errors.Is(err, os.ErrExist) {
 			if err != nil {
@@ -194,7 +195,7 @@ func undo(back func() error) error {
 // user, and makes it last: written, synced, renamed over path, and the
 // folder synced, since a renewal spends the refresh token it replaces.
 func replaceFile(path string, b []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*")
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+newMark+"*")
 	if err != nil {
 		return err
 	}
@@ -230,4 +231,34 @@ func syncDirOS(dir string) error {
 	}
 	defer d.Close()
 	return d.Sync()
+}
+
+// newMark and keptMark name the files the steps make beside the ones they
+// change: a file being written, and an old one kept aside.
+const (
+	newMark  = ".agentiscale-new-"
+	keptMark = ".agentiscale-kept-"
+)
+
+// leftoverAge is how old a file a step made must be before the node takes
+// it for one a crash left, so that it never drops one a command is still
+// writing.
+const leftoverAge = 10 * time.Minute
+
+// dropLeftovers removes the files that durable steps made and a crash
+// left, in the folders they write: such a file is never read, but may hold
+// an old sign-in. Only the node that has just taken the data directory
+// calls it.
+func dropLeftovers(dataDir string) {
+	agents := filepath.Join(dataDir, "agents", "*")
+	for _, dir := range []string{dataDir, agents, filepath.Join(agents, "profile"), filepath.Join(agents, "sign-in")} {
+		for _, mark := range []string{newMark, keptMark} {
+			names, _ := filepath.Glob(filepath.Join(dir, ".*"+mark+"*"))
+			for _, name := range names {
+				if fi, err := os.Lstat(name); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > leftoverAge {
+					os.Remove(name)
+				}
+			}
+		}
+	}
 }

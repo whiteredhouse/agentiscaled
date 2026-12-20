@@ -702,6 +702,8 @@ func run(ctx context.Context, c config) error {
 	// It alone holds the agents' task states too: those its last run
 	// left ended with it.
 	clearTaskStates(c.dataDir)
+	// And the files a crash left mid-write (rule I7).
+	dropLeftovers(c.dataDir)
 
 	// The agents as saved, which a reload compares with (agentHost).
 	savedAgents := slices.Clone(c.agents)
