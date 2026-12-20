@@ -2,7 +2,9 @@ package node
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -118,6 +120,9 @@ type isolationManifest struct {
 	// checked, so that the agent's next task doesn't start from a spent
 	// one (RT-LVL-8).
 	keepSignIn func(ctx context.Context, profile, state string) error
+	// signInFiles, for such a runtime, are the state files that hold the
+	// sign-in: a task gets the profile's at each turn (syncSignIn).
+	signInFiles []string
 }
 
 // tokenSignIn is where an os agent's sign-in token is kept and passed
@@ -158,9 +163,10 @@ var isolationManifests = map[string]isolationManifest{
 		// bubblewrap sandbox, read-only, inside the node's. macOS lets
 		// a sandboxed process start no other sandbox, so there the
 		// node's is the only layer, for Codex and its commands alike.
-		nestedOn:   []string{"linux"},
-		homeEnv:    "CODEX_HOME",
-		keepSignIn: keepCodexSignIn,
+		nestedOn:    []string{"linux"},
+		homeEnv:     "CODEX_HOME",
+		keepSignIn:  keepCodexSignIn,
+		signInFiles: []string{"auth.json"},
 		install: func(exe string) []string {
 			if dir := codexInstallDir(exe); dir != "" {
 				return []string{dir}
@@ -289,19 +295,33 @@ func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
 		tasks:    filepath.Join(state, "tasks"),
 		states:   map[a2a.TaskID]string{},
 	}
-	// Tasks of the node's last run ended with it.
-	os.RemoveAll(iso.tasks)
 	return iso
+}
+
+// clearTaskStates removes the task states the node's last run left, of
+// every agent: its tasks ended with it. Only the node that has just taken
+// the data directory calls it, before any agent starts; an agent made
+// later, as for a reload, removes nothing, since the agent it replaces may
+// still have tasks (agentService.shutdown removes theirs).
+func clearTaskStates(dataDir string) {
+	dirs, _ := filepath.Glob(filepath.Join(dataDir, "agents", "*", "tasks"))
+	for _, d := range dirs {
+		os.RemoveAll(d)
+	}
 }
 
 // taskState is the task's copy of the agent's state, made at its first
 // turn from the profile's state files and kept for its later turns: the
 // CLI's sessions, caches and any change to its settings stay in it, and
-// go with it when the task ends (endTask).
+// go with it when the task ends (endTask). Its sign-in files are the
+// profile's at every turn (syncSignIn).
 func (iso *agentIsolation) taskState(task a2a.TaskID) (string, error) {
 	iso.mu.Lock()
 	defer iso.mu.Unlock()
 	if d, ok := iso.states[task]; ok {
+		if err := iso.syncSignIn(d); err != nil {
+			return "", fmt.Errorf("the task's copy of the agent's sign-in: %w", err)
+		}
 		return d, nil
 	}
 	d := filepath.Join(iso.tasks, fmt.Sprintf("%x", sha256.Sum256([]byte(task)))[:32])
@@ -316,6 +336,48 @@ func (iso *agentIsolation) taskState(task a2a.TaskID) (string, error) {
 	}
 	iso.states[task] = d
 	return d, nil
+}
+
+// syncSignIn gives the task's state d the profile's sign-in files, the
+// agent's trusted sign-in (signInFiles): another task may have refreshed
+// it, and spent the refresh token d's copy holds, while this task waited
+// for an answer. A file the profile lacks goes from d too. It holds the
+// copy-backs' lock, so that it never copies one half done.
+func (iso *agentIsolation) syncSignIn(d string) error {
+	if len(iso.manifest.signInFiles) == 0 {
+		return nil
+	}
+	iso.signIn.Lock()
+	defer iso.signIn.Unlock()
+	for _, name := range iso.manifest.signInFiles {
+		if err := replaceRegular(filepath.Join(iso.profile, name), filepath.Join(d, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// replaceRegular puts a copy of the regular file src at dst in one step,
+// over whatever dst is, or removes dst where src isn't there.
+func replaceRegular(src, dst string) error {
+	if _, err := os.Lstat(src); errors.Is(err, fs.ErrNotExist) {
+		if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	b := make([]byte, 8)
+	rand.Read(b)
+	tmp := filepath.Join(filepath.Dir(dst), ".agentiscale-"+hex.EncodeToString(b))
+	if err := copyRegular(src, tmp); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // afterRun keeps what a run of the task refreshed of the agent's sign-in

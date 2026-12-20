@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/agentmesh/api"
 	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/libp2p/go-libp2p/core/crypto"
@@ -507,12 +508,51 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 	var agents []*hostedAgent
 	for i := range c.agents {
 		svc, err := newAgent(ctx, &c.agents[i], c.dataDir, pinned)
+		if err != nil && ctx.Err() != nil {
+			return nil, err // the node is stopping, not the agent failing
+		}
 		if err != nil {
-			return nil, err
+			// One agent that can't start, such as one whose runtime
+			// isn't signed in, leaves the node's other agents to start.
+			log.Print(err)
+			if svc, err = unavailableAgent(&c.agents[i], c.dataDir, err); err != nil {
+				return nil, err
+			}
 		}
 		agents = append(agents, &hostedAgent{agentConfig: c.agents[i], svc: svc})
 	}
 	return agents, nil
+}
+
+// unavailableAgent is the service of an agent the node couldn't start
+// (newAgent) for why: it stays on the network under its name and ID,
+// takes no channel's events, and fails each task with why, until the node
+// starts again with that fixed.
+func unavailableAgent(a *agentConfig, dataDir string, why error) (*agentService, error) {
+	name, err := caller.ParseAgentName(a.effectiveName())
+	if err != nil {
+		return nil, err
+	}
+	s, err := newAgentService(a.Dir, unavailableRuntime{why: why}, dataDir, name, a.stateKey())
+	if err != nil {
+		return nil, err
+	}
+	s.id = a.UID
+	s.runtimeName = a.Runtime
+	s.description = a.Description
+	return s, nil
+}
+
+// unavailableRuntime runs no turn: each fails with why the agent couldn't
+// start.
+type unavailableRuntime struct{ why error }
+
+func (unavailableRuntime) Describe(card *a2a.AgentCard) {
+	card.Description = "An agent its node couldn't start: each task fails with why, until the node starts again with that fixed."
+}
+
+func (r unavailableRuntime) Run(context.Context, string, taskRequest) (turnResult, error) {
+	return turnResult{}, fmt.Errorf("the agent couldn't start when its node did: %w; restart the node once that is fixed", r.why)
 }
 
 // newAgent makes the service of one agent, whose runtime must be able to
@@ -658,6 +698,9 @@ func run(ctx context.Context, c config) error {
 	if err := claimSandbox(c.dataDir); err != nil {
 		log.Print(err)
 	}
+	// It alone holds the agents' task states too: those its last run
+	// left ended with it.
+	clearTaskStates(c.dataDir)
 
 	// The agents as saved, which a reload compares with (agentHost).
 	savedAgents := slices.Clone(c.agents)

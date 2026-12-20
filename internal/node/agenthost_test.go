@@ -1534,3 +1534,32 @@ func TestReloadAnswersTheRevisionItSaved(t *testing.T) {
 		t.Errorf("revision %q, saved %q", answer.Revision, savedRevision(t, def))
 	}
 }
+
+// An agent the node can't start, such as one whose CLI is gone, leaves the
+// node's other agents to start, and fails each of its tasks with why.
+func TestAnAgentThatCantStartLeavesTheOthers(t *testing.T) {
+	def, command := agentSetNode(t)
+	env := []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}
+	c := config{dataDir: def, agents: []agentConfig{
+		{Runtime: "codex", Name: "one", ID: "one", Dir: t.TempDir(), Command: command, Env: env},
+		{Runtime: "codex", Name: "gone", ID: "gone", Dir: t.TempDir(), Command: filepath.Join(t.TempDir(), "codex"), Env: env},
+	}}
+	agents, err := newAgents(t.Context(), &c)
+	if err != nil {
+		t.Fatalf("one agent that can't start stopped the node: %v", err)
+	}
+	if len(agents) != 2 {
+		t.Fatalf("got %d agents", len(agents))
+	}
+	if _, ok := agents[0].svc.rt.(unavailableRuntime); ok {
+		t.Error("the agent that can start is unavailable")
+	}
+	gone := agents[1].svc
+	if gone.triggers != nil {
+		t.Errorf("an agent that can't start takes events: %q", gone.triggers)
+	}
+	_, err = gone.rt.Run(t.Context(), gone.dir, taskRequest{Task: "t"})
+	if err == nil || !strings.Contains(err.Error(), "couldn't start") || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("a task of the agent that can't start: %v", err)
+	}
+}

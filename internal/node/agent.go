@@ -988,6 +988,12 @@ func (s *agentService) shutdown() {
 		s.queueWaitEndLocked(id, a2a.TaskStateCanceled,
 			"cancelled: the agent was stopped while the task waited for an answer", "cancelled")
 		s.network.forget(id)
+		// Its state goes with it, as at any other end of a wait
+		// (endWaitLocked): the agent may next be removed or change its
+		// level, and nothing would remove it then.
+		if s.isolation != nil {
+			s.isolation.endTask(id)
+		}
 	}
 	ends := slices.Collect(maps.Values(s.ending))
 	updates := s.updates

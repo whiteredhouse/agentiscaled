@@ -132,6 +132,10 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	iso := newAgentIsolation(a, data)
+	if _, err := os.Stat(stale); err != nil {
+		t.Error("making the agent removed a task's state, which the agent it replaces may still use")
+	}
+	clearTaskStates(data)
 	if _, err := os.Stat(stale); err == nil {
 		t.Error("a task's state from the node's last run was kept")
 	}
@@ -774,5 +778,58 @@ auth) echo '{"loggedIn": true}' ;;`}, fakeOutput{})
 	}
 	if s.isolationErr == nil || s.triggers != nil {
 		t.Errorf("an agent the node can't hold: refusal %v, triggers %q", s.isolationErr, s.triggers)
+	}
+}
+
+// A task that waited for an answer gets the agent's sign-in as it is now,
+// which another task may have refreshed meanwhile, at each turn.
+func TestEachTurnGetsTheAgentsCurrentSignIn(t *testing.T) {
+	data := t.TempDir()
+	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
+	profile := agentProfileDir(data, a.stateKey())
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auth := filepath.Join(profile, "auth.json")
+	write(t, auth, `{"refresh":"first"}`)
+	iso := newAgentIsolation(a, data)
+	d, err := iso.taskState("waiting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another task's run refreshed the sign-in, spending "first".
+	write(t, auth, `{"refresh":"second"}`)
+	if _, err := iso.taskState("waiting"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(d, "auth.json")); string(b) != `{"refresh":"second"}` {
+		t.Errorf("the answer's turn got the sign-in %s", b)
+	}
+	// Signed out: the task's copy goes too.
+	if err := os.Remove(auth); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := iso.taskState("waiting"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(d, "auth.json")); err == nil {
+		t.Error("the task kept a sign-in the agent no longer has")
+	}
+}
+
+// Stopping the agent ends the tasks that waited for an answer, and their
+// states go with them.
+func TestShutdownRemovesTheStateOfWaitingTasks(t *testing.T) {
+	data := t.TempDir()
+	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
+	iso := newAgentIsolation(a, data)
+	d, err := iso.taskState("waiting")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &agentService{rt: unavailableRuntime{}, name: "helper", isolation: iso, waiting: map[a2a.TaskID]*waitingTask{"waiting": {}}}
+	s.shutdown()
+	if _, err := os.Stat(d); err == nil {
+		t.Error("the state of a task the stop cancelled stayed")
 	}
 }

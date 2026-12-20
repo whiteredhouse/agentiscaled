@@ -97,7 +97,12 @@ func TestAgentConfigRules(t *testing.T) {
 				c := &config{dataDir: data, agents: []agentConfig{a}}
 				agents, err := newAgents(context.Background(), c)
 				if err == nil {
-					home = agents[0].svc.rt.(*codexRuntime).home
+					// One that can't start starts unavailable, with why.
+					if u, ok := agents[0].svc.rt.(unavailableRuntime); ok {
+						err = u.why
+					} else {
+						home = agents[0].svc.rt.(*codexRuntime).home
+					}
 				}
 				return checked, err, home
 			}
