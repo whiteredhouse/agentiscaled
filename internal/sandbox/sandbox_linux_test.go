@@ -60,7 +60,7 @@ func helper(args []string) {
 		// step of making the placeholder, or "close" to close it once
 		// stdin ends.
 		if at, ok := strings.CutPrefix(args[4], "crash-at:"); ok {
-			stepHook = func(s string) {
+			sys.step = func(s string) {
 				if s == at {
 					os.Exit(3)
 				}
@@ -85,7 +85,7 @@ func helper(args []string) {
 		// closing it (run-crash), or close it unseen to stop, and a
 		// second run of the same policy after (unconfirmed-close).
 		if args[0] == "unconfirmed-close" {
-			waitStopped = func(int, time.Time) bool { return false }
+			sys.waitStopped = func(int, time.Time) bool { return false }
 		}
 		if err = Recover(args[1]); err != nil {
 			break
@@ -120,7 +120,7 @@ func helper(args []string) {
 		}
 		os.Exit(0)
 	case "recover-unconfirmed":
-		recordedGone = func(process, time.Time) bool { return false }
+		sys.recordedGone = func(process, time.Time) bool { return false }
 		err = Recover(args[1])
 	case "prepare":
 		// without Recover
@@ -130,6 +130,10 @@ func helper(args []string) {
 	case "available":
 		// without Recover: a command asks this too
 		err = Available()
+	case "stress":
+		err = stress(args[1:])
+	case "recover-check":
+		err = recoverCheck(args[1:])
 	}
 	if err != nil {
 		fmt.Println(err)
@@ -625,8 +629,9 @@ func TestUnansweredSandboxRunsNothing(t *testing.T) {
 	need(t)
 	parent := realDir(t)
 	data, marker := filepath.Join(parent, "data"), filepath.Join(parent, "ran")
-	identifyInit = func(int) (process, error) { return process{}, fmt.Errorf("cannot") }
-	t.Cleanup(func() { identifyInit = identify })
+	useSys(t, func(s *sysCalls) {
+		s.identify = func(int) (process, error) { return process{}, fmt.Errorf("cannot") }
+	})
 	r, err := (&Policy{Write: []string{parent}, Deny: []string{data + "/"}}).Prepare()
 	if err != nil {
 		t.Fatal(err)
@@ -655,13 +660,15 @@ func TestRollbackKeepsWhatItCannotRemove(t *testing.T) {
 	need(t)
 	parent := realDir(t)
 	data := filepath.Join(parent, "data")
-	rmdir = func(string) error { return unix.EBUSY }
-	stepHook = func(s string) {
-		if s == "create-identified" {
-			os.WriteFile(data, nil, 0o600) // the rename finds it taken
+	saved := sys
+	useSys(t, func(s *sysCalls) {
+		s.rmdir = func(string) error { return unix.EBUSY }
+		s.step = func(s string) {
+			if s == "create-identified" {
+				os.WriteFile(data, nil, 0o600) // the rename finds it taken
+			}
 		}
-	}
-	t.Cleanup(func() { rmdir, stepHook = unix.Rmdir, nil })
+	})
 	if _, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare(); err == nil {
 		t.Fatal("prepared over a path made meanwhile")
 	}
@@ -680,7 +687,7 @@ func TestRollbackKeepsWhatItCannotRemove(t *testing.T) {
 	if _, err := os.Lstat(temp); err != nil {
 		t.Fatalf("no placeholder left: %v", err)
 	}
-	rmdir, stepHook = unix.Rmdir, nil
+	sys = saved
 	r, err := (&Policy{Read: []string{parent}}).Prepare()
 	if err != nil {
 		t.Fatal(err)
@@ -730,12 +737,13 @@ func TestCloseIsDoneOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
-	waitStopped = func(pidfd int, deadline time.Time) bool {
-		close(entered)
-		<-release
-		return killAndWait(pidfd, deadline)
-	}
-	t.Cleanup(func() { waitStopped = killAndWait })
+	useSys(t, func(s *sysCalls) {
+		s.waitStopped = func(pidfd int, deadline time.Time) bool {
+			close(entered)
+			<-release
+			return killAndWait(pidfd, deadline)
+		}
+	})
 	first := make(chan struct{})
 	go func() { r.Close(); close(first) }()
 	<-entered
@@ -772,13 +780,71 @@ func TestNoPlaceholderWithoutAtomicRename(t *testing.T) {
 	need(t)
 	parent := realDir(t)
 	data := filepath.Join(parent, "data")
-	renameat2 = func(int, string, int, string, uint) error { return unix.EINVAL }
-	t.Cleanup(func() { renameat2 = unix.Renameat2 })
+	useSys(t, func(s *sysCalls) {
+		s.renameat2 = func(int, string, int, string, uint) error { return unix.EINVAL }
+	})
 	_, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
 	if err == nil || !strings.Contains(err.Error(), "without replacing") {
 		t.Fatalf("prepared without an atomic rename: %v", err)
 	}
 	if left, _ := os.ReadDir(parent); len(left) != 0 {
 		t.Errorf("left on the host: %v", left)
+	}
+}
+
+// TestNoPlaceholderBeforeItsRecordIsDurable: where the journal's
+// directory can't be synced, the record isn't durable, so no placeholder
+// is made; and one whose removal can't be made durable keeps its record
+// until a later close can.
+func TestNoPlaceholderBeforeItsRecordIsDurable(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	data := filepath.Join(parent, "data")
+	saved := sys
+	useSys(t, func(s *sysCalls) {
+		s.syncDir = func(string) error { return unix.EIO }
+	})
+	if _, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare(); err == nil {
+		t.Fatal("prepared with a journal that isn't durable")
+	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Fatal("a placeholder was made without a durable record")
+	}
+	sys = saved
+	r, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sys.syncDir = func(dir string) error {
+		if dir == parent {
+			return unix.EIO
+		}
+		return fsyncDir(dir)
+	}
+	r.Close()
+	owner.Lock()
+	j, _ := readJournal(journalPath())
+	owner.Unlock()
+	kept := false
+	for _, rec := range j.Placeholders {
+		kept = kept || rec.Path == data
+	}
+	if !kept {
+		t.Fatalf("the record went before the removal was durable: %+v", j)
+	}
+	sys = saved
+	r, err = (&Policy{Read: []string{parent}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after a later close")
+	}
+	owner.Lock()
+	j, _ = readJournal(journalPath())
+	owner.Unlock()
+	if len(j.Placeholders) != 0 {
+		t.Errorf("records left: %+v", j)
 	}
 }

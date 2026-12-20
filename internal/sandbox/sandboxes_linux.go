@@ -115,7 +115,7 @@ func (w *sandboxWatch) receive() {
 		return
 	}
 	w.pidfd = fds[0]
-	proc, err := identifyInit(w.pidfd)
+	proc, err := sys.identify(w.pidfd)
 	if err != nil {
 		return // unanswered: the sandbox ends without the program
 	}
@@ -155,18 +155,10 @@ func (w *sandboxWatch) stop(deadline time.Time) bool {
 		return true
 	}
 	defer unix.Close(w.pidfd)
-	stopped := waitStopped(w.pidfd, deadline)
+	stopped := sys.waitStopped(w.pidfd, deadline)
 	// Unanswered, the sandbox started no program of the run.
 	return stopped || !w.answered
 }
-
-// The steps tests make fail: identifying an init, seeing a sandbox stop,
-// finding a recorded one stopped.
-var (
-	identifyInit = identify
-	waitStopped  = killAndWait
-	recordedGone = stopRecorded
-)
 
 // killAndWait kills the process of pidfd and waits until deadline for its
 // exit: whether it has exited.

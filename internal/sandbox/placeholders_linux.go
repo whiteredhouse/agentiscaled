@@ -71,15 +71,6 @@ type record struct {
 	ID *fileID `json:"id,omitempty"`
 }
 
-// stepHook, for tests, is called at each step of the lifecycle above.
-var stepHook func(step string)
-
-func step(name string) {
-	if stepHook != nil {
-		stepHook(name)
-	}
-}
-
 // Recover makes this process the sandbox's owner, with its state in dir,
 // and removes the placeholders an earlier owner there left when it ended
 // without closing its runs. Only the owner prepares runs. The node calls
@@ -109,9 +100,9 @@ func Recover(dir string) error {
 		owner.dir, owner.lock = "", nil
 		return err
 	}
-	deadline := time.Now().Add(stopWait)
+	deadline := time.Now().Add(sys.stopWait)
 	for _, p := range j.Sandboxes {
-		if !recordedGone(p, deadline) {
+		if !sys.recordedGone(p, deadline) {
 			running[p] = true
 		}
 	}
@@ -191,6 +182,26 @@ func writeJournal() error {
 	if err != nil {
 		os.Remove(tmp)
 		return fmt.Errorf("sandbox: journal: %w", err)
+	}
+	// The rename is durable only once the directory is: until then a
+	// crash of the machine could bring back the journal before it, which
+	// may lack the record of a placeholder made next.
+	if err := sys.syncDir(filepath.Dir(name)); err != nil {
+		return fmt.Errorf("sandbox: journal: %w", err)
+	}
+	return nil
+}
+
+// fsyncDir makes the entries of directory dir durable. A file system
+// that can't sync a directory (EINVAL) gives no more than its writes.
+func fsyncDir(dir string) error {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	if err := unix.Fsync(fd); err != nil && !errors.Is(err, unix.EINVAL) {
+		return err
 	}
 	return nil
 }
@@ -346,7 +357,7 @@ func makePlaceholder(top string, dir bool) (*placeholder, error) {
 // rename itself gets no placeholder: a check before a plain rename would
 // leave a moment in which something made at to is replaced.
 func renameNoReplace(from, to string) error {
-	err := renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
+	err := sys.renameat2(unix.AT_FDCWD, from, unix.AT_FDCWD, to, unix.RENAME_NOREPLACE)
 	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) {
 		return fmt.Errorf("the file system can't rename without replacing (%w): no placeholder can be made there", err)
 	}
@@ -379,12 +390,6 @@ func (r *Run) release(stopped bool) {
 		writeJournal() // else the records stay, for a later close or start
 	}
 }
-
-// rmdir and renameat2 are unix's, which tests make fail.
-var (
-	rmdir     = unix.Rmdir
-	renameat2 = unix.Renameat2
-)
 
 // outcome is what settling a record came to.
 type outcome int
@@ -420,9 +425,12 @@ func remove(path string, id *fileID) outcome {
 	if id != nil && *id != (fileID{uint64(st.Dev), st.Ino}) {
 		return settled // another file now
 	}
+	if sys.removing != nil {
+		sys.removing(path)
+	}
 	switch st.Mode & unix.S_IFMT {
 	case unix.S_IFDIR:
-		err = rmdir(path)
+		err = sys.rmdir(path)
 		if errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST) {
 			return settled // something put in it: no placeholder any more
 		}
@@ -435,6 +443,11 @@ func remove(path string, id *fileID) outcome {
 		return settled
 	}
 	if err != nil && !errors.Is(err, unix.ENOENT) {
+		return failed
+	}
+	// The record goes once the removal is durable: else a crash of the
+	// machine could bring back a placeholder no record names.
+	if sys.syncDir(filepath.Dir(path)) != nil {
 		return failed
 	}
 	return settled
