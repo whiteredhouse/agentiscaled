@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"testing"
 	"time"
@@ -127,8 +128,7 @@ type fileStep struct {
 
 // failStep makes the n-th call, counted from 1, of the durable steps to
 // the operating system fail as it can: a change fails without happening,
-// and a folder's sync fails after the change it would make last, which the
-// step must then take back.
+// and a folder's sync fails after the change it would make last.
 func failStep(t *testing.T, n int) {
 	was := fileSteps
 	t.Cleanup(func() { fileSteps = was })
@@ -228,7 +228,7 @@ func TestStateFilesChangeOnlyDurably(t *testing.T) {
 
 	// The code that holds sign-ins changes files only through the steps.
 	direct := map[string]bool{"Rename": true, "Link": true, "Remove": true, "RemoveAll": true, "Mkdir": true, "MkdirAll": true, "WriteFile": true, "Chmod": true, "Symlink": true, "Truncate": true}
-	allowed := map[string]bool{"dropTemp": true, "keepAside": true, "dropLeftovers": true}
+	allowed := map[string]bool{"dropTemp": true, "dropLeftovers": true}
 	for file, funcs := range map[string][]string{
 		"codex_signin.go": nil,
 		"durable.go":      nil,
@@ -273,11 +273,61 @@ func failRenamesTo(t *testing.T, path string) {
 	}
 }
 
-// TestStateWritesFailWhole (rule I7): a write whose step fails anywhere,
-// its folder sync included, reports it and leaves the files as they were;
-// a write of several steps leaves files that running it again completes.
-// Each write is run once failing at each of its calls to the operating
-// system in turn.
+// stopped is how a test sees syncFailed stop the process.
+type stopped struct{ err error }
+
+// stopOnSyncFailure makes syncFailed stop the write under test, as the
+// process would stop, and gives whether it did.
+func stopOnSyncFailure(t *testing.T) *bool {
+	was := syncFailed
+	t.Cleanup(func() { syncFailed = was })
+	stop := new(bool)
+	syncFailed = func(err error) {
+		*stop = true
+		panic(stopped{err})
+	}
+	return stop
+}
+
+// runUntilStopped runs write, giving its error, or nil when it stopped.
+func runUntilStopped(write func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(stopped); !ok {
+				panic(r)
+			}
+			err = nil
+		}
+	}()
+	return write()
+}
+
+// settled is files with the time of a renewal left out, which differs
+// from one run to the next.
+func settled(files map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range files {
+		out[k] = lastRefresh.ReplaceAllString(v, `"last_refresh": ""`)
+	}
+	return out
+}
+
+// onlyFiles is files without its folders.
+func onlyFiles(files map[string]string) map[string]string {
+	out := maps.Clone(files)
+	maps.DeleteFunc(out, func(_, v string) bool { return v == "folder" })
+	return out
+}
+
+var lastRefresh = regexp.MustCompile(`"last_refresh": "[^"]*"`)
+
+// TestStateWritesFailWhole (rule I7): each write is run failing at each of
+// its calls to the operating system in turn. A change that fails is
+// reported and has changed nothing (for a write of several steps, running
+// it again completes it). A sync that fails stops the process, as a crash
+// would: the files are then as before or as after the write, never between
+// (for a write of several steps, one the next run completes), and the next
+// run ends as a write that never failed.
 func TestStateWritesFailWhole(t *testing.T) {
 	for _, w := range stateWrites() {
 		t.Run(w.name, func(t *testing.T) {
@@ -287,30 +337,39 @@ func TestStateWritesFailWhole(t *testing.T) {
 			if err := run(); err != nil {
 				t.Fatal(err)
 			}
-			calls := len(*steps)
-			want := filesUnder(t, clean)
-			for n := 1; n <= calls; n++ {
-				t.Run(fmt.Sprint("call ", n), func(t *testing.T) {
+			calls := *steps
+			want := settled(filesUnder(t, clean))
+			for n := 1; n <= len(calls); n++ {
+				t.Run(fmt.Sprintf("call %d (%s)", n, calls[n-1].op), func(t *testing.T) {
 					root := t.TempDir()
 					run := w.prepare(t, root)
-					before := filesUnder(t, root)
+					before := settled(filesUnder(t, root))
+					stop := stopOnSyncFailure(t)
 					steps := fileSteps
 					failStep(t, n)
-					err := run()
+					err := runUntilStopped(run)
 					fileSteps = steps
-					if w.whole {
-						if err == nil {
-							t.Fatal("the failure went unreported")
+					got := settled(filesUnder(t, root))
+					switch {
+					case calls[n-1].op == "sync" && !*stop:
+						t.Fatalf("a failed sync didn't stop the process (%v)", err)
+					case calls[n-1].op == "sync":
+						// A folder made for the file, left empty, is no state.
+						if files := onlyFiles(got); w.whole && !maps.Equal(files, onlyFiles(before)) && !maps.Equal(files, onlyFiles(want)) {
+							t.Errorf("stopped between before and after:\n got  %q\n before %q\n after  %q", got, before, want)
 						}
-						if got := filesUnder(t, root); !maps.Equal(got, before) {
-							t.Errorf("after %v:\n got  %q\n want %q", err, got, before)
-						}
-						return
+					case *stop:
+						t.Fatal("stopped for a change that failed")
+					case err == nil && w.whole:
+						t.Fatal("the failure went unreported")
+					case w.whole && !maps.Equal(got, before):
+						t.Errorf("after %v:\n got  %q\n want %q", err, got, before)
 					}
+					// The next run, as after the node starts again.
 					if again := run(); again != nil {
 						t.Fatalf("again after %v: %v", err, again)
 					}
-					if got := filesUnder(t, root); !maps.Equal(got, want) {
+					if got := settled(filesUnder(t, root)); !maps.Equal(got, want) {
 						t.Errorf("again after a failure:\n got  %q\n want %q", got, want)
 					}
 				})
@@ -326,9 +385,9 @@ func TestNodeDropsWhatACrashLeft(t *testing.T) {
 	old := time.Now().Add(-time.Hour)
 	left := []string{
 		filepath.Join(data, ".agentiscaled.json"+newMark+"123"),
-		filepath.Join(data, "agents", "helper", ".claude-token"+keptMark+"ab"),
+		filepath.Join(data, "agents", "helper", ".claude-token"+newMark+"ab"),
 		filepath.Join(data, "agents", "helper", "profile", ".auth.json"+newMark+"9"),
-		filepath.Join(data, "agents", "helper", "sign-in", ".auth.json"+keptMark+"cd"),
+		filepath.Join(data, "agents", "helper", "sign-in", ".auth.json"+newMark+"cd"),
 	}
 	for _, p := range left {
 		write(t, p, "old sign-in")

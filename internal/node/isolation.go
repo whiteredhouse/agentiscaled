@@ -71,11 +71,12 @@ import (
 //     agent's level), a definition, a drain or the API token, once
 //     replaced or removed, stays so after a crash at any point. The node
 //     changes those files only through the durable steps (durable.go),
-//     each synced before the step that relies on it; and a step that
-//     fails anywhere, its sync included, is taken back before it reports
-//     the error, so a caller that sees an error finds the files as they
-//     were. (TestStateFilesChangeOnlyDurably, TestStateWritesFailWhole,
-//     which fails each write at each of its calls in turn)
+//     each synced before the next. A step that fails before its change
+//     changes nothing; a sync that fails after its change stops the
+//     process, as a crash would, and the node starts again from what the
+//     disk holds, so what it runs never differs from what it reads.
+//     (TestStateFilesChangeOnlyDurably, TestStateWritesFailWhole, which
+//     fails each write at each of its calls in turn)
 
 // The isolation levels of the runtime standard (RT-LVL-1): what enforces
 // the boundary around an agent's runs.

@@ -1,10 +1,9 @@
 package node
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -15,12 +14,23 @@ import (
 // sign-in beside it, the Claude token) and what the node keeps of its own
 // state (the settings, which hold each agent's isolation level, the
 // agents' definitions and drains, the node API token), go only through
-// the steps below, so that a crash at any point
-// leaves files the node reads correctly when it starts again (rule I7):
-// each change to a folder's entries (a rename, a link, a removal, a new
-// folder) is synced into that folder before the step that relies on it,
-// and a file's bytes are synced before it is renamed into place.
-// TestStateFilesChangeOnlyDurably checks both.
+// the steps below (rule I7):
+//
+//   - A file's bytes are synced before it is renamed into place, and each
+//     change to a folder's entries (a rename, a link, a removal, a new
+//     folder) is synced into that folder before the next step, so a crash
+//     at any point leaves files the node reads correctly when it starts
+//     again.
+//   - A step that fails before it changes anything reports the error and
+//     has changed nothing.
+//   - A sync that fails after its change stops the process (syncFailed),
+//     as a crash would: what the disk then holds is unknown, and no undo
+//     written to that disk could be trusted to last either. The node
+//     starts again from what the disk holds, so the agents it runs never
+//     differ from the settings it reads, and nothing runs on a change the
+//     disk may not have kept. Databases do the same on a failed fsync.
+//
+// TestStateFilesChangeOnlyDurably and TestStateWritesFailWhole check them.
 
 // fileSteps are the operating system's calls under the steps; tests
 // record them.
@@ -32,37 +42,27 @@ var fileSteps = struct {
 	syncDir func(dir string) error
 }{os.Rename, os.Link, os.Remove, os.Mkdir, syncDirOS}
 
-// Each step either happens whole or, when any part of it fails, its
-// folder sync included, is undone before it returns the error, so a caller
-// that sees an error finds the files as they were (rule I7). A step that
-// replaces or removes a file first keeps the old file under a hidden name
-// beside it (keepAside), which it drops once the step has lasted; one left
-// by a crash is never read.
+// syncFailed stops the process after a sync that failed; tests replace it.
+var syncFailed = func(err error) {
+	log.Fatalf("agentiscaled: stopping: the disk failed to keep a change (%v); the next start reads what it holds", err)
+}
+
+// synced syncs dir after a change made in it, and stops the process when
+// that fails (rule I7).
+func synced(dir string) {
+	if err := fileSteps.syncDir(dir); err != nil {
+		syncFailed(fmt.Errorf("sync %s: %w", dir, err))
+	}
+}
 
 // durableRename renames oldpath to newpath and syncs the folders of both.
 func durableRename(oldpath, newpath string) error {
-	kept, err := keepAside(newpath)
-	if err != nil {
-		return err
-	}
-	defer dropTemp(kept)
 	if err := fileSteps.rename(oldpath, newpath); err != nil {
 		return err
 	}
-	err = fileSteps.syncDir(filepath.Dir(newpath))
-	if from := filepath.Dir(oldpath); err == nil && from != filepath.Dir(newpath) {
-		err = fileSteps.syncDir(from)
-	}
-	if err != nil {
-		return errors.Join(err, undo(func() error {
-			if err := fileSteps.rename(newpath, oldpath); err != nil {
-				return err
-			}
-			if kept != "" {
-				return fileSteps.rename(kept, newpath)
-			}
-			return nil
-		}))
+	synced(filepath.Dir(newpath))
+	if from := filepath.Dir(oldpath); from != filepath.Dir(newpath) {
+		synced(from)
 	}
 	return nil
 }
@@ -72,32 +72,25 @@ func durableLink(oldpath, newpath string) error {
 	if err := fileSteps.link(oldpath, newpath); err != nil {
 		return err
 	}
-	if err := fileSteps.syncDir(filepath.Dir(newpath)); err != nil {
-		return errors.Join(err, undo(func() error { return fileSteps.remove(newpath) }))
-	}
+	synced(filepath.Dir(newpath))
 	return nil
 }
 
 // durableRemove removes path and syncs its folder, so the file can't come
 // back after a crash. A file already gone is no error.
 func durableRemove(path string) error {
-	kept, err := keepAside(path)
-	if err != nil || kept == "" {
-		return err
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	defer dropTemp(kept)
 	if err := fileSteps.remove(path); err != nil {
 		return err
 	}
-	if err := fileSteps.syncDir(filepath.Dir(path)); err != nil {
-		return errors.Join(err, undo(func() error { return fileSteps.rename(kept, path) }))
-	}
+	synced(filepath.Dir(path))
 	return nil
 }
 
 // durableMkdirAll makes dir and any missing parent, readable only by the
-// node's user, syncing each new folder into its parent; when one fails,
-// the folders it made go again.
+// node's user, syncing each new folder into its parent.
 func durableMkdirAll(dir string) error {
 	_, err := makeFolders(dir)
 	return err
@@ -111,13 +104,13 @@ func replaceFileMaking(path string, b []byte) error {
 		return err
 	}
 	if err := replaceFile(path, b); err != nil {
-		return errors.Join(err, undo(func() error { return removeFolders(made) }))
+		return errors.Join(err, removeFolders(made))
 	}
 	return nil
 }
 
 // makeFolders is durableMkdirAll, giving the folders it made, parents
-// first.
+// first; when one fails, those it made go again.
 func makeFolders(dir string) ([]string, error) {
 	var missing []string
 	for d := dir; ; d = filepath.Dir(d) {
@@ -135,58 +128,25 @@ func makeFolders(dir string) ([]string, error) {
 	var made []string
 	for i := len(missing) - 1; i >= 0; i-- {
 		d := missing[i]
-		err := fileSteps.mkdir(d, 0o700)
-		if os.IsExist(err) {
-			continue
+		if err := fileSteps.mkdir(d, 0o700); err != nil {
+			if os.IsExist(err) {
+				continue
+			}
+			return nil, errors.Join(err, removeFolders(made))
 		}
-		if err == nil {
-			made = append(made, d)
-			err = fileSteps.syncDir(filepath.Dir(d))
-		}
-		if err != nil {
-			return nil, errors.Join(err, undo(func() error { return removeFolders(made) }))
-		}
+		made = append(made, d)
+		synced(filepath.Dir(d))
 	}
 	return made, nil
 }
 
-// removeFolders removes the folders made, children first.
+// removeFolders removes the folders made, children first, each synced
+// out of its parent.
 func removeFolders(made []string) error {
-	var errs []error
 	for i := len(made) - 1; i >= 0; i-- {
-		errs = append(errs, fileSteps.remove(made[i]))
-	}
-	return errors.Join(errs...)
-}
-
-// keepAside links the file at path to a new hidden name beside it and
-// gives that name, or "" when there is no file at path.
-func keepAside(path string) (string, error) {
-	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	} else if err != nil {
-		return "", err
-	}
-	for {
-		b := make([]byte, 8)
-		if _, err := rand.Read(b); err != nil {
-			return "", err
+		if err := durableRemove(made[i]); err != nil {
+			return fmt.Errorf("remove the folder it made: %w", err)
 		}
-		name := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+keptMark+hex.EncodeToString(b))
-		err := os.Link(path, name)
-		if !errors.Is(err, os.ErrExist) {
-			if err != nil {
-				return "", fmt.Errorf("keep %s aside: %w", path, err)
-			}
-			return name, nil
-		}
-	}
-}
-
-// undo takes a failed step back; its own failure joins the step's error.
-func undo(back func() error) error {
-	if err := back(); err != nil {
-		return fmt.Errorf("and taking the change back failed: %w", err)
 	}
 	return nil
 }
@@ -199,7 +159,8 @@ func replaceFile(path string, b []byte) error {
 	if err != nil {
 		return err
 	}
-	// A temporary file left by a crash is never read: it needs no sync.
+	// A file being written that a crash left is never read: it needs no
+	// sync, and the node drops it when it starts (dropLeftovers).
 	defer dropTemp(f.Name())
 	if _, err := f.Write(b); err != nil {
 		f.Close()
@@ -215,13 +176,8 @@ func replaceFile(path string, b []byte) error {
 	return durableRename(f.Name(), path)
 }
 
-// dropTemp removes a temporary or kept-aside file, which is never read, so
-// it needs no sync; "" is none.
-func dropTemp(path string) {
-	if path != "" {
-		os.Remove(path)
-	}
-}
+// dropTemp removes a file being written that was never renamed into place.
+func dropTemp(path string) { os.Remove(path) }
 
 // syncDirOS makes the last changes to dir's entries last.
 func syncDirOS(dir string) error {
@@ -233,31 +189,25 @@ func syncDirOS(dir string) error {
 	return d.Sync()
 }
 
-// newMark and keptMark name the files the steps make beside the ones they
-// change: a file being written, and an old one kept aside.
-const (
-	newMark  = ".agentiscale-new-"
-	keptMark = ".agentiscale-kept-"
-)
+// newMark names the files replaceFile writes before it renames them into
+// place.
+const newMark = ".agentiscale-new-"
 
-// leftoverAge is how old a file a step made must be before the node takes
-// it for one a crash left, so that it never drops one a command is still
-// writing.
+// leftoverAge is how long since a file being written last changed before
+// the node takes it for one a crash left, so that it never drops one a
+// command is still writing: each write of such a file changes its time.
 const leftoverAge = 10 * time.Minute
 
-// dropLeftovers removes the files that durable steps made and a crash
-// left, in the folders they write: such a file is never read, but may hold
-// an old sign-in. Only the node that has just taken the data directory
-// calls it.
+// dropLeftovers removes the files being written that a crash left, in the
+// folders the steps write: such a file is never read, but may hold an old
+// sign-in. Only the node that has just taken the data directory calls it.
 func dropLeftovers(dataDir string) {
 	agents := filepath.Join(dataDir, "agents", "*")
 	for _, dir := range []string{dataDir, agents, filepath.Join(agents, "profile"), filepath.Join(agents, "sign-in")} {
-		for _, mark := range []string{newMark, keptMark} {
-			names, _ := filepath.Glob(filepath.Join(dir, ".*"+mark+"*"))
-			for _, name := range names {
-				if fi, err := os.Lstat(name); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > leftoverAge {
-					os.Remove(name)
-				}
+		names, _ := filepath.Glob(filepath.Join(dir, ".*"+newMark+"*"))
+		for _, name := range names {
+			if fi, err := os.Lstat(name); err == nil && fi.Mode().IsRegular() && time.Since(fi.ModTime()) > leftoverAge {
+				os.Remove(name)
 			}
 		}
 	}

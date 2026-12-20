@@ -43,6 +43,8 @@ func TestMain(m *testing.M) {
 	// at the default os is refused alike everywhere; the tests of the
 	// sandbox itself take the machine's (useMachineSandbox).
 	sandboxAvailable = func() error { return errNoTestSandbox }
+	// A failed sync stops the test it is in, not the whole test binary.
+	syncFailed = func(err error) { panic(fmt.Sprintf("the disk failed to keep a change: %v", err)) }
 	// and the level rules of Linux, whatever this system is.
 	levelSystem = "linux"
 	// Tests see only Codex installed, whatever this machine has.
