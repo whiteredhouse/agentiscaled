@@ -16,6 +16,33 @@
 // answer can't swap another address in. The socket's own address is
 // checked again as it connects. Behind an upstream proxy it asks the
 // upstream for the checked address, not the name. TLS stays end to end.
+//
+// # Rules
+//
+// Every path through the proxy keeps these; the tests name them.
+//
+//   - E1 A connection is a run's by the listener it arrives on, and must
+//     carry the run's credential. Nothing in a request names its run.
+//   - E2 A name is resolved once; only an address that passes the checks
+//     is dialled, the socket's address is checked again as it connects,
+//     and an upstream proxy is asked for that address, not the name.
+//   - E3 Revoke is final. When it returns, to whichever caller, the
+//     run's listener is closed, every connection the endpoint accepted or
+//     opened is closed, and no request of the run is still being handled,
+//     so nothing more of the run reaches the network. To that end every
+//     connection is the endpoint's from the moment it exists, before any
+//     handshake on it, and one that comes into being after the revoke is
+//     closed before it is used; every request's context ends with the
+//     endpoint, so lookups, dials and forwarded requests under way stop;
+//     and Revoke waits for every request it ended to return.
+//   - E4 The deadline is a revoke: the endpoint's life ends at the
+//     deadline, and that revokes it the same way.
+//   - E5 At once is safe. An endpoint's fields are set before anything
+//     can reach it and never change; what does change (whether it is
+//     revoked, its connections, the requests it is handling) changes
+//     only under its lock. A request's state is its handler's alone:
+//     no other goroutine writes it. A Proxy's exported fields are set
+//     before its first Serve and never changed.
 package egress
 
 import (
@@ -33,13 +60,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"code.dny.dev/ssrf"
 )
 
-// dialTimeout bounds one connection attempt out.
+// dialTimeout bounds making one connection out: its lookup, its dial and
+// its handshake with an upstream proxy.
 const dialTimeout = 30 * time.Second
 
 // metadataNames are cloud instance metadata services by name. Their
@@ -87,9 +116,11 @@ type Proxy struct {
 	// reach the internet. Every connection out is a CONNECT to it, for
 	// the address this proxy checked.
 	Upstream *url.URL
-	// Log, when set, gets every decision.
+	// Log, when set, gets every decision. It is called from many
+	// requests at once, and must return without waiting on the proxy.
 	Log func(Decision)
-	// Resolver looks names up; nil means net.DefaultResolver.
+	// Resolver looks names up; nil means net.DefaultResolver. A lookup
+	// must return once its context ends.
 	Resolver Resolver
 
 	// allowAddrs are address ranges let through despite the checks, for
@@ -139,17 +170,28 @@ type Grant struct {
 	Deadline time.Time
 }
 
+// errRevoked is what a request gets once its endpoint is revoked.
+var errRevoked = errors.New("the run's endpoint was revoked")
+
 // Endpoint is one run's listener on the proxy.
 type Endpoint struct {
+	// These are set before anything can reach the endpoint and never
+	// change (E5).
 	p     *Proxy
 	grant Grant
+	ln    net.Listener
 	srv   *http.Server
-	timer *time.Timer
-	done  chan struct{}
+	// life ends when the endpoint is revoked or its deadline passes;
+	// every request's context is made from it (E3, E4).
+	life context.Context
+	end  context.CancelFunc
+	done chan struct{}
 
-	mu      sync.Mutex
-	revoked bool
-	conns   map[net.Conn]bool
+	// These change only under mu.
+	mu       sync.Mutex
+	revoked  bool
+	conns    map[net.Conn]bool
+	handling sync.WaitGroup
 }
 
 // Serve serves grant on ln, a listener made for that run alone, until the
@@ -160,47 +202,59 @@ func (p *Proxy) Serve(ln net.Listener, grant Grant) (*Endpoint, error) {
 		ln.Close()
 		return nil, errors.New("egress: a grant needs a credential")
 	}
-	e := &Endpoint{p: p, grant: grant, done: make(chan struct{}), conns: map[net.Conn]bool{}}
-	e.srv = &http.Server{Handler: e, ReadHeaderTimeout: 30 * time.Second}
+	e := &Endpoint{p: p, grant: grant, ln: ln, done: make(chan struct{}), conns: map[net.Conn]bool{}}
+	if grant.Deadline.IsZero() {
+		e.life, e.end = context.WithCancel(context.Background())
+	} else {
+		e.life, e.end = context.WithDeadline(context.Background(), grant.Deadline)
+	}
+	e.srv = &http.Server{
+		Handler:           e,
+		ReadHeaderTimeout: 30 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return e.life },
+	}
 	p.mu.Lock()
 	p.endpoints[e] = true
 	p.mu.Unlock()
-	if !grant.Deadline.IsZero() {
-		e.timer = time.AfterFunc(time.Until(grant.Deadline), e.Revoke)
-	}
+	// The endpoint is whole from here: its end, by the deadline or by
+	// Revoke, revokes it (E4).
+	context.AfterFunc(e.life, e.Revoke)
 	go e.srv.Serve(&trackingListener{Listener: ln, e: e})
 	return e, nil
 }
 
 // Revoke closes the endpoint's listener and every connection opened under
-// it, both ends of every tunnel and forwarded request, at once. The node
+// it, both ends of every tunnel and forwarded request, ends every request
+// under way, and returns once they have all returned (E3). The node
 // revokes a run's endpoint when the run ends, its task is cancelled, its
 // agent is removed or changed, or its allowlist changes. It is safe to
-// call more than once.
+// call more than once and at once; each call returns only when the
+// endpoint is revoked whole.
 func (e *Endpoint) Revoke() {
 	e.mu.Lock()
 	if e.revoked {
 		e.mu.Unlock()
+		<-e.done
 		return
 	}
 	e.revoked = true
 	conns := e.conns
-	e.conns = map[net.Conn]bool{}
+	e.conns = nil
 	e.mu.Unlock()
-	if e.timer != nil {
-		e.timer.Stop()
-	}
+	e.end()
+	e.ln.Close() // also when the server has yet to start on it
 	e.srv.Close()
 	for c := range conns {
 		c.Close()
 	}
+	e.handling.Wait()
 	e.p.mu.Lock()
 	delete(e.p.endpoints, e)
 	e.p.mu.Unlock()
 	close(e.done)
 }
 
-// Done is closed once the endpoint is revoked.
+// Done is closed once the endpoint is revoked whole.
 func (e *Endpoint) Done() <-chan struct{} { return e.done }
 
 // RevokeRun revokes every endpoint served for run, such as when its task
@@ -220,16 +274,29 @@ func (p *Proxy) RevokeRun(run string) {
 	}
 }
 
-// track keeps c until it is closed or the endpoint revoked; a connection
-// made after revocation is closed at once.
-func (e *Endpoint) track(c net.Conn) bool {
+// own makes c the endpoint's until it is closed or the endpoint revoked.
+// A connection that comes into being after the revoke is closed at once
+// and never used (E3).
+func (e *Endpoint) own(c net.Conn) (net.Conn, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.revoked {
 		c.Close()
-		return false
+		return nil, errRevoked
 	}
 	e.conns[c] = true
+	return &trackedConn{Conn: c, e: e}, nil
+}
+
+// begin counts a request in, unless the endpoint is revoked; Revoke
+// waits for every request counted in to end (E3).
+func (e *Endpoint) begin() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.revoked {
+		return false
+	}
+	e.handling.Add(1)
 	return true
 }
 
@@ -254,8 +321,8 @@ func (l *trackingListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if l.e.track(c) {
-			return &trackedConn{Conn: c, e: l.e}, nil
+		if c, err := l.e.own(c); err == nil {
+			return c, nil
 		}
 	}
 }
@@ -279,6 +346,11 @@ func (e *Endpoint) log(d Decision) {
 }
 
 func (e *Endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !e.begin() {
+		http.Error(w, errRevoked.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer e.handling.Done()
 	if !e.authorized(r) {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="agentiscale"`)
 		http.Error(w, "proxy credential missing or wrong", http.StatusProxyAuthRequired)
@@ -366,10 +438,13 @@ func (e *Endpoint) refuseName(host, port string) string {
 
 // dial opens a connection to host:port for the run: it resolves the name
 // once, keeps the addresses that pass the checks, and dials the first of
-// those, never the name again. The dialer checks the socket's own address
-// as it connects. Behind an upstream proxy it asks the upstream for the
-// checked address.
+// those, never the name again (E2). The dialer checks the socket's own
+// address as it connects. Behind an upstream proxy it asks the upstream
+// for the checked address. ctx is the request's, which ends with the
+// endpoint; the connection is the endpoint's as soon as it opens (E3).
 func (e *Endpoint) dial(ctx context.Context, host, port string) (net.Conn, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
 	p := e.p
 	var addrs []netip.Addr
 	if a, err := netip.ParseAddr(host); err == nil {
@@ -402,77 +477,74 @@ func (e *Endpoint) dial(ctx context.Context, host, port string) (net.Conn, strin
 		return nil, "", fmt.Errorf("%s: %w", host, lastErr)
 	}
 	addr := checked.String()
-	var c net.Conn
-	var err error
+	to := addr
+	d := net.Dialer{Control: func(network, address string, rc syscall.RawConn) error {
+		// The address the socket connects to, as the kernel has it.
+		return p.guard.Safe(network, address, rc)
+	}}
 	if p.Upstream != nil {
-		c, err = p.dialUpstream(ctx, addr)
-	} else {
-		d := net.Dialer{Timeout: dialTimeout, Control: func(network, address string, rc syscall.RawConn) error {
-			// The address the socket connects to, as the kernel has it.
-			return p.guard.Safe(network, address, rc)
-		}}
-		c, err = d.DialContext(ctx, "tcp", addr)
+		// The node's own proxy, which may well be on its loopback.
+		to = p.upstreamAddr()
+		d.Control = nil
 	}
+	raw, err := d.DialContext(ctx, "tcp", to)
 	if err != nil {
 		return nil, addr, err
 	}
-	if !e.track(c) {
-		return nil, addr, errors.New("the run's endpoint was revoked")
+	c, err := e.own(raw)
+	if err != nil {
+		return nil, addr, err
 	}
-	return &trackedConn{Conn: c, e: e}, addr, nil
+	if p.Upstream != nil {
+		if err := p.handshake(ctx, c, addr); err != nil {
+			c.Close()
+			return nil, addr, err
+		}
+	}
+	return c, addr, nil
 }
 
-// dialUpstream opens a tunnel to addr, an address already checked,
-// through the node's own upstream proxy.
-func (p *Proxy) dialUpstream(ctx context.Context, addr string) (net.Conn, error) {
-	d := net.Dialer{Timeout: dialTimeout}
-	host := p.Upstream.Host
+func (p *Proxy) upstreamAddr() string {
 	if p.Upstream.Port() == "" {
-		host = net.JoinHostPort(p.Upstream.Hostname(), "80")
+		return net.JoinHostPort(p.Upstream.Hostname(), "80")
 	}
-	c, err := d.DialContext(ctx, "tcp", host)
-	if err != nil {
-		return nil, err
+	return p.Upstream.Host
+}
+
+// handshake asks the node's own upstream proxy, on c, for a tunnel to
+// addr, an address already checked. The end of ctx, by the dial timeout,
+// a dropped request or the revoke, ends the handshake.
+func (p *Proxy) handshake(ctx context.Context, c net.Conn, addr string) error {
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	err := p.askUpstream(c, addr)
+	if !stop() {
+		return context.Cause(ctx)
 	}
-	if dl, ok := ctx.Deadline(); ok {
-		c.SetDeadline(dl)
-	}
+	return err
+}
+
+func (p *Proxy) askUpstream(c net.Conn, addr string) error {
 	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: addr}, Host: addr, Header: http.Header{}}
 	if u := p.Upstream.User; u != nil {
 		pw, _ := u.Password()
 		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(u.Username()+":"+pw)))
 	}
 	if err := req.Write(c); err != nil {
-		c.Close()
-		return nil, err
+		return err
 	}
 	br := bufio.NewReader(c)
 	resp, err := http.ReadResponse(br, req)
 	if err != nil {
-		c.Close()
-		return nil, err
+		return err
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		c.Close()
-		return nil, fmt.Errorf("upstream proxy: %s", resp.Status)
+		return fmt.Errorf("upstream proxy: %s", resp.Status)
 	}
 	if br.Buffered() > 0 {
-		c.Close()
-		return nil, errors.New("upstream proxy sent data before the tunnel")
+		return errors.New("upstream proxy sent data before the tunnel")
 	}
-	c.SetDeadline(time.Time{})
-	return c, nil
-}
-
-// ctx bounds a dial by the endpoint's deadline as well.
-func (e *Endpoint) ctx(parent context.Context) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(parent, dialTimeout)
-	if !e.grant.Deadline.IsZero() {
-		ctx2, cancel2 := context.WithDeadline(ctx, e.grant.Deadline)
-		return ctx2, func() { cancel2(); cancel() }
-	}
-	return ctx, cancel
+	return nil
 }
 
 func (e *Endpoint) connect(w http.ResponseWriter, r *http.Request) {
@@ -489,9 +561,7 @@ func (e *Endpoint) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "refused: "+why, http.StatusForbidden)
 		return
 	}
-	ctx, cancel := e.ctx(r.Context())
-	up, addr, err := e.dial(ctx, host, port)
-	cancel()
+	up, addr, err := e.dial(r.Context(), host, port)
 	d.Addr = addr
 	if err != nil {
 		d.Reason = err.Error()
@@ -561,14 +631,26 @@ func (e *Endpoint) forward(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "refused: "+why, http.StatusForbidden)
 		return
 	}
-	var addr string
+	// The handler dials, here and not in the transport's own goroutine,
+	// so the request's state stays its own (E5) and the connection is the
+	// endpoint's before the request goes out (E3).
+	up, addr, err := e.dial(r.Context(), host, port)
+	d.Addr = addr
+	if err != nil {
+		d.Reason = err.Error()
+		e.log(d)
+		http.Error(w, "refused: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer up.Close()
+	var taken atomic.Bool
 	tr := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			ctx, cancel := e.ctx(ctx)
-			defer cancel()
-			c, a, err := e.dial(ctx, host, port)
-			addr = a
-			return c, err
+		// The request goes over the one connection dialled above.
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			if !taken.CompareAndSwap(false, true) {
+				return nil, errors.New("one connection per forwarded request")
+			}
+			return up, nil
 		},
 		DisableKeepAlives: true,
 		Proxy:             nil,
@@ -580,7 +662,6 @@ func (e *Endpoint) forward(w http.ResponseWriter, r *http.Request) {
 		out.Header.Del(h)
 	}
 	resp, err := tr.RoundTrip(out)
-	d.Addr = addr
 	if err != nil {
 		d.Reason = err.Error()
 		e.log(d)
