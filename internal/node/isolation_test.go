@@ -15,6 +15,7 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -349,10 +350,9 @@ func TestTokenSignIn(t *testing.T) {
 	data := t.TempDir()
 	o := &agentOffer{runtime: "claude", name: "helper", dataDir: data, command: "claude", policy: agentPolicy{}, isolation: isolationOS}
 	a := o.config()
-	registerProbes(a, data, nil)
-	t.Cleanup(func() { probeSandboxes.Delete(agentProfileDir(data, a.stateKey())) })
+	policy := a.checkedPolicy(data, nil)
 	profile := agentProfileDir(data, a.stateKey())
-	if claudeSignedIn("claude", profile, o.policy, nil) {
+	if claudeSignedIn("claude", profile, policy, nil) {
 		t.Fatal("signed in without a token")
 	}
 	var ran []string
@@ -364,7 +364,7 @@ func TestTokenSignIn(t *testing.T) {
 	t.Cleanup(func() { runAttached = prev })
 	var out strings.Builder
 	w := &wizard{in: bufio.NewReader(strings.NewReader("sk-ant-oat01-pasted\n")), out: &out}
-	if err := w.signIn(context.Background(), o, nil); err != nil {
+	if err := w.signIn(context.Background(), o, nil, policy); err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(ran, []string{"setup-token"}) {
@@ -692,6 +692,13 @@ func ownSandbox(t *testing.T, data string) {
 	})
 }
 
+// atNone is policy for an agent at none, whose CLI is checked as it is,
+// for tests that make a runtime without an agent.
+func atNone(policy agentPolicy) agentPolicy {
+	policy.checks = &agentChecks{level: isolationNone}
+	return policy
+}
+
 // acceptAnyIsolation lets agents be added at any level on this machine, for
 // tests of adding and changing agents that run none of their turns.
 func acceptAnyIsolation(t *testing.T) {
@@ -945,5 +952,65 @@ func TestAnAgentTheNodeCantHoldRunsNoCLI(t *testing.T) {
 			names = append(names, e.Name())
 		}
 		t.Fatalf("CLIs ran: %q", names)
+	}
+}
+
+// TestChecksOfOneProfileStayApart (rule I1): checks of the same agent's
+// profile at two levels at once, such as the node starting it at os while
+// a command checks a change to none, each run as their own settings say:
+// the os one always in the sandbox, the none one never.
+func TestChecksOfOneProfileStayApart(t *testing.T) {
+	acceptAnyIsolation(t)
+	prev := checkInSandbox
+	checkInSandbox = func(_ context.Context, c *agentChecks, cmd *exec.Cmd) (func() ([]byte, error), func(), error) {
+		if c.level != isolationOS {
+			return nil, nil, fmt.Errorf("a check at %s went to the sandbox", c.level)
+		}
+		cmd.Env = append(cmd.Env, "TEST_IN_SANDBOX=1")
+		return cmd.Output, func() {}, nil
+	}
+	t.Cleanup(func() { checkInSandbox = prev })
+	runs := filepath.Join(t.TempDir(), "runs")
+	if err := os.Mkdir(runs, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cli := func(level string) string {
+		path := filepath.Join(fakeDir(t), "codex")
+		script := "#!/bin/sh\nwhere=plain\n[ \"$TEST_IN_SANDBOX\" = 1 ] && where=sandbox\ntouch " + shellQuote(runs) + "/" + level + "-$where-$$\necho codex-cli 9.9.9\n"
+		if err := writeExecutable(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	data := t.TempDir()
+	ownSandbox(t, data)
+	dir := t.TempDir()
+	at := func(level string) agentConfig {
+		return agentConfig{Runtime: "codex", Name: "helper", ID: "helper", UID: "u", Dir: dir, Command: cli(level), OwnConfig: true, Isolation: level}
+	}
+	os.MkdirAll(agentProfileDir(data, "helper"), 0o700)
+	write(t, filepath.Join(agentProfileDir(data, "helper"), "auth.json"), `{"OPENAI_API_KEY":"sk-x"}`)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		for _, level := range []string{isolationOS, isolationNone} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if check := checkHere(context.Background(), at(level), data); check.Err != "" {
+					t.Errorf("%s: %s", level, check.Err)
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	entries, _ := os.ReadDir(runs)
+	count := map[string]int{}
+	for _, e := range entries {
+		level, where, _ := strings.Cut(e.Name(), "-")
+		where, _, _ = strings.Cut(where, "-")
+		count[level+" "+where]++
+	}
+	if count["os plain"] > 0 || count["none sandbox"] > 0 || count["os sandbox"] != 20 || count["none plain"] != 20 {
+		t.Errorf("checks ran %v", count)
 	}
 }

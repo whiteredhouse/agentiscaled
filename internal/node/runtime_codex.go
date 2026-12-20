@@ -63,7 +63,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	if path, err = absCommand(path); err != nil {
 		return nil, err
 	}
-	out, err := probe(env, profileDir, path, "--version")
+	out, err := probe(env, policy, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
@@ -81,7 +81,8 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 			return nil, err
 		}
 		if !codexSignedIn(path, profileDir, policy, env) {
-			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  CODEX_HOME=%s %s login", shellQuote(home), shellQuote(path))
+			_, shown := codexLogin(context.Background(), path, profileDir, policy, env)
+			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  %s", shown)
 		}
 	}
 	r := &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}
@@ -114,8 +115,30 @@ func codexSignedIn(_, profileDir string, policy agentPolicy, env ownerSettings) 
 	if err != nil {
 		return false
 	}
-	_, err = os.Stat(filepath.Join(home, "auth.json"))
-	return err == nil
+	if _, err = os.Stat(filepath.Join(home, "auth.json")); err == nil {
+		return true
+	}
+	// An os agent's new sign-in waits for the node to take it.
+	if osSignInDir(policy) {
+		_, err = os.Stat(filepath.Join(codexSignInDir(profileDir), "auth.json"))
+		return err == nil
+	}
+	return false
+}
+
+// osSignInDir says whether the owner signs the agent whose policy is
+// policy in through codexSignInDir: an os agent, whose profile's sign-in
+// only the node writes (codexRunSignIn).
+func osSignInDir(policy agentPolicy) bool {
+	c := policy.checks
+	return !policy.OwnerConfig && c != nil && c.level == isolationOS && c.manifest.signIn != nil
+}
+
+// codexSignInDir is where the owner's `codex login` for an os agent whose
+// profile is profileDir writes its sign-in: next to the profile, never in
+// it. The node takes it from there into the profile (takeOwnerSignIn).
+func codexSignInDir(profileDir string) string {
+	return filepath.Join(filepath.Dir(profileDir), "sign-in")
 }
 
 // codexEnvSignedIn says whether the owner's Codex has an API key in the
@@ -142,6 +165,9 @@ func codexLogin(ctx context.Context, command, profileDir string, policy agentPol
 		return cmd, env.shown() + shellQuote(command) + " login"
 	}
 	home, err := codexHome(profileDir, policy, env)
+	if osSignInDir(policy) {
+		home, err = codexSignInDir(profileDir), nil
+	}
 	if err == nil {
 		err = os.MkdirAll(home, 0o700)
 	}

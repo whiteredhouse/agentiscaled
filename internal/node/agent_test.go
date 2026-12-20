@@ -775,10 +775,10 @@ func TestCodexAPIKeyWithTheOwnersConfig(t *testing.T) {
 	if !codexEnvSignedIn(owner) || codexEnvSignedIn(agentPolicy{}) {
 		t.Error("CODEX_API_KEY must count with the owner's configuration only")
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), owner, nil); err != nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(owner), nil); err != nil {
 		t.Errorf("owner's config with CODEX_API_KEY: %v", err)
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), agentPolicy{}, nil); err == nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(agentPolicy{}), nil); err == nil {
 		t.Error("the agent's own config took the node's CODEX_API_KEY as its sign-in")
 	}
 	cmd, shown := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)

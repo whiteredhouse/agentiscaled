@@ -703,7 +703,9 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	} else {
 		return fmt.Errorf("agent command %q not found: %w", command, err)
 	}
-	policy := a.policy()
+	// How the agent's CLI is checked here: never outside the sandbox for
+	// an agent the node can't hold (rule I1).
+	policy := a.checkedPolicy(dataDir, agentIsolationError(*a))
 	if a.Definition != "" {
 		if _, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition)); err != nil {
 			return fmt.Errorf("agent %s: its definition: %w; give it again with 'agentiscaled agent set %s -definition FILE'", a.Name, err, a.Name)

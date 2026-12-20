@@ -283,10 +283,10 @@ func TestRuntimeProbesTakeTheAgentsConfig(t *testing.T) {
 		}
 	}
 	owner := agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}
-	if _, err := newCodexRuntime(codex, t.TempDir(), owner, ownerSettings{"CODEX_HOME": home}); err != nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(owner), ownerSettings{"CODEX_HOME": home}); err != nil {
 		t.Errorf("codex: %v", err)
 	}
-	if _, err := newClaudeRuntime(claude, t.TempDir(), owner, ownerSettings{"CLAUDE_CONFIG_DIR": home}); err != nil {
+	if _, err := newClaudeRuntime(claude, t.TempDir(), atNone(owner), ownerSettings{"CLAUDE_CONFIG_DIR": home}); err != nil {
 		t.Errorf("claude: %v", err)
 	}
 }

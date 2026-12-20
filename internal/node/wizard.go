@@ -365,30 +365,28 @@ func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
 	a.Env = agentOwnerEnv(o.runtime, o.policy)
 	// No check of the CLI of an agent the node can't hold at its level.
 	if err := agentIsolationError(a); err != nil {
-		registerProbes(a, o.dataDir, err)
 		return err
 	}
-	// An os agent's sign-in is checked in its sandbox (sandboxedProbe);
-	// signing in is the owner's own, outside it.
-	registerProbes(a, o.dataDir, nil)
 	pinned, err := agentPins(a, o.dataDir)
 	if err != nil {
 		return err
 	}
-	return w.signIn(ctx, o, a.ownerVars(pinned))
+	// An os agent's sign-in is checked in its sandbox (sandboxedProbe);
+	// signing in is the owner's own, outside it.
+	return w.signIn(ctx, o, a.ownerVars(pinned), a.checkedPolicy(o.dataDir, nil))
 }
 
 // signIn is prepareAgent's sign-in, with the agent's configuration of its
 // runtime (env).
-func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) error {
+func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings, policy agentPolicy) error {
 	spec := runtimes[o.runtime]
 	command := o.command
 	if command == "" {
 		command = spec.defaultCommand
 	}
 	profileDir := agentProfileDir(o.dataDir, o.config().stateKey())
-	if spec.login != nil && !w.signedIn(ctx, o, command, profileDir, env) {
-		cmd, shown := spec.login(ctx, command, profileDir, o.policy, env)
+	if spec.login != nil && !w.signedIn(ctx, o, command, profileDir, env, policy) {
+		cmd, shown := spec.login(ctx, command, profileDir, policy, env)
 		if spec.envSignedIn != nil && spec.envSignedIn(o.policy) {
 			fmt.Fprintf(w.out, "\nYour %s credential is only in this shell, which the agent's background service does not get; storing it:\n  %s\n", o.runtime, shown)
 		} else if o.policy.OwnerConfig {
@@ -399,7 +397,7 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) e
 		if err := runAttached(ctx, cmd); err != nil {
 			return fmt.Errorf("the agent's sign-in: %w", err)
 		}
-		if t := osToken(profileDir); t != nil {
+		if t := osToken(policy); t != nil {
 			return w.keepToken(profileDir, t)
 		}
 	}
@@ -411,11 +409,11 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) e
 // ask, the token such an agent keeps is all that tells; an os agent of a
 // runtime whose check runs its CLI and keeps no token is taken as signed
 // out.
-func (w *wizard) signedIn(ctx context.Context, o *agentOffer, command, profileDir string, env ownerSettings) bool {
+func (w *wizard) signedIn(ctx context.Context, o *agentOffer, command, profileDir string, env ownerSettings, policy agentPolicy) bool {
 	spec := runtimes[o.runtime]
 	a := o.config()
 	if !checkedInNode(a, o.dataDir) {
-		return spec.signedIn(command, profileDir, o.policy, env)
+		return spec.signedIn(command, profileDir, policy, env)
 	}
 	if path, err := exec.LookPath(command); err == nil {
 		if abs, err := filepath.Abs(path); err == nil {
@@ -430,11 +428,11 @@ func (w *wizard) signedIn(ctx context.Context, o *agentOffer, command, profileDi
 		fmt.Fprintf(w.out, "\nThe node could not check the agent's sign-in (%v); signing it in.\n", err)
 		return false
 	}
-	if t := osToken(profileDir); t != nil {
+	if t := osToken(policy); t != nil {
 		_, err := readToken(profileDir, t)
 		return err == nil
 	}
-	return spec.signedIn(command, profileDir, o.policy, env)
+	return spec.signedIn(command, profileDir, policy, env)
 }
 
 // keepToken asks for the token the agent's sign-in command printed and

@@ -182,7 +182,6 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	// version, unless the node can hold the agent at its level (rule
 	// I1, isolation.go).
 	if err := agentIsolationError(a); err != nil {
-		registerProbes(a, dataDir, err)
 		return nil, err
 	}
 	if a.runsACP() {
@@ -195,8 +194,7 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 		return newGrokRuntime(ctx, a.Command, a.Dir, a.policy(), !a.NoNetwork, env)
 	}
 	// An os agent's CLI is checked in its sandbox (sandboxedProbe).
-	registerProbes(a, dataDir, nil)
-	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
+	return runtimes[a.Runtime].new(a.Command, agentProfileDir(dataDir, a.stateKey()), a.checkedPolicy(dataDir, nil), env)
 }
 
 // runsACP reports whether the agent runs on the acp runtime: an acp agent,

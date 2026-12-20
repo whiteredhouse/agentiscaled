@@ -250,12 +250,14 @@ esac
 			if got := saved.Agents[0].policy(); got != tc.want {
 				t.Errorf("saved policy = %+v; want %+v", got, tc.want)
 			}
-			profile := filepath.Join(dir, "agents", "helper", "profile")
+			// The owner signs an os agent in beside its profile; the node
+			// takes the sign-in in at the agent's next turn (rule I2).
+			signIn := codexSignInDir(filepath.Join(dir, "agents", "helper", "profile"))
 			if tc.want.OwnerConfig {
-				profile = ownerProfile
+				signIn = ownerProfile
 			}
-			if _, err := os.Stat(filepath.Join(profile, "auth.json")); err != nil {
-				t.Errorf("expected Codex sign-in in %s: %v", profile, err)
+			if _, err := os.Stat(filepath.Join(signIn, "auth.json")); err != nil {
+				t.Errorf("expected Codex sign-in in %s: %v", signIn, err)
 			}
 		})
 	}

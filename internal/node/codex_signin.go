@@ -17,13 +17,16 @@ import (
 )
 
 // An os Codex agent's ChatGPT sign-in is the node's alone (rule I2): the
-// profile's auth.json, which only the owner's sign-in and the node write.
-// Each run, and each check of the CLI, gets a copy without the refresh
-// token (codexRunSignIn), so nothing in the sandbox can renew the sign-in,
-// spend it, or hand anything back: the run's copy goes with its task. The
-// node renews the profile's sign-in itself, before a turn whose access
-// token would expire during it, by asking OpenAI over its own TLS
-// connection, outside any sandbox.
+// profile's auth.json, which only the node writes, under the profile's
+// lock (lockProfile). The owner's `codex login` for the agent writes the
+// folder next to it (codexSignInDir), which the node takes into the
+// profile whenever it reads the sign-in, so the owner's latest sign-in
+// always wins over a renewal. Each run, and each check of the CLI, gets a
+// copy without the refresh token (codexRunSignIn), so nothing in the
+// sandbox can renew the sign-in, spend it, or hand anything back: the
+// run's copy goes with its task. The node renews the profile's sign-in
+// itself, before a turn whose access token would expire during it, by
+// asking OpenAI over its own TLS connection, outside any sandbox.
 
 // codexIssuer and codexClientID are OpenAI's sign-in issuer and Codex's
 // OAuth client there, which renew a ChatGPT sign-in.
@@ -77,6 +80,11 @@ type codexAccount struct {
 func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[string][]byte, error) {
 	const name = "auth.json"
 	path := filepath.Join(profile, name)
+	unlock := lockProfile(profile)
+	defer unlock()
+	if err := takeOwnerSignIn(profile, name); err != nil {
+		return nil, err
+	}
 	kept, err := readStateFile(path)
 	if err != nil || kept == nil {
 		return nil, err
@@ -91,6 +99,19 @@ func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[s
 	if !until.IsZero() {
 		if kept, err = renewCodexSignIn(ctx, path, kept, until); err != nil {
 			return nil, err
+		}
+		// One the owner gave during the renewal replaces it.
+		if err := takeOwnerSignIn(profile, name); err != nil {
+			return nil, err
+		}
+		if kept, err = readStateFile(path); err != nil || kept == nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(kept, &auth); err != nil {
+			return nil, fmt.Errorf("the agent's Codex sign-in %s: %w", path, err)
+		}
+		if auth.Tokens == nil {
+			return map[string][]byte{name: kept}, nil
 		}
 	}
 	var out map[string]any
@@ -110,7 +131,8 @@ func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[s
 }
 
 // renewCodexSignIn renews the ChatGPT sign-in kept, the profile's file at
-// path, when its access token expires before until with some margin, and
+// path, with the profile's lock held, when its access token expires before
+// until with some margin, and
 // gives the file as it then is. A sign-in it can't renew but whose access
 // token still works goes as it is: the run may outlast it.
 func renewCodexSignIn(ctx context.Context, path string, kept []byte, until time.Time) ([]byte, error) {
@@ -135,18 +157,8 @@ func renewCodexSignIn(ctx context.Context, path string, kept []byte, until time.
 		}
 		return nil, fmt.Errorf("the agent's Codex sign-in has expired and the node couldn't renew it: %w; sign the agent in again", err)
 	}
-	// The owner may have signed the agent in again meanwhile: that sign-in
-	// stands, and this renewal of the old one goes.
-	now, err := readStateFile(path)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(now, kept) {
-		if now == nil {
-			return nil, errors.New("the agent's Codex sign-in was removed")
-		}
-		return now, nil
-	}
+	// The profile's lock is held: nothing else wrote it meanwhile, and the
+	// owner's new sign-in, if any, waits in its own folder.
 	var out map[string]any
 	if err := json.Unmarshal(kept, &out); err != nil {
 		return nil, err
@@ -272,6 +284,38 @@ func checkCodexRenewal(t *codexTokens, r codexRenewal) error {
 	return nil
 }
 
+// takeOwnerSignIn moves the sign-in the owner left in the agent's sign-in
+// folder (codexSignInDir), if any, into the profile, over the profile's,
+// in one step, with the profile's lock held. A link or anything but a
+// regular file there is refused and stays; a file that isn't whole JSON
+// yet stays for the next read.
+func takeOwnerSignIn(profile, name string) error {
+	given := filepath.Join(codexSignInDir(profile), name)
+	fi, err := os.Lstat(given)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxStateFile {
+		return fmt.Errorf("the agent's new Codex sign-in %s is not a regular file within %d bytes: sign it in again", given, maxStateFile)
+	}
+	// One Codex is still writing waits for the next read.
+	if b, err := readStateFile(given); err != nil || !json.Valid(b) {
+		return err
+	}
+	if err := os.MkdirAll(profile, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(given, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(given, filepath.Join(profile, name)); err != nil {
+		return fmt.Errorf("take the agent's new Codex sign-in: %w", err)
+	}
+	return syncDir(profile)
+}
+
 // readStateFile is the regular file at path, not followed through a link
 // and at most maxStateFile bytes, or nil when there is none.
 func readStateFile(path string) ([]byte, error) {
@@ -330,7 +374,12 @@ func replaceFile(path string, b []byte) error {
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
-	d, err := os.Open(filepath.Dir(path))
+	return syncDir(filepath.Dir(path))
+}
+
+// syncDir makes the last renames in dir last.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}

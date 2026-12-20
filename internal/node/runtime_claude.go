@@ -71,13 +71,13 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 	if err != nil {
 		return nil, fmt.Errorf("the Claude Code CLI %q was not found: %w", command, err)
 	}
-	out, err := probe(env, profileDir, path, "--version")
+	out, err := probe(env, policy, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	version := strings.TrimSpace(string(out))
 	log.Printf("claude runtime uses %s", version)
-	help, err := probe(env, profileDir, path, "--help")
+	help, err := probe(env, policy, path, "--help")
 	if err != nil {
 		return nil, fmt.Errorf("%s --help: %w", path, err)
 	}
@@ -102,7 +102,7 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 		if err := os.MkdirAll(config, 0o700); err != nil {
 			return nil, err
 		}
-		if t := osToken(profileDir); t != nil && !claudeSignedIn(path, profileDir, policy, env) {
+		if t := osToken(policy); t != nil && !claudeSignedIn(path, profileDir, policy, env) {
 			return nil, fmt.Errorf("the agent's Claude Code is not signed in. At -isolation os it signs in with a long-lived token of its own, which the node keeps and gives each run: run\n  %s %s\nand save the token it prints, readable only by you, as\n  %s", shellQuote(path), strings.Join(t.command, " "), shellQuote(tokenPath(profileDir, t)))
 		}
 		if !claudeSignedIn(path, profileDir, policy, env) {
@@ -144,7 +144,7 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	if err != nil {
 		return false
 	}
-	if t := osToken(profileDir); t != nil {
+	if t := osToken(policy); t != nil {
 		if _, err := readToken(profileDir, t); err != nil {
 			return false
 		}
@@ -157,7 +157,7 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	} else {
 		cmd.Env = claudeEnv(os.Environ(), config)
 	}
-	output, done, err := sandboxedProbe(ctx, profileDir, cmd)
+	output, done, err := sandboxedProbe(ctx, policy, cmd)
 	if err != nil {
 		log.Printf("check the Claude Code sign-in: %v", err)
 		return false
@@ -205,7 +205,7 @@ func claudeLogin(ctx context.Context, command, profileDir string, policy agentPo
 	env2 := append(withoutEnv(os.Environ(), append([]string{"CLAUDE_CONFIG_DIR"}, claudeEnvCredentials...)), "CLAUDE_CONFIG_DIR="+config)
 	// An os agent signs in with a token, which the owner gives the node
 	// once the command has printed it (wizard.signIn).
-	if t := osToken(profileDir); t != nil {
+	if t := osToken(policy); t != nil {
 		cmd := exec.CommandContext(ctx, command, t.command...)
 		cmd.Env = env2
 		return cmd, shellQuote(command) + " " + strings.Join(t.command, " ")

@@ -73,7 +73,7 @@ func checkHere(ctx context.Context, a agentConfig, dataDir string) agentCheck {
 	if _, err := a.newRuntime(ctx, dataDir, env); err != nil {
 		check.Err = err.Error()
 	}
-	check.SignedIn = spec.signedIn == nil || spec.signedIn(a.Command, agentProfileDir(dataDir, a.stateKey()), a.policy(), env)
+	check.SignedIn = spec.signedIn == nil || spec.signedIn(a.Command, agentProfileDir(dataDir, a.stateKey()), a.checkedPolicy(dataDir, nil), env)
 	return check
 }
 

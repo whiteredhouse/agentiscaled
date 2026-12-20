@@ -88,7 +88,7 @@ func TestCommandAsksTheNodeToCheck(t *testing.T) {
 	// The wizard asks the node whether the agent is signed in too.
 	o := &agentOffer{runtime: "claude", name: "helper", dataDir: data, command: a.Command, policy: agentPolicy{}, isolation: isolationOS}
 	w := &wizard{out: &strings.Builder{}}
-	if !w.signedIn(context.Background(), o, a.Command, agentProfileDir(data, o.config().stateKey()), nil) {
+	if !w.signedIn(context.Background(), o, a.Command, agentProfileDir(data, o.config().stateKey()), nil, o.config().checkedPolicy(data, nil)) {
 		t.Error("the node's answer, signed in, wasn't taken")
 	}
 	if cliRan(record) {
@@ -115,9 +115,7 @@ func TestNoNodeLeavesTheCheckToTheNode(t *testing.T) {
 func TestOnlyTheNodeRunsSandboxedChecks(t *testing.T) {
 	data := t.TempDir()
 	a, record := osClaudeAgent(t)
-	registerProbes(a, data, nil)
-	t.Cleanup(func() { probeSandboxes.Delete(agentProfileDir(data, a.stateKey())) })
-	if _, err := probe(nil, agentProfileDir(data, a.stateKey()), a.Command, "--version"); !errors.Is(err, errChecksInNode) {
+	if _, err := probe(nil, a.checkedPolicy(data, nil), a.Command, "--version"); !errors.Is(err, errChecksInNode) {
 		t.Fatalf("a check outside the node: %v", err)
 	}
 	if cliRan(record) {

@@ -30,20 +30,25 @@ import (
 )
 
 // The node's rules for isolated agents, which every path that starts an
-// agent's CLI, keeps its sign-in or shows its state follows; each test
-// that checks one names it:
+// agent's CLI, keeps its sign-in or shows its state follows, also when
+// they run at once (I6); each test that checks one names it:
 //
 //   - I1, whole process or none: every process of an os agent's CLI (its
 //     turns, resumed sessions, and checks of its version and sign-in)
 //     runs in a sandbox the node prepared for it. Where the node can't
 //     hold an agent at its level, no process of its CLI starts at all:
 //     newRuntime refuses it before any check, and the agent is
-//     unavailable. Only the owner's own sign-in, run in their terminal,
-//     is outside.
+//     unavailable. How a check runs comes from that agent's settings for
+//     that check alone (agentChecks), never from state another check can
+//     change. Only the owner's own sign-in, run in their terminal, is
+//     outside.
 //   - I2, the node keeps the sign-in: nothing a sandboxed process wrote
 //     reaches the agent's profile or its token. A run and a check get a
 //     sign-in that can't renew itself; a sign-in that renews is renewed
-//     by the node, outside the sandbox, from the provider itself.
+//     by the node, outside the sandbox, from the provider. Only the node
+//     writes the profile's sign-in, under the profile's lock
+//     (lockProfile); the owner's new sign-in goes beside it and the node
+//     takes it in, so the owner's latest always wins.
 //   - I3, shown state is real: an agent the node couldn't start is
 //     unavailable, with why, in agent list, the local agent API, its
 //     service metadata and catalog status, and network agent list; it is
@@ -53,6 +58,12 @@ import (
 //     node's last run left is removed as it starts.
 //   - I5, one check of the level: isolationRefusal, at agent add and set,
 //     as the node starts or reloads an agent, and before each turn.
+//   - I6, at once as one at a time: an agent's starts, checks, turns and
+//     commands may run at the same time, also two services of one agent
+//     during a reload. What they share is either made for each of them
+//     and never changed after, or held by one lock for the whole
+//     read-decide-write; each rule that shares anything has a test that
+//     runs it at once.
 
 // The isolation levels of the runtime standard (RT-LVL-1): what enforces
 // the boundary around an agent's runs.
@@ -269,9 +280,21 @@ type agentIsolation struct {
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
-	// signIn orders the node's renewals of the agent's sign-in
-	// (writeSignIn).
-	signIn sync.Mutex
+}
+
+// profileLocks hold each agent profile's sign-in while the node reads,
+// installs or renews it (lockProfile).
+var profileLocks sync.Map // profile directory -> *sync.Mutex
+
+// lockProfile holds the sign-in of the agent whose profile is profile
+// until the returned function is called. Only the node writes a profile's
+// sign-in, and always under this lock, whichever of the agent's starts or
+// checks does it (rule I2).
+func lockProfile(profile string) (unlock func()) {
+	v, _ := profileLocks.LoadOrStore(filepath.Clean(profile), new(sync.Mutex))
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // The node's own process alone owns the sandbox: it claims it as it
@@ -348,15 +371,19 @@ func (iso *agentIsolation) taskState(ctx context.Context, task a2a.TaskID) (stri
 	if !ok {
 		until = time.Now().Add(taskDeadline)
 	}
+	// A task has one turn at a time, and ends after it (endTask): its
+	// state is its turn's alone, and the lock guards only the map, never
+	// a renewal of the sign-in, which waits on the network (rule I6).
 	iso.mu.Lock()
-	defer iso.mu.Unlock()
-	if d, ok := iso.states[task]; ok {
+	d, ok := iso.states[task]
+	iso.mu.Unlock()
+	if ok {
 		if err := iso.writeSignIn(ctx, d, until); err != nil {
 			return "", fmt.Errorf("the task's copy of the agent's sign-in: %w", err)
 		}
 		return d, nil
 	}
-	d := filepath.Join(iso.tasks, fmt.Sprintf("%x", sha256.Sum256([]byte(task)))[:32])
+	d = filepath.Join(iso.tasks, fmt.Sprintf("%x", sha256.Sum256([]byte(task)))[:32])
 	if err := os.MkdirAll(d, 0o700); err != nil {
 		return "", err
 	}
@@ -370,21 +397,21 @@ func (iso *agentIsolation) taskState(ctx context.Context, task a2a.TaskID) (stri
 		os.RemoveAll(d)
 		return "", fmt.Errorf("the task's copy of the agent's sign-in: %w", err)
 	}
+	iso.mu.Lock()
 	iso.states[task] = d
+	iso.mu.Unlock()
 	return d, nil
 }
 
 // writeSignIn gives the task's state d the node's sign-in files
 // (isolationManifest.signIn), good until until, over what the task's runs
 // left there: they may have changed d's copy, and another task's turn may
-// have renewed the sign-in meanwhile. Renewals are one at a time.
+// have renewed the sign-in meanwhile.
 func (iso *agentIsolation) writeSignIn(ctx context.Context, d string, until time.Time) error {
 	if iso.manifest.signIn == nil {
 		return nil
 	}
-	iso.signIn.Lock()
 	files, err := iso.manifest.signIn(ctx, iso.profile, until)
-	iso.signIn.Unlock()
 	if err != nil {
 		return err
 	}
@@ -684,14 +711,13 @@ func writeToken(profileDir string, t *tokenSignIn, token string) error {
 	return os.Rename(f.Name(), path)
 }
 
-// osToken is the token sign-in of the os agent whose profile is profileDir,
-// or nil for an agent that doesn't sign in so (registerProbes).
-func osToken(profileDir string) *tokenSignIn {
-	v, ok := probeSandboxes.Load(profileDir)
-	if !ok {
-		return nil
+// osToken is the token sign-in of the os agent whose policy is policy, or
+// nil for an agent that doesn't sign in so.
+func osToken(policy agentPolicy) *tokenSignIn {
+	if c := policy.checks; c != nil && c.level == isolationOS {
+		return c.manifest.token
 	}
-	return v.(*probeSandbox).manifest.token
+	return nil
 }
 
 // cliPath is the agent's CLI, resolved once to the file it is, so that
@@ -849,11 +875,16 @@ func (rs *runSandbox) close() {
 // The node's checks of an os agent's CLI, its version and sign-in, run in
 // a sandbox too (RT-LVL-2): the CLI's file, resolved once, with a copy of
 // the agent's profile it may change, no network, and nothing else of the
-// home folder. newRuntime registers the agent by its profile, where the
-// runtime's checks find it (sandboxedProbe).
-var probeSandboxes sync.Map // profile directory -> *probeSandbox
+// home folder.
 
-type probeSandbox struct {
+// agentChecks says how the checks of one agent's CLI run: made from that
+// agent's settings for each start of it and each command that checks it
+// (agentConfig.checkedPolicy), carried in the policy that start or command
+// passes on, and never changed or shared after, so that two checks of one
+// profile, at two levels, never see each other's (rule I1). A policy
+// without it checks nothing.
+type agentChecks struct {
+	level    string
 	manifest isolationManifest
 	dataDir  string
 	profile  string
@@ -862,32 +893,42 @@ type probeSandbox struct {
 	refused error
 }
 
-// registerProbes makes the checks of agent a's CLI run in its sandbox, or
-// undoes that when a runs at none. refused is why the node can't hold a
-// at its level (agentIsolationError), or nil: then every check of its CLI
-// is refused, never run outside the sandbox (rule I1).
-func registerProbes(a agentConfig, dataDir string, refused error) {
-	profile := agentProfileDir(dataDir, a.stateKey())
-	if a.isolation() == isolationNone {
-		probeSandboxes.Delete(profile)
-		return
-	}
-	probeSandboxes.Store(profile, &probeSandbox{manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: profile, refused: refused})
+// checkedPolicy is the agent's policy with how its CLI is checked; refused
+// is why the node can't hold it at its level (agentIsolationError), or nil.
+func (a agentConfig) checkedPolicy(dataDir string, refused error) agentPolicy {
+	p := a.policy()
+	p.checks = &agentChecks{level: a.isolation(), manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: agentProfileDir(dataDir, a.stateKey()), refused: refused}
+	return p
 }
 
+// errNoChecks refuses a check of a CLI without the settings of the agent it
+// is checked for (agentChecks).
+var errNoChecks = errors.New("the node checks an agent's CLI only with that agent's settings")
+
+// checkInSandbox runs a check of an os agent's CLI in the node's sandbox
+// (sandboxedCheck); tests replace it.
+var checkInSandbox = sandboxedCheck
+
 // sandboxedProbe gives how to run cmd, bound by ctx, a check of the CLI
-// of the agent whose profile is profileDir, for its output, as
-// exec.Cmd.Output does: in the node's sandbox when that agent runs at os,
-// else as cmd is. done ends the sandbox once the check has run.
-func sandboxedProbe(ctx context.Context, profileDir string, cmd *exec.Cmd) (output func() ([]byte, error), done func(), err error) {
-	v, ok := probeSandboxes.Load(profileDir)
-	if !ok {
+// of the agent whose policy is policy, for its output, as exec.Cmd.Output
+// does: as cmd is for an agent at none, else in the node's sandbox, or not
+// at all. done ends the sandbox once the check has run.
+func sandboxedProbe(ctx context.Context, policy agentPolicy, cmd *exec.Cmd) (output func() ([]byte, error), done func(), err error) {
+	c := policy.checks
+	switch {
+	case c == nil:
+		return nil, nil, errNoChecks
+	case c.level == isolationNone:
 		return cmd.Output, func() {}, nil
+	case c.refused != nil:
+		return nil, nil, c.refused
 	}
-	ps := v.(*probeSandbox)
-	if ps.refused != nil {
-		return nil, nil, ps.refused
-	}
+	return checkInSandbox(ctx, c, cmd)
+}
+
+// sandboxedCheck runs cmd, a check of the CLI of the os agent c is for, in
+// the node's sandbox (sandboxedProbe).
+func sandboxedCheck(ctx context.Context, ps *agentChecks, cmd *exec.Cmd) (output func() ([]byte, error), done func(), err error) {
 	if err := sandboxOwned(ps.dataDir); err != nil {
 		return nil, nil, err
 	}

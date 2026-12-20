@@ -9,7 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -227,12 +230,13 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 	})
 
 	// The owner signs the agent in again while the node renews the old
-	// sign-in: the new one stands.
+	// sign-in: the owner's stands, and the run gets it.
 	t.Run("signed in again meanwhile", func(t *testing.T) {
 		profile, _ := setup(t, soon)
-		again := codexAuthJSON(codexIDToken("user-1", "acct-1"), later, "owners-refresh", "acct-1", nil)
+		owners := codexAccess(time.Now().Add(48 * time.Hour))
+		again := codexAuthJSON(codexIDToken("user-1", "acct-1"), owners, "owners-refresh", "acct-1", nil)
 		newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
-			write(t, filepath.Join(profile, "auth.json"), string(again))
+			write(t, filepath.Join(codexSignInDir(profile), "auth.json"), string(again))
 			renewed("", later, "new-refresh")(w, req)
 		})
 		files, err := codexRunSignIn(context.Background(), profile, until)
@@ -242,7 +246,10 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(again) {
 			t.Errorf("the profile: %s", b)
 		}
-		if _, run := readAuth(t, files["auth.json"]); run["refresh_token"] != "" {
+		if _, err := os.Lstat(filepath.Join(codexSignInDir(profile), "auth.json")); err == nil {
+			t.Error("the owner's sign-in stayed in its folder")
+		}
+		if _, run := readAuth(t, files["auth.json"]); run["access_token"] != owners || run["refresh_token"] != "" {
 			t.Errorf("the run's copy: %v", run)
 		}
 	})
@@ -259,4 +266,89 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 			t.Error("followed a link")
 		}
 	})
+}
+
+// TestCodexSignInWritesTakeTurns (rule I2): turns and checks of one agent
+// at once, across the agent's runs (as two of its services during a
+// reload), renew its sign-in one at a time, never spending a refresh token
+// twice, and the owner's sign-in, given meanwhile, is the one that stays.
+func TestCodexSignInWritesTakeTurns(t *testing.T) {
+	var mu sync.Mutex
+	spent := map[string]bool{}
+	var inFlight, most atomic.Int32
+	next := 0
+	newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
+		if n := inFlight.Add(1); n > most.Load() {
+			most.Store(n)
+		}
+		defer inFlight.Add(-1)
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		if spent[req["refresh_token"]] {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":"refresh_token_reused"}`))
+			return
+		}
+		spent[req["refresh_token"]] = true
+		next++
+		// Each renewal lasts a moment only, so the next turn renews too.
+		renewed(codexIDToken("user-1", "acct-1"), codexAccess(time.Now().Add(time.Minute)), "refresh-"+strconv.Itoa(next))(w, req)
+	})
+	profile := t.TempDir()
+	write(t, filepath.Join(profile, "auth.json"), string(codexAuthJSON(codexIDToken("user-1", "acct-1"), codexAccess(time.Now().Add(time.Minute)), "refresh-0", "acct-1", nil)))
+	owners := codexAuthJSON(codexIDToken("user-1", "acct-1"), codexAccess(time.Now().Add(48*time.Hour)), "owners-refresh", "acct-1", nil)
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			until := time.Now().Add(15 * time.Minute)
+			if i%4 == 3 {
+				until = time.Time{} // a check
+			}
+			if i == 8 {
+				write(t, filepath.Join(codexSignInDir(profile), "auth.json"), string(owners))
+			}
+			if _, err := codexRunSignIn(context.Background(), profile, until); err != nil {
+				t.Errorf("turn %d: %v", i, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if _, err := codexRunSignIn(context.Background(), profile, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(owners) {
+		t.Errorf("the profile kept %s, not the owner's sign-in", b)
+	}
+	if most.Load() > 1 {
+		t.Errorf("%d renewals at once", most.Load())
+	}
+}
+
+// The owner signs an os Codex agent in to the folder next to its profile,
+// never to the profile, which only the node writes; until the node takes
+// it, that sign-in counts (rule I2).
+func TestOwnerSignsCodexInBesideTheProfile(t *testing.T) {
+	data := t.TempDir()
+	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
+	profile := agentProfileDir(data, a.stateKey())
+	policy := a.checkedPolicy(data, nil)
+	cmd, shown := codexLogin(context.Background(), "codex", profile, policy, nil)
+	if !slices.Contains(cmd.Env, "CODEX_HOME="+codexSignInDir(profile)) || !strings.Contains(shown, shellQuote(codexSignInDir(profile))) {
+		t.Errorf("the owner signs in to %q (%s)", cmd.Env, shown)
+	}
+	if codexSignedIn("codex", profile, policy, nil) {
+		t.Error("signed in before the owner signed in")
+	}
+	write(t, filepath.Join(codexSignInDir(profile), "auth.json"), `{"OPENAI_API_KEY":"sk-x"}`)
+	if !codexSignedIn("codex", profile, policy, nil) {
+		t.Error("the owner's new sign-in doesn't count")
+	}
+	// At none the agent's Codex keeps its sign-in itself, in the profile.
+	a.Isolation = isolationNone
+	if cmd, _ := codexLogin(context.Background(), "codex", profile, a.checkedPolicy(data, nil), nil); !slices.Contains(cmd.Env, "CODEX_HOME="+profile) {
+		t.Errorf("at none the owner signs in to %q", cmd.Env)
+	}
 }

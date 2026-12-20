@@ -215,7 +215,7 @@ func TestCodexCommandKeepsDotDotAfterASymlink(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(profile, "auth.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rt, err := newCodexRuntime(command, profile, agentPolicy{}, nil)
+	rt, err := newCodexRuntime(command, profile, atNone(agentPolicy{}), nil)
 	if err != nil {
 		t.Fatalf("start with %s: %v", command, err)
 	}
