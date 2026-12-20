@@ -71,8 +71,11 @@ import (
 //     agent's level), a definition, a drain or the API token, once
 //     replaced or removed, stays so after a crash at any point. The node
 //     changes those files only through the durable steps (durable.go),
-//     each synced before the step that relies on it.
-//     (TestStateFilesChangeOnlyDurably)
+//     each synced before the step that relies on it; and a step that
+//     fails anywhere, its sync included, is taken back before it reports
+//     the error, so a caller that sees an error finds the files as they
+//     were. (TestStateFilesChangeOnlyDurably, TestStateWritesFailWhole,
+//     which fails each write at each of its calls in turn)
 
 // The isolation levels of the runtime standard (RT-LVL-1): what enforces
 // the boundary around an agent's runs.
@@ -701,11 +704,7 @@ func writeToken(profileDir string, t *tokenSignIn, token string) error {
 	if token == "" || len(token) > maxToken || strings.ContainsAny(token, "\x00\r\n") {
 		return errors.New("that is not a token")
 	}
-	path := tokenPath(profileDir, t)
-	if err := durableMkdirAll(filepath.Dir(path)); err != nil {
-		return err
-	}
-	return replaceFile(path, []byte(token+"\n"))
+	return replaceFileMaking(tokenPath(profileDir, t), []byte(token+"\n"))
 }
 
 // osToken is the token sign-in of the os agent whose policy is policy, or

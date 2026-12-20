@@ -1570,3 +1570,43 @@ func TestAnAgentThatCantStartLeavesTheOthers(t *testing.T) {
 		t.Errorf("a task of the agent that can't start: %v", err)
 	}
 }
+
+// Rule I7: a settings save whose folder sync fails after the rename leaves
+// the settings as they were, and the node keeps serving the agents it had.
+func TestReloadWhoseSettingsSyncFailsChangesNothing(t *testing.T) {
+	h, _, def := hostNode(t)
+	one, two := serviceOf(h, "one"), serviceOf(h, "two")
+	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
+	s, _ := loadSettings(def)
+	agents := slices.Clone(s.Agents)
+	agents[1].Description = "Changed."
+
+	was := fileSteps
+	t.Cleanup(func() { fileSteps = was })
+	renamed := false
+	fileSteps.rename = func(oldpath, newpath string) error {
+		err := was.rename(oldpath, newpath)
+		renamed = renamed || (err == nil && newpath == filepath.Join(def, settingsFile))
+		return err
+	}
+	fileSteps.syncDir = func(dir string) error {
+		if renamed && dir == def {
+			fileSteps.syncDir = was.syncDir
+			return errors.New("injected sync failure")
+		}
+		return was.syncDir(dir)
+	}
+	if _, err := h.reload(reloadRequest{Agents: agents, Base: agentsRevision(s.Agents)}); err == nil || !strings.Contains(err.Error(), "save settings") {
+		t.Fatalf("reload whose settings sync fails: %v", err)
+	}
+	fileSteps = was
+	if !renamed {
+		t.Fatal("the settings were never renamed into place")
+	}
+	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) {
+		t.Errorf("settings after the failed save:\n%s", after)
+	}
+	if serviceOf(h, "one") != one || serviceOf(h, "two") != two {
+		t.Error("the node changed its agents for settings it couldn't save")
+	}
+}

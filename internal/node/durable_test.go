@@ -2,9 +2,13 @@ package node
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,148 +16,219 @@ import (
 	"time"
 )
 
-// TestStateFilesChangeOnlyDurably (rule I7): every change the node makes
-// to the files that hold a sign-in is synced into its folder before the
-// next change and before the step returns, so no crash can bring back a
-// file the node removed or lose one it renamed into place; and the code
-// that holds sign-ins changes files only through the durable steps.
-func TestStateFilesChangeOnlyDurably(t *testing.T) {
-	type step struct {
-		op   string
-		dirs []string
-	}
-	var steps []step
-	record := func(t *testing.T) {
-		was := fileSteps
-		t.Cleanup(func() { fileSteps = was })
-		fileSteps.rename = func(o, n string) error {
-			steps = append(steps, step{"change", []string{filepath.Dir(o), filepath.Dir(n)}})
-			return was.rename(o, n)
-		}
-		fileSteps.link = func(o, n string) error {
-			steps = append(steps, step{"change", []string{filepath.Dir(n)}})
-			return was.link(o, n)
-		}
-		fileSteps.remove = func(p string) error {
-			steps = append(steps, step{"change", []string{filepath.Dir(p)}})
-			return was.remove(p)
-		}
-		fileSteps.mkdir = func(p string, perm os.FileMode) error {
-			steps = append(steps, step{"change", []string{filepath.Dir(p)}})
-			return was.mkdir(p, perm)
-		}
-		fileSteps.syncDir = func(d string) error {
-			steps = append(steps, step{"sync", []string{d}})
-			return was.syncDir(d)
-		}
-	}
-	// check says where a change was not synced before the next change or
-	// the end; a rename changes the folders of both its names.
-	check := func(t *testing.T, what string) {
-		t.Helper()
-		if len(steps) == 0 {
-			t.Fatalf("%s: no steps recorded", what)
-		}
-		pending := map[string]bool{}
-		for i, s := range steps {
-			switch s.op {
-			case "sync":
-				delete(pending, s.dirs[0])
-			case "change":
-				if len(pending) > 0 {
-					t.Errorf("%s: step %d changes %v before %v is synced: %v", what, i, s.dirs, pending, steps)
-					return
-				}
-				for _, d := range s.dirs {
-					pending[d] = true
-				}
-			}
-		}
-		if len(pending) > 0 {
-			t.Errorf("%s: %v not synced at the end: %v", what, pending, steps)
-		}
-	}
+// stateWrite is one of the node's writes of files that must not go back
+// (rule I7), as a test runs it.
+type stateWrite struct {
+	name string
+	// prepare makes the files under root as they are before the write,
+	// and gives the write, which may run again.
+	prepare func(t *testing.T, root string) func() error
+	// whole: a write that fails leaves the files as they were. Else the
+	// write is several steps, and running it again after one failed ends
+	// as one write that didn't fail does.
+	whole bool
+}
+
+func stateWrites() []stateWrite {
 	id := codexIDToken("user-1", "acct-1")
 	later := codexAccess(time.Now().Add(24 * time.Hour))
 	signIn := func(refresh string) string { return string(codexAuthJSON(id, later, refresh, "acct-1", nil)) }
+	profileIn := func(root string) string { return filepath.Join(root, "agents", "helper", "profile") }
+	take := func(profile string) func() error {
+		return func() error {
+			_, err := takeOwnerSignIn(profile, "auth.json")
+			return err
+		}
+	}
+	return []stateWrite{
+		{name: "take the owner's sign-in into a new profile", prepare: func(t *testing.T, root string) func() error {
+			write(t, filepath.Join(codexSignInDir(profileIn(root)), "auth.json"), signIn("owner"))
+			return take(profileIn(root))
+		}},
+		{name: "take the owner's sign-in over the profile's", prepare: func(t *testing.T, root string) func() error {
+			write(t, filepath.Join(profileIn(root), "auth.json"), signIn("kept"))
+			write(t, filepath.Join(codexSignInDir(profileIn(root)), "auth.json"), signIn("owner"))
+			return take(profileIn(root))
+		}},
+		{name: "put back one claimed when the node stopped", prepare: func(t *testing.T, root string) func() error {
+			write(t, filepath.Join(profileIn(root), "auth.json"), signIn("kept"))
+			write(t, filepath.Join(codexSignInDir(profileIn(root)), "auth.json.taking"), signIn("owner"))
+			return take(profileIn(root))
+		}},
+		{name: "renew", whole: true, prepare: func(t *testing.T, root string) func() error {
+			newOpenAITokens(t, renewed("", later, "new-refresh"))
+			profile := profileIn(root)
+			write(t, filepath.Join(profile, "auth.json"), string(codexAuthJSON(id, codexAccess(time.Now().Add(time.Minute)), "old", "acct-1", nil)))
+			return func() error {
+				_, err := codexRunSignIn(context.Background(), profile, time.Now().Add(15*time.Minute))
+				return err
+			}
+		}},
+		{name: "keep a token", whole: true, prepare: func(t *testing.T, root string) func() error {
+			write(t, filepath.Join(root, "agents", "helper", "claude-token"), "old\n")
+			return func() error { return writeToken(profileIn(root), &tokenSignIn{file: "claude-token"}, "tok") }
+		}},
+		{name: "keep a token in a new folder", whole: true, prepare: func(t *testing.T, root string) func() error {
+			return func() error { return writeToken(profileIn(root), &tokenSignIn{file: "claude-token"}, "tok") }
+		}},
+		{name: "save the settings", whole: true, prepare: func(t *testing.T, root string) func() error {
+			if err := saveSettings(root, settings{Agents: []agentConfig{{Runtime: "codex", Name: "helper", Isolation: isolationNone}}}); err != nil {
+				t.Fatal(err)
+			}
+			return func() error {
+				return saveSettings(root, settings{Agents: []agentConfig{{Runtime: "codex", Name: "helper", Isolation: isolationOS}}})
+			}
+		}},
+		{name: "drain", whole: true, prepare: func(t *testing.T, root string) func() error {
+			return func() error { return saveDrain(root, "helper", drainMark{Reason: "r"}) }
+		}},
+		{name: "lift a drain", whole: true, prepare: func(t *testing.T, root string) func() error {
+			if err := saveDrain(root, "helper", drainMark{Reason: "r"}); err != nil {
+				t.Fatal(err)
+			}
+			return func() error {
+				_, err := removeDrain(root, "helper")
+				return err
+			}
+		}},
+		{name: "copy a definition", prepare: func(t *testing.T, root string) func() error {
+			md := writeDefinition(t, filepath.Join(root, "project"), ".claude/agents/security-reviewer.md", claudeAgentFile)
+			toml := writeDefinition(t, filepath.Join(root, "project"), ".codex/agents/docs-writer.toml", codexAgentFile)
+			if _, err := copyDefinition(filepath.Join(root, "data"), "writer", toml); err != nil {
+				t.Fatal(err)
+			}
+			return func() error {
+				_, err := copyDefinition(filepath.Join(root, "data"), "writer", md)
+				return err
+			}
+		}},
+	}
+}
 
-	t.Run("take the owner's sign-in into a new profile", func(t *testing.T) {
-		record(t)
-		steps = nil
-		profile := filepath.Join(t.TempDir(), "agents", "helper", "profile")
-		write(t, filepath.Join(codexSignInDir(profile), "auth.json"), signIn("owner"))
-		if took, err := takeOwnerSignIn(profile, "auth.json"); err != nil || !took {
-			t.Fatal(took, err)
+// recordSteps records the durable steps' calls to the operating system
+// until the test ends; each change is the folders whose entries it changes.
+func recordSteps(t *testing.T) *[]fileStep {
+	steps := &[]fileStep{}
+	was := fileSteps
+	t.Cleanup(func() { fileSteps = was })
+	add := func(op string, dirs ...string) { *steps = append(*steps, fileStep{op, dirs}) }
+	fileSteps.rename = func(o, n string) error { add("change", filepath.Dir(o), filepath.Dir(n)); return was.rename(o, n) }
+	fileSteps.link = func(o, n string) error { add("change", filepath.Dir(n)); return was.link(o, n) }
+	fileSteps.remove = func(p string) error { add("change", filepath.Dir(p)); return was.remove(p) }
+	fileSteps.mkdir = func(p string, perm os.FileMode) error { add("change", filepath.Dir(p)); return was.mkdir(p, perm) }
+	fileSteps.syncDir = func(d string) error { add("sync", d); return was.syncDir(d) }
+	return steps
+}
+
+type fileStep struct {
+	op   string
+	dirs []string
+}
+
+// failStep makes the n-th call, counted from 1, of the durable steps to
+// the operating system fail as it can: a change fails without happening,
+// and a folder's sync fails after the change it would make last, which the
+// step must then take back.
+func failStep(t *testing.T, n int) {
+	was := fileSteps
+	t.Cleanup(func() { fileSteps = was })
+	calls := 0
+	failing := func() bool { calls++; return calls == n }
+	injected := errors.New("injected failure")
+	fileSteps.rename = func(o, nw string) error {
+		if failing() {
+			return injected
 		}
-		check(t, "take")
+		return was.rename(o, nw)
+	}
+	fileSteps.link = func(o, nw string) error {
+		if failing() {
+			return injected
+		}
+		return was.link(o, nw)
+	}
+	fileSteps.remove = func(p string) error {
+		if failing() {
+			return injected
+		}
+		return was.remove(p)
+	}
+	fileSteps.mkdir = func(p string, perm os.FileMode) error {
+		if failing() {
+			return injected
+		}
+		return was.mkdir(p, perm)
+	}
+	fileSteps.syncDir = func(d string) error {
+		if failing() {
+			return injected
+		}
+		return was.syncDir(d)
+	}
+}
+
+// filesUnder is every file and folder under root, with each file's bytes.
+func filesUnder(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		if d.IsDir() {
+			files[rel] = "folder"
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		files[rel] = string(b)
+		return err
 	})
-	t.Run("put back one that changed as it was read", func(t *testing.T) {
-		record(t)
-		profile := filepath.Join(t.TempDir(), "profile")
-		given := filepath.Join(codexSignInDir(profile), "auth.json")
-		write(t, given, signIn("first"))
-		afterOwnerSignInRead = func() { write(t, given, signIn("second")) }
-		t.Cleanup(func() { afterOwnerSignInRead = func() {} })
-		steps = nil
-		if took, err := takeOwnerSignIn(profile, "auth.json"); err != nil || took {
-			t.Fatal(took, err)
-		}
-		check(t, "put back")
-	})
-	t.Run("put back one claimed when the node stopped", func(t *testing.T) {
-		record(t)
-		profile := filepath.Join(t.TempDir(), "profile")
-		write(t, filepath.Join(codexSignInDir(profile), "auth.json.taking"), signIn("owner"))
-		steps = nil
-		if took, err := takeOwnerSignIn(profile, "auth.json"); err != nil || !took {
-			t.Fatal(took, err)
-		}
-		check(t, "recover")
-	})
-	t.Run("renew", func(t *testing.T) {
-		record(t)
-		newOpenAITokens(t, renewed("", later, "new-refresh"))
-		profile := t.TempDir()
-		write(t, filepath.Join(profile, "auth.json"), string(codexAuthJSON(id, codexAccess(time.Now().Add(time.Minute)), "old", "acct-1", nil)))
-		steps = nil
-		if _, err := codexRunSignIn(context.Background(), profile, time.Now().Add(15*time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-		check(t, "renew")
-	})
-	t.Run("save the settings", func(t *testing.T) {
-		record(t)
-		data := t.TempDir()
-		steps = nil
-		if err := saveSettings(data, settings{Agents: []agentConfig{{Runtime: "codex", Name: "helper", Isolation: isolationOS}}}); err != nil {
-			t.Fatal(err)
-		}
-		check(t, "settings")
-	})
-	t.Run("drain and lift", func(t *testing.T) {
-		record(t)
-		data := t.TempDir()
-		steps = nil
-		if err := saveDrain(data, "helper", drainMark{Reason: "r"}); err != nil {
-			t.Fatal(err)
-		}
-		if had, err := removeDrain(data, "helper"); err != nil || !had {
-			t.Fatal(had, err)
-		}
-		check(t, "drain")
-	})
-	t.Run("keep a token", func(t *testing.T) {
-		record(t)
-		steps = nil
-		if err := writeToken(filepath.Join(t.TempDir(), "agents", "helper", "profile"), &tokenSignIn{file: "claude-token"}, "tok"); err != nil {
-			t.Fatal(err)
-		}
-		check(t, "token")
-	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// TestStateFilesChangeOnlyDurably (rule I7): every change the node makes
+// to the files that must not go back is synced into its folder before the
+// next change and before the write returns, so no crash can bring back a
+// file the node removed or lose one it renamed into place; and the code
+// that holds them changes files only through the durable steps.
+func TestStateFilesChangeOnlyDurably(t *testing.T) {
+	for _, w := range stateWrites() {
+		t.Run(w.name, func(t *testing.T) {
+			run := w.prepare(t, t.TempDir())
+			steps := recordSteps(t)
+			if err := run(); err != nil {
+				t.Fatal(err)
+			}
+			if len(*steps) == 0 {
+				t.Fatal("no steps recorded")
+			}
+			pending := map[string]bool{}
+			for i, s := range *steps {
+				switch s.op {
+				case "sync":
+					delete(pending, s.dirs[0])
+				case "change":
+					if len(pending) > 0 {
+						t.Fatalf("step %d changes %v before %v is synced: %v", i, s.dirs, pending, *steps)
+					}
+					for _, d := range s.dirs {
+						pending[d] = true
+					}
+				}
+			}
+			if len(pending) > 0 {
+				t.Errorf("%v not synced at the end: %v", pending, *steps)
+			}
+		})
+	}
 
 	// The code that holds sign-ins changes files only through the steps.
 	direct := map[string]bool{"Rename": true, "Link": true, "Remove": true, "RemoveAll": true, "Mkdir": true, "MkdirAll": true, "WriteFile": true, "Chmod": true, "Symlink": true, "Truncate": true}
-	allowed := map[string]bool{"dropTemp": true}
+	allowed := map[string]bool{"dropTemp": true, "keepAside": true}
 	for file, funcs := range map[string][]string{
 		"codex_signin.go": nil,
 		"durable.go":      nil,
@@ -195,5 +270,51 @@ func failRenamesTo(t *testing.T, path string) {
 			return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: os.ErrPermission}
 		}
 		return was.rename(oldpath, newpath)
+	}
+}
+
+// TestStateWritesFailWhole (rule I7): a write whose step fails anywhere,
+// its folder sync included, reports it and leaves the files as they were;
+// a write of several steps leaves files that running it again completes.
+// Each write is run once failing at each of its calls to the operating
+// system in turn.
+func TestStateWritesFailWhole(t *testing.T) {
+	for _, w := range stateWrites() {
+		t.Run(w.name, func(t *testing.T) {
+			clean := t.TempDir()
+			run := w.prepare(t, clean)
+			steps := recordSteps(t)
+			if err := run(); err != nil {
+				t.Fatal(err)
+			}
+			calls := len(*steps)
+			want := filesUnder(t, clean)
+			for n := 1; n <= calls; n++ {
+				t.Run(fmt.Sprint("call ", n), func(t *testing.T) {
+					root := t.TempDir()
+					run := w.prepare(t, root)
+					before := filesUnder(t, root)
+					steps := fileSteps
+					failStep(t, n)
+					err := run()
+					fileSteps = steps
+					if w.whole {
+						if err == nil {
+							t.Fatal("the failure went unreported")
+						}
+						if got := filesUnder(t, root); !maps.Equal(got, before) {
+							t.Errorf("after %v:\n got  %q\n want %q", err, got, before)
+						}
+						return
+					}
+					if again := run(); again != nil {
+						t.Fatalf("again after %v: %v", err, again)
+					}
+					if got := filesUnder(t, root); !maps.Equal(got, want) {
+						t.Errorf("again after a failure:\n got  %q\n want %q", got, want)
+					}
+				})
+			}
+		})
 	}
 }

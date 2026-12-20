@@ -1,6 +1,10 @@
 package node
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -27,16 +31,37 @@ var fileSteps = struct {
 	syncDir func(dir string) error
 }{os.Rename, os.Link, os.Remove, os.Mkdir, syncDirOS}
 
+// Each step either happens whole or, when any part of it fails, its
+// folder sync included, is undone before it returns the error, so a caller
+// that sees an error finds the files as they were (rule I7). A step that
+// replaces or removes a file first keeps the old file under a hidden name
+// beside it (keepAside), which it drops once the step has lasted; one left
+// by a crash is never read.
+
 // durableRename renames oldpath to newpath and syncs the folders of both.
 func durableRename(oldpath, newpath string) error {
+	kept, err := keepAside(newpath)
+	if err != nil {
+		return err
+	}
+	defer dropTemp(kept)
 	if err := fileSteps.rename(oldpath, newpath); err != nil {
 		return err
 	}
-	if err := fileSteps.syncDir(filepath.Dir(newpath)); err != nil {
-		return err
+	err = fileSteps.syncDir(filepath.Dir(newpath))
+	if from := filepath.Dir(oldpath); err == nil && from != filepath.Dir(newpath) {
+		err = fileSteps.syncDir(from)
 	}
-	if from := filepath.Dir(oldpath); from != filepath.Dir(newpath) {
-		return fileSteps.syncDir(from)
+	if err != nil {
+		return errors.Join(err, undo(func() error {
+			if err := fileSteps.rename(newpath, oldpath); err != nil {
+				return err
+			}
+			if kept != "" {
+				return fileSteps.rename(kept, newpath)
+			}
+			return nil
+		}))
 	}
 	return nil
 }
@@ -46,34 +71,123 @@ func durableLink(oldpath, newpath string) error {
 	if err := fileSteps.link(oldpath, newpath); err != nil {
 		return err
 	}
-	return fileSteps.syncDir(filepath.Dir(newpath))
+	if err := fileSteps.syncDir(filepath.Dir(newpath)); err != nil {
+		return errors.Join(err, undo(func() error { return fileSteps.remove(newpath) }))
+	}
+	return nil
 }
 
 // durableRemove removes path and syncs its folder, so the file can't come
 // back after a crash. A file already gone is no error.
 func durableRemove(path string) error {
-	if err := fileSteps.remove(path); err != nil && !os.IsNotExist(err) {
+	kept, err := keepAside(path)
+	if err != nil || kept == "" {
 		return err
 	}
-	return fileSteps.syncDir(filepath.Dir(path))
+	defer dropTemp(kept)
+	if err := fileSteps.remove(path); err != nil {
+		return err
+	}
+	if err := fileSteps.syncDir(filepath.Dir(path)); err != nil {
+		return errors.Join(err, undo(func() error { return fileSteps.rename(kept, path) }))
+	}
+	return nil
 }
 
 // durableMkdirAll makes dir and any missing parent, readable only by the
-// node's user, syncing each new folder into its parent.
+// node's user, syncing each new folder into its parent; when one fails,
+// the folders it made go again.
 func durableMkdirAll(dir string) error {
-	if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
-		return nil
-	}
-	parent := filepath.Dir(dir)
-	if parent != dir {
-		if err := durableMkdirAll(parent); err != nil {
-			return err
-		}
-	}
-	if err := fileSteps.mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+	_, err := makeFolders(dir)
+	return err
+}
+
+// replaceFileMaking is replaceFile into a folder it makes where missing;
+// when the write fails, the folders it made go again.
+func replaceFileMaking(path string, b []byte) error {
+	made, err := makeFolders(filepath.Dir(path))
+	if err != nil {
 		return err
 	}
-	return fileSteps.syncDir(parent)
+	if err := replaceFile(path, b); err != nil {
+		return errors.Join(err, undo(func() error { return removeFolders(made) }))
+	}
+	return nil
+}
+
+// makeFolders is durableMkdirAll, giving the folders it made, parents
+// first.
+func makeFolders(dir string) ([]string, error) {
+	var missing []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if fi, err := os.Stat(d); err == nil {
+			if !fi.IsDir() {
+				return nil, fmt.Errorf("%s is not a folder", d)
+			}
+			break
+		}
+		missing = append(missing, d)
+		if filepath.Dir(d) == d {
+			break
+		}
+	}
+	var made []string
+	for i := len(missing) - 1; i >= 0; i-- {
+		d := missing[i]
+		err := fileSteps.mkdir(d, 0o700)
+		if os.IsExist(err) {
+			continue
+		}
+		if err == nil {
+			made = append(made, d)
+			err = fileSteps.syncDir(filepath.Dir(d))
+		}
+		if err != nil {
+			return nil, errors.Join(err, undo(func() error { return removeFolders(made) }))
+		}
+	}
+	return made, nil
+}
+
+// removeFolders removes the folders made, children first.
+func removeFolders(made []string) error {
+	var errs []error
+	for i := len(made) - 1; i >= 0; i-- {
+		errs = append(errs, fileSteps.remove(made[i]))
+	}
+	return errors.Join(errs...)
+}
+
+// keepAside links the file at path to a new hidden name beside it and
+// gives that name, or "" when there is no file at path.
+func keepAside(path string) (string, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	for {
+		b := make([]byte, 8)
+		if _, err := rand.Read(b); err != nil {
+			return "", err
+		}
+		name := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".kept-"+hex.EncodeToString(b))
+		err := os.Link(path, name)
+		if !errors.Is(err, os.ErrExist) {
+			if err != nil {
+				return "", fmt.Errorf("keep %s aside: %w", path, err)
+			}
+			return name, nil
+		}
+	}
+}
+
+// undo takes a failed step back; its own failure joins the step's error.
+func undo(back func() error) error {
+	if err := back(); err != nil {
+		return fmt.Errorf("and taking the change back failed: %w", err)
+	}
+	return nil
 }
 
 // replaceFile puts b at path in one step, readable only by the node's
@@ -100,8 +214,13 @@ func replaceFile(path string, b []byte) error {
 	return durableRename(f.Name(), path)
 }
 
-// dropTemp removes a temporary file that was never renamed into place.
-func dropTemp(path string) { os.Remove(path) }
+// dropTemp removes a temporary or kept-aside file, which is never read, so
+// it needs no sync; "" is none.
+func dropTemp(path string) {
+	if path != "" {
+		os.Remove(path)
+	}
+}
 
 // syncDirOS makes the last changes to dir's entries last.
 func syncDirOS(dir string) error {

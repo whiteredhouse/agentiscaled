@@ -59,14 +59,11 @@ func loadDrain(path string) *drainMark {
 
 // saveDrain writes an agent's drain where the node reads it.
 func saveDrain(dataDir, name string, d drainMark) error {
-	if err := durableMkdirAll(agentStateDir(dataDir, name)); err != nil {
-		return err
-	}
 	b, err := json.Marshal(drainFile{Reason: d.Reason, Since: d.Since, By: d.By})
 	if err != nil {
 		return err
 	}
-	if err := replaceFile(drainPath(dataDir, name), append(b, '\n')); err != nil {
+	if err := replaceFileMaking(drainPath(dataDir, name), append(b, '\n')); err != nil {
 		return fmt.Errorf("save the drain: %w", err)
 	}
 	return nil

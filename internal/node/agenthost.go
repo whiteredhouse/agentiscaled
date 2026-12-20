@@ -445,8 +445,10 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 	restoreSettings := keepSettingsFile(h.dataDir)
 	s.Agents = saved
 	if err := saveSettings(h.dataDir, s); err != nil {
+		// A failed save leaves the settings as they were (rule I7); the
+		// restore makes sure of it.
 		reopen()
-		return refuseUndone(fmt.Errorf("save settings: %w", err))
+		return refuseUndone(errors.Join(fmt.Errorf("save settings: %w", err), restoreSettings()))
 	}
 	undo := func() error { return errors.Join(restoreSettings(), undoDefinitions()) }
 

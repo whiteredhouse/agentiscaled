@@ -177,10 +177,7 @@ func keepDefinitionCopies(dataDir, key string) (restore func() error) {
 
 // writeFileAtomic replaces path with b in one step, lasting (rule I7).
 func writeFileAtomic(path string, b []byte) error {
-	if err := durableMkdirAll(filepath.Dir(path)); err != nil {
-		return err
-	}
-	return replaceFile(path, b)
+	return replaceFileMaking(path, b)
 }
 
 // parseClaudeDefinition reads a Claude Code or OpenCode agent file: YAML
