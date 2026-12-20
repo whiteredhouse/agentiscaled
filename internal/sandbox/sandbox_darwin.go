@@ -29,9 +29,9 @@ var systemRead = []string{
 }
 
 // Run is one sandbox and what it holds open on the node. Make it with
-// Policy.Prepare, start the command Command gives, and Close the run
+// Policy.Prepare, start each command Command gives with Start, and Close the run
 // once the command has ended or is to be stopped. Its methods may be
-// called from any goroutine; see runState for how Close and Command meet.
+// called from any goroutine; see runState for how Close and Start meet.
 type Run struct {
 	// Profile is the run's Seatbelt profile.
 	Profile string
@@ -152,6 +152,16 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	cmd.Env = append([]string{}, env...)
 	cmd.Dir = r.dir
 	return cmd, nil
+}
+
+// Start starts cmd, a command the run gave, with start, or cmd.Start
+// where start is nil, as on Linux: a run that is closing or closed starts
+// none (errClosed), and a Close made while Start runs waits for it.
+func (r *Run) Start(cmd *exec.Cmd, start func() error) error {
+	if start == nil {
+		start = cmd.Start
+	}
+	return r.life.join(start)
 }
 
 // Credential makes a random proxy credential for one run.

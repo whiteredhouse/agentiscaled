@@ -59,7 +59,7 @@ var running = map[process]bool{}
 // sandboxWatch follows one command's sandbox.
 type sandboxWatch struct {
 	fd    int      // the owner's end of the hand-over
-	child *os.File // the sandbox's end, which bwrap inherits
+	child *os.File // the sandbox's end, which bwrap inherits; Start closes it
 	done  chan struct{}
 	// set before done closes:
 	pidfd    int      // the namespace's init, or -1
@@ -148,7 +148,6 @@ func (w *sandboxWatch) stop(deadline time.Time) bool {
 	// No answer after this: the init stage reads the end of the
 	// hand-over and exits without the program.
 	unix.Shutdown(w.fd, unix.SHUT_RDWR)
-	w.child.Close()
 	<-w.done
 	unix.Close(w.fd)
 	if w.pidfd < 0 {
@@ -286,6 +285,14 @@ var bootID = sync.OnceValues(func() (string, error) {
 // handOver, in the sandbox's init stage, hands the namespace's init to the
 // owner and waits for its answer, before any program of the run starts.
 func handOver() error {
+	// Only the run's hand-over is a Unix packet socket here: a command
+	// started other than by Run.Start has none, and stops.
+	if t, err := unix.GetsockoptInt(handoffFD, unix.SOL_SOCKET, unix.SO_TYPE); err != nil || t != unix.SOCK_SEQPACKET {
+		return errors.New("no hand-over to the node: start the command with Run.Start")
+	}
+	if d, err := unix.GetsockoptInt(handoffFD, unix.SOL_SOCKET, unix.SO_DOMAIN); err != nil || d != unix.AF_UNIX {
+		return errors.New("no hand-over to the node: start the command with Run.Start")
+	}
 	pidfd, err := unix.PidfdOpen(1, 0)
 	if err != nil {
 		return fmt.Errorf("the sandbox's init: %w", err)

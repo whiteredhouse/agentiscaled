@@ -19,10 +19,12 @@
 package sandbox
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -106,15 +108,12 @@ type Network struct {
 	Forward []string
 }
 
-// runState is where a Run is in its life. Open, it gives commands. Close
-// moves it to closing, once: from then on it gives none, and Close stops
-// the sandboxes of those it gave, then releases what the run holds.
-// Closed, Close has finished; a later Close returns at once, and one
-// made while another runs waits for it. A command given before Close
-// must be started before Close begins, not while it runs or after: on
-// Linux, Close ends and closes the run's side of each sandbox's
-// hand-over, so one started then runs no program; on macOS it would run
-// with none of the run's network.
+// runState is where a Run is in its life. Open, it gives and starts
+// commands. Close moves it to closing, once: from then on it starts none,
+// and Close stops the sandboxes of those it started, then releases what
+// the run holds. Closed, Close has finished; a later Close returns at
+// once, and one made while another runs waits for it. A Start under way
+// when Close is called finishes first, so its sandbox is one Close stops.
 type runState int
 
 const (
@@ -173,6 +172,47 @@ func (l *lifecycle) close(take, work func()) {
 		close(done)
 	}()
 	work()
+}
+
+// Output runs cmd, a command the run gave, started with Start, and gives
+// its standard output, as exec.Cmd.Output does.
+func (r *Run) Output(cmd *exec.Cmd) ([]byte, error) {
+	if cmd.Stdout != nil {
+		return nil, errors.New("sandbox: Stdout already set")
+	}
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	var stderr *bytes.Buffer
+	if cmd.Stderr == nil {
+		stderr = &bytes.Buffer{}
+		cmd.Stderr = stderr
+	}
+	err := r.run(cmd)
+	var exit *exec.ExitError
+	if stderr != nil && errors.As(err, &exit) {
+		exit.Stderr = stderr.Bytes()
+	}
+	return stdout.Bytes(), err
+}
+
+// CombinedOutput runs cmd as Output does, and gives its standard output
+// and standard error together, as exec.Cmd.CombinedOutput does.
+func (r *Run) CombinedOutput(cmd *exec.Cmd) ([]byte, error) {
+	if cmd.Stdout != nil || cmd.Stderr != nil {
+		return nil, errors.New("sandbox: Stdout or Stderr already set")
+	}
+	var b bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &b, &b
+	err := r.run(cmd)
+	return b.Bytes(), err
+}
+
+// run starts cmd with Start and waits for it.
+func (r *Run) run(cmd *exec.Cmd) error {
+	if err := r.Start(cmd, nil); err != nil {
+		return err
+	}
+	return cmd.Wait()
 }
 
 // errClosed refuses a command of a run that is closing or closed.

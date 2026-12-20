@@ -99,7 +99,7 @@ func helper(args []string) {
 		if cmd, err = r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/sleep", "60"); err != nil {
 			break
 		}
-		if err = cmd.Start(); err != nil {
+		if err = r.Start(cmd, nil); err != nil {
 			break
 		}
 		if err = waitRecorded(args[1]); err != nil {
@@ -449,7 +449,7 @@ func TestCloseStopsTheRunFirst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	if err := r.Start(cmd, nil); err != nil {
 		t.Fatal(err)
 	}
 	waited := make(chan error, 1)
@@ -640,7 +640,7 @@ func TestUnansweredSandboxRunsNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := cmd.CombinedOutput()
+	out, err := r.CombinedOutput(cmd)
 	if err == nil || !strings.Contains(string(out), "didn't take the sandbox") {
 		t.Errorf("ran without the owner's answer: %v %s", err, out)
 	}
@@ -722,7 +722,7 @@ func TestCloseIsDoneOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	if err := r.Start(cmd, nil); err != nil {
 		t.Fatal(err)
 	}
 	go cmd.Wait()
@@ -752,6 +752,9 @@ func TestCloseIsDoneOnce(t *testing.T) {
 	if _, err := r.Command(nil, "/bin/true"); !errors.Is(err, errClosed) {
 		t.Errorf("a closing run gave a command: %v", err)
 	}
+	if err := r.Start(late, nil); !errors.Is(err, errClosed) {
+		t.Errorf("a closing run started a command it gave before: %v", err)
+	}
 	select {
 	case <-second:
 		t.Error("a second Close returned while the first waited for its sandbox")
@@ -767,9 +770,6 @@ func TestCloseIsDoneOnce(t *testing.T) {
 		t.Error("the placeholder stayed after Close")
 	}
 	r.Close() // once more: returns at once
-	if err := late.Run(); err == nil {
-		t.Error("a command given before Close started after it")
-	}
 }
 
 // TestNoPlaceholderWithoutAtomicRename: where the file system can't
@@ -865,5 +865,40 @@ func TestNoPlaceholderBeforeItsRecordIsDurable(t *testing.T) {
 	owner.Unlock()
 	if len(j.Placeholders) != 0 {
 		t.Errorf("records left: %+v", j)
+	}
+}
+
+// TestOnlyStartRunsTheProgram: a command the run gave runs its program
+// only when Run.Start starts it, a copy of it too; started on its own, its
+// sandbox has no hand-over and runs nothing.
+func TestOnlyStartRunsTheProgram(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	marker := filepath.Join(parent, "ran")
+	r, err := (&Policy{Write: []string{parent}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/touch", marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "start the command with Run.Start") {
+		t.Errorf("started without Run.Start: %v %s", err, out)
+	}
+	if _, err := os.Lstat(marker); err == nil {
+		t.Fatal("the program ran in a sandbox started without Run.Start")
+	}
+	cmd, err = r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/touch", marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := *cmd
+	if out, err := r.CombinedOutput(&copied); err != nil {
+		t.Fatalf("a copy of the command: %v %s", err, out)
+	}
+	if _, err := os.Lstat(marker); err != nil {
+		t.Fatal("the program didn't run")
 	}
 }
