@@ -188,19 +188,20 @@ func claudeEnvSignedIn(policy agentPolicy) bool {
 // claudeLogin is `claude auth login`, Claude Code's own sign-in flow: the
 // owner's own with policy.OwnerConfig, else for the agent's own
 // CLAUDE_CONFIG_DIR, which it creates first. An os agent's is instead
-// `claude setup-token`, which prints a long-lived token for it.
-func claudeLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string) {
+// `claude setup-token`, which prints a long-lived token for it. Where the
+// agent's folder can't be made, the error says so and nothing runs.
+func claudeLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string, error) {
 	if policy.OwnerConfig {
 		cmd := exec.CommandContext(ctx, command, "auth", "login")
 		cmd.Env = env.environ(os.Environ())
-		return cmd, env.shown() + shellQuote(command) + " auth login"
+		return cmd, env.shown() + shellQuote(command) + " auth login", nil
 	}
 	config, err := claudeConfigDir(profileDir, policy)
-	if err == nil {
-		err = os.MkdirAll(config, 0o700)
-	}
 	if err != nil {
-		config = profileDir
+		return nil, "", err
+	}
+	if err := os.MkdirAll(config, 0o700); err != nil {
+		return nil, "", fmt.Errorf("the folder for the agent's Claude Code sign-in: %w", err)
 	}
 	env2 := append(withoutEnv(os.Environ(), append([]string{"CLAUDE_CONFIG_DIR"}, claudeEnvCredentials...)), "CLAUDE_CONFIG_DIR="+config)
 	// An os agent signs in with a token, which the owner gives the node
@@ -208,11 +209,11 @@ func claudeLogin(ctx context.Context, command, profileDir string, policy agentPo
 	if t := osToken(policy); t != nil {
 		cmd := exec.CommandContext(ctx, command, t.command...)
 		cmd.Env = env2
-		return cmd, shellQuote(command) + " " + strings.Join(t.command, " ")
+		return cmd, shellQuote(command) + " " + strings.Join(t.command, " "), nil
 	}
 	cmd := exec.CommandContext(ctx, command, "auth", "login")
 	cmd.Env = env2
-	return cmd, "CLAUDE_CONFIG_DIR=" + shellQuote(config) + " " + shellQuote(command) + " auth login"
+	return cmd, "CLAUDE_CONFIG_DIR=" + shellQuote(config) + " " + shellQuote(command) + " auth login", nil
 }
 
 // Skills lists the skills Claude Code loads from the directory: those in

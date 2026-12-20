@@ -238,7 +238,7 @@ var runtimes = map[string]struct {
 	// configuration of the runtime (env).
 	signedIn    func(command, profileDir string, policy agentPolicy, env ownerSettings) bool
 	envSignedIn func(policy agentPolicy) bool
-	login       func(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string)
+	login       func(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string, error)
 	// ownerEnv names the variables that locate the owner's configuration
 	// of the runtime. `up` keeps their values for the background service,
 	// which starts without the owner's shell, so that with

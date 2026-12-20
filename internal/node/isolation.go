@@ -47,8 +47,11 @@ import (
 //     sign-in that can't renew itself; a sign-in that renews is renewed
 //     by the node, outside the sandbox, from the provider. Only the node
 //     writes the profile's sign-in, under the profile's lock
-//     (lockProfile); the owner's new sign-in goes beside it and the node
-//     takes it in, so the owner's latest always wins.
+//     (lockProfile); the owner's new sign-in goes beside it, never
+//     anywhere else (a sign-in whose folder can't be made fails), and the
+//     node takes it in, whole as it was read, before it reads the sign-in
+//     and after every renewal, done or failed, so the owner's latest
+//     always wins, over a renewal and over its error.
 //   - I3, shown state is real: an agent the node couldn't start is
 //     unavailable, with why, in agent list, the local agent API, its
 //     service metadata and catalog status, and network agent list; it is
@@ -705,10 +708,17 @@ func writeToken(profileDir string, t *tokenSignIn, token string) error {
 		f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
 }
 
 // osToken is the token sign-in of the os agent whose policy is policy, or

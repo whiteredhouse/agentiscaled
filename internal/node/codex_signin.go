@@ -77,41 +77,52 @@ type codexAccount struct {
 // sign-in where its access token would expire before until. The copy is
 // the profile's file without its refresh token; an API key's goes as it
 // is, since it never renews.
+//
+// The owner's sign-in always wins (rule I2): it is taken in before the
+// sign-in is read, and again after each renewal, whether the renewal
+// succeeded or failed; one taken in after a renewal replaces the renewal
+// and its error, and is itself renewed if it needs to be.
 func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[string][]byte, error) {
 	const name = "auth.json"
 	path := filepath.Join(profile, name)
 	unlock := lockProfile(profile)
 	defer unlock()
-	if err := takeOwnerSignIn(profile, name); err != nil {
+	if _, err := takeOwnerSignIn(profile, name); err != nil {
 		return nil, err
 	}
 	kept, err := readStateFile(path)
-	if err != nil || kept == nil {
-		return nil, err
-	}
-	var auth codexAuthFile
-	if err := json.Unmarshal(kept, &auth); err != nil {
-		return nil, fmt.Errorf("the agent's Codex sign-in %s: %w", path, err)
-	}
-	if auth.Tokens == nil {
-		return map[string][]byte{name: kept}, nil
-	}
-	if !until.IsZero() {
-		if kept, err = renewCodexSignIn(ctx, path, kept, until); err != nil {
+	for tries := 0; ; tries++ {
+		if err != nil || kept == nil {
 			return nil, err
 		}
-		// One the owner gave during the renewal replaces it.
-		if err := takeOwnerSignIn(profile, name); err != nil {
-			return nil, err
-		}
-		if kept, err = readStateFile(path); err != nil || kept == nil {
-			return nil, err
-		}
+		var auth codexAuthFile
 		if err := json.Unmarshal(kept, &auth); err != nil {
 			return nil, fmt.Errorf("the agent's Codex sign-in %s: %w", path, err)
 		}
 		if auth.Tokens == nil {
 			return map[string][]byte{name: kept}, nil
+		}
+		if until.IsZero() {
+			break
+		}
+		renewed, renewErr := renewCodexSignIn(ctx, path, kept, until)
+		took, err := takeOwnerSignIn(profile, name)
+		if err != nil {
+			return nil, err
+		}
+		if !took {
+			if renewErr != nil {
+				return nil, renewErr
+			}
+			kept = renewed
+			break
+		}
+		// The owner signed the agent in during the renewal: theirs stands,
+		// whatever the renewal did. An owner who keeps signing in gets
+		// their latest sign-in as it is.
+		kept, err = readStateFile(path)
+		if tries == 2 {
+			until = time.Time{}
 		}
 	}
 	var out map[string]any
@@ -284,36 +295,60 @@ func checkCodexRenewal(t *codexTokens, r codexRenewal) error {
 	return nil
 }
 
-// takeOwnerSignIn moves the sign-in the owner left in the agent's sign-in
+// afterOwnerSignInRead lets tests write a newer sign-in between
+// takeOwnerSignIn's read and its claim.
+var afterOwnerSignInRead = func() {}
+
+// takeOwnerSignIn takes the sign-in the owner left in the agent's sign-in
 // folder (codexSignInDir), if any, into the profile, over the profile's,
-// in one step, with the profile's lock held. A link or anything but a
-// regular file there is refused and stays; a file that isn't whole JSON
-// yet stays for the next read.
-func takeOwnerSignIn(profile, name string) error {
+// in one step, with the profile's lock held, and says whether it took one.
+// A link or anything but a regular file there is refused and stays; a file
+// that isn't whole JSON yet stays for the next read.
+func takeOwnerSignIn(profile, name string) (bool, error) {
 	given := filepath.Join(codexSignInDir(profile), name)
-	fi, err := os.Lstat(given)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	} else if err != nil {
-		return err
+	claimed := given + ".taking"
+	// A sign-in claimed when the node stopped goes back first, unless the
+	// owner has given a newer one.
+	if _, err := os.Lstat(claimed); err == nil {
+		if err := os.Link(claimed, given); err != nil && !errors.Is(err, os.ErrExist) {
+			return false, fmt.Errorf("put back the agent's new Codex sign-in: %w", err)
+		}
+		os.Remove(claimed)
 	}
-	if !fi.Mode().IsRegular() || fi.Size() > maxStateFile {
-		return fmt.Errorf("the agent's new Codex sign-in %s is not a regular file within %d bytes: sign it in again", given, maxStateFile)
+	b, err := readStateFile(given)
+	if err != nil {
+		return false, fmt.Errorf("the agent's new Codex sign-in %s: %w; sign it in again", given, err)
 	}
-	// One Codex is still writing waits for the next read.
-	if b, err := readStateFile(given); err != nil || !json.Valid(b) {
-		return err
+	// None given, or one Codex is still writing: the next read takes it.
+	if b == nil || !json.Valid(b) {
+		return false, nil
+	}
+	afterOwnerSignInRead()
+	// Claim the file by renaming it, so the owner's next sign-in can't be
+	// lost, and take it only as it was read: a file that changed since is
+	// a newer sign-in, which goes back for the next read unless the owner
+	// has given yet another.
+	if err := os.Rename(given, claimed); err != nil {
+		return false, fmt.Errorf("take the agent's new Codex sign-in: %w", err)
+	}
+	now, err := readStateFile(claimed)
+	if err != nil || !bytes.Equal(now, b) {
+		if err := os.Link(claimed, given); err != nil && !errors.Is(err, os.ErrExist) {
+			return false, fmt.Errorf("put back the agent's new Codex sign-in: %w", err)
+		}
+		os.Remove(claimed)
+		return false, nil
 	}
 	if err := os.MkdirAll(profile, 0o700); err != nil {
-		return err
+		return false, err
 	}
-	if err := os.Chmod(given, 0o600); err != nil {
-		return err
+	if err := replaceFile(filepath.Join(profile, name), b); err != nil {
+		return false, fmt.Errorf("take the agent's new Codex sign-in: %w", err)
 	}
-	if err := os.Rename(given, filepath.Join(profile, name)); err != nil {
-		return fmt.Errorf("take the agent's new Codex sign-in: %w", err)
+	if err := os.Remove(claimed); err != nil {
+		return true, err
 	}
-	return syncDir(profile)
+	return true, nil
 }
 
 // readStateFile is the regular file at path, not followed through a link

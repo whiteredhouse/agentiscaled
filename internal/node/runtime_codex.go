@@ -81,7 +81,10 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 			return nil, err
 		}
 		if !codexSignedIn(path, profileDir, policy, env) {
-			_, shown := codexLogin(context.Background(), path, profileDir, policy, env)
+			_, shown, err := codexLogin(context.Background(), path, profileDir, policy, env)
+			if err != nil {
+				return nil, err
+			}
 			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  %s", shown)
 		}
 	}
@@ -151,32 +154,36 @@ func codexEnvSignedIn(policy agentPolicy) bool {
 // codexLogin is `codex login`: the owner's own with policy.OwnerConfig, which
 // stores their CODEX_API_KEY when they have one, so that the background
 // service, which does not get it from their shell, signs in with it too;
-// else for the agent's own CODEX_HOME, which it creates first.
-func codexLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string) {
+// else for the agent's own CODEX_HOME, which it creates first; for an os
+// agent, the folder beside its profile that the node takes the sign-in in
+// from (rule I2). Where that folder can't be made, the error says so and
+// nothing runs: a sign-in never goes anywhere else.
+func codexLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string, error) {
 	if policy.OwnerConfig {
 		if key := os.Getenv("CODEX_API_KEY"); key != "" {
 			cmd := exec.CommandContext(ctx, command, "login", "--with-api-key")
 			cmd.Env = env.environ(os.Environ())
 			cmd.Stdin = strings.NewReader(key + "\n")
-			return cmd, "printenv CODEX_API_KEY | " + env.shown() + shellQuote(command) + " login --with-api-key"
+			return cmd, "printenv CODEX_API_KEY | " + env.shown() + shellQuote(command) + " login --with-api-key", nil
 		}
 		cmd := exec.CommandContext(ctx, command, "login")
 		cmd.Env = env.environ(os.Environ())
-		return cmd, env.shown() + shellQuote(command) + " login"
+		return cmd, env.shown() + shellQuote(command) + " login", nil
 	}
 	home, err := codexHome(profileDir, policy, env)
 	if osSignInDir(policy) {
 		home, err = codexSignInDir(profileDir), nil
 	}
-	if err == nil {
-		err = os.MkdirAll(home, 0o700)
-	}
 	if err != nil {
-		home = profileDir
+		return nil, "", err
+	}
+	shown := "CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login"
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return nil, shown, fmt.Errorf("the folder for the agent's Codex sign-in: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, command, "login")
 	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
-	return cmd, "CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login"
+	return cmd, shown, nil
 }
 
 // codexInstallDir is the directory that holds the Codex executable at path

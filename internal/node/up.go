@@ -735,7 +735,10 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	// A credential in this shell's environment does not reach the
 	// background service.
 	if service && !signedIn() {
-		_, shown := spec.login(context.Background(), a.Command, profileDir, policy, env)
+		_, shown, err := spec.login(context.Background(), a.Command, profileDir, policy, env)
+		if err != nil {
+			return err
+		}
 		return fmt.Errorf("%s is signed in only through this shell's environment, which the background service does not get: run\n  %s\nor use -foreground and start 'agentiscaled run' from this shell", a.Runtime, shown)
 	}
 	return nil

@@ -825,7 +825,8 @@ must not leave the next with a spent one:
   writes. When you sign the agent in, `codex login` writes to the agent's
   `sign-in` folder next to its profile, and the node takes that sign-in in at
   the agent's next check or turn; a sign-in of yours always replaces the one
-  the node holds, even one it is renewing at that moment. Each run gets a copy
+  the node holds, even one it is renewing at that moment, and a turn whose
+  renewal failed meanwhile runs with yours. Each run gets a copy
   without the refresh token, so it can use the sign-in but never renew it;
   before a run whose access token would expire, the node renews the sign-in
   itself from OpenAI, outside the sandbox, and keeps it only for the same

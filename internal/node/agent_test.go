@@ -781,7 +781,10 @@ func TestCodexAPIKeyWithTheOwnersConfig(t *testing.T) {
 	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(agentPolicy{}), nil); err == nil {
 		t.Error("the agent's own config took the node's CODEX_API_KEY as its sign-in")
 	}
-	cmd, shown := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)
+	cmd, shown, err := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Join(cmd.Args[1:], " ") != "login --with-api-key" || cmd.Stdin == nil || !strings.HasPrefix(shown, "printenv CODEX_API_KEY | ") {
 		t.Errorf("login %q, shown %q", cmd.Args, shown)
 	}

@@ -386,7 +386,10 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings, p
 	}
 	profileDir := agentProfileDir(o.dataDir, o.config().stateKey())
 	if spec.login != nil && !w.signedIn(ctx, o, command, profileDir, env, policy) {
-		cmd, shown := spec.login(ctx, command, profileDir, policy, env)
+		cmd, shown, err := spec.login(ctx, command, profileDir, policy, env)
+		if err != nil {
+			return fmt.Errorf("the agent's sign-in: %w", err)
+		}
 		if spec.envSignedIn != nil && spec.envSignedIn(o.policy) {
 			fmt.Fprintf(w.out, "\nYour %s credential is only in this shell, which the agent's background service does not get; storing it:\n  %s\n", o.runtime, shown)
 		} else if o.policy.OwnerConfig {

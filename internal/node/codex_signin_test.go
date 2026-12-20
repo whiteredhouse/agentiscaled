@@ -254,6 +254,108 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		}
 	})
 
+	// The renewal fails while the owner signs the agent in again: the
+	// owner's sign-in stands and the turn runs with it, not the error.
+	t.Run("refused but signed in again meanwhile", func(t *testing.T) {
+		profile, _ := setup(t, codexAccess(time.Now().Add(-time.Minute)))
+		owners := codexAccess(time.Now().Add(48 * time.Hour))
+		again := codexAuthJSON(codexIDToken("user-1", "acct-1"), owners, "owners-refresh", "acct-1", nil)
+		newOpenAITokens(t, func(w http.ResponseWriter, _ map[string]string) {
+			write(t, filepath.Join(codexSignInDir(profile), "auth.json"), string(again))
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"code":"refresh_token_reused"}}`))
+		})
+		files, err := codexRunSignIn(context.Background(), profile, until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(again) {
+			t.Errorf("the profile: %s", b)
+		}
+		if _, run := readAuth(t, files["auth.json"]); run["access_token"] != owners || run["refresh_token"] != "" {
+			t.Errorf("the run's copy: %v", run)
+		}
+	})
+
+	// The owner's sign-in given during a renewal is renewed in turn when
+	// it too expires within the turn.
+	t.Run("signed in again with one about to expire", func(t *testing.T) {
+		profile, _ := setup(t, soon)
+		again := codexAuthJSON(id, soon, "owners-refresh", "acct-1", nil)
+		o := newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
+			if req["refresh_token"] == "old-refresh" {
+				write(t, filepath.Join(codexSignInDir(profile), "auth.json"), string(again))
+			}
+			renewed("", later, "new-"+req["refresh_token"])(w, req)
+		})
+		files, err := codexRunSignIn(context.Background(), profile, until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.calls.Load() != 2 {
+			t.Errorf("%d renewals", o.calls.Load())
+		}
+		b, _ := os.ReadFile(filepath.Join(profile, "auth.json"))
+		if _, kept := readAuth(t, b); kept["refresh_token"] != "new-owners-refresh" || kept["access_token"] != later {
+			t.Errorf("the profile: %s", b)
+		}
+		if _, run := readAuth(t, files["auth.json"]); run["access_token"] != later {
+			t.Errorf("the run's copy: %v", run)
+		}
+	})
+
+	// A sign-in the owner rewrites while the node takes it in is taken only
+	// whole, as it was read: the newer one waits for the next read and is
+	// never lost.
+	t.Run("signed in again while taken in", func(t *testing.T) {
+		newOpenAITokens(t, renewed("", later, "r"))
+		profile, kept := setup(t, later)
+		first := codexAuthJSON(id, later, "first-refresh", "acct-1", nil)
+		second := codexAuthJSON(id, later, "second-refresh", "acct-1", nil)
+		given := filepath.Join(codexSignInDir(profile), "auth.json")
+		write(t, given, string(first))
+		once := true
+		afterOwnerSignInRead = func() {
+			if once {
+				once = false
+				write(t, given, string(second))
+			}
+		}
+		t.Cleanup(func() { afterOwnerSignInRead = func() {} })
+		if _, err := codexRunSignIn(context.Background(), profile, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(kept) {
+			t.Errorf("took a sign-in that changed as it was read: %s", b)
+		}
+		if b, _ := os.ReadFile(given); string(b) != string(second) {
+			t.Errorf("the owner's newer sign-in: %s", b)
+		}
+		if _, err := codexRunSignIn(context.Background(), profile, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(second) {
+			t.Errorf("the next read: %s", b)
+		}
+	})
+
+	// A sign-in the node had claimed when it stopped is taken in next time.
+	t.Run("claimed when the node stopped", func(t *testing.T) {
+		newOpenAITokens(t, renewed("", later, "r"))
+		profile, _ := setup(t, later)
+		owners := codexAuthJSON(id, later, "owners-refresh", "acct-1", nil)
+		write(t, filepath.Join(codexSignInDir(profile), "auth.json.taking"), string(owners))
+		if _, err := codexRunSignIn(context.Background(), profile, until); err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(owners) {
+			t.Errorf("the profile: %s", b)
+		}
+		if entries, _ := os.ReadDir(codexSignInDir(profile)); len(entries) != 0 {
+			t.Errorf("left in the sign-in folder: %v", entries)
+		}
+	})
+
 	t.Run("a link", func(t *testing.T) {
 		newOpenAITokens(t, renewed("", later, "r"))
 		profile := t.TempDir()
@@ -335,7 +437,10 @@ func TestOwnerSignsCodexInBesideTheProfile(t *testing.T) {
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
 	profile := agentProfileDir(data, a.stateKey())
 	policy := a.checkedPolicy(data, nil)
-	cmd, shown := codexLogin(context.Background(), "codex", profile, policy, nil)
+	cmd, shown, err := codexLogin(context.Background(), "codex", profile, policy, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Contains(cmd.Env, "CODEX_HOME="+codexSignInDir(profile)) || !strings.Contains(shown, shellQuote(codexSignInDir(profile))) {
 		t.Errorf("the owner signs in to %q (%s)", cmd.Env, shown)
 	}
@@ -346,9 +451,19 @@ func TestOwnerSignsCodexInBesideTheProfile(t *testing.T) {
 	if !codexSignedIn("codex", profile, policy, nil) {
 		t.Error("the owner's new sign-in doesn't count")
 	}
+	// Where that folder can't be made, the sign-in fails and runs nothing:
+	// it never goes to the profile instead.
+	if err := os.RemoveAll(codexSignInDir(profile)); err != nil {
+		t.Fatal(err)
+	}
+	write(t, codexSignInDir(profile), "not a folder")
+	if cmd, _, err := codexLogin(context.Background(), "codex", profile, policy, nil); err == nil || cmd != nil {
+		t.Errorf("signed in with no sign-in folder: %v, %v", cmd, err)
+	}
 	// At none the agent's Codex keeps its sign-in itself, in the profile.
 	a.Isolation = isolationNone
-	if cmd, _ := codexLogin(context.Background(), "codex", profile, a.checkedPolicy(data, nil), nil); !slices.Contains(cmd.Env, "CODEX_HOME="+profile) {
-		t.Errorf("at none the owner signs in to %q", cmd.Env)
+	cmd, _, err = codexLogin(context.Background(), "codex", profile, a.checkedPolicy(data, nil), nil)
+	if err != nil || !slices.Contains(cmd.Env, "CODEX_HOME="+profile) {
+		t.Errorf("at none the owner signs in to %v (%v)", cmd, err)
 	}
 }
