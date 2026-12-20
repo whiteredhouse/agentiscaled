@@ -902,3 +902,54 @@ func TestOnlyStartRunsTheProgram(t *testing.T) {
 		t.Fatal("the program didn't run")
 	}
 }
+
+// TestPanickingLauncherLeavesNothingUntracked: a launcher that panics
+// once it has started the command leaves a sandbox the run follows, so
+// Close stops it before the placeholder goes.
+func TestPanickingLauncherLeavesNothingUntracked(t *testing.T) {
+	need(t)
+	parent := realDir(t)
+	data := filepath.Join(parent, "data")
+	r, err := (&Policy{Read: []string{parent}, Deny: []string{data + "/"}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/sleep", "60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the launcher's panic was lost")
+			}
+		}()
+		r.Start(cmd, func() error {
+			if err := cmd.Start(); err != nil {
+				return err
+			}
+			panic("launcher")
+		})
+	}()
+	if cmd.ExtraFiles != nil {
+		t.Error("the command kept the run's hand-over")
+	}
+	owner.Lock()
+	dir := owner.dir
+	owner.Unlock()
+	if err := waitRecorded(dir); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	r.Close()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close didn't stop the sandbox the launcher started")
+	}
+	if _, err := os.Lstat(data); err == nil {
+		t.Error("the placeholder stayed after Close")
+	}
+	checkJournalEmpty(t, dir)
+}

@@ -4,6 +4,7 @@ package sandbox
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -910,5 +911,41 @@ func TestConcurrentCloseWaitsForTheFirst(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Error("a Close after the run closed didn't return")
+	}
+}
+
+// TestStartTakesOnlyTheRunsOwnCommands: a run starts the commands it gave
+// and copies of them, and refuses another run's, or one changed since.
+func TestStartTakesOnlyTheRunsOwnCommands(t *testing.T) {
+	need(t)
+	dir := realDir(t)
+	a, err := (&Policy{Read: []string{dir}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := (&Policy{Read: []string{dir}}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	cmd, err := a.Command([]string{"PATH=/usr/bin:/bin"}, "/bin/sh", "-c", "true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Start(cmd, nil); !errors.Is(err, errNotGiven) {
+		t.Errorf("a run started another run's command: %v", err)
+	}
+	changed := *cmd
+	changed.Args = append([]string{cmd.Args[0], "--bind", "/", "/"}, cmd.Args[1:]...)
+	if err := a.Start(&changed, nil); !errors.Is(err, errNotGiven) {
+		t.Errorf("a run started a command changed since it gave it: %v", err)
+	}
+	if err := a.Start(exec.Command("/bin/true"), nil); !errors.Is(err, errNotGiven) {
+		t.Errorf("a run started a command it didn't give: %v", err)
+	}
+	copied := *cmd
+	if out, err := a.CombinedOutput(&copied); err != nil {
+		t.Errorf("a copy of the run's command: %v %s", err, out)
 	}
 }

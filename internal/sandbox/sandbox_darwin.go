@@ -35,6 +35,8 @@ var systemRead = []string{
 type Run struct {
 	// Profile is the run's Seatbelt profile.
 	Profile string
+	// id is the run's runID.
+	id string
 	// proxyEnv is what the run needs to reach its proxy.
 	proxyEnv []string
 	dir      string
@@ -87,7 +89,7 @@ func (p *Policy) Prepare() (*Run, error) {
 	if p.Nested {
 		return nil, errors.New("sandbox: Seatbelt can't nest; leave the CLI's own sandbox off")
 	}
-	r := &Run{dir: p.Dir, addrs: map[string]string{}}
+	r := &Run{dir: p.Dir, addrs: map[string]string{}, id: runID()}
 	ok := false
 	defer func() {
 		if !ok {
@@ -148,20 +150,38 @@ func (r *Run) CommandContext(ctx context.Context, env []string, argv ...string) 
 	if r.proxyEnv != nil {
 		env = append(withoutKeys(env, proxyKeys), r.proxyEnv...)
 	}
-	cmd := exec.CommandContext(ctx, sandboxExec, append([]string{"-p", r.Profile, "--"}, argv...)...)
+	cmd := exec.CommandContext(ctx, sandboxExec, append(r.sandboxArgs(), argv...)...)
 	cmd.Env = append([]string{}, env...)
 	cmd.Dir = r.dir
 	return cmd, nil
 }
 
-// Start starts cmd, a command the run gave, with start, or cmd.Start
-// where start is nil, as on Linux: a run that is closing or closed starts
-// none (errClosed), and a Close made while Start runs waits for it.
+// Start starts cmd, a command the run gave, or a copy of one, with
+// start, or cmd.Start where start is nil, as on Linux: a run that is
+// closing or closed starts none (errClosed), a Close made while Start
+// runs waits for it, and a command another run gave is refused
+// (errNotGiven).
 func (r *Run) Start(cmd *exec.Cmd, start func() error) error {
+	if !r.gave(cmd) {
+		return errNotGiven
+	}
 	if start == nil {
 		start = cmd.Start
 	}
 	return r.life.join(start)
+}
+
+// sandboxArgs are sandbox-exec's arguments before the program: the run's
+// profile, and its runID as a parameter the profile doesn't read, which
+// makes each run's commands its own.
+func (r *Run) sandboxArgs() []string {
+	return []string{"-D", "AGENTISCALE_RUN=" + r.id, "-p", r.Profile, "--"}
+}
+
+// gave says whether cmd is a command the run gave (CommandContext).
+func (r *Run) gave(cmd *exec.Cmd) bool {
+	want := r.sandboxArgs()
+	return cmd.Path == sandboxExec && len(cmd.Args) > len(want) && slices.Equal(cmd.Args[1:len(want)+1], want)
 }
 
 // Credential makes a random proxy credential for one run.

@@ -19,12 +19,12 @@
 package sandbox
 
 import (
-	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -174,45 +174,18 @@ func (l *lifecycle) close(take, work func()) {
 	work()
 }
 
-// Output runs cmd, a command the run gave, started with Start, and gives
-// its standard output, as exec.Cmd.Output does.
-func (r *Run) Output(cmd *exec.Cmd) ([]byte, error) {
-	if cmd.Stdout != nil {
-		return nil, errors.New("sandbox: Stdout already set")
-	}
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
-	var stderr *bytes.Buffer
-	if cmd.Stderr == nil {
-		stderr = &bytes.Buffer{}
-		cmd.Stderr = stderr
-	}
-	err := r.run(cmd)
-	var exit *exec.ExitError
-	if stderr != nil && errors.As(err, &exit) {
-		exit.Stderr = stderr.Bytes()
-	}
-	return stdout.Bytes(), err
-}
+// errNotGiven refuses to start a command another run gave, or none did:
+// its sandbox would hold that run's paths under this run's counts.
+var errNotGiven = errors.New("sandbox: the command isn't one this run gave")
 
-// CombinedOutput runs cmd as Output does, and gives its standard output
-// and standard error together, as exec.Cmd.CombinedOutput does.
-func (r *Run) CombinedOutput(cmd *exec.Cmd) ([]byte, error) {
-	if cmd.Stdout != nil || cmd.Stderr != nil {
-		return nil, errors.New("sandbox: Stdout or Stderr already set")
+// runID names one run in each command it gives, so that Start knows its
+// own, copies included.
+func runID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
 	}
-	var b bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &b, &b
-	err := r.run(cmd)
-	return b.Bytes(), err
-}
-
-// run starts cmd with Start and waits for it.
-func (r *Run) run(cmd *exec.Cmd) error {
-	if err := r.Start(cmd, nil); err != nil {
-		return err
-	}
-	return cmd.Wait()
+	return hex.EncodeToString(b)
 }
 
 // errClosed refuses a command of a run that is closing or closed.
