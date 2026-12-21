@@ -13,19 +13,18 @@ import (
 	"github.com/google/agentmesh/sdk/meshnet"
 )
 
-func TestNativeSandboxEgressCeilingUsesExplicitPorts(t *testing.T) {
-	allowed := sandboxGatewayAllowHosts()
-	for _, host := range allowed {
-		if _, _, err := net.SplitHostPort(host); err != nil {
-			t.Errorf("gateway ceiling contains a portless entry %q", host)
+func TestNativeSandboxEgressCeilingCoversEveryManifest(t *testing.T) {
+	ceiling := sandboxEgressCeiling()
+	for runtime, manifest := range isolationManifests {
+		for _, host := range manifest.providerHosts {
+			if !slices.Contains(ceiling, host) {
+				t.Errorf("egress ceiling is missing %s's provider host %q", runtime, host)
+			}
 		}
 	}
 	for _, host := range []string{"api.anthropic.com", "claude.ai", "platform.claude.com", "api.openai.com", "chatgpt.com"} {
-		for _, port := range []string{"80", "443"} {
-			entry := net.JoinHostPort(host, port)
-			if !slices.Contains(allowed, entry) {
-				t.Errorf("gateway ceiling missing %q", entry)
-			}
+		if !slices.Contains(ceiling, host) {
+			t.Errorf("egress ceiling is missing %q", host)
 		}
 	}
 }

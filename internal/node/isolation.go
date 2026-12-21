@@ -553,19 +553,14 @@ var egressProxy = sync.OnceValues(func() (*meshnet.EgressProxy, error) {
 	return newSandboxEgressGateway(context.Background(), upstream)
 })
 
-// sandboxGatewayAllowHosts expresses both standard web ports explicitly for
-// portless provider entries. The session policy still narrows this ceiling to
-// the run's own manifest; the gateway retains its normal port interpretation.
-func sandboxGatewayAllowHosts() []string {
+// sandboxEgressCeiling is every runtime's provider hosts: the most any
+// run's session may reach. Each session narrows it to its own manifest. A
+// portless entry allows 443 to CONNECT and 80 to plain HTTP, in the session
+// as in the ceiling.
+func sandboxEgressCeiling() []string {
 	var allowed []string
 	for _, manifest := range isolationManifests {
-		for _, host := range manifest.providerHosts {
-			if _, _, err := net.SplitHostPort(host); err == nil {
-				allowed = append(allowed, host)
-				continue
-			}
-			allowed = append(allowed, net.JoinHostPort(host, "80"), net.JoinHostPort(host, "443"))
-		}
+		allowed = append(allowed, manifest.providerHosts...)
 	}
 	slices.Sort(allowed)
 	return slices.Compact(allowed)
@@ -573,7 +568,7 @@ func sandboxGatewayAllowHosts() []string {
 
 func newSandboxEgressGateway(ctx context.Context, upstream *url.URL) (*meshnet.EgressProxy, error) {
 	p := &meshnet.EgressProxy{
-		AllowHosts:    sandboxGatewayAllowHosts(),
+		AllowHosts:    sandboxEgressCeiling(),
 		UpstreamProxy: upstream,
 		OnDecision: func(d meshnet.EgressDecision) {
 			if !d.Allowed {
