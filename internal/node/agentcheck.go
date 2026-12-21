@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
@@ -68,6 +69,13 @@ func checkHere(ctx context.Context, a agentConfig, dataDir string) agentCheck {
 	// any check of its CLI runs; then nothing else is checked either.
 	if err := agentIsolationError(a); err != nil {
 		return agentCheck{Err: err.Error()}
+	}
+	// An os agent's runs need the egress proxy: a setting it can't use is
+	// found here, with a proxy of the check's own, not the running node's.
+	if a.isolation() == isolationOS {
+		if err := checkSandboxEgress(); err != nil {
+			return agentCheck{Err: fmt.Sprintf("agent %s can't run at -isolation os: %v", caller.QuotedAgentName(a.effectiveName()), err)}
+		}
 	}
 	var check agentCheck
 	if _, err := a.newRuntime(ctx, dataDir, env); err != nil {

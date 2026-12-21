@@ -2,6 +2,7 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -142,9 +143,8 @@ func TestAnOSAgentWithABadEgressProxyIsUnavailable(t *testing.T) {
 	if err := isolationRefusal(agentConfig{Runtime: "claude", OwnConfig: true}); err != nil {
 		t.Skipf("the node can't hold claude at os here: %v", err)
 	}
-	prev := egressProxy
-	t.Cleanup(func() { egressProxy = prev })
-	egressProxy = func() (*meshnet.EgressProxy, error) {
+	egress := testEgress(t)
+	egress.start = func() (*meshnet.EgressProxy, error) {
 		return nil, errors.New("sandbox egress: the proxy in HTTPS_PROXY can't be used: must be an http:// proxy URL")
 	}
 	ran := filepath.Join(t.TempDir(), "ran")
@@ -154,7 +154,7 @@ func TestAnOSAgentWithABadEgressProxyIsUnavailable(t *testing.T) {
 	}
 	data := t.TempDir()
 	c := config{dataDir: data, agents: []agentConfig{{Runtime: "claude", Name: "claude-os", UID: "claude-os", Command: cli, Dir: t.TempDir(), OwnConfig: true}}}
-	agents, err := newAgents(t.Context(), &c)
+	agents, err := newAgents(t.Context(), &c, egress)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,8 +173,6 @@ func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
 		t.Setenv(k, "")
 	}
-	prev := startedEgress.Load()
-	t.Cleanup(func() { startedEgress.Store(prev) })
 	for _, c := range []struct {
 		value, want string // want "" for a proxy it starts with
 	}{
@@ -188,6 +186,10 @@ func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
 		p, err := startSandboxEgress()
 		if p != nil {
 			_ = p.Close()
+		}
+		// A command's check of the setting, without a node, agrees.
+		if checkErr := checkSandboxEgress(); (checkErr == nil) != (err == nil) {
+			t.Errorf("HTTPS_PROXY=%q: checkSandboxEgress %v, start %v", c.value, checkErr, err)
 		}
 		switch {
 		case c.want == "" && err != nil:
@@ -246,9 +248,10 @@ func TestNativeSandboxEgressLogsEveryRefusal(t *testing.T) {
 	}
 }
 
-// Stopping the node's egress proxy, as the node does when it stops its
-// agents, delivers every queued refusal to the log and ends every session.
-func TestCloseSandboxEgressDeliversRefusals(t *testing.T) {
+// Stopping a node's egress proxy, as the node does when it stops its
+// agents, delivers every queued refusal to the log, ends every session, and
+// refuses later runs of that node.
+func TestNodeEgressCloseDeliversRefusals(t *testing.T) {
 	var out bytes.Buffer
 	var mu sync.Mutex
 	prevOut, prevFlags := log.Writer(), log.Flags()
@@ -258,13 +261,86 @@ func TestCloseSandboxEgressDeliversRefusals(t *testing.T) {
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
 		t.Setenv(k, "")
 	}
-	prev := startedEgress.Load()
-	t.Cleanup(func() { startedEgress.Store(prev) })
-	gateway, err := startSandboxEgress()
+	egress := testEgress(t)
+	gateway, err := egress.proxy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	session, err := gateway.PrepareSession(meshnet.EgressSessionPolicy{Owner: "run-2", AllowHosts: isolationManifests["claude"].providerHosts})
+	session, addr := bindTestEgressSession(t, gateway, "run-2")
+	client := testEgressClient(addr, session.Credential)
+	const refusals = 5
+	for i := range refusals {
+		resp, err := client.Get(fmt.Sprintf("http://refused-%d.example/", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	egress.close(t.Context())
+	select {
+	case <-session.Done:
+	default:
+		t.Error("the run's session outlived the proxy")
+	}
+	if _, err := egress.proxy(); !errors.Is(err, errEgressStopped) {
+		t.Errorf("a run after the node stopped its agents: %v, want errEgressStopped", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := strings.Count(out.String(), "egress: run run-2 "); n != refusals {
+		t.Fatalf("the log has %d of %d refusals:\n%s", n, refusals, out.String())
+	}
+}
+
+// Each node owns its egress proxy: a node started after another in the same
+// process stopped gets a proxy of its own, which serves its runs.
+func TestEachNodeOwnsItsEgress(t *testing.T) {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+		t.Setenv(k, "")
+	}
+	first := newNodeEgress()
+	if _, err := first.proxy(); err != nil {
+		t.Fatal(err)
+	}
+	first.close(t.Context())
+	second := testEgress(t)
+	gateway, err := second.proxy()
+	if err != nil {
+		t.Fatalf("the second node's egress: %v", err)
+	}
+	session, addr := bindTestEgressSession(t, gateway, "run-3")
+	resp, err := testEgressClient(addr, session.Credential).Get("http://refused.example/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("the second node's proxy answered %d, want 403", resp.StatusCode)
+	}
+}
+
+// A node's egress proxy starts once, on first use; a start that fails fails
+// every later use the same way, without starting again.
+func TestNodeEgressStartsOnce(t *testing.T) {
+	egress := testEgress(t)
+	var starts int
+	egress.start = func() (*meshnet.EgressProxy, error) {
+		starts++
+		return nil, errors.New("sandbox egress: the proxy in HTTPS_PROXY can't be used")
+	}
+	for range 3 {
+		if _, err := egress.proxy(); err == nil || !strings.Contains(err.Error(), "HTTPS_PROXY") {
+			t.Fatalf("proxy() = %v", err)
+		}
+	}
+	if starts != 1 {
+		t.Fatalf("started %d times, want once", starts)
+	}
+}
+
+func bindTestEgressSession(t *testing.T, gateway *meshnet.EgressProxy, owner string) (*meshnet.EgressSession, string) {
+	t.Helper()
+	session, err := gateway.PrepareSession(meshnet.EgressSessionPolicy{Owner: owner, AllowHosts: isolationManifests["claude"].providerHosts})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,25 +351,17 @@ func TestCloseSandboxEgressDeliversRefusals(t *testing.T) {
 	if err := gateway.BindSession(session.ID, ln); err != nil {
 		t.Fatal(err)
 	}
-	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String(), User: url.UserPassword("run", session.Credential)}
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}}
-	const refusals = 5
-	for i := range refusals {
-		resp, err := client.Get(fmt.Sprintf("http://refused-%d.example/", i))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-	}
-	closeSandboxEgress(t.Context())
-	select {
-	case <-session.Done:
-	default:
-		t.Error("the run's session outlived the proxy")
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if n := strings.Count(out.String(), "egress: run run-2 "); n != refusals {
-		t.Fatalf("the log has %d of %d refusals:\n%s", n, refusals, out.String())
-	}
+	return session, ln.Addr().String()
+}
+
+func testEgressClient(addr, credential string) *http.Client {
+	proxyURL := &url.URL{Scheme: "http", Host: addr, User: url.UserPassword("run", credential)}
+	return &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}}
+}
+
+// testEgress is a node's egress proxy for a test, closed when it ends.
+func testEgress(t testing.TB) *nodeEgress {
+	e := newNodeEgress()
+	t.Cleanup(func() { e.close(context.Background()) })
+	return e
 }

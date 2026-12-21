@@ -97,7 +97,7 @@ func TestAgentConfigRules(t *testing.T) {
 					checked = checkSavedAgent(context.Background(), &c, data, true)
 				}
 				c := &config{dataDir: data, agents: []agentConfig{a}}
-				agents, err := newAgents(context.Background(), c)
+				agents, err := newAgents(context.Background(), c, testEgress(t))
 				if err == nil {
 					// One that can't start starts unavailable, with why.
 					if u, ok := agents[0].svc.rt.(unavailableRuntime); ok {
@@ -200,7 +200,7 @@ func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 	s, _ := loadSettings(def)
 	s.Agents = []agentConfig{private}
 	writeSettings(t, def, s)
-	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}); err != nil {
+	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}, testEgress(t)); err != nil {
 		t.Fatalf("a node of private agents with an agent.env others can read: %v", err)
 	}
 	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "private", "-description", "Private."}, io.Discard); err != nil {
@@ -215,7 +215,7 @@ func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 	s, _ = loadSettings(def)
 	s.Agents = append(s.Agents, owner)
 	writeSettings(t, def, s)
-	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}, testEgress(t)); err == nil || !strings.Contains(err.Error(), "chmod 600") {
 		t.Fatalf("a node with an owner-config agent: %v", err)
 	}
 	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "private", "-description", "Again."}, io.Discard); err == nil || !strings.Contains(err.Error(), "chmod 600") {
@@ -243,7 +243,7 @@ func TestAgentRuntimesAreMadeApart(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			a := agentConfig{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + home}}
-			svc, err := newAgent(context.Background(), &a, data, nil)
+			svc, err := newAgent(context.Background(), &a, data, nil, testEgress(t))
 			if err != nil {
 				errs <- err
 				return

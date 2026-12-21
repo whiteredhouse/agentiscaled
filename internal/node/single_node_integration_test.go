@@ -67,7 +67,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		}
 		c := saved.config(dir)
 		a := &c.agents[0]
-		agent, err := newAgent(ctx, a, dir, nil)
+		agent, err := newAgent(ctx, a, dir, nil, testEgress(t))
 		if err != nil {
 			t.Fatal(err)
 		}

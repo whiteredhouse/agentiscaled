@@ -49,7 +49,7 @@ func TestACPOffersProbeInTheirWorkspaceAndKeepSeparateProfiles(t *testing.T) {
 		if err := os.Remove(observed); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := newAgent(t.Context(), &a, data, nil); err != nil {
+		if _, err := newAgent(t.Context(), &a, data, nil, testEgress(t)); err != nil {
 			t.Fatalf("start %s: %v", name, err)
 		}
 		readProfile()
@@ -125,7 +125,7 @@ func TestACPRejectsDuplicateEffectiveServiceName(t *testing.T) {
 		{Runtime: "acp", Command: "python3"},
 		{Runtime: "acp", Name: "python3", Command: "some-other-agent"},
 	}}
-	if _, err := newAgents(t.Context(), &c); err == nil || !strings.Contains(err.Error(), `two agents are named "python3"`) {
+	if _, err := newAgents(t.Context(), &c, testEgress(t)); err == nil || !strings.Contains(err.Error(), `two agents are named "python3"`) {
 		t.Fatalf("duplicate effective name: %v", err)
 	}
 }

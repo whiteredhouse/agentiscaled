@@ -19,7 +19,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -291,6 +290,9 @@ type agentIsolation struct {
 	// forwards are more of the node's loopback addresses its runs reach,
 	// for tests: a stand-in model.
 	forwards []string
+	// egress is the node's egress proxy, which the agent's runs reach the
+	// network through.
+	egress *nodeEgress
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
@@ -350,7 +352,7 @@ func sandboxOwned(dataDir string) error {
 // that isn't the node: the command asks the node for it.
 var errChecksInNode = errors.New("an os agent's CLI runs only in the node's sandbox, which only the running node prepares")
 
-func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
+func newAgentIsolation(a agentConfig, dataDir string, egress *nodeEgress) *agentIsolation {
 	state := agentStateDir(dataDir, a.stateKey())
 	iso := &agentIsolation{
 		agent:    a,
@@ -358,6 +360,7 @@ func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
 		dataDir:  dataDir,
 		profile:  agentProfileDir(dataDir, a.stateKey()),
 		tasks:    filepath.Join(state, "tasks"),
+		egress:   egress,
 		states:   map[a2a.TaskID]string{},
 	}
 	return iso
@@ -537,28 +540,74 @@ type runSandbox struct {
 	nested bool
 }
 
-// egressProxy is the node's native Agent Mesh egress proxy. It serves only
-// run listeners; the node's ordinary mesh API keeps its existing lifetime.
-// The node starts it with its first os agent (newRuntime), so a proxy
-// setting it can't use leaves that agent unavailable with why, rather than
-// failing each of its turns. Tests replace it.
-var egressProxy = sync.OnceValues(startSandboxEgress)
+// nodeEgress is one node's native Agent Mesh egress proxy, which its os
+// agents' runs reach the network through. The node that makes it owns it:
+// the proxy starts the first time an os agent needs it, which is when the
+// node starts that agent (newAgent), so a proxy setting it can't use leaves
+// the agent unavailable with why rather than failing each of its turns;
+// and it closes when the node stops its agents. Nothing else shares it.
+type nodeEgress struct {
+	// start is startSandboxEgress; tests replace it.
+	start func() (*meshnet.EgressProxy, error)
 
-// startedEgress is the node's egress proxy once startSandboxEgress has
-// started it, for closeSandboxEgress.
-var startedEgress atomic.Pointer[meshnet.EgressProxy]
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	p       *meshnet.EgressProxy
+	err     error
+}
 
-// closeSandboxEgress revokes every run's egress session and waits, up to
-// ctx, until each refusal still queued has reached the node's log. The node
-// calls it as it stops its agents.
-func closeSandboxEgress(ctx context.Context) {
-	p := startedEgress.Load()
+// errEgressStopped refuses a run once its node has stopped its agents.
+var errEgressStopped = errors.New("sandbox egress: the node is stopping")
+
+func newNodeEgress() *nodeEgress {
+	return &nodeEgress{start: startSandboxEgress}
+}
+
+// proxy is the node's egress proxy, started on the first call. A start
+// that fails fails every call, with the same error, for the node's life:
+// the setting it read does not change until the node starts again.
+func (e *nodeEgress) proxy() (*meshnet.EgressProxy, error) {
+	if e == nil {
+		return nil, errors.New("sandbox egress: no node runs this agent")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, errEgressStopped
+	}
+	if !e.started {
+		e.started = true
+		e.p, e.err = e.start()
+	}
+	return e.p, e.err
+}
+
+// close revokes every run's egress session and waits, up to ctx, until each
+// refusal still queued has reached the node's log. Later calls of proxy
+// fail with errEgressStopped.
+func (e *nodeEgress) close(ctx context.Context) {
+	e.mu.Lock()
+	e.closed = true
+	p := e.p
+	e.mu.Unlock()
 	if p == nil {
 		return
 	}
 	if err := p.Shutdown(ctx); err != nil {
 		log.Printf("sandbox egress: stopping: %v; the log may miss its last refusals", err)
 	}
+}
+
+// checkSandboxEgress checks the egress proxy settings without a node, for
+// a command that checks an agent: it starts a proxy of its own the way a
+// node would, then closes it.
+func checkSandboxEgress() error {
+	p, err := startSandboxEgress()
+	if err != nil {
+		return err
+	}
+	return p.Close()
 }
 
 // startSandboxEgress starts the node's egress proxy, through the proxy the
@@ -585,7 +634,6 @@ func startSandboxEgress() (*meshnet.EgressProxy, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sandbox egress: %w", err)
 	}
-	startedEgress.Store(p)
 	return p, nil
 }
 
@@ -682,7 +730,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	if home != "" {
 		deny = append(deny, filepath.Join(home, ".ssh")+"/")
 	}
-	proxy, err := egressProxy()
+	proxy, err := iso.egress.proxy()
 	if err != nil {
 		return nil, err
 	}
