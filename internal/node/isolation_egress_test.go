@@ -145,7 +145,7 @@ func TestAnOSAgentWithABadEgressProxyIsUnavailable(t *testing.T) {
 	prev := egressProxy
 	t.Cleanup(func() { egressProxy = prev })
 	egressProxy = func() (*meshnet.EgressProxy, error) {
-		return nil, errors.New("sandbox egress through HTTPS_PROXY=https://proxy.example: must be an http:// proxy URL")
+		return nil, errors.New("sandbox egress: the proxy in HTTPS_PROXY can't be used: must be an http:// proxy URL")
 	}
 	ran := filepath.Join(t.TempDir(), "ran")
 	cli := filepath.Join(fakeDir(t), "claude")
@@ -168,19 +168,21 @@ func TestAnOSAgentWithABadEgressProxyIsUnavailable(t *testing.T) {
 }
 
 // The node's egress proxy goes through the proxy its environment names, and
-// refuses one it can't use without showing the proxy's password.
+// refuses one it can't use naming the variable, never its value.
 func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
 		t.Setenv(k, "")
 	}
+	prev := startedEgress.Load()
+	t.Cleanup(func() { startedEgress.Store(prev) })
 	for _, c := range []struct {
 		value, want string // want "" for a proxy it starts with
 	}{
 		{"", ""},
 		{"http://proxy.example:3128", ""},
-		{"https://user:secret@proxy.example:3128", "HTTPS_PROXY=https://user:xxxxx@proxy.example:3128"},
-		{"http://proxy.example:3128/path", "with no path"},
-		{"proxy.example:3128", "not a proxy URL"},
+		{"https://user:secret@proxy.example:3128", "the proxy in HTTPS_PROXY can't be used"},
+		{"http://proxy.example:3128/path?token=secret", "with no path"},
+		{"proxy.example:3128", "HTTPS_PROXY is not a proxy URL"},
 	} {
 		t.Setenv("HTTPS_PROXY", c.value)
 		p, err := startSandboxEgress()
@@ -192,8 +194,8 @@ func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
 			t.Errorf("HTTPS_PROXY=%q: %v", c.value, err)
 		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
 			t.Errorf("HTTPS_PROXY=%q: %v, want %q", c.value, err, c.want)
-		case err != nil && strings.Contains(err.Error(), "secret"):
-			t.Errorf("HTTPS_PROXY=%q: error shows the password: %v", c.value, err)
+		case err != nil && (strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "proxy.example")):
+			t.Errorf("HTTPS_PROXY=%q: error shows the setting: %v", c.value, err)
 		}
 	}
 }
@@ -240,6 +242,58 @@ func TestNativeSandboxEgressLogsEveryRefusal(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if n := strings.Count(out.String(), "egress: run run-1 agent claude task t1: GET refused-"); n != refusals {
+		t.Fatalf("the log has %d of %d refusals:\n%s", n, refusals, out.String())
+	}
+}
+
+// Stopping the node's egress proxy, as the node does when it stops its
+// agents, delivers every queued refusal to the log and ends every session.
+func TestCloseSandboxEgressDeliversRefusals(t *testing.T) {
+	var out bytes.Buffer
+	var mu sync.Mutex
+	prevOut, prevFlags := log.Writer(), log.Flags()
+	log.SetOutput(writerFunc(func(b []byte) (int, error) { mu.Lock(); defer mu.Unlock(); return out.Write(b) }))
+	log.SetFlags(0)
+	t.Cleanup(func() { log.SetOutput(prevOut); log.SetFlags(prevFlags) })
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+		t.Setenv(k, "")
+	}
+	prev := startedEgress.Load()
+	t.Cleanup(func() { startedEgress.Store(prev) })
+	gateway, err := startSandboxEgress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := gateway.PrepareSession(meshnet.EgressSessionPolicy{Owner: "run-2", AllowHosts: isolationManifests["claude"].providerHosts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gateway.BindSession(session.ID, ln); err != nil {
+		t.Fatal(err)
+	}
+	proxyURL := &url.URL{Scheme: "http", Host: ln.Addr().String(), User: url.UserPassword("run", session.Credential)}
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true}}
+	const refusals = 5
+	for i := range refusals {
+		resp, err := client.Get(fmt.Sprintf("http://refused-%d.example/", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	closeSandboxEgress(t.Context())
+	select {
+	case <-session.Done:
+	default:
+		t.Error("the run's session outlived the proxy")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if n := strings.Count(out.String(), "egress: run run-2 "); n != refusals {
 		t.Fatalf("the log has %d of %d refusals:\n%s", n, refusals, out.String())
 	}
 }

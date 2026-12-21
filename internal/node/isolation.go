@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -543,6 +544,23 @@ type runSandbox struct {
 // failing each of its turns. Tests replace it.
 var egressProxy = sync.OnceValues(startSandboxEgress)
 
+// startedEgress is the node's egress proxy once startSandboxEgress has
+// started it, for closeSandboxEgress.
+var startedEgress atomic.Pointer[meshnet.EgressProxy]
+
+// closeSandboxEgress revokes every run's egress session and waits, up to
+// ctx, until each refusal still queued has reached the node's log. The node
+// calls it as it stops its agents.
+func closeSandboxEgress(ctx context.Context) {
+	p := startedEgress.Load()
+	if p == nil {
+		return
+	}
+	if err := p.Shutdown(ctx); err != nil {
+		log.Printf("sandbox egress: stopping: %v; the log may miss its last refusals", err)
+	}
+}
+
 // startSandboxEgress starts the node's egress proxy, through the proxy the
 // node's environment names, if any.
 func startSandboxEgress() (*meshnet.EgressProxy, error) {
@@ -559,12 +577,15 @@ func startSandboxEgress() (*meshnet.EgressProxy, error) {
 		}
 	}
 	p, err := newSandboxEgressGateway(context.Background(), upstream)
+	// The error names the variable, never its value, which may hold the
+	// proxy's credentials: it is shown wherever the agent's availability is.
 	if err != nil && upstream != nil {
-		return nil, fmt.Errorf("sandbox egress through %s=%s: %w", name, upstream.Redacted(), err)
+		return nil, fmt.Errorf("sandbox egress: the proxy in %s can't be used: %w", name, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("sandbox egress: %w", err)
 	}
+	startedEgress.Store(p)
 	return p, nil
 }
 

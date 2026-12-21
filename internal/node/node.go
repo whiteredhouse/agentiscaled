@@ -857,6 +857,11 @@ func run(ctx context.Context, c config) error {
 			// the tasks it sent to other agents, which would go on
 			// working for no one.
 			network.settle(ctx)
+			// The runs are over: closing the egress proxy delivers the
+			// refusals it still holds to the log before the node exits.
+			egressCtx, cancelEgress := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelEgress()
+			closeSandboxEgress(egressCtx)
 		})
 		defer stopAgents()
 		if err := host.start(agents, savedAgents); err != nil {
