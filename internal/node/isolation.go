@@ -23,9 +23,10 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/google/agentmesh/api"
+	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/google/uuid"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
-	"github.com/whiteredhouse/agentiscaled/internal/egress"
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 )
 
@@ -85,7 +86,7 @@ const (
 	isolationNone = "none"
 	// isolationOS runs the agent's whole CLI, and everything it starts, in
 	// a sandbox the node makes for each run (internal/sandbox), reaching
-	// the network only through the node's proxy (internal/egress).
+	// the network only through the native Agent Mesh gateway proxy.
 	isolationOS = "os"
 	// isolationVM runs each agent in a microVM of its own.
 	isolationVM = "vm"
@@ -522,8 +523,10 @@ func openNoFollow(path string) (*os.File, error) {
 // its run's processes with command, and gives the run the node's servers
 // at the addresses url gives.
 type runSandbox struct {
-	run      *sandbox.Run
-	endpoint *egress.Endpoint
+	run          *sandbox.Run
+	egress       *meshnode.GatewayRuntime
+	proxySession meshnode.ProxySession
+	stopEgress   func() bool
 	// tmp is the run's temporary folder, state the task's state.
 	tmp, state string
 	exe        string
@@ -534,24 +537,46 @@ type runSandbox struct {
 	nested bool
 }
 
-// egressProxy is the node's one proxy, which every run's endpoint shares.
-var egressProxy = sync.OnceValue(func() *egress.Proxy {
-	p := &egress.Proxy{Log: func(d egress.Decision) {
-		if !d.Allowed {
-			log.Printf("egress: %s", d)
-		}
-	}}
-	// The node's own way out, when it has one.
+// egressProxy is the node's local native Agent Mesh gateway. It serves only
+// run listeners; the node's ordinary mesh API keeps its existing lifetime.
+var egressProxy = sync.OnceValues(func() (*meshnode.GatewayRuntime, error) {
+	var upstream *url.URL
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
 		if v := os.Getenv(k); v != "" {
-			if u, err := url.Parse(v); err == nil && u.Host != "" {
-				p.Upstream = u
-				break
+			u, err := url.Parse(v)
+			if err != nil || u.Host == "" {
+				return nil, fmt.Errorf("invalid %s URL for sandbox egress", k)
 			}
+			upstream = u
+			break
 		}
 	}
-	return p
+	return newSandboxEgressGateway(context.Background(), upstream)
 })
+
+func newSandboxEgressGateway(ctx context.Context, upstream *url.URL) (*meshnode.GatewayRuntime, error) {
+	// The native gateway ceiling contains the supported provider endpoints.
+	// Each prepared session narrows it to that runtime's own policy.
+	var allowed []string
+	for _, manifest := range isolationManifests {
+		allowed = append(allowed, manifest.providerHosts...)
+	}
+	slices.Sort(allowed)
+	allowed = slices.Compact(allowed)
+	return meshnode.NewGatewayRuntime(ctx, meshnode.GatewayRuntimeOptions{
+		NodeConfig: &meshnode.NodeConfigComplete{Gateway: api.GatewayConfig{
+			Mode:        "public",
+			Usage:       api.GatewayUsageConfig{Disabled: true},
+			EgressProxy: api.GatewayEgressProxyConfig{Enabled: true, AllowHosts: allowed},
+		}},
+		ProxyUpstream: upstream,
+		ProxyDecisionLog: func(d meshnode.ProxyDecision) {
+			if !d.Allowed {
+				log.Printf("egress: run %s agent %s task %s: %s %s (%s) refused: %s", d.Run, d.Agent, d.Task, d.Method, d.Destination, d.Address, d.Reason)
+			}
+		},
+	})
+}
 
 // sandboxFor makes the sandbox of one run of a turn in dir, or nothing for
 // an agent at none. A runtime that can't run in it, a machine that can't
@@ -615,18 +640,29 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	if home != "" {
 		deny = append(deny, filepath.Join(home, ".ssh")+"/")
 	}
-	grant := egress.Grant{
+	proxy, err := egressProxy()
+	if err != nil {
+		return nil, fmt.Errorf("start sandbox egress: %w", err)
+	}
+	grant := meshnode.ProxySessionPolicy{
 		Run:   uuid.NewString(),
 		Agent: string(s.name),
 		Task:  req.Task,
 		// A read-only run reaches its provider and the node's servers
 		// for it only (RT-LVL-5).
-		Allow:      iso.manifest.providerHosts,
-		Credential: sandbox.Credential(),
+		AllowHosts: iso.manifest.providerHosts,
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		grant.Deadline = dl
 	}
+	session, err := proxy.PrepareProxySession(&api.CreateWrapSessionRequest{
+		Client: string(s.name), Cwd: dir, Mode: api.GatewayMode_GATEWAY_MODE_PUBLIC, EnableProxy: true,
+	}, grant)
+	if err != nil {
+		return nil, fmt.Errorf("prepare sandbox egress session: %w", err)
+	}
+	rs.egress, rs.proxySession = proxy, session
+	rs.stopEgress = context.AfterFunc(ctx, func() { proxy.RevokeWrapSession(session.ID) })
 	var serveErr error
 	policy := &sandbox.Policy{
 		// Every run at os is read-only (RT-CFG-6): its directory is
@@ -639,9 +675,9 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		Nested: rs.nested,
 		Network: &sandbox.Network{
 			Proxy: func(ln net.Listener) {
-				rs.endpoint, serveErr = egressProxy().Serve(ln, grant)
+				serveErr = proxy.BindProxySession(session.ID, ln)
 			},
-			Credential: grant.Credential,
+			Credential: session.Credential,
 			Forward:    forward,
 		},
 	}
@@ -860,8 +896,11 @@ func (rs *runSandbox) close() {
 	if rs == nil {
 		return
 	}
-	if rs.endpoint != nil {
-		rs.endpoint.Revoke()
+	if rs.stopEgress != nil {
+		rs.stopEgress()
+	}
+	if rs.egress != nil && rs.proxySession.ID != "" {
+		rs.egress.RevokeWrapSession(rs.proxySession.ID)
 	}
 	if rs.run != nil {
 		rs.run.Close()
