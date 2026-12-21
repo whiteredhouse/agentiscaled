@@ -633,7 +633,7 @@ esac
 		t.Fatalf("checked in the sandbox: %v", err)
 	}
 	// What the node answers a command that checks the agent (checkPath).
-	if c := checkHere(context.Background(), a, data); c.Err != "" || !c.SignedIn {
+	if c := checkHere(context.Background(), a, data, testEgress(t)); c.Err != "" || !c.SignedIn {
 		t.Errorf("the node's check for a command: %+v", c)
 	}
 	if b, _ := os.ReadFile(filepath.Join(profile, ".claude.json")); string(b) != "{}" {
@@ -932,7 +932,7 @@ func TestAnAgentTheNodeCantHoldRunsNoCLI(t *testing.T) {
 		}
 	}
 	for _, a := range cases {
-		if check := checkHere(t.Context(), a, data); check.Err == "" || check.SignedIn {
+		if check := checkHere(t.Context(), a, data, testEgress(t)); check.Err == "" || check.SignedIn {
 			t.Errorf("%s: the node's check %+v", a.Name, check)
 		}
 	}
@@ -996,7 +996,7 @@ func TestChecksOfOneProfileStayApart(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if check := checkHere(context.Background(), at(level), data); check.Err != "" {
+				if check := checkHere(context.Background(), at(level), data, testEgress(t)); check.Err != "" {
 					t.Errorf("%s: %s", level, check.Err)
 				}
 			}()

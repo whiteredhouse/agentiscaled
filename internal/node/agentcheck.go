@@ -54,8 +54,9 @@ func checkedInNode(a agentConfig, dataDir string) bool {
 }
 
 // checkHere checks agent a's runtime and sign-in, in this node's sandbox
-// for an os agent, as the node does when it starts a.
-func checkHere(ctx context.Context, a agentConfig, dataDir string) agentCheck {
+// for an os agent, as the node does when it starts a, with the node's egress
+// proxy. Only the running node checks an os agent (checkedInNode).
+func checkHere(ctx context.Context, a agentConfig, dataDir string, egress *nodeEgress) agentCheck {
 	spec, ok := runtimes[a.Runtime]
 	if !ok {
 		return agentCheck{Err: fmt.Sprintf("agent runtime %q: unknown", a.Runtime)}
@@ -70,10 +71,10 @@ func checkHere(ctx context.Context, a agentConfig, dataDir string) agentCheck {
 	if err := agentIsolationError(a); err != nil {
 		return agentCheck{Err: err.Error()}
 	}
-	// An os agent's runs need the egress proxy: a setting it can't use is
-	// found here, with a proxy of the check's own, not the running node's.
+	// An os agent's runs need the node's egress proxy: the check asks the
+	// node's own, which its runs would use, so the two never disagree.
 	if a.isolation() == isolationOS {
-		if err := checkSandboxEgress(); err != nil {
+		if _, err := egress.proxy(); err != nil {
 			return agentCheck{Err: fmt.Sprintf("agent %s can't run at -isolation os: %v", caller.QuotedAgentName(a.effectiveName()), err)}
 		}
 	}

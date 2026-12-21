@@ -187,10 +187,6 @@ func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
 		if p != nil {
 			_ = p.Close()
 		}
-		// A command's check of the setting, without a node, agrees.
-		if checkErr := checkSandboxEgress(); (checkErr == nil) != (err == nil) {
-			t.Errorf("HTTPS_PROXY=%q: checkSandboxEgress %v, start %v", c.value, checkErr, err)
-		}
 		switch {
 		case c.want == "" && err != nil:
 			t.Errorf("HTTPS_PROXY=%q: %v", c.value, err)
@@ -335,6 +331,45 @@ func TestNodeEgressStartsOnce(t *testing.T) {
 	}
 	if starts != 1 {
 		t.Fatalf("started %d times, want once", starts)
+	}
+}
+
+// The node checks an os agent for a command with its own egress proxy, the
+// one the agent's runs would use: a later change of the node's environment,
+// as a reload's reading of the owner's shell can make, changes neither.
+func TestNodeChecksUseTheNodesEgress(t *testing.T) {
+	available := sandboxAvailable
+	t.Cleanup(func() { sandboxAvailable = available })
+	sandboxAvailable = func() error { return nil }
+	a := agentConfig{Runtime: "claude", Name: "helper", Command: filepath.Join(fakeDir(t), "claude"), Dir: t.TempDir(), OwnConfig: true}
+	if err := isolationRefusal(a); err != nil {
+		t.Skipf("the node can't hold claude at os here: %v", err)
+	}
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+		t.Setenv(k, "")
+	}
+	data := t.TempDir()
+	egress := testEgress(t)
+	var starts int
+	start := egress.start
+	egress.start = func() (*meshnet.EgressProxy, error) { starts++; return start() }
+	if _, err := egress.proxy(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HTTPS_PROXY", "https://user:secret@proxy.example:3128")
+	if c := checkHere(t.Context(), a, data, egress); strings.Contains(c.Err, "egress") {
+		t.Errorf("the node's check used a proxy setting its runs don't: %q", c.Err)
+	}
+	if starts != 1 {
+		t.Errorf("the node's egress proxy started %d times, want once", starts)
+	}
+
+	broken := testEgress(t)
+	broken.start = func() (*meshnet.EgressProxy, error) {
+		return nil, errors.New("sandbox egress: the proxy in HTTPS_PROXY can't be used")
+	}
+	if c := checkHere(t.Context(), a, data, broken); !strings.Contains(c.Err, "the proxy in HTTPS_PROXY can't be used") {
+		t.Errorf("a check on a node whose egress can't start: %q", c.Err)
 	}
 }
 

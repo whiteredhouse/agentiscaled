@@ -599,17 +599,6 @@ func (e *nodeEgress) close(ctx context.Context) {
 	}
 }
 
-// checkSandboxEgress checks the egress proxy settings without a node, for
-// a command that checks an agent: it starts a proxy of its own the way a
-// node would, then closes it.
-func checkSandboxEgress() error {
-	p, err := startSandboxEgress()
-	if err != nil {
-		return err
-	}
-	return p.Close()
-}
-
 // startSandboxEgress starts the node's egress proxy, through the proxy the
 // node's environment names, if any.
 func startSandboxEgress() (*meshnet.EgressProxy, error) {
