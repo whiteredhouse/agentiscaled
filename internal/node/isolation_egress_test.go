@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,23 @@ import (
 	"github.com/google/agentmesh/api"
 	meshnode "github.com/google/agentmesh/export/node"
 )
+
+func TestNativeSandboxEgressCeilingUsesExplicitPorts(t *testing.T) {
+	allowed := sandboxGatewayAllowHosts()
+	for _, host := range allowed {
+		if _, _, err := net.SplitHostPort(host); err != nil {
+			t.Errorf("gateway ceiling contains a portless entry %q", host)
+		}
+	}
+	for _, host := range []string{"api.anthropic.com", "claude.ai", "platform.claude.com", "api.openai.com", "chatgpt.com"} {
+		for _, port := range []string{"80", "443"} {
+			entry := net.JoinHostPort(host, port)
+			if !slices.Contains(allowed, entry) {
+				t.Errorf("gateway ceiling missing %q", entry)
+			}
+		}
+	}
+}
 
 func TestNativeSandboxEgressSessions(t *testing.T) {
 	// Any permitted outbound connection would reach this fixture, never an

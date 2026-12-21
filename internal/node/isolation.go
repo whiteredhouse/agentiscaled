@@ -554,20 +554,30 @@ var egressProxy = sync.OnceValues(func() (*meshnode.GatewayRuntime, error) {
 	return newSandboxEgressGateway(context.Background(), upstream)
 })
 
-func newSandboxEgressGateway(ctx context.Context, upstream *url.URL) (*meshnode.GatewayRuntime, error) {
-	// The native gateway ceiling contains the supported provider endpoints.
-	// Each prepared session narrows it to that runtime's own policy.
+// sandboxGatewayAllowHosts expresses both standard web ports explicitly for
+// portless provider entries. The session policy still narrows this ceiling to
+// the run's own manifest; the gateway retains its normal port interpretation.
+func sandboxGatewayAllowHosts() []string {
 	var allowed []string
 	for _, manifest := range isolationManifests {
-		allowed = append(allowed, manifest.providerHosts...)
+		for _, host := range manifest.providerHosts {
+			if _, _, err := net.SplitHostPort(host); err == nil {
+				allowed = append(allowed, host)
+				continue
+			}
+			allowed = append(allowed, net.JoinHostPort(host, "80"), net.JoinHostPort(host, "443"))
+		}
 	}
 	slices.Sort(allowed)
-	allowed = slices.Compact(allowed)
+	return slices.Compact(allowed)
+}
+
+func newSandboxEgressGateway(ctx context.Context, upstream *url.URL) (*meshnode.GatewayRuntime, error) {
 	return meshnode.NewGatewayRuntime(ctx, meshnode.GatewayRuntimeOptions{
 		NodeConfig: &meshnode.NodeConfigComplete{Gateway: api.GatewayConfig{
 			Mode:        "public",
 			Usage:       api.GatewayUsageConfig{Disabled: true},
-			EgressProxy: api.GatewayEgressProxyConfig{Enabled: true, AllowHosts: allowed},
+			EgressProxy: api.GatewayEgressProxyConfig{Enabled: true, AllowHosts: sandboxGatewayAllowHosts()},
 		}},
 		ProxyUpstream: upstream,
 		ProxyDecisionLog: func(d meshnode.ProxyDecision) {
