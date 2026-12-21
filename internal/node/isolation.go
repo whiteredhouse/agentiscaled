@@ -538,20 +538,35 @@ type runSandbox struct {
 
 // egressProxy is the node's native Agent Mesh egress proxy. It serves only
 // run listeners; the node's ordinary mesh API keeps its existing lifetime.
-var egressProxy = sync.OnceValues(func() (*meshnet.EgressProxy, error) {
+// The node starts it with its first os agent (newRuntime), so a proxy
+// setting it can't use leaves that agent unavailable with why, rather than
+// failing each of its turns. Tests replace it.
+var egressProxy = sync.OnceValues(startSandboxEgress)
+
+// startSandboxEgress starts the node's egress proxy, through the proxy the
+// node's environment names, if any.
+func startSandboxEgress() (*meshnet.EgressProxy, error) {
 	var upstream *url.URL
+	var name string
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
 		if v := os.Getenv(k); v != "" {
 			u, err := url.Parse(v)
 			if err != nil || u.Host == "" {
-				return nil, fmt.Errorf("invalid %s URL for sandbox egress", k)
+				return nil, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", k)
 			}
-			upstream = u
+			upstream, name = u, k
 			break
 		}
 	}
-	return newSandboxEgressGateway(context.Background(), upstream)
-})
+	p, err := newSandboxEgressGateway(context.Background(), upstream)
+	if err != nil && upstream != nil {
+		return nil, fmt.Errorf("sandbox egress through %s=%s: %w", name, upstream.Redacted(), err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sandbox egress: %w", err)
+	}
+	return p, nil
+}
 
 // sandboxEgressCeiling is every runtime's provider hosts: the most any
 // run's session may reach. Each session narrows it to its own manifest. A
@@ -570,6 +585,8 @@ func newSandboxEgressGateway(ctx context.Context, upstream *url.URL) (*meshnet.E
 	p := &meshnet.EgressProxy{
 		AllowHosts:    sandboxEgressCeiling(),
 		UpstreamProxy: upstream,
+		// OnDecision gets every refusal (allowed decisions are best
+		// effort), and the node's log prints it whatever -log-level is.
 		OnDecision: func(d meshnet.EgressDecision) {
 			if !d.Allowed {
 				log.Printf("egress: run %s agent %s task %s: %s %s (%s) refused: %s", d.Owner, d.Labels["agent"], d.Labels["task"], d.Method, d.Destination, d.Address, d.Reason)
@@ -646,7 +663,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	}
 	proxy, err := egressProxy()
 	if err != nil {
-		return nil, fmt.Errorf("start sandbox egress: %w", err)
+		return nil, err
 	}
 	grant := meshnet.EgressSessionPolicy{
 		// The run's id; the decision log reports the agent and task too.

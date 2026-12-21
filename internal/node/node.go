@@ -184,6 +184,13 @@ func (a agentConfig) newRuntime(ctx context.Context, dataDir string, env ownerSe
 	if err := agentIsolationError(a); err != nil {
 		return nil, err
 	}
+	// An os agent's runs reach the network only through the node's egress
+	// proxy, so a proxy setting it can't use stops the agent here.
+	if a.isolation() == isolationOS {
+		if _, err := egressProxy(); err != nil {
+			return nil, fmt.Errorf("agent %s can't run at -isolation os: %w", caller.QuotedAgentName(a.effectiveName()), err)
+		}
+	}
 	if a.runsACP() {
 		return newACPRuntime(ctx, a, dataDir, "", env)
 	}
