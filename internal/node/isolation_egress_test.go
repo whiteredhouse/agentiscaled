@@ -167,34 +167,54 @@ func TestAnOSAgentWithABadEgressProxyIsUnavailable(t *testing.T) {
 	}
 }
 
-// The node's egress proxy goes through the proxy its environment names, and
+// The node's egress proxy goes through the proxy its environment names for
+// the runs' destinations, read as Go and curl read it for https, and
 // refuses one it can't use naming the variable, never its value.
 func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
-		t.Setenv(k, "")
-	}
+	vars := []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "REQUEST_METHOD"}
 	for _, c := range []struct {
-		value, want string // want "" for a proxy it starts with
+		what     string
+		env      map[string]string
+		upstream string // the upstream's host, "" for none
+		err      string // "" when the proxy starts
 	}{
-		{"", ""},
-		{"http://proxy.example:3128", ""},
-		{"https://user:secret@proxy.example:3128", "the proxy in HTTPS_PROXY can't be used"},
-		{"http://proxy.example:3128/path?token=secret", "with no path"},
-		{"proxy.example:3128", "HTTPS_PROXY is not a proxy URL"},
+		{"no proxy", nil, "", ""},
+		{"a proxy URL", map[string]string{"HTTPS_PROXY": "http://proxy.example:3128"}, "proxy.example:3128", ""},
+		{"host and port alone, as curl takes it", map[string]string{"HTTPS_PROXY": "proxy.example:3128"}, "proxy.example:3128", ""},
+		{"the lower-case variable first", map[string]string{"https_proxy": "http://lower.example:1", "HTTPS_PROXY": "http://upper.example:1"}, "lower.example:1", ""},
+		{"HTTP_PROXY is not for https", map[string]string{"HTTP_PROXY": "http://proxy.example:3128"}, "", ""},
+		{"every destination exempt", map[string]string{"HTTPS_PROXY": "http://proxy.example:3128", "NO_PROXY": "*"}, "", ""},
+		{"some destinations exempt", map[string]string{"HTTPS_PROXY": "http://proxy.example:3128", "NO_PROXY": "claude.ai,.openai.com"}, "proxy.example:3128", ""},
+		{"a TLS proxy", map[string]string{"HTTPS_PROXY": "https://user:secret@proxy.example:3128"}, "", "the proxy in HTTPS_PROXY can't be used"},
+		{"a proxy with a path", map[string]string{"HTTPS_PROXY": "http://proxy.example:3128/path?token=secret"}, "", "with no path"},
+		{"not a URL", map[string]string{"https_proxy": "http://proxy.example:3128/%zz?token=secret"}, "", "https_proxy is not a proxy URL"},
+		{"no host", map[string]string{"HTTPS_PROXY": "http://"}, "", "HTTPS_PROXY is not a proxy URL"},
 	} {
-		t.Setenv("HTTPS_PROXY", c.value)
-		p, err := startSandboxEgress()
-		if p != nil {
-			_ = p.Close()
-		}
-		switch {
-		case c.want == "" && err != nil:
-			t.Errorf("HTTPS_PROXY=%q: %v", c.value, err)
-		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
-			t.Errorf("HTTPS_PROXY=%q: %v, want %q", c.value, err, c.want)
-		case err != nil && (strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "proxy.example")):
-			t.Errorf("HTTPS_PROXY=%q: error shows the setting: %v", c.value, err)
-		}
+		t.Run(c.what, func(t *testing.T) {
+			for _, k := range vars {
+				t.Setenv(k, c.env[k])
+			}
+			upstream, _, err := sandboxEgressUpstream(sandboxEgressCeiling())
+			switch {
+			case c.err != "":
+			case err == nil && c.upstream == "" && upstream != nil:
+				t.Errorf("upstream %s, want none", upstream.Host)
+			case err == nil && c.upstream != "" && (upstream == nil || upstream.Host != c.upstream):
+				t.Errorf("upstream %v, want %s", upstream, c.upstream)
+			}
+			p, err := startSandboxEgress()
+			if p != nil {
+				_ = p.Close()
+			}
+			switch {
+			case c.err == "" && err != nil:
+				t.Errorf("start: %v", err)
+			case c.err != "" && (err == nil || !strings.Contains(err.Error(), c.err)):
+				t.Errorf("start: %v, want %q", err, c.err)
+			case err != nil && (strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "proxy.example")):
+				t.Errorf("start: the error shows the setting: %v", err)
+			}
+		})
 	}
 }
 

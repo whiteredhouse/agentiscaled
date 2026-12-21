@@ -27,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
+	"golang.org/x/net/http/httpproxy"
 )
 
 // The node's rules for isolated agents, which every path that starts an
@@ -600,19 +601,11 @@ func (e *nodeEgress) close(ctx context.Context) {
 }
 
 // startSandboxEgress starts the node's egress proxy, through the proxy the
-// node's environment names, if any.
+// node's environment names for its runs' destinations, if any.
 func startSandboxEgress() (*meshnet.EgressProxy, error) {
-	var upstream *url.URL
-	var name string
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
-		if v := os.Getenv(k); v != "" {
-			u, err := url.Parse(v)
-			if err != nil || u.Host == "" {
-				return nil, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", k)
-			}
-			upstream, name = u, k
-			break
-		}
+	upstream, name, err := sandboxEgressUpstream(sandboxEgressCeiling())
+	if err != nil {
+		return nil, err
 	}
 	p, err := newSandboxEgressGateway(context.Background(), upstream)
 	// The error names the variable, never its value, which may hold the
@@ -624,6 +617,49 @@ func startSandboxEgress() (*meshnet.EgressProxy, error) {
 		return nil, fmt.Errorf("sandbox egress: %w", err)
 	}
 	return p, nil
+}
+
+// sandboxEgressUpstream is the proxy the node's environment names for
+// hosts, read as Go and curl read it for https: https_proxy or HTTPS_PROXY,
+// which may leave out http://, with no_proxy or NO_PROXY exempting hosts.
+// It is nil when there is none or every host is exempt. The node's proxy
+// has one upstream for every destination, so when only some hosts are
+// exempt it goes through the proxy for all of them, and says so in the log.
+// name is the variable read; an error names it, never its value, which may
+// hold the proxy's credentials.
+func sandboxEgressUpstream(hosts []string) (upstream *url.URL, name string, err error) {
+	name = "HTTPS_PROXY"
+	if os.Getenv("https_proxy") != "" {
+		name = "https_proxy"
+	}
+	// httpproxy takes a value it can't parse as no proxy at all, which
+	// would send the runs around the proxy the owner set: refuse it.
+	if v := os.Getenv(name); v != "" {
+		if !strings.Contains(v, "://") {
+			v = "http://" + v // host:port alone, as curl and Go take it
+		}
+		u, err := url.Parse(v)
+		if err != nil || u.Host == "" {
+			return nil, name, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", name)
+		}
+	}
+	proxyFor := httpproxy.FromEnvironment().ProxyFunc()
+	var exempt []string
+	for _, h := range hosts {
+		u, err := proxyFor(&url.URL{Scheme: "https", Host: strings.TrimPrefix(h, "*.")})
+		if err != nil {
+			return nil, name, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", name)
+		}
+		if u == nil {
+			exempt = append(exempt, h)
+			continue
+		}
+		upstream = u
+	}
+	if upstream != nil && len(exempt) > 0 {
+		log.Printf("sandbox egress: NO_PROXY exempts %s, but runs reach every destination through the proxy in %s", strings.Join(exempt, ", "), name)
+	}
+	return upstream, name, nil
 }
 
 // sandboxEgressCeiling is every runtime's provider hosts: the most any
