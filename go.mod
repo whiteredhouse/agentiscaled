@@ -205,7 +205,7 @@ require (
 
 // agentiscale's fork of Google Agent Mesh v0.4.0, which exports the node
 // package. See AGENTISCALE.md on the fork's agentiscale branch.
-replace github.com/google/agentmesh => github.com/whiteredhouse/agentmesh v0.0.0-20261221144722-409321f85703
+replace github.com/google/agentmesh => github.com/whiteredhouse/agentmesh v0.0.0-20261221151429-98207fd92b82
 
 // agentiscale's fork of the A2A Go SDK v2.9.0, which lets an agent publish
 // task updates outside a request. See AGENTISCALE.md on the fork's
