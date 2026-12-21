@@ -26,7 +26,6 @@ require (
 	cloud.google.com/go/auth v0.24.5 // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
 	cloud.google.com/go/compute/metadata v0.10.0 // indirect
-	code.dny.dev/ssrf v0.3.0 // indirect
 	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 // indirect
 	filippo.io/keygen v1.0.0 // indirect
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.0 // indirect
@@ -206,7 +205,7 @@ require (
 
 // agentiscale's fork of Google Agent Mesh v0.4.0, which exports the node
 // package. See AGENTISCALE.md on the fork's agentiscale branch.
-replace github.com/google/agentmesh => github.com/whiteredhouse/agentmesh v0.0.0-20261221013359-6d6389982559
+replace github.com/google/agentmesh => github.com/whiteredhouse/agentmesh v0.0.0-20261221065400-d6e635edff37
 
 // agentiscale's fork of the A2A Go SDK v2.9.0, which lets an agent publish
 // task updates outside a request. See AGENTISCALE.md on the fork's

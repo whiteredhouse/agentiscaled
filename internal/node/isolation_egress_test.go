@@ -1,7 +1,6 @@
 package node
 
 import (
-	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/agentmesh/api"
-	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/google/agentmesh/sdk/meshnet"
 )
 
 func TestNativeSandboxEgressCeilingUsesExplicitPorts(t *testing.T) {
@@ -49,21 +47,21 @@ func TestNativeSandboxEgressSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = gateway.Close(context.Background()) })
-	prepare := func(runtime string) (meshnode.ProxySession, string) {
+	t.Cleanup(func() { _ = gateway.Close() })
+	prepare := func(runtime string) (*meshnet.EgressSession, string) {
 		t.Helper()
-		session, err := gateway.PrepareProxySession(&api.CreateWrapSessionRequest{EnableProxy: true}, meshnode.ProxySessionPolicy{
-			Run: runtime, Agent: runtime, AllowHosts: isolationManifests[runtime].providerHosts,
+		session, err := gateway.PrepareSession(meshnet.EgressSessionPolicy{
+			Owner: runtime, Labels: map[string]string{"agent": runtime}, AllowHosts: isolationManifests[runtime].providerHosts,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { gateway.RevokeWrapSession(session.ID) })
+		t.Cleanup(func() { gateway.RevokeSession(session.ID) })
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := gateway.BindProxySession(session.ID, ln); err != nil {
+		if err := gateway.BindSession(session.ID, ln); err != nil {
 			t.Fatal(err)
 		}
 		return session, ln.Addr().String()
@@ -107,8 +105,8 @@ func TestNativeSandboxEgressPreparationRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = gateway.Close(context.Background()) })
-	session, err := gateway.PrepareProxySession(&api.CreateWrapSessionRequest{EnableProxy: true}, meshnode.ProxySessionPolicy{})
+	t.Cleanup(func() { _ = gateway.Close() })
+	session, err := gateway.PrepareSession(meshnet.EgressSessionPolicy{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +120,7 @@ func TestNativeSandboxEgressPreparationRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := gateway.BindProxySession(session.ID, ln); err == nil {
+	if err := gateway.BindSession(session.ID, ln); err == nil {
 		t.Fatal("revoked preparation accepted a listener")
 	}
 }
