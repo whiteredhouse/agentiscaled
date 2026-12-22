@@ -813,8 +813,9 @@ where the system has a profile for `/usr/bin/bwrap`, as Ubuntu 26.04 does in
 `/etc/apparmor.d/bwrap-userns-restrict`: with two, AppArmor applies neither.
 Codex on Linux holds the commands it runs in a second sandbox of its own,
 inside the node's; where the system refuses that one, as Ubuntu 26.04's
-profile does, the node's holds them alone, as on macOS. Bubblewrap in a
-container needs [more options](getting-started.md#in-a-container). On macOS
+profile does, the node's holds them alone, as on macOS, and `agent add`,
+`agent set` and the node's log say so. Bubblewrap in a container needs
+[more options](getting-started.md#in-a-container). On macOS
 the sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
 start a sandbox of its own inside it, so the node runs Codex with its own
 sandbox off and holds Codex's commands in the run's.

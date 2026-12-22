@@ -397,6 +397,33 @@ func bothLayerings(t *testing.T, test func(t *testing.T)) {
 	})
 }
 
+// TestOneLayerNote: the owner of an os Codex agent is told why it runs in the
+// node's sandbox alone where the system refuses it one of its own, and
+// nothing is said of an agent for which that changes nothing.
+func TestOneLayerNote(t *testing.T) {
+	t.Cleanup(func() { sandboxCanNest = sandbox.CanNest })
+	for _, c := range []struct {
+		what    string
+		a       agentConfig
+		canNest bool
+		want    bool
+	}{
+		{"codex where it can't", agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}, false, goruntime.GOOS == "linux"},
+		{"codex where it can", agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}, true, false},
+		{"codex at none", agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Isolation: isolationNone}, false, false},
+		{"claude, which starts none", agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true}, false, false},
+	} {
+		sandboxCanNest = func() bool { return c.canNest }
+		note := oneLayerNote(c.a)
+		if (note != "") != c.want {
+			t.Errorf("%s: %q", c.what, note)
+		}
+		if c.want && (!strings.Contains(note, "helper") || !strings.Contains(note, "AppArmor") || !strings.Contains(note, "codex")) {
+			t.Errorf("%s: the note names no agent, reason or CLI: %q", c.what, note)
+		}
+	}
+}
+
 // TestCodexRunsInTheSandbox runs the Codex runtime's turn through the node's
 // sandbox with a fake CLI: its CODEX_HOME is the task's copy, its answer
 // file is in the run's folder, and it can't write its directory or read the

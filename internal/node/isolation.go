@@ -192,22 +192,22 @@ type isolationManifest struct {
 // on this machine. Where it can't, the node's is the only layer, which
 // enforces the whole policy (RT-LVL-2).
 func (m isolationManifest) nested() bool {
-	if !slices.Contains(m.nestedOn, goruntime.GOOS) {
-		return false
-	}
-	if !sandboxCanNest() {
-		oneLayerNote.Do(func() {
-			log.Printf("sandbox: this system lets no sandbox start inside the node's, so agents' commands share the node's")
-		})
-		return false
-	}
-	return true
+	return slices.Contains(m.nestedOn, goruntime.GOOS) && sandboxCanNest()
 }
 
 // sandboxCanNest is sandbox.CanNest; tests replace it.
 var sandboxCanNest = sandbox.CanNest
 
-var oneLayerNote sync.Once
+// oneLayerNote tells the owner of an os agent that its CLI, which keeps a
+// sandbox of its own on this system, can't here, why, and what that changes.
+// It is "" for any other agent.
+func oneLayerNote(a agentConfig) string {
+	m := isolationManifests[a.Runtime]
+	if a.isolation() != isolationOS || !slices.Contains(m.nestedOn, goruntime.GOOS) || m.nested() {
+		return ""
+	}
+	return fmt.Sprintf("Agent %s runs in the node's sandbox alone: this system's AppArmor rules let %s start no second one inside it for the commands it runs. The node's still holds those commands to the agent's policy, but they can read the task's copy of the agent's sign-in.", caller.QuotedAgentName(a.effectiveName()), a.Runtime)
+}
 
 // tokenSignIn is where an os agent's sign-in token is kept and passed
 // (isolationManifest.token).
