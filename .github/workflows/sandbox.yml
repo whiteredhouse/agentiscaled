@@ -98,7 +98,7 @@ jobs:
           available() { "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v < /dev/null > "$RUNNER_TEMP/other.txt" 2>&1; }
           left_out() {
             if [ -f "$ours" ]; then echo "kept"; else echo "left out"; fi
-            if sudo grep '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles; then [ -f "$ours" ]; else [ ! -f "$ours" ]; fi
+            if sudo grep -q '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles; then [ -f "$ours" ]; else [ ! -f "$ours" ]; fi
           }
           # Ubuntu 26.04's own profile would clash with the other by itself.
           system=/etc/apparmor.d/bwrap-userns-restrict disabled=/etc/apparmor.d/disable/bwrap-userns-restrict
@@ -143,6 +143,19 @@ jobs:
           if [ -f "$system" ]; then [ ! -f "$ours" ]; else [ -f "$ours" ]; fi
           available
           exit "$failed"
+      - name: Remove the profile with the package
+        # Also where apparmor_parser can't: the kernel unloads it by its name.
+        run: |
+          ours=/etc/apparmor.d/agentiscale-bwrap
+          for path in /usr/sbin:/usr/bin:/sbin:/bin /usr/bin; do
+            sudo cp packaging/linux/agentiscale-bwrap "$ours"
+            sudo apparmor_parser -r "$ours"
+            sudo grep '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles
+            [ -z "$(sudo env PATH="$path" sh packaging/linux/postremove.sh remove 2>&1 | tee /dev/stderr)" ]
+            [ ! -e "$ours" ]
+            if sudo grep '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles; then exit 1; fi
+          done
+          sudo sh packaging/linux/postinstall.sh configure
       - name: Test (unprivileged runner user)
         run: go test -count=1 -v ./internal/sandbox
       - name: Install the real Codex and Claude Code CLIs

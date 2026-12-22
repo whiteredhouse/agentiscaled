@@ -1040,7 +1040,7 @@ func packageScript(t *testing.T, script, root string) string {
 	// don't.
 	here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
 		"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
-		"/sys/kernel/security/apparmor/profiles", "loaded",
+		"/sys/kernel/security/apparmor/profiles", "loaded", ">/sys/kernel/security/apparmor/.remove", ">remove",
 		"/etc/apparmor.d", "apparmor.d", "/usr/bin/bwrap", "bin/bwrap").Replace(string(text))
 	cmd := exec.Command("/bin/sh", "-c", here)
 	cmd.Dir = root
@@ -1113,7 +1113,8 @@ func TestPackageKeepsWhatWorks(t *testing.T) {
 	} {
 		for _, before := range []bool{false, true} { // the node's is there from before
 			files := map[string]string{"bin/apparmor_parser": parser, "loaded": "",
-				"bin/setpriv": fmt.Sprintf("#!/bin/sh\nif grep -q '^agentiscale-bwrap' loaded; then %v; else %v; fi\n", tc.with, tc.without)}
+				"remove/folder": "",
+				"bin/setpriv":   fmt.Sprintf("#!/bin/sh\nif grep -q '^agentiscale-bwrap' loaded; then %v; else %v; fi\n", tc.with, tc.without)}
 			if tc.noBwrap {
 				files["bin/setpriv"] = "#!/bin/sh\nexit 127\n"
 			} else {
@@ -1157,14 +1158,17 @@ func TestPackageUnloadsItsProfile(t *testing.T) {
 		name   string
 		remove string // what apparmor_parser -R does
 		loaded string // the kernel's list before, "-" for one that can't be read
+		byName bool   // the kernel takes a profile's name to unload
 		out    bool   // known to be unloaded
 	}{
-		{"unloaded", "echo 'bwrap (unconfined)' > loaded", oursLoaded, true},
-		{"never loaded", "exit 254", "bwrap (unconfined)\n", true},
-		{"refused", "exit 1", oursLoaded, false},
-		{"still there", "exit 0", oursLoaded, false},
-		{"unloaded, no list", "exit 0", "-", true},
-		{"refused, no list", "exit 1", "-", false},
+		{"unloaded", "echo 'bwrap (unconfined)' > loaded", oursLoaded, false, true},
+		{"never loaded", "exit 254", "bwrap (unconfined)\n", false, true},
+		{"refused", "exit 1", oursLoaded, false, false},
+		{"still there", "exit 0", oursLoaded, false, false},
+		{"still there, by name too", "exit 1", oursLoaded, true, false},
+		{"unloaded, no list", "exit 0", "-", false, true},
+		{"unloaded by name, no list", "exit 1", "-", true, true},
+		{"refused, no list", "exit 1", "-", false, false},
 	} {
 		for _, script := range []string{"postinstall.sh", "postremove.sh"} {
 			files := map[string]string{
@@ -1177,8 +1181,16 @@ func TestPackageUnloadsItsProfile(t *testing.T) {
 			if tc.loaded == "-" {
 				delete(files, "loaded")
 			}
+			if !tc.byName {
+				files["remove/folder"] = "" // so that it can't be written
+			}
 			root := packageSystem(t, files)
 			out := packageScript(t, script, root)
+			if tc.byName {
+				if name, _ := os.ReadFile(filepath.Join(root, "remove")); string(name) != "agentiscale-bwrap" {
+					t.Errorf("%s, %s: it unloads %q", tc.name, script, name)
+				}
+			}
 			if said := strings.Contains(out, "could not unload"); said == tc.out {
 				t.Errorf("%s, %s: it says %q", tc.name, script, out)
 			}

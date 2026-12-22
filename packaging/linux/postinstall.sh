@@ -20,11 +20,14 @@ starts() {
     /usr/bin/bwrap --unshare-user --unshare-net --ro-bind / / /bin/true >/dev/null 2>&1
 }
 
-# unload takes the node's profile out of the kernel, and fails unless it is
-# known to be out. One that was never loaded is.
+# unload takes the node's profile out of the kernel, by its file or else by
+# its name, and fails unless it is known to be out. One that was never loaded
+# is.
 unload() {
   removed=no
   if command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser -R "$target" 2>/dev/null; then
+    removed=yes
+  elif { printf %s agentiscale-bwrap >/sys/kernel/security/apparmor/.remove; } 2>/dev/null; then
     removed=yes
   fi
   if loaded=$(cat /sys/kernel/security/apparmor/profiles 2>/dev/null); then
