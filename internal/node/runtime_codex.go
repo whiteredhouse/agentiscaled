@@ -499,8 +499,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	switch {
 	case r.policy.OwnerConfig:
 	case req.Sandbox != nil && !req.Sandbox.nested:
-		// The node's sandbox is the only layer (macOS, where a sandboxed
-		// process can start no other): Codex starts none of its own, and
+		// The node's sandbox is the only layer (macOS, and Linux where
+		// AppArmor refuses one inside it, where a sandboxed process can
+		// start no other): Codex starts none of its own, and
 		// its commands share the node's, read-only like the run
 		// (RT-LVL-2, RT-CFG-6).
 		args = append(args, "-c", `sandbox_mode="danger-full-access"`)

@@ -638,6 +638,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	s.id = a.UID
 	if a.isolation() != isolationNone {
 		s.isolation = newAgentIsolation(*a, dataDir, egress)
+		s.isolation.nested() // tells the owner now rather than at the first turn
 	}
 	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime

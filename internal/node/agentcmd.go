@@ -289,6 +289,9 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if note := agentLayerNote(add); note != "" {
+		fmt.Fprintf(out, "\n%s\n", note)
+	}
 	if !live {
 		fmt.Fprintf(out, "\nAgent %q is saved; your network gets it when the node next starts.\n", offer.name)
 		return nil

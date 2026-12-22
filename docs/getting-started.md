@@ -540,6 +540,32 @@ not share a data directory. A node that joins with a workload token takes
 
 The image has no agent runtimes. To offer an agent from the container, build on it
 and install the runtime's CLI, then pass the agent's flags (see `agentiscaled -h`).
+
+An agent at [`-isolation os`](connect-agents.md#isolation-levels), the default without
+your own configuration and the level that takes channel events, runs in a sandbox that
+bubblewrap makes. The image has bubblewrap, but a container's default limits stop it,
+and the node then refuses the level. To allow it, start the container with these options
+too:
+
+```sh
+  --security-opt seccomp=unconfined \
+  --security-opt systempaths=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt no-new-privileges --cap-drop ALL \
+```
+
+The first three let bubblewrap make the namespaces and mounts of the sandbox, and a
+`/proc` of its own. They also take limits off everything else in the container, the node
+included, so use them only for a container that offers agents at `os`; the last line
+takes away what the node never needs. On a host where AppArmor restricts user namespaces
+and has no profile for bubblewrap, such as Ubuntu 24.04, also install the node's
+AppArmor profile on the host, as [Isolation levels](connect-agents.md#isolation-levels)
+describes. The host needs Linux 5.13 or later with Landlock.
+
+Some platforms don't let you set these options. AWS Fargate is one: it takes no
+`dockerSecurityOptions`. An agent there can run at `-isolation none`, and takes no
+channel events.
+
 Check the image with
 `gh attestation verify oci://ghcr.io/whiteredhouse/agentiscaled:<version> -R whiteredhouse/agentiscaled`.
 

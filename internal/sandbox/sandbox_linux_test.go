@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -213,12 +214,24 @@ func TestOtherProcessesHidden(t *testing.T) {
 
 // TestNestedInnerBubblewrap: with Nested the CLI's own bubblewrap works
 // inside. With Landlock file rules (forced here) it does not, because a
-// Landlock domain that handles file access refuses every mount.
+// Landlock domain that handles file access refuses every mount. Where the
+// system's AppArmor profile refuses it (Ubuntu 26.04), CanNest says so.
 func TestNestedInnerBubblewrap(t *testing.T) {
 	f := setup(t)
 	f.p.Nested = true
 	inner := `bwrap --ro-bind / / --dev /dev --unshare-user --unshare-net --unshare-pid sh -c 'echo inner-ok'`
 	out, code := sh(t, f.p, inner)
+	can, err := CanNest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !can {
+		if systemSetting(usernsRestricted) != "1" || code == 0 {
+			t.Fatalf("CanNest is false, and the inner bubblewrap gives %d %s", code, out)
+		}
+		t.Logf("no inner bubblewrap here: %d %s", code, strings.TrimSpace(out))
+		return
+	}
 	if code != 0 || !strings.Contains(out, "inner-ok") {
 		t.Fatalf("inner bubblewrap with Nested: %d %s", code, out)
 	}
@@ -231,6 +244,30 @@ func TestNestedInnerBubblewrap(t *testing.T) {
 }
 
 func unsafePointer(b []byte) unsafe.Pointer { return unsafe.Pointer(&b[0]) }
+
+// TestBwrapRefused: only bubblewrap's own word that the system refuses it
+// counts as a refusal, not a trial that fails some other way.
+func TestBwrapRefused(t *testing.T) {
+	for _, tc := range []struct {
+		script string
+		want   bool
+	}{
+		{"echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; exit 1", true},
+		{"echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1", true},
+		{"echo 'bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.' >&2; exit 1", true},
+		{"echo 'bwrap: Creating new namespace failed: Resource temporarily unavailable' >&2; exit 1", false},
+		{"echo 'bwrap: Creating new namespace failed: No space left on device' >&2; exit 1", false},
+		{"echo 'sh: /usr/bin/bwrap: Permission denied' >&2; exit 126", false},
+		{"echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; kill -9 $$", false},
+		{"exit 1", false},
+		{"exit 0", false},
+	} {
+		out, err := exec.Command("sh", "-c", tc.script).CombinedOutput()
+		if got := bwrapRefused(out, err); got != tc.want {
+			t.Errorf("%s: %v", tc.script, got)
+		}
+	}
+}
 
 // TestNoServiceManagerOutside: the run can't hand work to the user's
 // service manager, which would start it outside the run (RT-LVL-2): the
@@ -952,4 +989,319 @@ func TestPanickingLauncherLeavesNothingUntracked(t *testing.T) {
 		t.Error("the placeholder stayed after Close")
 	}
 	checkJournalEmpty(t, dir)
+}
+
+// Where the sandbox can't start, the message names what to change there: in
+// a container its options, not a setting of the host's the owner can't reach.
+func TestUsernsFix(t *testing.T) {
+	const apparmor, max, clone = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "/proc/sys/user/max_user_namespaces", "/proc/sys/kernel/unprivileged_userns_clone"
+	on := func(profiles ...string) map[string]string {
+		s := map[string]string{apparmor: "1"}
+		for _, p := range profiles {
+			s[p] = "profile"
+		}
+		return s
+	}
+	for _, tc := range []struct {
+		name      string
+		settings  map[string]string
+		bwrap     string // "" for the package's
+		container bool
+		want, not string
+	}{
+		{"container", nil, "", true, "seccomp=unconfined", "AppArmor profile"},
+		{"container on Ubuntu", on(), "", true, "the container's host has one AppArmor profile", "Linux packages"},
+		{"Ubuntu", on(), "", false, "the Linux packages ship it), unless the system has one", "container"},
+		{"Ubuntu with its own profile", on(ubuntuProfile), "", false, "apparmor_parser -r " + ubuntuProfile, "install the node's"},
+		{"Ubuntu with its own profile disabled", on(ubuntuProfile, "/etc/apparmor.d/disable/bwrap-userns-restrict"), "", false, "install the node's", "apparmor_parser"},
+		{"Ubuntu with the node's profile", on(nodeProfile), "", false, "apparmor_parser -r " + nodeProfile, "install the node's"},
+		{"Ubuntu with both", on(nodeProfile, ubuntuProfile), "", false, "sudo rm " + nodeProfile, "install the node's"},
+		{"Ubuntu with another bubblewrap", on(ubuntuProfile), "/usr/local/bin/bwrap", false, "install the bubblewrap package", "container"},
+		{"no namespaces", map[string]string{max: "0", ubuntuProfile: "profile"}, "", false, "user.max_user_namespaces", "AppArmor"},
+		{"no unprivileged namespaces", map[string]string{clone: "0"}, "", false, "kernel.unprivileged_userns_clone", "container"},
+		{"unknown", nil, "", false, "check that bubblewrap", "container"},
+	} {
+		got := usernsFix(func(p string) string { return tc.settings[p] }, cmp.Or(tc.bwrap, packagedBwrap), tc.container)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.not) {
+			t.Errorf("%s: %q", tc.name, got)
+		}
+	}
+}
+
+// packageScript runs a script of the Linux package on the system in root,
+// with stand-ins for the programs in its bin folder, and returns what it says.
+func packageScript(t *testing.T, script, root string) string {
+	t.Helper()
+	out, err := packageCommand(t, script, root).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", script, err, out)
+	}
+	return string(out)
+}
+
+// packageCommand is packageScript's command, not yet run.
+func packageCommand(t *testing.T, script, root string) *exec.Cmd {
+	t.Helper()
+	text, err := os.ReadFile("../../packaging/linux/" + script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Relative paths: root may have a space, which the script's own paths
+	// don't.
+	here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
+		"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
+		`"$kernel/profiles"`, "loaded", `>"$kernel/.remove"`, ">remove",
+		"/sys/kernel/security/apparmor/profiles", "loaded", ">/sys/kernel/security/apparmor/.remove", ">remove",
+		"/etc/apparmor.d", "apparmor.d", "/usr/bin/bwrap", "bin/bwrap").Replace(string(text))
+	cmd := exec.Command("/bin/sh", "-c", here)
+	cmd.Dir = root
+	cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}
+	return cmd
+}
+
+// packageSystem makes a system for packageScript, with the files given.
+func packageSystem(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("restricted", "1\n")
+	write("profile", "ours\n")
+	for name, text := range files {
+		write(name, text)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "apparmor.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// TestPackageKeepsWhatWorks: the Linux package's script, for every way
+// bubblewrap and AppArmor can answer it, installs the node's AppArmor profile
+// for bubblewrap where only it lets bubblewrap start, leaves it out where
+// bubblewrap starts without, and otherwise leaves things as they were, on an
+// upgrade as on a new install.
+func TestPackageKeepsWhatWorks(t *testing.T) {
+	bools := []bool{false, true}
+	for _, before := range bools { // the node's profile is there from before
+		for _, without := range bools { // bubblewrap starts without it
+			for _, with := range bools { // and with it
+				for _, passing := range bools { // each first try fails for a moment
+					for _, loads := range bools { // apparmor_parser loads it
+						for _, unloads := range bools { // and unloads it
+							name := fmt.Sprintf("before=%v,without=%v,with=%v,passing=%v,loads=%v,unloads=%v", before, without, with, passing, loads, unloads)
+							t.Run(name, func(t *testing.T) {
+								t.Parallel()
+								files := map[string]string{
+									"loaded":        "bwrap (unconfined)\n",
+									"remove/folder": "", // the kernel takes no name either
+									"bin/bwrap":     "#!/bin/sh\n",
+									"bin/sleep":     "#!/bin/sh\n",
+									// The list's lines stand for what is loaded.
+									"bin/apparmor_parser": fmt.Sprintf(`#!/bin/sh
+case "$1" in
+-r) %v || exit 1; echo 'agentiscale-bwrap (unconfined)' >> loaded ;;
+-R) grep -q agentiscale-bwrap loaded || exit 254; %v || exit 1; echo 'bwrap (unconfined)' > loaded ;;
+esac
+`, loads, unloads),
+									"bin/setpriv": fmt.Sprintf(`#!/bin/sh
+if %v && [ ! -e tried ]; then : > tried; exit 1; fi
+rm -f tried
+if grep -q agentiscale-bwrap loaded; then %v; else %v; fi
+`, passing, with, without),
+								}
+								if before {
+									files["apparmor.d/agentiscale-bwrap"] = "ours, older\n"
+									files["loaded"] += "agentiscale-bwrap (unconfined)\n"
+								}
+								root := packageSystem(t, files)
+								out := packageScript(t, "postinstall.sh", root)
+								text, _ := os.ReadFile(filepath.Join(root, "apparmor.d/agentiscale-bwrap"))
+								list, err := os.ReadFile(filepath.Join(root, "loaded"))
+								if err != nil {
+									t.Fatal(err)
+								}
+								file, loaded := string(text), strings.Contains(string(list), "agentiscale-bwrap")
+
+								startedBefore := without
+								if before {
+									startedBefore = with
+								}
+								starts := without
+								if loaded {
+									starts = with
+								}
+								if startedBefore && !starts {
+									t.Errorf("bubblewrap started before and doesn't now: %q", out)
+								}
+								if !starts && out == "" {
+									t.Error("bubblewrap doesn't start, and the script says nothing")
+								}
+								if before && !unloads {
+									if file != "ours, older\n" || !loaded {
+										t.Errorf("it could not be unloaded, and the file is %q, loaded %v", file, loaded)
+									}
+									return
+								}
+								want, wantLoaded := "", false
+								switch {
+								case before && !loads: // it might not come back
+									want, wantLoaded = "ours, older\n", true
+								case without:
+								case with && loads:
+									want, wantLoaded = "ours\n", true
+								case before:
+									want, wantLoaded = "ours, older\n", true
+								default:
+									wantLoaded = loads && !unloads
+								}
+								if file != want || loaded != wantLoaded {
+									t.Errorf("the file is %q, loaded %v; want %q, %v", file, loaded, want, wantLoaded)
+								}
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestPackageInterrupted: an install that is stopped while it tries
+// bubblewrap leaves the node's profile, and its file, as they were.
+func TestPackageInterrupted(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		for _, at := range []int{1, 2} { // without the profile, and with it
+			files := map[string]string{
+				"loaded": "bwrap (unconfined)\n", "bin/bwrap": "#!/bin/sh\n", "bin/setpriv": "#!/bin/sh\nexit 1\n",
+				"bin/apparmor_parser": "#!/bin/sh\ncase \"$1\" in\n-r) echo 'agentiscale-bwrap (unconfined)' >> loaded ;;\n-R) echo 'bwrap (unconfined)' > loaded ;;\nesac\n",
+				// Between the two tries of each, in the script's own shell.
+				"bin/sleep": fmt.Sprintf("#!/bin/sh\necho >> tries\nif [ $(grep -c '' tries) = %d ]; then cp loaded then; kill -TERM $PPID; fi\n", at),
+			}
+			if before {
+				files["apparmor.d/agentiscale-bwrap"] = "ours, older\n"
+				files["loaded"] += "agentiscale-bwrap (unconfined)\n"
+			}
+			root := packageSystem(t, files)
+			out, err := packageCommand(t, "postinstall.sh", root).CombinedOutput()
+			if err == nil {
+				t.Errorf("ours before %v, stopped at %d: the script succeeds: %s", before, at, out)
+			}
+			read := func(name string) string {
+				b, _ := os.ReadFile(filepath.Join(root, name))
+				return string(b)
+			}
+			if in := strings.Contains(read("then"), "agentiscale-bwrap"); in != (at == 2) {
+				t.Errorf("ours before %v, stopped at %d: it was loaded then: %v", before, at, in)
+			}
+			if in := strings.Contains(read("loaded"), "agentiscale-bwrap"); in != before {
+				t.Errorf("ours before %v, stopped at %d: it is loaded: %v", before, at, in)
+			}
+			if got := read("apparmor.d/agentiscale-bwrap"); got != files["apparmor.d/agentiscale-bwrap"] {
+				t.Errorf("ours before %v, stopped at %d: the file is %q", before, at, got)
+			}
+		}
+	}
+}
+
+// TestPackageWithNothingToTry: where bubblewrap can't be started, as before
+// it is installed or while an image is built, the script goes by the profile
+// Ubuntu ships.
+func TestPackageWithNothingToTry(t *testing.T) {
+	const ubuntus = "apparmor.d/bwrap-userns-restrict"
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		keeps bool
+	}{
+		{"no other", nil, true},
+		{"Ubuntu's", map[string]string{ubuntus: "theirs"}, false},
+		{"Ubuntu's disabled", map[string]string{ubuntus: "theirs", "apparmor.d/disable/bwrap-userns-restrict": "theirs"}, true},
+		{"Ubuntu's left behind", map[string]string{ubuntus + ".dpkg-old": "theirs"}, true},
+	} {
+		for _, image := range []bool{false, true} { // while an image is built, without the kernel's list
+			for _, before := range []bool{false, true} {
+				files := map[string]string{
+					"loaded":              "",
+					"bin/apparmor_parser": "#!/bin/sh\ncase \"$1\" in -r) echo 'agentiscale-bwrap (unconfined)' > loaded ;; -R) : > loaded ;; esac\n",
+					"bin/setpriv":         "#!/bin/sh\nexit 1\n",
+				}
+				if before {
+					files["apparmor.d/agentiscale-bwrap"] = "ours, older\n"
+				}
+				if image {
+					delete(files, "loaded")
+					files["bin/apparmor_parser"] = "#!/bin/sh\nexit 1\n"
+					files["bin/bwrap"] = "#!/bin/sh\n"
+				}
+				for name, text := range tc.files {
+					files[name] = text
+				}
+				root := packageSystem(t, files)
+				out := packageScript(t, "postinstall.sh", root)
+				text, _ := os.ReadFile(filepath.Join(root, "apparmor.d/agentiscale-bwrap"))
+				if kept := string(text) == "ours\n"; kept != tc.keeps || !kept && len(text) > 0 {
+					t.Errorf("%s, image %v, ours before %v: the file is %q", tc.name, image, before, text)
+				}
+				if said := strings.Contains(out, "could not load"); said != (image && tc.keeps) {
+					t.Errorf("%s, image %v, ours before %v: it says %q", tc.name, image, before, out)
+				}
+			}
+		}
+	}
+}
+
+// TestPackageRemovesItsProfile: removing the package removes the node's
+// profile, and says how to finish where it stays loaded.
+func TestPackageRemovesItsProfile(t *testing.T) {
+	const loaded = "bwrap (unconfined)\nagentiscale-bwrap (unconfined)\n"
+	for _, tc := range []struct {
+		name   string
+		remove string // what apparmor_parser -R does
+		loaded string // the kernel's list before, "-" for one that can't be read
+		byName bool   // the kernel takes a profile's name to unload
+		out    bool   // known to be unloaded
+	}{
+		{"unloaded", "echo 'bwrap (unconfined)' > loaded", loaded, false, true},
+		{"never loaded", "exit 254", "bwrap (unconfined)\n", false, true},
+		{"refused", "exit 1", loaded, false, false},
+		{"still there", "exit 0", loaded, false, false},
+		{"still there, by name too", "exit 1", loaded, true, false},
+		{"unloaded, no list", "exit 0", "-", false, true},
+		{"unloaded by name, no list", "exit 1", "-", true, true},
+		{"refused, no list", "exit 1", "-", false, false},
+	} {
+		files := map[string]string{
+			"apparmor.d/agentiscale-bwrap": "ours\n",
+			"loaded":                       tc.loaded,
+			"bin/apparmor_parser":          "#!/bin/sh\n" + tc.remove + "\n",
+		}
+		if tc.loaded == "-" {
+			delete(files, "loaded")
+		}
+		if !tc.byName {
+			files["remove/folder"] = "" // so that it can't be written
+		}
+		root := packageSystem(t, files)
+		out := packageScript(t, "postremove.sh", root)
+		if tc.byName {
+			if name, _ := os.ReadFile(filepath.Join(root, "remove")); string(name) != "agentiscale-bwrap" {
+				t.Errorf("%s: it unloads %q", tc.name, name)
+			}
+		}
+		if said := strings.Contains(out, "could not unload"); said == tc.out {
+			t.Errorf("%s: it says %q", tc.name, out)
+		}
+		if _, err := os.Stat(filepath.Join(root, "apparmor.d/agentiscale-bwrap")); err == nil {
+			t.Errorf("%s: the file is still there", tc.name)
+		}
+	}
 }

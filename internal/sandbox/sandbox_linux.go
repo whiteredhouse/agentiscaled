@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -170,7 +171,8 @@ func Available() error {
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		return &Unavailable{Reason: "no seccomp filter for " + runtime.GOARCH}
 	}
-	if _, err := bwrapPath(); err != nil {
+	bwrap, err := bwrapPath()
+	if err != nil {
 		return err
 	}
 	if landlockABI() < 1 {
@@ -194,33 +196,140 @@ func Available() error {
 	if out, err := r.CombinedOutput(cmd); err != nil {
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
-			Fix:    usernsFix(),
+			Fix:    usernsFix(systemSetting, bwrap, inContainer()),
 		}
 	}
 	return nil
 }
 
-// usernsFix names the setting that most likely stops bubblewrap making a
-// user namespace.
-func usernsFix() string {
-	read := func(p string) string {
-		b, _ := os.ReadFile(p)
-		return strings.TrimSpace(string(b))
+// CanNest says whether a program in a run with Policy.Nested can start
+// bubblewrap of its own there. Where AppArmor restricts user namespaces, the
+// system's profile for bubblewrap may allow the node's and refuse one inside
+// it, as Ubuntu 26.04's does; a trial run says so. Elsewhere it can wherever
+// a run starts (Available). It answers false only where the system refuses
+// the inner one while the run itself starts; a trial that fails any other
+// way, as on a machine short of memory, is an error and says neither.
+func CanNest() (bool, error) {
+	if systemSetting(usernsRestricted) != "1" {
+		return true, nil
+	}
+	bwrap, err := bwrapPath()
+	if err != nil {
+		return false, err
+	}
+	out, err := nestedTrial(bwrap, "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "/bin/true")
+	if err == nil {
+		return true, nil
+	}
+	if !bwrapRefused(out, err) {
+		return false, fmt.Errorf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out)))
+	}
+	// The run's own bubblewrap says the same where it is the one refused.
+	if out, err := nestedTrial("/bin/true"); err != nil {
+		return false, fmt.Errorf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out)))
+	}
+	return false, nil
+}
+
+// nestedTrial runs args in a sandbox of no agent's, with Policy.Nested.
+func nestedTrial(args ...string) ([]byte, error) {
+	r, err := (&Policy{Nested: true}).prepare()
+	if err != nil {
+		return nil, err
+	}
+	r.holdsNothing = true
+	defer r.Close()
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, args...)
+	if err != nil {
+		return nil, err
+	}
+	return r.CombinedOutput(cmd)
+}
+
+// bwrapRefused says whether bubblewrap ended by itself, for want of a
+// permission: out is what it wrote and err how it ended.
+func bwrapRefused(out []byte, err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.Exited() && bwrapDenied.Match(out)
+}
+
+// bwrapDenied matches bubblewrap's messages for a system call refused with
+// EPERM or EACCES.
+var bwrapDenied = regexp.MustCompile(`(?m)^bwrap: (No permissions to |.*: (Operation not permitted|Permission denied)$)`)
+
+// usernsRestricted is 1 where AppArmor gives user namespaces no capabilities
+// unless a program's profile allows them.
+const usernsRestricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+
+// containerFix is what lets bubblewrap make its sandbox in a container, whose
+// default limits refuse it user namespaces, mounts and a /proc of its own.
+const containerFix = "a container's default limits stop bubblewrap; start this one with --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined (see \"In a container\" in the node's Get started guide)"
+
+// inContainer says whether this process runs in a container, as Docker,
+// Podman and Kubernetes mark them.
+func inContainer() bool {
+	for _, p := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
+}
+
+// nodeProfile is the node's AppArmor profile for bubblewrap, where the Linux
+// packages install it, and ubuntuProfile the one Ubuntu 26.04 ships.
+const (
+	nodeProfile   = "/etc/apparmor.d/agentiscale-bwrap"
+	ubuntuProfile = "/etc/apparmor.d/bwrap-userns-restrict"
+)
+
+// usernsFix names what most likely stops bubblewrap making its sandbox. read
+// gives a system setting's file, bwrap is the bubblewrap the node uses, and
+// container says that this is one (inContainer).
+func usernsFix(read func(path string) string, bwrap string, container bool) string {
+	apparmor := read(usernsRestricted) == "1"
+	ours := read(nodeProfile) != ""
+	ubuntus := read(ubuntuProfile) != "" && read("/etc/apparmor.d/disable/bwrap-userns-restrict") == ""
+	load := func(profile string) string {
+		return "AppArmor refuses user namespaces to programs without a profile, and " + profile + " is there for bubblewrap; load it with 'sudo apparmor_parser -r " + profile + "'. If it is loaded, 'sudo journalctl -k --grep apparmor' shows what is refused, as where the system has another profile for bubblewrap: with two, AppArmor may apply neither"
 	}
 	switch {
-	case read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1":
-		return "AppArmor refuses user namespaces to programs without a profile; install the node's AppArmor profile for /usr/bin/bwrap (the Linux packages ship it)"
+	case !container && apparmor && ours && ubuntus:
+		// As after an upgrade of Ubuntu.
+		return "the system has its own AppArmor profile for bubblewrap (" + ubuntuProfile + "), and the node's clashes with it; remove the node's with 'sudo apparmor_parser -R " + nodeProfile + " && sudo rm " + nodeProfile + "'"
+	case !container && apparmor && bwrap == packagedBwrap && ubuntus:
+		return load(ubuntuProfile)
+	case !container && apparmor && bwrap == packagedBwrap && ours:
+		return load(nodeProfile)
+	case container && apparmor:
+		return containerFix + ", and make sure the container's host has one AppArmor profile for /usr/bin/bwrap, its own or the node's"
+	case container:
+		return containerFix
+	case apparmor && bwrap != packagedBwrap:
+		return "AppArmor refuses user namespaces to programs without a profile, and has none for " + bwrap + "; install the bubblewrap package, whose " + packagedBwrap + " the node uses first, and the node's AppArmor profile for it (the Linux packages ship it)"
+	case apparmor:
+		return "AppArmor refuses user namespaces to programs without a profile; install the node's AppArmor profile for /usr/bin/bwrap (the Linux packages ship it), unless the system has one for it: with two, AppArmor may apply neither"
 	case read("/proc/sys/user/max_user_namespaces") == "0":
 		return "user namespaces are off; set the user.max_user_namespaces sysctl above 0"
 	case read("/proc/sys/kernel/unprivileged_userns_clone") == "0":
 		return "unprivileged user namespaces are off; set the kernel.unprivileged_userns_clone sysctl to 1"
 	}
-	return "check that bubblewrap can make user namespaces here (it can't in most unprivileged containers)"
+	return "check that bubblewrap can make user namespaces here"
 }
+
+// systemSetting reads the setting at path, or "" where there is none.
+func systemSetting(path string) string {
+	b, _ := os.ReadFile(path)
+	return strings.TrimSpace(string(b))
+}
+
+// packagedBwrap is the bubblewrap of the system's package, which the node's
+// AppArmor profile is for.
+const packagedBwrap = "/usr/bin/bwrap"
 
 func bwrapPath() (string, error) {
 	// A fixed path, as Codex does: a bwrap earlier in PATH is not trusted.
-	for _, p := range []string{"/usr/bin/bwrap", "/usr/local/bin/bwrap"} {
+	for _, p := range []string{packagedBwrap, "/usr/local/bin/bwrap"} {
 		if _, err := os.Stat(p); err == nil {
 			return p, nil
 		}
