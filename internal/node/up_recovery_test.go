@@ -295,3 +295,61 @@ func TestUpStoppedAfterStartKeepsTheNewNode(t *testing.T) {
 		t.Fatalf("rolled back the started node: running=%v starts=%d settings=%+v", supervisor.running, supervisor.starts, got)
 	}
 }
+
+// A saved agent that can't start doesn't keep the node, and so its other
+// agents, from starting with up: it is left as saved, and up says why. A
+// name no node can serve still fails up before the working node stops.
+func TestUpStartsTheNodeBesideAnAgentThatCantStart(t *testing.T) {
+	dir, saved := seededUpSettings(t)
+	command := filepath.Join(t.TempDir(), "codex")
+	write(t, command, "#!/bin/sh\necho codex-cli-test\n")
+	if err := os.Chmod(command, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	write(t, filepath.Join(home, "auth.json"), "{}")
+	broken := agentConfig{Runtime: "codex", Name: "broken", ID: "broken", UID: "u-broken", Command: command, Dir: filepath.Join(t.TempDir(), "gone")}
+	held := agentConfig{Runtime: "agy", Name: "held", ID: "held", UID: "u-held", Command: command, Dir: t.TempDir(), OwnConfig: true}
+	good := agentConfig{Runtime: "codex", Name: "good", ID: "good", UID: "u-good", Command: command, Dir: t.TempDir(), Env: []string{"CODEX_HOME=" + home}}
+	saved.Agents = []agentConfig{broken, held, good}
+	writeSettings(t, dir, saved)
+	supervisor := installTestSupervisor(t, dir, true)
+
+	// No node runs here to wait for: up stops once it has started the service.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	run := commandRunner
+	commandRunner = func(c context.Context, command string, args ...string) ([]byte, error) {
+		b, err := run(c, command, args...)
+		if supervisor.starts == 1 {
+			cancel()
+		}
+		return b, err
+	}
+	var out bytes.Buffer
+	if err := RunUp(ctx, []string{"-y", "-clients", "none"}, &out); !errors.Is(err, context.Canceled) {
+		t.Fatalf("up: %v\n%s", err, &out)
+	}
+	for _, want := range []string{"Agent broken has a problem", "is not a directory", "Agent held has a problem", "can't run at -isolation os"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, &out)
+		}
+	}
+	if strings.Contains(out.String(), "Agent good") {
+		t.Errorf("the working agent was reported:\n%s", &out)
+	}
+	if !supervisor.running || supervisor.starts != 1 {
+		t.Fatalf("running %v after %d starts", supervisor.running, supervisor.starts)
+	}
+	if got, err := loadSettings(dir); err != nil || !reflect.DeepEqual(got.Agents, saved.Agents) {
+		t.Fatalf("saved agents %+v, %v", got.Agents, err)
+	}
+
+	saved.Agents = []agentConfig{good, {Runtime: "codex", Name: "Bad Name", ID: "bad", UID: "u-bad", Command: command, Dir: t.TempDir()}}
+	writeSettings(t, dir, saved)
+	supervisor.stops = 0
+	if err := RunUp(t.Context(), []string{"-y", "-clients", "none"}, io.Discard); err == nil || !strings.Contains(err.Error(), "agent name") || supervisor.stops != 0 {
+		t.Fatalf("a name no node can serve: %v, %d stops", err, supervisor.stops)
+	}
+}

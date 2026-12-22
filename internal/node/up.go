@@ -351,9 +351,14 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		c.listen = "/ip4/0.0.0.0/udp/0/quic-v1,/ip4/0.0.0.0/tcp/0"
 	}
 	for i := range c.agents {
-		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
+		if err := checkKeptAgent(ctx, &c.agents[i], c.dataDir, !*noService, out); err != nil {
 			return err
 		}
+	}
+	// What the node would refuse to start with is refused before anything
+	// else is asked or done.
+	if err := agentsTogether(c.agents, c.dataDir); err != nil {
+		return err
 	}
 	if err := checkClients(*clients); err != nil {
 		return err
@@ -547,6 +552,31 @@ func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, servic
 		return err
 	}
 	return checkAgent(ctx, a, dataDir, service, a.ownerVars(pinned))
+}
+
+// checkKeptAgent is checkSavedAgent for a saved agent that `up` starts the
+// node with. One that can't start is no reason to keep the node down, which
+// starts it unavailable and its other agents as usual (newAgents): it is
+// left as saved, and out says why. It fails only for what stops the node
+// from starting at all: a name it can't serve, or an agent.env it can't read.
+func checkKeptAgent(ctx context.Context, a *agentConfig, dataDir string, service bool, out io.Writer) error {
+	checked := *a
+	err := checkSavedAgent(ctx, &checked, dataDir, service)
+	if err == nil {
+		*a = checked
+		return nil
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	if nameErr := agentNameError(a.effectiveName()); nameErr != nil {
+		return nameErr
+	}
+	if _, pinErr := agentPins(*a, dataDir); pinErr != nil {
+		return pinErr
+	}
+	fmt.Fprintf(out, "Agent %s has a problem, and its tasks will fail until it is fixed and the node restarted; the node's other agents are not affected: %v\n", caller.ShownAgentName(a.effectiveName()), err)
+	return nil
 }
 
 // addAgent checks a new or changed agent, with the owner's configuration as
