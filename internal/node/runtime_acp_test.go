@@ -491,7 +491,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 			go func() {
 				switch entry {
 				case "node startup":
-					_, err := newAgents(ctx, &c)
+					_, err := newAgents(ctx, &c, testEgress(t))
 					done <- err
 				case "agent add":
 					done <- addAgent(ctx, &c, a, false, false, agentNew)

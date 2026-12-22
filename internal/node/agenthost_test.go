@@ -73,7 +73,7 @@ func hostNode(t *testing.T) (h *agentHost, reg *fakeRegistry, def string) {
 	}
 	writeSettings(t, def, s)
 	c := config{dataDir: def, agents: slices.Clone(s.Agents)}
-	agents, err := newAgents(t.Context(), &c)
+	agents, err := newAgents(t.Context(), &c, testEgress(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1545,7 +1545,7 @@ func TestAnAgentThatCantStartLeavesTheOthers(t *testing.T) {
 		{Runtime: "codex", Name: "one", ID: "one", Dir: t.TempDir(), Command: command, Env: env},
 		{Runtime: "codex", Name: "gone", ID: "gone", Dir: t.TempDir(), Command: filepath.Join(t.TempDir(), "codex"), Env: env},
 	}}
-	agents, err := newAgents(t.Context(), &c)
+	agents, err := newAgents(t.Context(), &c, testEgress(t))
 	if err != nil {
 		t.Fatalf("one agent that can't start stopped the node: %v", err)
 	}

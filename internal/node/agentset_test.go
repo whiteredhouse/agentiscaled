@@ -525,7 +525,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 		{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command},
 		{Runtime: "codex", Name: "own", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + own}},
 	}}
-	agents, err := newAgents(t.Context(), c)
+	agents, err := newAgents(t.Context(), c, testEgress(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.agents = []agentConfig{{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + nodeHome}}}
-	if agents, err = newAgents(t.Context(), c); err != nil {
+	if agents, err = newAgents(t.Context(), c, testEgress(t)); err != nil {
 		t.Fatal(err)
 	}
 	if r := agents[0].svc.rt.(*codexRuntime); r.home != own || codexHomeOfRun(r) != own {
@@ -562,7 +562,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.agents = []agentConfig{*parsedAgent(t, agent)}
-	if agents, err = newAgents(t.Context(), c); err != nil {
+	if agents, err = newAgents(t.Context(), c, testEgress(t)); err != nil {
 		t.Fatal(err)
 	}
 	if r := agents[0].svc.rt.(*codexRuntime); r.home != nodeHome || codexHomeOfRun(r) != nodeHome {
@@ -1014,7 +1014,7 @@ func TestGrokACP(t *testing.T) {
 		t.Fatalf("list: %v\n%s", err, out)
 	}
 	saved := s.Agents[0]
-	if _, err := newAgent(ctx, &saved, def, nil); err != nil {
+	if _, err := newAgent(ctx, &saved, def, nil, testEgress(t)); err != nil {
 		t.Fatalf("start the saved agent: %v", err)
 	}
 	// -command replaces Grok Build's line.

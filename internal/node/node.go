@@ -488,7 +488,7 @@ func agentsTogether(agents []agentConfig, dataDir string) error {
 
 // newAgents checks the agents' configuration before the node starts: each
 // callable service needs a runtime that can run and a name of its own.
-func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
+func newAgents(ctx context.Context, c *config, egress *nodeEgress) ([]*hostedAgent, error) {
 	if len(c.agents) == 0 {
 		return nil, nil
 	}
@@ -512,7 +512,7 @@ func newAgents(ctx context.Context, c *config) ([]*hostedAgent, error) {
 	}
 	var agents []*hostedAgent
 	for i := range c.agents {
-		svc, err := newAgent(ctx, &c.agents[i], c.dataDir, pinned)
+		svc, err := newAgent(ctx, &c.agents[i], c.dataDir, pinned, egress)
 		if err != nil && ctx.Err() != nil {
 			return nil, err // the node is stopping, not the agent failing
 		}
@@ -571,7 +571,9 @@ func unavailableError(why error) error {
 // run. The node's environment is set up already (newAgents); the runtime
 // is made with the agent's own owner configuration, pinned's over the one
 // saved with it (ownerVars).
-func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[string]string) (*agentService, error) {
+// newAgent makes agent a's service; an os agent's runs reach the network
+// through egress, the node's egress proxy.
+func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[string]string, egress *nodeEgress) (*agentService, error) {
 	if _, ok := runtimes[a.Runtime]; !ok {
 		return nil, fmt.Errorf("agent %s: unknown runtime %q (have %s)", caller.ShownAgentName(a.Name), a.Runtime, strings.Join(runtimeNames(), ", "))
 	}
@@ -594,6 +596,15 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	a.Dir = dir
+	// An os agent's runs reach the network only through the node's egress
+	// proxy. Starting it with the agent makes a setting it can't use stop
+	// the agent here, before its CLI runs, rather than fail each turn. An
+	// agent the node can't hold at os at all is refused by newRuntime.
+	if a.isolation() == isolationOS && checkIsolation(*a) == nil {
+		if _, err := egress.proxy(); err != nil {
+			return nil, fmt.Errorf("agent %s can't run at -isolation os: %w", caller.QuotedAgentName(a.Name), err)
+		}
+	}
 	rt, err := a.newRuntime(ctx, dataDir, a.ownerVars(pinned))
 	if err != nil {
 		return nil, fmt.Errorf("agent %s: %w", a.Name, err)
@@ -620,7 +631,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	}
 	s.id = a.UID
 	if a.isolation() != isolationNone {
-		s.isolation = newAgentIsolation(*a, dataDir)
+		s.isolation = newAgentIsolation(*a, dataDir, egress)
 	}
 	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime
@@ -707,7 +718,15 @@ func run(ctx context.Context, c config) error {
 
 	// The agents as saved, which a reload compares with (agentHost).
 	savedAgents := slices.Clone(c.agents)
-	agents, err := newAgents(ctx, &c)
+	// The node's own egress proxy, for its os agents' runs. Stopping the
+	// agents closes it; this covers a start that fails before they run.
+	egress := newNodeEgress()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		egress.close(ctx)
+	}()
+	agents, err := newAgents(ctx, &c, egress)
 	if err != nil {
 		return err
 	}
@@ -822,7 +841,7 @@ func run(ctx context.Context, c config) error {
 		if err != nil {
 			return fmt.Errorf("start the agents' GitHub reads API: %w", err)
 		}
-		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, registry: node, network: network, github: github, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
+		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, egress: egress, registry: node, network: network, github: github, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
 		host.started = func(ctx context.Context, a *hostedAgent) {
 			// Each agent's skills are read on their own, first right
 			// away, so that a slow directory never holds up the node or
@@ -850,6 +869,11 @@ func run(ctx context.Context, c config) error {
 			// the tasks it sent to other agents, which would go on
 			// working for no one.
 			network.settle(ctx)
+			// The runs are over: closing the egress proxy delivers the
+			// refusals it still holds to the log before the node exits.
+			egressCtx, cancelEgress := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancelEgress()
+			egress.close(egressCtx)
 		})
 		defer stopAgents()
 		if err := host.start(agents, savedAgents); err != nil {

@@ -23,10 +23,11 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/google/agentmesh/sdk/meshnet"
 	"github.com/google/uuid"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
-	"github.com/whiteredhouse/agentiscaled/internal/egress"
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
+	"golang.org/x/net/http/httpproxy"
 )
 
 // The node's rules for isolated agents, which every path that starts an
@@ -85,7 +86,7 @@ const (
 	isolationNone = "none"
 	// isolationOS runs the agent's whole CLI, and everything it starts, in
 	// a sandbox the node makes for each run (internal/sandbox), reaching
-	// the network only through the node's proxy (internal/egress).
+	// the network only through the native Agent Mesh gateway proxy.
 	isolationOS = "os"
 	// isolationVM runs each agent in a microVM of its own.
 	isolationVM = "vm"
@@ -290,6 +291,9 @@ type agentIsolation struct {
 	// forwards are more of the node's loopback addresses its runs reach,
 	// for tests: a stand-in model.
 	forwards []string
+	// egress is the node's egress proxy, which the agent's runs reach the
+	// network through.
+	egress *nodeEgress
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
@@ -349,7 +353,7 @@ func sandboxOwned(dataDir string) error {
 // that isn't the node: the command asks the node for it.
 var errChecksInNode = errors.New("an os agent's CLI runs only in the node's sandbox, which only the running node prepares")
 
-func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
+func newAgentIsolation(a agentConfig, dataDir string, egress *nodeEgress) *agentIsolation {
 	state := agentStateDir(dataDir, a.stateKey())
 	iso := &agentIsolation{
 		agent:    a,
@@ -357,6 +361,7 @@ func newAgentIsolation(a agentConfig, dataDir string) *agentIsolation {
 		dataDir:  dataDir,
 		profile:  agentProfileDir(dataDir, a.stateKey()),
 		tasks:    filepath.Join(state, "tasks"),
+		egress:   egress,
 		states:   map[a2a.TaskID]string{},
 	}
 	return iso
@@ -522,8 +527,10 @@ func openNoFollow(path string) (*os.File, error) {
 // its run's processes with command, and gives the run the node's servers
 // at the addresses url gives.
 type runSandbox struct {
-	run      *sandbox.Run
-	endpoint *egress.Endpoint
+	run          *sandbox.Run
+	egress       *meshnet.EgressProxy
+	proxySession *meshnet.EgressSession
+	stopEgress   func() bool
 	// tmp is the run's temporary folder, state the task's state.
 	tmp, state string
 	exe        string
@@ -534,24 +541,157 @@ type runSandbox struct {
 	nested bool
 }
 
-// egressProxy is the node's one proxy, which every run's endpoint shares.
-var egressProxy = sync.OnceValue(func() *egress.Proxy {
-	p := &egress.Proxy{Log: func(d egress.Decision) {
-		if !d.Allowed {
-			log.Printf("egress: %s", d)
+// nodeEgress is one node's native Agent Mesh egress proxy, which its os
+// agents' runs reach the network through. The node that makes it owns it:
+// the proxy starts the first time an os agent needs it, which is when the
+// node starts that agent (newAgent), so a proxy setting it can't use leaves
+// the agent unavailable with why rather than failing each of its turns;
+// and it closes when the node stops its agents. Nothing else shares it.
+type nodeEgress struct {
+	// start is startSandboxEgress; tests replace it.
+	start func() (*meshnet.EgressProxy, error)
+
+	mu      sync.Mutex
+	started bool
+	closed  bool
+	p       *meshnet.EgressProxy
+	err     error
+}
+
+// errEgressStopped refuses a run once its node has stopped its agents.
+var errEgressStopped = errors.New("sandbox egress: the node is stopping")
+
+func newNodeEgress() *nodeEgress {
+	return &nodeEgress{start: startSandboxEgress}
+}
+
+// proxy is the node's egress proxy, started on the first call. A start
+// that fails fails every call, with the same error, for the node's life:
+// the setting it read does not change until the node starts again.
+func (e *nodeEgress) proxy() (*meshnet.EgressProxy, error) {
+	if e == nil {
+		return nil, errors.New("sandbox egress: no node runs this agent")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, errEgressStopped
+	}
+	if !e.started {
+		e.started = true
+		e.p, e.err = e.start()
+	}
+	return e.p, e.err
+}
+
+// close revokes every run's egress session and waits, up to ctx, until each
+// refusal still queued has reached the node's log. Later calls of proxy
+// fail with errEgressStopped.
+func (e *nodeEgress) close(ctx context.Context) {
+	e.mu.Lock()
+	e.closed = true
+	p := e.p
+	e.mu.Unlock()
+	if p == nil {
+		return
+	}
+	if err := p.Shutdown(ctx); err != nil {
+		log.Printf("sandbox egress: stopping: %v; the log may miss its last refusals", err)
+	}
+}
+
+// startSandboxEgress starts the node's egress proxy, through the proxy the
+// node's environment names for its runs' destinations, if any.
+func startSandboxEgress() (*meshnet.EgressProxy, error) {
+	upstream, name, err := sandboxEgressUpstream(sandboxEgressCeiling())
+	if err != nil {
+		return nil, err
+	}
+	p, err := newSandboxEgressGateway(context.Background(), upstream)
+	// The error names the variable, never its value, which may hold the
+	// proxy's credentials: it is shown wherever the agent's availability is.
+	if err != nil && upstream != nil {
+		return nil, fmt.Errorf("sandbox egress: the proxy in %s can't be used: %w", name, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("sandbox egress: %w", err)
+	}
+	return p, nil
+}
+
+// sandboxEgressUpstream is the proxy the node's environment names for
+// hosts, read as Go and curl read it for https: https_proxy or HTTPS_PROXY,
+// which may leave out http://, with no_proxy or NO_PROXY exempting hosts.
+// It is nil when there is none or every host is exempt. The node's proxy
+// has one upstream for every destination, so when only some hosts are
+// exempt it goes through the proxy for all of them, and says so in the log.
+// name is the variable read; an error names it, never its value, which may
+// hold the proxy's credentials.
+func sandboxEgressUpstream(hosts []string) (upstream *url.URL, name string, err error) {
+	name = "HTTPS_PROXY"
+	if os.Getenv("https_proxy") != "" {
+		name = "https_proxy"
+	}
+	// httpproxy takes a value it can't parse as no proxy at all, which
+	// would send the runs around the proxy the owner set: refuse it.
+	if v := os.Getenv(name); v != "" {
+		if !strings.Contains(v, "://") {
+			v = "http://" + v // host:port alone, as curl and Go take it
 		}
-	}}
-	// The node's own way out, when it has one.
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
-		if v := os.Getenv(k); v != "" {
-			if u, err := url.Parse(v); err == nil && u.Host != "" {
-				p.Upstream = u
-				break
-			}
+		u, err := url.Parse(v)
+		if err != nil || u.Host == "" {
+			return nil, name, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", name)
 		}
 	}
-	return p
-})
+	proxyFor := httpproxy.FromEnvironment().ProxyFunc()
+	var exempt []string
+	for _, h := range hosts {
+		u, err := proxyFor(&url.URL{Scheme: "https", Host: strings.TrimPrefix(h, "*.")})
+		if err != nil {
+			return nil, name, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", name)
+		}
+		if u == nil {
+			exempt = append(exempt, h)
+			continue
+		}
+		upstream = u
+	}
+	if upstream != nil && len(exempt) > 0 {
+		log.Printf("sandbox egress: NO_PROXY exempts %s, but runs reach every destination through the proxy in %s", strings.Join(exempt, ", "), name)
+	}
+	return upstream, name, nil
+}
+
+// sandboxEgressCeiling is every runtime's provider hosts: the most any
+// run's session may reach. Each session narrows it to its own manifest. A
+// portless entry allows 443 to CONNECT and 80 to plain HTTP, in the session
+// as in the ceiling.
+func sandboxEgressCeiling() []string {
+	var allowed []string
+	for _, manifest := range isolationManifests {
+		allowed = append(allowed, manifest.providerHosts...)
+	}
+	slices.Sort(allowed)
+	return slices.Compact(allowed)
+}
+
+func newSandboxEgressGateway(ctx context.Context, upstream *url.URL) (*meshnet.EgressProxy, error) {
+	p := &meshnet.EgressProxy{
+		AllowHosts:    sandboxEgressCeiling(),
+		UpstreamProxy: upstream,
+		// OnDecision gets every refusal (allowed decisions are best
+		// effort), and the node's log prints it whatever -log-level is.
+		OnDecision: func(d meshnet.EgressDecision) {
+			if !d.Allowed {
+				log.Printf("egress: run %s agent %s task %s: %s %s (%s) refused: %s", d.Owner, d.Labels["agent"], d.Labels["task"], d.Method, d.Destination, d.Address, d.Reason)
+			}
+		},
+	}
+	if err := p.Start(ctx); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
 
 // sandboxFor makes the sandbox of one run of a turn in dir, or nothing for
 // an agent at none. A runtime that can't run in it, a machine that can't
@@ -615,18 +755,27 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	if home != "" {
 		deny = append(deny, filepath.Join(home, ".ssh")+"/")
 	}
-	grant := egress.Grant{
-		Run:   uuid.NewString(),
-		Agent: string(s.name),
-		Task:  req.Task,
+	proxy, err := iso.egress.proxy()
+	if err != nil {
+		return nil, err
+	}
+	grant := meshnet.EgressSessionPolicy{
+		// The run's id; the decision log reports the agent and task too.
+		Owner:  uuid.NewString(),
+		Labels: map[string]string{"agent": string(s.name), "task": req.Task},
 		// A read-only run reaches its provider and the node's servers
 		// for it only (RT-LVL-5).
-		Allow:      iso.manifest.providerHosts,
-		Credential: sandbox.Credential(),
+		AllowHosts: iso.manifest.providerHosts,
 	}
 	if dl, ok := ctx.Deadline(); ok {
 		grant.Deadline = dl
 	}
+	session, err := proxy.PrepareSession(grant)
+	if err != nil {
+		return nil, fmt.Errorf("prepare sandbox egress session: %w", err)
+	}
+	rs.egress, rs.proxySession = proxy, session
+	rs.stopEgress = context.AfterFunc(ctx, func() { proxy.RevokeSession(session.ID) })
 	var serveErr error
 	policy := &sandbox.Policy{
 		// Every run at os is read-only (RT-CFG-6): its directory is
@@ -639,9 +788,9 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		Nested: rs.nested,
 		Network: &sandbox.Network{
 			Proxy: func(ln net.Listener) {
-				rs.endpoint, serveErr = egressProxy().Serve(ln, grant)
+				serveErr = proxy.BindSession(session.ID, ln)
 			},
-			Credential: grant.Credential,
+			Credential: session.Credential,
 			Forward:    forward,
 		},
 	}
@@ -860,8 +1009,11 @@ func (rs *runSandbox) close() {
 	if rs == nil {
 		return
 	}
-	if rs.endpoint != nil {
-		rs.endpoint.Revoke()
+	if rs.stopEgress != nil {
+		rs.stopEgress()
+	}
+	if rs.egress != nil && rs.proxySession != nil {
+		rs.egress.RevokeSession(rs.proxySession.ID)
 	}
 	if rs.run != nil {
 		rs.run.Close()

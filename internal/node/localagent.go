@@ -77,7 +77,7 @@ func serveLocalHost(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mesh
 		drains:   host.services,
 		reload:   host.reload,
 		check: func(ctx context.Context, a agentConfig) agentCheck {
-			return checkHere(ctx, a, dataDir)
+			return checkHere(ctx, a, dataDir, host.egress)
 		},
 	}, dataDir)
 }

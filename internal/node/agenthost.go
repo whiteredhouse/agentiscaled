@@ -32,8 +32,10 @@ type serviceRegistry interface {
 // changes in place (reload): agents that do not change keep running,
 // their tasks included.
 type agentHost struct {
-	ctx      context.Context
-	dataDir  string
+	ctx     context.Context
+	dataDir string
+	// egress is the node's egress proxy, for the os agents a reload makes.
+	egress   *nodeEgress
 	registry serviceRegistry
 	network  *taskNetwork
 	// github serves trigger tasks' GitHub reads to the agents.
@@ -402,7 +404,7 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 			// back whole: it keeps its drain.
 			fresh = append(fresh, keyOf(saved[i]))
 		}
-		svc, err := newAgent(h.ctx, &agents[i], h.dataDir, pinned)
+		svc, err := newAgent(h.ctx, &agents[i], h.dataDir, pinned, h.egress)
 		if err != nil {
 			return refuseUndone(err)
 		}

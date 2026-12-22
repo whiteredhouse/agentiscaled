@@ -832,7 +832,7 @@ func TestCardDescription(t *testing.T) {
 func TestNewAgentsRefusesClashes(t *testing.T) {
 	dir := t.TempDir()
 	same := config{dataDir: dir, agents: []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir()}, {Runtime: "claude", Name: "helper", Dir: t.TempDir()}}}
-	if _, err := newAgents(t.Context(), &same); err == nil || !strings.Contains(err.Error(), "name of its own") {
+	if _, err := newAgents(t.Context(), &same, testEgress(t)); err == nil || !strings.Contains(err.Error(), "name of its own") {
 		t.Fatalf("two agents named helper: %v", err)
 	}
 }

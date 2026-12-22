@@ -135,7 +135,7 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	if err := os.MkdirAll(stale, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	iso := newAgentIsolation(a, data)
+	iso := newAgentIsolation(a, data, testEgress(t))
 	if _, err := os.Stat(stale); err != nil {
 		t.Error("making the agent removed a task's state, which the agent it replaces may still use")
 	}
@@ -273,7 +273,7 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 		t.Fatal(err)
 	}
 	rt := &claudeRuntime{command: command, config: profile, policy: a.policy(), noPermissionPrompts: true}
-	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data)}
+	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data, testEgress(t))}
 	req := taskRequest{Task: "task-1", Text: "go"}
 	sb, err := s.sandboxFor(context.Background(), work, &req)
 	if err != nil {
@@ -427,7 +427,7 @@ printf done > "$last"
 		t.Fatal(err)
 	}
 	rt := &codexRuntime{command: command, home: profile, policy: a.policy()}
-	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data)}
+	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data, testEgress(t))}
 	req := taskRequest{Task: "task-1", Text: "go"}
 	sb, err := s.sandboxFor(context.Background(), work, &req)
 	if err != nil {
@@ -488,7 +488,7 @@ func TestRealCodexInTheSandbox(t *testing.T) {
 	ms := httptest.NewServer(model)
 	defer ms.Close()
 
-	iso := newAgentIsolation(a, data)
+	iso := newAgentIsolation(a, data, testEgress(t))
 	iso.forwards = []string{loopbackHost(ms.URL)}
 	s := &agentService{rt: codex, name: "helper", isolation: iso}
 	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
@@ -559,7 +559,7 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := &claudeRuntime{command: command, config: profile, policy: a.policy(), noPermissionPrompts: !strings.Contains(string(help), "--permission-prompts")}
-	iso := newAgentIsolation(a, data)
+	iso := newAgentIsolation(a, data, testEgress(t))
 	iso.forwards = []string{loopbackHost(ms.URL)}
 	s := &agentService{rt: rt, name: "helper", isolation: iso}
 	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
@@ -633,7 +633,7 @@ esac
 		t.Fatalf("checked in the sandbox: %v", err)
 	}
 	// What the node answers a command that checks the agent (checkPath).
-	if c := checkHere(context.Background(), a, data); c.Err != "" || !c.SignedIn {
+	if c := checkHere(context.Background(), a, data, testEgress(t)); c.Err != "" || !c.SignedIn {
 		t.Errorf("the node's check for a command: %+v", c)
 	}
 	if b, _ := os.ReadFile(filepath.Join(profile, ".claude.json")); string(b) != "{}" {
@@ -782,7 +782,7 @@ func TestChannelsNeedTheSandbox(t *testing.T) {
 auth) echo '{"loggedIn": true}' ;;`}, fakeOutput{})
 	a.Command = command
 	c := config{dataDir: t.TempDir(), agents: []agentConfig{a}}
-	agents, err := newAgents(context.Background(), &c)
+	agents, err := newAgents(context.Background(), &c, testEgress(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -811,7 +811,7 @@ func TestEachTurnGetsTheAgentsCurrentSignIn(t *testing.T) {
 	access := codexAccess(time.Now().Add(24 * time.Hour))
 	first := codexAuthJSON(codexIDToken("u", "a"), access, "first", "a", nil)
 	write(t, auth, string(first))
-	iso := newAgentIsolation(a, data)
+	iso := newAgentIsolation(a, data, testEgress(t))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	d, err := iso.taskState(ctx, "waiting")
@@ -861,7 +861,7 @@ func TestEachTurnGetsTheAgentsCurrentSignIn(t *testing.T) {
 func TestShutdownRemovesTheStateOfWaitingTasks(t *testing.T) {
 	data := t.TempDir()
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
-	iso := newAgentIsolation(a, data)
+	iso := newAgentIsolation(a, data, testEgress(t))
 	d, err := iso.taskState(context.Background(), "waiting")
 	if err != nil {
 		t.Fatal(err)
@@ -910,7 +910,7 @@ func TestAnAgentTheNodeCantHoldRunsNoCLI(t *testing.T) {
 		cases[i].UID = cases[i].Name
 	}
 	c := config{dataDir: data, agents: slices.Clone(cases)}
-	agents, err := newAgents(t.Context(), &c)
+	agents, err := newAgents(t.Context(), &c, testEgress(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -932,7 +932,7 @@ func TestAnAgentTheNodeCantHoldRunsNoCLI(t *testing.T) {
 		}
 	}
 	for _, a := range cases {
-		if check := checkHere(t.Context(), a, data); check.Err == "" || check.SignedIn {
+		if check := checkHere(t.Context(), a, data, testEgress(t)); check.Err == "" || check.SignedIn {
 			t.Errorf("%s: the node's check %+v", a.Name, check)
 		}
 	}
@@ -996,7 +996,7 @@ func TestChecksOfOneProfileStayApart(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if check := checkHere(context.Background(), at(level), data); check.Err != "" {
+				if check := checkHere(context.Background(), at(level), data, testEgress(t)); check.Err != "" {
 					t.Errorf("%s: %s", level, check.Err)
 				}
 			}()
