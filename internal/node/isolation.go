@@ -160,7 +160,8 @@ type isolationManifest struct {
 	// tmpEnv name variables set to the run's temporary folder.
 	tmpEnv []string
 	// nestedOn are the systems where the CLI starts a sandbox of its own
-	// for the commands it runs inside the node's (sandbox.Policy.Nested).
+	// for the commands it runs inside the node's (sandbox.Policy.Nested),
+	// if the machine lets it (nested).
 	nestedOn []string
 	// homeEnv is the variable that locates the CLI's configuration and
 	// sign-in, which a run's and a check's copy of the profile replaces.
@@ -186,6 +187,27 @@ type isolationManifest struct {
 	// leaves out goes.
 	signInFiles []string
 }
+
+// nested says whether the CLI keeps a sandbox of its own inside the node's
+// on this machine. Where it can't, the node's is the only layer, which
+// enforces the whole policy (RT-LVL-2).
+func (m isolationManifest) nested() bool {
+	if !slices.Contains(m.nestedOn, goruntime.GOOS) {
+		return false
+	}
+	if !sandboxCanNest() {
+		oneLayerNote.Do(func() {
+			log.Printf("sandbox: this system lets no sandbox start inside the node's, so agents' commands share the node's")
+		})
+		return false
+	}
+	return true
+}
+
+// sandboxCanNest is sandbox.CanNest; tests replace it.
+var sandboxCanNest = sandbox.CanNest
+
+var oneLayerNote sync.Once
 
 // tokenSignIn is where an os agent's sign-in token is kept and passed
 // (isolationManifest.token).
@@ -221,7 +243,8 @@ var isolationManifests = map[string]isolationManifest{
 		// sign-in alone, which signIn gives.
 		env: []string{"CODEX_HOME", networkTokenEnv, githubTokenEnv},
 		// On Linux Codex holds the commands it runs in its own
-		// bubblewrap sandbox, read-only, inside the node's. macOS lets
+		// bubblewrap sandbox, read-only, inside the node's, except where
+		// AppArmor refuses it that (Ubuntu 26.04). macOS lets
 		// a sandboxed process start no other sandbox, so there the
 		// node's is the only layer, for Codex and its commands alike.
 		nestedOn:    []string{"linux"},
@@ -800,7 +823,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		dropRunFolder(tmp)
 		return nil, err
 	}
-	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: slices.Contains(iso.manifest.nestedOn, goruntime.GOOS)}
+	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: iso.manifest.nested()}
 	ok = false
 	defer func() {
 		if !ok {
@@ -1197,7 +1220,7 @@ func sandboxedCheck(ctx context.Context, ps *agentChecks, cmd *exec.Cmd) (output
 		deny = append(deny, filepath.Join(home, ".ssh")+"/")
 	}
 	policy := &sandbox.Policy{Read: read, Write: []string{tmp}, Deny: deny, Dir: tmp,
-		Nested: slices.Contains(ps.manifest.nestedOn, goruntime.GOOS)}
+		Nested: ps.manifest.nested()}
 	run, err := policy.Prepare()
 	if err != nil {
 		dropRunFolder(tmp)

@@ -381,13 +381,33 @@ func TestTokenSignIn(t *testing.T) {
 	}
 }
 
+// bothLayerings runs test as this machine runs Codex, and where that is with
+// Codex's own sandbox inside the node's, also with the node's alone, as on a
+// Linux system that refuses the inner one.
+func bothLayerings(t *testing.T, test func(t *testing.T)) {
+	t.Run("as here", test)
+	useMachineSandbox(t, "codex")
+	if !isolationManifests["codex"].nested() {
+		return
+	}
+	t.Run("one layer", func(t *testing.T) {
+		sandboxCanNest = func() bool { return false }
+		t.Cleanup(func() { sandboxCanNest = sandbox.CanNest })
+		test(t)
+	})
+}
+
 // TestCodexRunsInTheSandbox runs the Codex runtime's turn through the node's
 // sandbox with a fake CLI: its CODEX_HOME is the task's copy, its answer
 // file is in the run's folder, and it can't write its directory or read the
 // node's data. Nested (Linux), the read-only permissions it gives Codex's
-// own sandbox deny that copy; as the only layer (macOS), Codex is told to
-// apply no sandbox of its own, which would exit on a nested one.
+// own sandbox deny that copy; as the only layer (macOS, Ubuntu 26.04), Codex
+// is told to apply no sandbox of its own, which would exit on a nested one.
 func TestCodexRunsInTheSandbox(t *testing.T) {
+	bothLayerings(t, testCodexRunsInTheSandbox)
+}
+
+func testCodexRunsInTheSandbox(t *testing.T) {
 	useMachineSandbox(t, "codex")
 	data, work := t.TempDir(), t.TempDir()
 	ownSandbox(t, data)
@@ -461,14 +481,18 @@ printf done > "$last"
 }
 
 // TestRealCodexInTheSandbox runs the real Codex CLI, given by
-// AGENTISCALE_TEST_CODEX, through the node's sandbox, nested on Linux,
-// against a stand-in model the run reaches through a forward: Codex must
-// call the network's tools over the run's forward and run a command in its
-// own sandbox inside the node's, which neither sees the token nor writes
-// the directory.
+// AGENTISCALE_TEST_CODEX, through the node's sandbox, nested where the
+// system lets it, against a stand-in model the run reaches through a
+// forward: Codex must call the network's tools over the run's forward and
+// run a command in the sandbox, its own inside the node's or the node's
+// alone, which neither sees the token nor writes the directory.
 //
 //	AGENTISCALE_TEST_SANDBOX=1 AGENTISCALE_TEST_CODEX=$(command -v codex) go test ./internal/node -run TestRealCodexInTheSandbox -v
 func TestRealCodexInTheSandbox(t *testing.T) {
+	bothLayerings(t, testRealCodexInTheSandbox)
+}
+
+func testRealCodexInTheSandbox(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_CODEX")
 	if command == "" {
 		t.Skip("set AGENTISCALE_TEST_CODEX to a Codex CLI to run")

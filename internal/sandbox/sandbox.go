@@ -79,8 +79,8 @@ type Policy struct {
 	// Nested lets the CLI start a sandbox of its own inside this one, as
 	// Codex does on Linux. On Linux the run then keeps user namespaces
 	// and mounts, and Landlock holds no file rules, because a Landlock
-	// domain with file rules refuses every mount. Seatbelt can't nest, so
-	// macOS refuses it.
+	// domain with file rules refuses every mount. Not every Linux system
+	// lets it (CanNest). Seatbelt can't nest, so macOS refuses it.
 	Nested bool
 
 	// landlockNested keeps Landlock file rules with Nested, for a test

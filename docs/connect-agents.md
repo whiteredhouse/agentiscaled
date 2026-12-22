@@ -804,17 +804,18 @@ flag is `-agent-isolation`.
 
 On Linux the sandbox is bubblewrap with Landlock and seccomp, so install the
 `bubblewrap` package (the agentiscaled packages recommend it). Where AppArmor
-refuses user namespaces to programs without a profile, as on Ubuntu 24.04,
-the agentiscaled packages install a profile that lets `/usr/bin/bwrap` make
-them; with the binary install, add the same profile from
+refuses user namespaces to programs without a profile, as on Ubuntu 24.04, the
+agentiscaled packages install a profile that lets `/usr/bin/bwrap` make them;
+with the binary install, add the same profile from
 [packaging/linux/agentiscale-bwrap](../packaging/linux/agentiscale-bwrap) to
 `/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. Leave it out
 where the system has a profile for `/usr/bin/bwrap`, as Ubuntu 26.04 does in
 `/etc/apparmor.d/bwrap-userns-restrict`: with two, AppArmor applies neither.
-Claude Code runs at `os` under Ubuntu's profile, but Codex does not yet,
-because that profile stops the sandbox Codex makes for its commands. A container
-needs [more options](getting-started.md#in-a-container) for it. On macOS the
-sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
+Codex on Linux holds the commands it runs in a second sandbox of its own,
+inside the node's; where the system refuses that one, as Ubuntu 26.04's
+profile does, the node's holds them alone, as on macOS. Bubblewrap in a
+container needs [more options](getting-started.md#in-a-container). On macOS
+the sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
 start a sandbox of its own inside it, so the node runs Codex with its own
 sandbox off and holds Codex's commands in the run's.
 

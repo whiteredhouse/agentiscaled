@@ -200,6 +200,37 @@ func Available() error {
 	return nil
 }
 
+// CanNest says whether a program in a run with Policy.Nested can start
+// bubblewrap of its own there. Where AppArmor restricts user namespaces, the
+// system's profile for bubblewrap may allow the node's and refuse one inside
+// it, as Ubuntu 26.04's does; a trial run says so. Elsewhere it can wherever
+// a run starts (Available).
+func CanNest() bool {
+	if systemSetting(usernsRestricted) != "1" {
+		return true
+	}
+	bwrap, err := bwrapPath()
+	if err != nil {
+		return false
+	}
+	r, err := (&Policy{Nested: true}).prepare()
+	if err != nil {
+		return false
+	}
+	r.holdsNothing = true
+	defer r.Close()
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, bwrap, "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "/bin/true")
+	if err != nil {
+		return false
+	}
+	_, err = r.CombinedOutput(cmd)
+	return err == nil
+}
+
+// usernsRestricted is 1 where AppArmor gives user namespaces no capabilities
+// unless a program's profile allows them.
+const usernsRestricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
+
 // containerFix is what lets bubblewrap make its sandbox in a container, whose
 // default limits refuse it user namespaces, mounts and a /proc of its own.
 const containerFix = "a container's default limits stop bubblewrap; start this one with --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined (see \"In a container\" in the node's Get started guide)"
@@ -218,7 +249,7 @@ func inContainer() bool {
 // usernsFix names what most likely stops bubblewrap making its sandbox. read
 // gives a system setting's file, and container says that this is one (inContainer).
 func usernsFix(read func(path string) string, container bool) string {
-	apparmor := read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1"
+	apparmor := read(usernsRestricted) == "1"
 	const ours, ubuntus = "/etc/apparmor.d/agentiscale-bwrap", "/etc/apparmor.d/bwrap-userns-restrict"
 	switch {
 	case !container && apparmor && read(ours) != "" && read(ubuntus) != "":
