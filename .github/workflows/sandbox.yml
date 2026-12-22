@@ -13,6 +13,7 @@ on:
       - internal/node/runtime_claude.go
       - internal/node/runtime_codex.go
       - .github/claude/**
+      - packaging/linux/**
       - go.mod
       - go.sum
       - .github/workflows/sandbox.yml
@@ -24,6 +25,7 @@ on:
       - internal/node/runtime_claude.go
       - internal/node/runtime_codex.go
       - .github/claude/**
+      - packaging/linux/**
       - go.mod
       - go.sum
       - .github/workflows/sandbox.yml
@@ -76,20 +78,10 @@ jobs:
           cat "$RUNNER_TEMP/available.txt"
           grep -q 'install the node.s AppArmor profile' "$RUNNER_TEMP/available.txt"
       - name: Grant bubblewrap user namespaces with an AppArmor profile
-        # What a Linux package of the node ships, as Codex and Claude Code
-        # document for their own bubblewrap use.
+        # As the Linux package of the node does when it is installed.
         run: |
-          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
-            sudo tee /etc/apparmor.d/agentiscale-bwrap >/dev/null <<'PROFILE'
-          abi <abi/4.0>,
-          include <tunables/global>
-          profile agentiscale-bwrap /usr/bin/bwrap flags=(unconfined) {
-            userns,
-            include if exists <local/agentiscale-bwrap>
-          }
-          PROFILE
-            sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
-          fi
+          sudo install -D -m 644 packaging/linux/agentiscale-bwrap /usr/share/agentiscaled/apparmor/agentiscale-bwrap
+          sudo sh packaging/linux/postinstall.sh configure
       - name: Test (unprivileged runner user)
         run: go test -count=1 -v ./internal/sandbox
       - name: Install the real Codex and Claude Code CLIs

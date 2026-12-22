@@ -557,10 +557,10 @@ too:
 The first three let bubblewrap make the namespaces and mounts of the sandbox, and a
 `/proc` of its own. They also take limits off everything else in the container, the node
 included, so use them only for a container that offers agents at `os`; the last line
-takes away what the node never needs. On a host where AppArmor restricts user
-namespaces, such as Ubuntu 24.04, also install the node's AppArmor profile on the host,
-as [Isolation levels](connect-agents.md#isolation-levels) describes. The host needs
-Linux 5.13 or later with Landlock.
+takes away what the node never needs. On a host where AppArmor restricts user namespaces
+and has no profile for bubblewrap, such as Ubuntu 24.04, also install the node's
+AppArmor profile on the host, as [Isolation levels](connect-agents.md#isolation-levels)
+describes. The host needs Linux 5.13 or later with Landlock.
 
 Some platforms don't let you set these options. AWS Fargate is one: it takes no
 `dockerSecurityOptions`. An agent there can run at `-isolation none`, and takes no

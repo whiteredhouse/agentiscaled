@@ -194,7 +194,7 @@ func Available() error {
 	if out, err := r.CombinedOutput(cmd); err != nil {
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
-			Fix:    usernsFix(kernelSetting, inContainer()),
+			Fix:    usernsFix(systemSetting, inContainer()),
 		}
 	}
 	return nil
@@ -216,12 +216,17 @@ func inContainer() bool {
 }
 
 // usernsFix names what most likely stops bubblewrap making its sandbox. read
-// gives a kernel setting, and container says that this is one (inContainer).
+// gives a system setting's file, and container says that this is one (inContainer).
 func usernsFix(read func(path string) string, container bool) string {
 	apparmor := read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1"
+	const ours, ubuntus = "/etc/apparmor.d/agentiscale-bwrap", "/etc/apparmor.d/bwrap-userns-restrict"
 	switch {
+	case !container && apparmor && read(ours) != "" && read(ubuntus) != "":
+		// As after an upgrade of Ubuntu: with two profiles for one program
+		// AppArmor applies neither.
+		return "the system has its own AppArmor profile for /usr/bin/bwrap, and the node's clashes with it; remove the node's with 'sudo apparmor_parser -R " + ours + " && sudo rm " + ours + "'"
 	case container && apparmor:
-		return containerFix + ", and install the node's AppArmor profile for /usr/bin/bwrap on the container's host"
+		return containerFix + ", and make sure the container's host has one AppArmor profile for /usr/bin/bwrap, its own or the node's"
 	case container:
 		return containerFix
 	case apparmor:
@@ -234,8 +239,8 @@ func usernsFix(read func(path string) string, container bool) string {
 	return "check that bubblewrap can make user namespaces here"
 }
 
-// kernelSetting reads the setting at path, or "" where there is none.
-func kernelSetting(path string) string {
+// systemSetting reads the setting at path, or "" where there is none.
+func systemSetting(path string) string {
 	b, _ := os.ReadFile(path)
 	return strings.TrimSpace(string(b))
 }

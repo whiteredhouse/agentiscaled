@@ -965,8 +965,9 @@ func TestUsernsFix(t *testing.T) {
 		want, not string
 	}{
 		{"container", nil, true, "seccomp=unconfined", "AppArmor profile"},
-		{"container on Ubuntu", map[string]string{apparmor: "1"}, true, "AppArmor profile for /usr/bin/bwrap on the container's host", "Linux packages"},
+		{"container on Ubuntu", map[string]string{apparmor: "1"}, true, "the container's host has one AppArmor profile", "Linux packages"},
 		{"Ubuntu", map[string]string{apparmor: "1"}, false, "the Linux packages ship it", "container"},
+		{"Ubuntu with two profiles", map[string]string{apparmor: "1", "/etc/apparmor.d/agentiscale-bwrap": "profile", "/etc/apparmor.d/bwrap-userns-restrict": "profile"}, false, "sudo rm /etc/apparmor.d/agentiscale-bwrap", "container"},
 		{"no namespaces", map[string]string{max: "0"}, false, "user.max_user_namespaces", "container"},
 		{"no unprivileged namespaces", map[string]string{clone: "0"}, false, "kernel.unprivileged_userns_clone", "container"},
 		{"unknown", nil, false, "check that bubblewrap", "container"},

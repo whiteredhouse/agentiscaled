@@ -67,7 +67,7 @@ nfpms:
       - src: NOTICE
         dst: /usr/share/doc/agentiscaled/NOTICE
       # Installed into /etc/apparmor.d by the postinstall script only where
-      # AppArmor restricts user namespaces.
+      # AppArmor restricts user namespaces and has no profile for bwrap.
       - src: packaging/linux/agentiscale-bwrap
         dst: /usr/share/agentiscaled/apparmor/agentiscale-bwrap
     scripts:

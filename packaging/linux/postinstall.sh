@@ -2,11 +2,36 @@
 # Installs and loads the node's AppArmor profile for bubblewrap where
 # AppArmor refuses user namespaces to programs without one, so that the
 # node's sandbox can start. Elsewhere it does nothing: an older AppArmor
-# can't parse the profile.
+# can't parse the profile. A system that has a profile for bubblewrap, as
+# Ubuntu 26.04, keeps its own alone: with two for one program AppArmor
+# applies neither, and bubblewrap stops working for every program.
 set -e
 profile=/usr/share/agentiscaled/apparmor/agentiscale-bwrap
 target=/etc/apparmor.d/agentiscale-bwrap
+
+# has_profile says whether another enabled profile is for bubblewrap: one
+# whose header line names its path.
+has_profile() {
+  for f in /etc/apparmor.d/*; do
+    [ -f "$f" ] && [ "$f" != "$target" ] && [ ! -e "/etc/apparmor.d/disable/${f##*/}" ] || continue
+    if grep -qE '^[[:space:]]*(profile[[:space:]]+([^[:space:]]+[[:space:]]+)?)?[^[:space:]#]*bin/bwrap([[:space:]][^#]*)?\{' "$f"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] && [ -f "$profile" ]; then
+  if has_profile; then
+    # Ours may be there from before the system had its own.
+    if [ -f "$target" ]; then
+      if command -v apparmor_parser >/dev/null 2>&1; then
+        apparmor_parser -R "$target" 2>/dev/null || true
+      fi
+      rm -f "$target"
+    fi
+    exit 0
+  fi
   cp "$profile" "$target"
   if command -v apparmor_parser >/dev/null 2>&1; then
     apparmor_parser -r -W "$target" || echo "agentiscaled: could not load $target; run 'sudo apparmor_parser -r $target'" >&2
