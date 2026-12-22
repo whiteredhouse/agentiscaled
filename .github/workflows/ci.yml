@@ -245,31 +245,36 @@ jobs:
           docker run --rm --entrypoint agentiscale "$image" version | grep -q '^agentiscale .*linux/amd64)$'
           [ "$(docker run --rm --entrypoint id "$image" -u)" = 65532 ]
           echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Install the Linux package
+        # Where AppArmor restricts user namespaces, as here, the node's
+        # profile comes and goes with it, and stays through an upgrade.
+        run: |
+          loaded() { sudo grep '^agentiscaled (' /sys/kernel/security/apparmor/profiles; }
+          deb=$(ls "$PWD"/dist/*_amd64.deb)
+          [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ]
+          sudo dpkg --install "$deb"
+          loaded
+          sudo dpkg --install "$deb"
+          loaded
+          cmp packaging/linux/apparmor-profile /etc/apparmor.d/agentiscaled
+          agentiscaled version
+          sudo dpkg --remove agentiscaled
+          [ ! -e /etc/apparmor.d/agentiscaled ]
+          if loaded; then exit 1; fi
+          sudo dpkg --install "$deb"
       - name: Start the node's sandbox in the container image
         # With the options of docs/getting-started.md ("In a container") it
         # starts; without them it is refused, and the message names them.
         run: |
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
           available() {
-            docker run --rm "$@" -e AGENTISCALE_TEST_SANDBOX=1 -v "$RUNNER_TEMP/sandbox.test:/sandbox.test:ro" \
-              --entrypoint /sandbox.test "$IMAGE" -test.run '^TestAvailable$' -test.v
+            docker run --rm "$@" -e AGENTISCALE_TEST_SANDBOX=1 -v "$RUNNER_TEMP/sandbox.test:/usr/bin/agentiscaled:ro" \
+              "$IMAGE" -test.run '^TestAvailable$' -test.v
           }
           if available > "$RUNNER_TEMP/refused.txt" 2>&1; then
             cat "$RUNNER_TEMP/refused.txt"; echo "the sandbox started in a container with the default limits"; exit 1
           fi
           cat "$RUNNER_TEMP/refused.txt"
           grep -q -- '--security-opt seccomp=unconfined' "$RUNNER_TEMP/refused.txt"
-          # The host as the Linux package leaves it. Ubuntu's own profile for
-          # bubblewrap stays the only one, also where ours was there first.
-          sudo install -D -m 644 packaging/linux/agentiscale-bwrap /usr/share/agentiscaled/apparmor/agentiscale-bwrap
-          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
-            sudo cp packaging/linux/agentiscale-bwrap /etc/apparmor.d/agentiscale-bwrap
-            sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
-            sudo sh packaging/linux/postinstall.sh configure
-            [ ! -e /etc/apparmor.d/agentiscale-bwrap ]
-            if sudo grep '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles; then exit 1; fi
-          else
-            sudo sh packaging/linux/postinstall.sh configure
-          fi
           available --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined \
             --security-opt no-new-privileges --cap-drop ALL
