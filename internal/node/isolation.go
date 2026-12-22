@@ -92,16 +92,20 @@ const (
 	isolationVM = "vm"
 )
 
-// isolationFlagUsage documents -isolation of agent add and agent set.
-const isolationFlagUsage = "Isolation level of the agent's runs: none runs its CLI as you would run it; os runs the whole CLI, and everything it starts, in a sandbox the node makes for each run, which reaches the network only through the node's proxy and needs -owner-config=false; vm runs the agent in a microVM of its own (default: os with -owner-config=false, none with your own configuration)"
+// isolationFlagUsage documents -isolation (agent add, agent set) and
+// -agent-isolation (an agent given on the node's command line), whose
+// command calls the owner-config flag ownerConfigFlag.
+func isolationFlagUsage(ownerConfigFlag string) string {
+	return "Isolation level of the agent's runs: none runs its CLI as you would run it; os runs the whole CLI, and everything it starts, in a sandbox the node makes for each run, which reaches the network only through the node's proxy and needs " + ownerConfigFlag + "=false; vm runs the agent in a microVM of its own (default: os with " + ownerConfigFlag + "=false, none with your own configuration)"
+}
 
-// checkIsolationLevel checks a level given to -isolation.
-func checkIsolationLevel(level string) error {
+// checkIsolationLevel checks a level given to flag, such as -isolation.
+func checkIsolationLevel(flag, level string) error {
 	switch level {
 	case isolationNone, isolationOS, isolationVM:
 		return nil
 	}
-	return fmt.Errorf("-isolation %q: use none, os or vm", level)
+	return fmt.Errorf("%s %q: use none, os or vm", flag, level)
 }
 
 // checkIsolation is isolationRefusal; tests that add agents but run none of
@@ -297,6 +301,9 @@ type agentIsolation struct {
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
+	// undeleted are ended tasks' states that could not be removed, tried
+	// again as the next task ends (removeStates).
+	undeleted []string
 }
 
 // profileLocks hold each agent profile's sign-in while the node reads,
@@ -375,7 +382,9 @@ func newAgentIsolation(a agentConfig, dataDir string, egress *nodeEgress) *agent
 func clearTaskStates(dataDir string) {
 	dirs, _ := filepath.Glob(filepath.Join(dataDir, "agents", "*", "tasks"))
 	for _, d := range dirs {
-		os.RemoveAll(d)
+		if err := removeRunFiles(d); err != nil {
+			log.Printf("the state of tasks from the node's last run is still in %s, which may hold a sign-in: %v; remove it by hand", d, err)
+		}
 	}
 }
 
@@ -407,12 +416,12 @@ func (iso *agentIsolation) taskState(ctx context.Context, task a2a.TaskID) (stri
 	}
 	for _, name := range iso.manifest.stateFiles {
 		if err := copyRegular(filepath.Join(iso.profile, name), filepath.Join(d, name)); err != nil {
-			os.RemoveAll(d)
+			iso.removeStates(d)
 			return "", fmt.Errorf("the task's copy of the agent's %s: %w", name, err)
 		}
 	}
 	if err := iso.writeSignIn(ctx, d, until); err != nil {
-		os.RemoveAll(d)
+		iso.removeStates(d)
 		return "", fmt.Errorf("the task's copy of the agent's sign-in: %w", err)
 	}
 	iso.mu.Lock()
@@ -470,7 +479,65 @@ func (iso *agentIsolation) endTask(task a2a.TaskID) {
 	delete(iso.states, task)
 	iso.mu.Unlock()
 	if ok {
-		os.RemoveAll(d)
+		iso.removeStates(d)
+	}
+}
+
+// removeStates removes the task state d, and those an earlier call could
+// not. One that stays is said in the log and tried again as the agent's
+// next task ends, and when the node starts (clearTaskStates).
+func (iso *agentIsolation) removeStates(d string) {
+	iso.mu.Lock()
+	dirs := append(iso.undeleted, d)
+	iso.undeleted = nil
+	iso.mu.Unlock()
+	var left []string
+	for _, d := range dirs {
+		if err := removeRunFiles(d); err != nil {
+			log.Printf("agent %s: the state of an ended task is still in %s, which may hold a sign-in: %v; the node tries again as the agent's next task ends and when it starts", caller.ShownAgentName(iso.agent.effectiveName()), d, err)
+			left = append(left, d)
+		}
+	}
+	iso.mu.Lock()
+	iso.undeleted = append(iso.undeleted, left...)
+	iso.mu.Unlock()
+}
+
+// removeRunFiles removes dir, a folder a run or a check could write, with
+// all it holds; tests replace it.
+var removeRunFiles = removeWritten
+
+// removeWritten removes dir with all it holds. A process that wrote there
+// may have left folders without the owner's write permission, as Go's module
+// cache is, which a plain removal stops at: it gives that back and removes
+// again. Links are never followed out of dir.
+func removeWritten(dir string) error {
+	if os.RemoveAll(dir) == nil {
+		return nil
+	}
+	if fi, err := os.Lstat(dir); err == nil && fi.IsDir() {
+		_ = os.Chmod(dir, 0o700)
+		if root, err := os.OpenRoot(dir); err == nil {
+			_ = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return fs.SkipDir
+				}
+				// Before its entries are read.
+				if d.IsDir() {
+					_ = root.Chmod(path, 0o700)
+				}
+				return nil
+			})
+			root.Close()
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
+// dropRunFolder removes a run's or a check's temporary folder.
+func dropRunFolder(tmp string) {
+	if err := removeRunFiles(tmp); err != nil {
+		log.Printf("a run's temporary folder %s could not be removed, and may hold a sign-in: %v; remove it by hand", tmp, err)
 	}
 }
 
@@ -725,7 +792,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		return nil, err
 	}
 	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
-		os.RemoveAll(tmp)
+		dropRunFolder(tmp)
 		return nil, err
 	}
 	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: slices.Contains(iso.manifest.nestedOn, goruntime.GOOS)}
@@ -1018,7 +1085,7 @@ func (rs *runSandbox) close() {
 	if rs.run != nil {
 		rs.run.Close()
 	}
-	os.RemoveAll(rs.tmp)
+	dropRunFolder(rs.tmp)
 }
 
 // The node's checks of an os agent's CLI, its version and sign-in, run in
@@ -1090,17 +1157,17 @@ func sandboxedCheck(ctx context.Context, ps *agentChecks, cmd *exec.Cmd) (output
 		return nil, nil, err
 	}
 	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
-		os.RemoveAll(tmp)
+		dropRunFolder(tmp)
 		return nil, nil, err
 	}
 	state := filepath.Join(tmp, "state")
 	if err := os.Mkdir(state, 0o700); err != nil {
-		os.RemoveAll(tmp)
+		dropRunFolder(tmp)
 		return nil, nil, err
 	}
 	for _, name := range ps.manifest.stateFiles {
 		if err := copyRegular(filepath.Join(ps.profile, name), filepath.Join(state, name)); err != nil {
-			os.RemoveAll(tmp)
+			dropRunFolder(tmp)
 			return nil, nil, fmt.Errorf("the check's copy of the agent's %s: %w", name, err)
 		}
 	}
@@ -1112,7 +1179,7 @@ func sandboxedCheck(ctx context.Context, ps *agentChecks, cmd *exec.Cmd) (output
 			err = writeSignInFiles(state, ps.manifest.signInFiles, files)
 		}
 		if err != nil {
-			os.RemoveAll(tmp)
+			dropRunFolder(tmp)
 			return nil, nil, fmt.Errorf("the check's copy of the agent's sign-in: %w", err)
 		}
 	}
@@ -1128,12 +1195,12 @@ func sandboxedCheck(ctx context.Context, ps *agentChecks, cmd *exec.Cmd) (output
 		Nested: slices.Contains(ps.manifest.nestedOn, goruntime.GOOS)}
 	run, err := policy.Prepare()
 	if err != nil {
-		os.RemoveAll(tmp)
+		dropRunFolder(tmp)
 		return nil, nil, err
 	}
 	done = func() {
 		run.Close()
-		os.RemoveAll(tmp)
+		dropRunFolder(tmp)
 	}
 	rs := &runSandbox{run: run, tmp: tmp, state: state, exe: exe, manifest: ps.manifest}
 	// A check of an agent not signed in yet goes without its token, and

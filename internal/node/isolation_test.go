@@ -6,8 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -1012,5 +1015,129 @@ func TestChecksOfOneProfileStayApart(t *testing.T) {
 	}
 	if count["os plain"] > 0 || count["none sandbox"] > 0 || count["os sandbox"] != 20 || count["none plain"] != 20 {
 		t.Errorf("checks ran %v", count)
+	}
+}
+
+// A task's state goes when the task ends, also where its run took the
+// write permission off its folders, as Go's module cache does; and nothing
+// a link in it points at changes (rule I4).
+func TestTaskStateWithReadOnlyFoldersGoes(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes files whatever their folder's permissions")
+	}
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "kept"), "kept")
+	if err := os.Chmod(outside, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(outside, 0o700) })
+	iso := newAgentIsolation(agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}, t.TempDir(), testEgress(t))
+	d, err := iso.taskState(t.Context(), "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := filepath.Join(d, "go", "pkg", "mod")
+	write(t, filepath.Join(mod, "x.go"), "package x")
+	if err := os.Symlink(outside, filepath.Join(mod, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{mod, filepath.Dir(mod), d} {
+		if err := os.Chmod(dir, 0o100); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { removeWritten(d) })
+	iso.endTask("t1")
+	if _, err := os.Lstat(d); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the state stayed: %v", err)
+	}
+	if fi, err := os.Stat(outside); err != nil || fi.Mode().Perm() != 0o500 {
+		t.Errorf("a linked folder changed: %v, %v", fi, err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "kept")); err != nil {
+		t.Error(err)
+	}
+}
+
+// A task's state that can't be removed is said in the log, and tried again
+// as the agent's next task ends and as the node starts (rule I4).
+func TestTaskStateThatStaysIsReportedAndRetried(t *testing.T) {
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	real, fail := removeRunFiles, true
+	removeRunFiles = func(dir string) error {
+		if fail {
+			return errors.New("injected failure")
+		}
+		return real(dir)
+	}
+	t.Cleanup(func() { removeRunFiles = real })
+	data := t.TempDir()
+	iso := newAgentIsolation(agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}, data, testEgress(t))
+	state := func(task a2a.TaskID) string {
+		d, err := iso.taskState(t.Context(), task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	gone := func(d string) bool {
+		_, err := os.Lstat(d)
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	first, second := state("t1"), state("t2")
+	iso.endTask("t1")
+	if gone(first) || !strings.Contains(logged.String(), first) || !strings.Contains(logged.String(), "injected failure") {
+		t.Fatalf("log: %s", &logged)
+	}
+	fail = false
+	iso.endTask("t2")
+	if !gone(first) || !gone(second) {
+		t.Error("the state stayed after the next task ended")
+	}
+
+	last := state("t3")
+	fail = true
+	logged.Reset()
+	clearTaskStates(data)
+	if gone(last) || !strings.Contains(logged.String(), filepath.Dir(last)) {
+		t.Fatalf("log at start: %s", &logged)
+	}
+	fail = false
+	clearTaskStates(data)
+	if !gone(last) {
+		t.Error("the state stayed after the node started")
+	}
+}
+
+// An agent given on the node's command line takes its level there, as
+// agent add's -isolation does.
+func TestAgentIsolationFlagOfTheCommandLine(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string // the level, or part of the error
+	}{
+		{nil, isolationNone},
+		{[]string{"-agent-owner-config=false"}, isolationOS},
+		{[]string{"-agent-owner-config=false", "-agent-isolation", "none"}, isolationNone},
+		{[]string{"-agent-isolation=vm"}, isolationVM},
+		{[]string{"-agent-isolation", "soft"}, `-agent-isolation "soft": use none, os or vm`},
+	} {
+		fs := flag.NewFlagSet("run", flag.ContinueOnError)
+		agent := agentFlags(fs)
+		if err := fs.Parse(append([]string{"-agent", "agy", "-agent-dir", t.TempDir()}, tc.args...)); err != nil {
+			t.Fatal(err)
+		}
+		a, err := agent()
+		if err != nil {
+			if err.Error() != tc.want {
+				t.Errorf("%v: %v", tc.args, err)
+			}
+			continue
+		}
+		if a.isolation() != tc.want {
+			t.Errorf("%v: level %s, want %s", tc.args, a.isolation(), tc.want)
+		}
 	}
 }

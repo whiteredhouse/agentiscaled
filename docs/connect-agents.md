@@ -799,6 +799,9 @@ holds at `os` on which systems; for the others, choose `-isolation none`:
 agentiscaled agent set reviewer -isolation none
 ```
 
+For an agent given on the node's command line (`agentiscaled -agent codex`), the
+flag is `-agent-isolation`.
+
 On Linux the sandbox is bubblewrap with Landlock and seccomp, so install the
 `bubblewrap` package (the agentiscaled packages recommend it). Where AppArmor
 refuses user namespaces to programs without a profile, as on Ubuntu 24.04,

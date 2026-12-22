@@ -41,7 +41,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime, as this shell finds it (such as CODEX_HOME); =false uses an isolated configuration in the node's data directory")
 	network := fs.Bool("network", true, networkFlagUsage("-owner-config"))
-	isolation := fs.String("isolation", "", isolationFlagUsage)
+	isolation := fs.String("isolation", "", isolationFlagUsage("-owner-config"))
 	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the change cancels")
 	assumeYes := fs.Bool("y", false, "Ask nothing, such as to sign a new runtime in")
 	fs.Usage = func() {
@@ -193,7 +193,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		a.NoNetwork = !*network
 	}
 	if set["isolation"] {
-		if err := checkIsolationLevel(*isolation); err != nil {
+		if err := checkIsolationLevel("-isolation", *isolation); err != nil {
 			return err
 		}
 		a.Isolation = *isolation
