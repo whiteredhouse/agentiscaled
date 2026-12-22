@@ -1032,6 +1032,16 @@ func TestUsernsFix(t *testing.T) {
 // with stand-ins for the programs in its bin folder, and returns what it says.
 func packageScript(t *testing.T, script, root string) string {
 	t.Helper()
+	out, err := packageCommand(t, script, root).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", script, err, out)
+	}
+	return string(out)
+}
+
+// packageCommand is packageScript's command, not yet run.
+func packageCommand(t *testing.T, script, root string) *exec.Cmd {
+	t.Helper()
 	text, err := os.ReadFile("../../packaging/linux/" + script)
 	if err != nil {
 		t.Fatal(err)
@@ -1046,11 +1056,7 @@ func packageScript(t *testing.T, script, root string) string {
 	cmd := exec.Command("/bin/sh", "-c", here)
 	cmd.Dir = root
 	cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s: %v\n%s", script, err, out)
-	}
-	return string(out)
+	return cmd
 }
 
 // packageSystem makes a system for packageScript, with the files given.
@@ -1147,13 +1153,13 @@ if grep -q agentiscale-bwrap loaded; then %v; else %v; fi
 								}
 								want, wantLoaded := "", false
 								switch {
-								case before && with && !loads: // it wouldn't come back
+								case before && !loads: // it might not come back
 									want, wantLoaded = "ours, older\n", true
 								case without:
 								case with && loads:
 									want, wantLoaded = "ours\n", true
 								case before:
-									want, wantLoaded = "ours, older\n", loads
+									want, wantLoaded = "ours, older\n", true
 								default:
 									wantLoaded = loads && !unloads
 								}
@@ -1164,6 +1170,43 @@ if grep -q agentiscale-bwrap loaded; then %v; else %v; fi
 						}
 					}
 				}
+			}
+		}
+	}
+}
+
+// TestPackageInterrupted: an install that is stopped while it tries
+// bubblewrap leaves the node's profile, and its file, as they were.
+func TestPackageInterrupted(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		for _, at := range []int{1, 2} { // without the profile, and with it
+			files := map[string]string{
+				"loaded": "bwrap (unconfined)\n", "bin/bwrap": "#!/bin/sh\n", "bin/setpriv": "#!/bin/sh\nexit 1\n",
+				"bin/apparmor_parser": "#!/bin/sh\ncase \"$1\" in\n-r) echo 'agentiscale-bwrap (unconfined)' >> loaded ;;\n-R) echo 'bwrap (unconfined)' > loaded ;;\nesac\n",
+				// Between the two tries of each, in the script's own shell.
+				"bin/sleep": fmt.Sprintf("#!/bin/sh\necho >> tries\nif [ $(grep -c '' tries) = %d ]; then cp loaded then; kill -TERM $PPID; fi\n", at),
+			}
+			if before {
+				files["apparmor.d/agentiscale-bwrap"] = "ours, older\n"
+				files["loaded"] += "agentiscale-bwrap (unconfined)\n"
+			}
+			root := packageSystem(t, files)
+			out, err := packageCommand(t, "postinstall.sh", root).CombinedOutput()
+			if err == nil {
+				t.Errorf("ours before %v, stopped at %d: the script succeeds: %s", before, at, out)
+			}
+			read := func(name string) string {
+				b, _ := os.ReadFile(filepath.Join(root, name))
+				return string(b)
+			}
+			if in := strings.Contains(read("then"), "agentiscale-bwrap"); in != (at == 2) {
+				t.Errorf("ours before %v, stopped at %d: it was loaded then: %v", before, at, in)
+			}
+			if in := strings.Contains(read("loaded"), "agentiscale-bwrap"); in != before {
+				t.Errorf("ours before %v, stopped at %d: it is loaded: %v", before, at, in)
+			}
+			if got := read("apparmor.d/agentiscale-bwrap"); got != files["apparmor.d/agentiscale-bwrap"] {
+				t.Errorf("ours before %v, stopped at %d: the file is %q", before, at, got)
 			}
 		}
 	}

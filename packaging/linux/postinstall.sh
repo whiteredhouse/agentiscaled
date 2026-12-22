@@ -79,13 +79,22 @@ if [ ! -x /usr/bin/bwrap ] || [ ! -r "$kernel/profiles" ] ||
   exit 0
 fi
 
-# The files change only once the outcome is known: until then a script that
-# is stopped leaves the next start of the system as it was.
-if [ -f "$target" ] && ! apparmor_parser -r -W "$profile" && starts; then
-  # Once out it wouldn't come back in.
-  say "could not load the new AppArmor profile $profile, so the one before stays"
+# restore puts the kernel back as it was. The files change only once the
+# outcome is known, so they need nothing.
+restore() {
+  if [ -f "$target" ]; then
+    apparmor_parser -r -W "$target" || say "could not load $target; run 'sudo apparmor_parser -r $target'"
+  else
+    unload || say "could not unload the AppArmor profile agentiscale-bwrap; run '$by_name'"
+  fi
+}
+
+if [ -f "$target" ] && ! apparmor_parser -r -W "$profile"; then
+  # Once out, the one before might not come back in either.
+  say "could not load the AppArmor profile $profile, so the one before stays as it was"
   exit 0
 fi
+trap 'trap "" HUP INT TERM; restore; exit 1' HUP INT TERM
 if ! unload; then
   # There is no telling how bubblewrap does without it.
   starts || say "could not unload the AppArmor profile agentiscale-bwrap, and bubblewrap does not start with it; run '$by_name' and install the package again"
@@ -99,10 +108,6 @@ if apparmor_parser -r -W "$profile" && starts; then
   cp "$profile" "$target"
   exit 0
 fi
-if [ -f "$target" ]; then
-  apparmor_parser -r -W "$target" || say "could not load $target; run 'sudo apparmor_parser -r $target'"
-else
-  unload || say "could not unload the AppArmor profile agentiscale-bwrap; run '$by_name'"
-fi
+restore
 say "bubblewrap starts neither with the node's AppArmor profile nor without it, so the profiles stay as they were; the node says what stops it when it starts an agent"
 exit 0
