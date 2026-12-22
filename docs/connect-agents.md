@@ -808,7 +808,8 @@ refuses user namespaces to programs without a profile, as on Ubuntu 24.04,
 the agentiscaled packages install a profile that lets `/usr/bin/bwrap` make
 them; with the binary install, add the same profile from
 [packaging/linux/agentiscale-bwrap](../packaging/linux/agentiscale-bwrap) to
-`/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. On macOS the
+`/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. A container
+needs [more options](getting-started.md#in-a-container) for it. On macOS the
 sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
 start a sandbox of its own inside it, so the node runs Codex with its own
 sandbox off and holds Codex's commands in the run's.

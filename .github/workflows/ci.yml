@@ -244,3 +244,24 @@ jobs:
           docker run --rm "$image" version | grep -q '^agentiscaled .*linux/amd64)$'
           docker run --rm --entrypoint agentiscale "$image" version | grep -q '^agentiscale .*linux/amd64)$'
           [ "$(docker run --rm --entrypoint id "$image" -u)" = 65532 ]
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Start the node's sandbox in the container image
+        # With the options of docs/getting-started.md ("In a container") it
+        # starts; without them it is refused, and the message names them.
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
+          available() {
+            docker run --rm "$@" -e AGENTISCALE_TEST_SANDBOX=1 -v "$RUNNER_TEMP/sandbox.test:/sandbox.test:ro" \
+              --entrypoint /sandbox.test "$IMAGE" -test.run '^TestAvailable$' -test.v
+          }
+          if available > "$RUNNER_TEMP/refused.txt" 2>&1; then
+            cat "$RUNNER_TEMP/refused.txt"; echo "the sandbox started in a container with the default limits"; exit 1
+          fi
+          cat "$RUNNER_TEMP/refused.txt"
+          grep -q -- '--security-opt seccomp=unconfined' "$RUNNER_TEMP/refused.txt"
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+            sudo install -m 644 packaging/linux/agentiscale-bwrap /etc/apparmor.d/agentiscale-bwrap
+            sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
+          fi
+          available --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined \
+            --security-opt no-new-privileges --cap-drop ALL

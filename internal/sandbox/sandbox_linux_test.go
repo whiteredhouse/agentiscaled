@@ -953,3 +953,27 @@ func TestPanickingLauncherLeavesNothingUntracked(t *testing.T) {
 	}
 	checkJournalEmpty(t, dir)
 }
+
+// Where the sandbox can't start, the message names what to change there: in
+// a container its options, not a setting of the host's the owner can't reach.
+func TestUsernsFix(t *testing.T) {
+	const apparmor, max, clone = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "/proc/sys/user/max_user_namespaces", "/proc/sys/kernel/unprivileged_userns_clone"
+	for _, tc := range []struct {
+		name      string
+		settings  map[string]string
+		container bool
+		want, not string
+	}{
+		{"container", nil, true, "seccomp=unconfined", "AppArmor profile"},
+		{"container on Ubuntu", map[string]string{apparmor: "1"}, true, "AppArmor profile for /usr/bin/bwrap on the container's host", "Linux packages"},
+		{"Ubuntu", map[string]string{apparmor: "1"}, false, "the Linux packages ship it", "container"},
+		{"no namespaces", map[string]string{max: "0"}, false, "user.max_user_namespaces", "container"},
+		{"no unprivileged namespaces", map[string]string{clone: "0"}, false, "kernel.unprivileged_userns_clone", "container"},
+		{"unknown", nil, false, "check that bubblewrap", "container"},
+	} {
+		got := usernsFix(func(p string) string { return tc.settings[p] }, tc.container)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.not) {
+			t.Errorf("%s: %q", tc.name, got)
+		}
+	}
+}

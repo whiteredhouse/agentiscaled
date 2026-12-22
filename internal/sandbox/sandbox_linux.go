@@ -194,28 +194,50 @@ func Available() error {
 	if out, err := r.CombinedOutput(cmd); err != nil {
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
-			Fix:    usernsFix(),
+			Fix:    usernsFix(kernelSetting, inContainer()),
 		}
 	}
 	return nil
 }
 
-// usernsFix names the setting that most likely stops bubblewrap making a
-// user namespace.
-func usernsFix() string {
-	read := func(p string) string {
-		b, _ := os.ReadFile(p)
-		return strings.TrimSpace(string(b))
+// containerFix is what lets bubblewrap make its sandbox in a container, whose
+// default limits refuse it user namespaces, mounts and a /proc of its own.
+const containerFix = "a container's default limits stop bubblewrap; start this one with --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined (see \"In a container\" in the node's Get started guide)"
+
+// inContainer says whether this process runs in a container, as Docker,
+// Podman and Kubernetes mark them.
+func inContainer() bool {
+	for _, p := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
 	}
+	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
+}
+
+// usernsFix names what most likely stops bubblewrap making its sandbox. read
+// gives a kernel setting, and container says that this is one (inContainer).
+func usernsFix(read func(path string) string, container bool) string {
+	apparmor := read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1"
 	switch {
-	case read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") == "1":
+	case container && apparmor:
+		return containerFix + ", and install the node's AppArmor profile for /usr/bin/bwrap on the container's host"
+	case container:
+		return containerFix
+	case apparmor:
 		return "AppArmor refuses user namespaces to programs without a profile; install the node's AppArmor profile for /usr/bin/bwrap (the Linux packages ship it)"
 	case read("/proc/sys/user/max_user_namespaces") == "0":
 		return "user namespaces are off; set the user.max_user_namespaces sysctl above 0"
 	case read("/proc/sys/kernel/unprivileged_userns_clone") == "0":
 		return "unprivileged user namespaces are off; set the kernel.unprivileged_userns_clone sysctl to 1"
 	}
-	return "check that bubblewrap can make user namespaces here (it can't in most unprivileged containers)"
+	return "check that bubblewrap can make user namespaces here"
+}
+
+// kernelSetting reads the setting at path, or "" where there is none.
+func kernelSetting(path string) string {
+	b, _ := os.ReadFile(path)
+	return strings.TrimSpace(string(b))
 }
 
 func bwrapPath() (string, error) {

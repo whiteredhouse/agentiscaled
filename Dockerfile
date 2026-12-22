@@ -14,12 +14,25 @@ RUN apt-get update \
 	&& mkdir -p /out/home/agentiscaled/.config/agentiscale \
 	&& chown -R 65532:65532 /out/home/agentiscaled \
 	&& chmod -R 700 /out/home/agentiscaled
+# bubblewrap for the image's platform, which the node's sandbox runs agents
+# with (docs/getting-started.md, "In a container"). Its libraries are in the
+# base image already.
+ARG TARGETARCH
+RUN dpkg --add-architecture "$TARGETARCH" \
+	&& apt-get update \
+	&& cd /tmp \
+	&& apt-get download "bubblewrap:$TARGETARCH" \
+	&& dpkg-deb --extract bubblewrap_*.deb /tmp/bubblewrap \
+	&& mkdir -p /out/usr/bin /out/usr/share/doc/bubblewrap \
+	&& cp /tmp/bubblewrap/usr/bin/bwrap /out/usr/bin/bwrap \
+	&& cp /tmp/bubblewrap/usr/share/doc/bubblewrap/copyright /out/usr/share/doc/bubblewrap/copyright
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG TARGETPLATFORM
 COPY --from=base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=base /etc/passwd /etc/group /etc/
 COPY --from=base /out/home/ /home/
+COPY --from=base /out/usr/ /usr/
 COPY LICENSE NOTICE /usr/share/doc/agentiscaled/
 COPY $TARGETPLATFORM/agentiscaled /usr/bin/agentiscaled
 COPY $TARGETPLATFORM/agentiscale /usr/bin/agentiscale
