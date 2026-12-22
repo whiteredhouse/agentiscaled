@@ -18,23 +18,11 @@ jobs:
       - run: |
           uname -r; docker version --format '{{.Server.Version}}'; sysctl kernel.apparmor_restrict_unprivileged_userns kernel.apparmor_restrict_unprivileged_unconfined || true
           sudo aa-status 2>/dev/null | grep -iE 'bwrap|userns|docker' || true
-          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
-          mkdir -p ctx/linux/amd64; cp LICENSE NOTICE ctx/; cp Dockerfile ctx/; cp "$RUNNER_TEMP/sandbox.test" ctx/linux/amd64/agentiscaled; cp "$RUNNER_TEMP/sandbox.test" ctx/linux/amd64/agentiscale
-          docker buildx build --load -q -t real ctx
-          which bwrap || sudo apt-get install -y -qq bubblewrap >/dev/null; bwrap --version
-          sudo grep -rl bwrap /etc/apparmor.d /usr/share/apparmor* || true
-          for f in $(sudo grep -rl 'usr/bin/bwrap' /etc/apparmor.d --include='*' --exclude-dir=cache); do echo "FILE $f"; sudo cat "$f" | sed 's/^/  | /'; done
-          sudo aa-status | grep -i bwrap || true
-          N="--security-opt no-new-privileges"; C="--cap-drop ALL"; U="--security-opt seccomp=unconfined --security-opt systempaths=unconfined"
           export AGENTISCALE_TEST_SANDBOX=1
-          native() { echo "=== native $1"; bwrap --unshare-user --unshare-net --ro-bind / / cat /proc/self/attr/current 2>&1 | sed 's/^/  sh: /'; "$RUNNER_TEMP/sandbox.test" -test.v 2>&1 | grep -E '^--- FAIL|bwrap: |^PASS|^FAIL' | cut -c1-200 | sort | uniq -c | head -12; }
-          box() { for opts in "" "$N $C"; do for aa in $1; do
-            echo "=== $2 container aa=$aa $opts"
-            docker run --rm $U --security-opt apparmor=$aa $opts --entrypoint sh real -c 'bwrap --unshare-user --unshare-net --unshare-pid --ro-bind / / --proc /proc --dev /dev --disable-userns cat /proc/self/attr/current' 2>&1 | sed 's/^/  sh: /'
-            docker run --rm $U --security-opt apparmor=$aa $opts -e AGENTISCALE_TEST_SANDBOX=1 -v "$RUNNER_TEMP/sandbox.test:/sandbox.test:ro" --entrypoint /sandbox.test real -test.run '^TestAvailable$' -test.v 2>&1 | grep -E 'PASS:|bwrap: ' | cut -c1-180
-          done; done; }
-          native "as the system comes"; box unconfined "as the system comes"
-          sudo install -m 644 packaging/linux/agentiscale-bwrap /etc/apparmor.d/agentiscale-bwrap
-          sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
-          native "with our profile"; box "unconfined agentiscale-bwrap" "with our profile"
+          archive="$RUNNER_TEMP/codex.tar.gz"; mkdir -p "$RUNNER_TEMP/codex"
+          curl -fsSL https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-package-x86_64-unknown-linux-musl.tar.gz -o "$archive"
+          echo "582646c6bf0561eb0de540f7fc85b9121b0091a826bc6e96830b7f1722122182  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/codex"
+          export AGENTISCALE_TEST_CODEX="$RUNNER_TEMP/codex/bin/codex" AGENTISCALE_TEST_CLAUDE="$(.github/claude/install.sh "$RUNNER_TEMP/claude")"
+          go test -count=1 -v -run 'InTheSandbox|TurnRefusedBeforeThePrompt|NativeSandboxEgress' ./internal/node 2>&1 | grep -E '^ *--- |_test.go' | cut -c1-900
           sudo dmesg | grep -iE 'apparmor="(DENIED|AUDIT)"|conflict' | tail -15
