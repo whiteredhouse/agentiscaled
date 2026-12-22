@@ -196,7 +196,7 @@ func Available() error {
 	if out, err := r.CombinedOutput(cmd); err != nil {
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
-			Fix:    usernsFix(systemSetting, bwrap, bwrapProfiles("/etc/apparmor.d", bwrap), inContainer()),
+			Fix:    usernsFix(systemSetting, bwrap, inContainer()),
 		}
 	}
 	return nil
@@ -277,79 +277,30 @@ func inContainer() bool {
 }
 
 // nodeProfile is the node's AppArmor profile for bubblewrap, where the Linux
-// packages install it.
-const nodeProfile = "/etc/apparmor.d/agentiscale-bwrap"
-
-// profileHeader matches the header line of an AppArmor profile that is
-// attached to a path, its fourth group. An indented one is a child profile,
-// for the program of the profile it is in alone.
-var profileHeader = regexp.MustCompile(`(?m)^(profile[ \t]+(("[^"\n]*"|[^\s"]+)[ \t]+)?)?"?([/@][^\s"#]*)"?([ \t][^#\n]*)?[ \t]\{[ \t]*(#.*)?$`)
-
-// attachedPath turns the pattern of paths a profile is attached to, as
-// /{usr/,}bin/bwrap, into a regular expression, in which a wildcard matches
-// no path (bwrapProfiles).
-var attachedPath = strings.NewReplacer("@{bin}", "/(|usr/)(|s)bin", "{", "(", "}", ")", ",", "|", "?", "[^/]",
-	".", `\.`, "*", `\*`, "+", `\+`, "(", `\(`, ")", `\)`, "|", `\|`, "^", `\^`, "$", `\$`)
-
-// ignoredProfiles are the endings of the files in its folder that AppArmor
-// doesn't load: what packages and editors leave behind (apparmor_parser(8)).
-var ignoredProfiles = []string{"~", ".orig", ".rej", ".pacsave", ".pacnew", ".rpmnew", ".rpmsave",
-	".dpkg-new", ".dpkg-old", ".dpkg-dist", ".dpkg-bak", ".dpkg-remove"}
-
-// bwrapProfiles are the files in dir, AppArmor's folder of profiles, that
-// it loads and that hold a profile for the bubblewrap at bwrap, as close a
-// match as one for its path alone. Of the profiles whose pattern matches a
-// program AppArmor applies the one that matches more of its path before a
-// wildcard, and none where two match as much; so one with a wildcard, unless
-// at its end, gives way to the node's. has_profile in
-// packaging/linux/postinstall.sh reads them alike.
-func bwrapProfiles(dir, bwrap string) []string {
-	entries, _ := os.ReadDir(dir)
-	var found []string
-	for _, e := range entries {
-		name, path := e.Name(), filepath.Join(dir, e.Name())
-		if name[0] == '.' || name == "README" || slices.ContainsFunc(ignoredProfiles, func(end string) bool { return strings.HasSuffix(name, end) }) {
-			continue
-		}
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "disable", name)); err == nil {
-			continue
-		}
-		text, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		for _, header := range profileHeader.FindAllSubmatch(text, -1) {
-			paths, err := regexp.Compile("^(?:" + attachedPath.Replace(strings.TrimRight(string(header[4]), "*")) + ")$")
-			if err == nil && paths.MatchString(bwrap) {
-				found = append(found, path)
-				break
-			}
-		}
-	}
-	return found
-}
+// packages install it, and ubuntuProfile the one Ubuntu 26.04 ships.
+const (
+	nodeProfile   = "/etc/apparmor.d/agentiscale-bwrap"
+	ubuntuProfile = "/etc/apparmor.d/bwrap-userns-restrict"
+)
 
 // usernsFix names what most likely stops bubblewrap making its sandbox. read
-// gives a system setting's file, bwrap is the bubblewrap the node uses,
-// profiles are the AppArmor profiles for it here (bwrapProfiles), and
+// gives a system setting's file, bwrap is the bubblewrap the node uses, and
 // container says that this is one (inContainer).
-func usernsFix(read func(path string) string, bwrap string, profiles []string, container bool) string {
+func usernsFix(read func(path string) string, bwrap string, container bool) string {
 	apparmor := read(usernsRestricted) == "1"
-	ours := slices.Contains(profiles, nodeProfile)
-	theirs := slices.DeleteFunc(slices.Clone(profiles), func(p string) bool { return p == nodeProfile })
+	ours := read(nodeProfile) != ""
+	ubuntus := read(ubuntuProfile) != "" && read("/etc/apparmor.d/disable/bwrap-userns-restrict") == ""
+	load := func(profile string) string {
+		return "AppArmor refuses user namespaces to programs without a profile, and " + profile + " is there for bubblewrap; load it with 'sudo apparmor_parser -r " + profile + "'. If it is loaded, 'sudo journalctl -k --grep apparmor' shows what is refused, as where the system has another profile for bubblewrap: with two, AppArmor may apply neither"
+	}
 	switch {
-	case !container && apparmor && ours && len(theirs) > 0:
-		// As after an upgrade of Ubuntu: with two profiles for one program
-		// AppArmor applies neither.
-		return "the system has its own AppArmor profile for bubblewrap (" + theirs[0] + "), and the node's clashes with it; remove the node's with 'sudo apparmor_parser -R " + nodeProfile + " && sudo rm " + nodeProfile + "'"
-	case !container && apparmor && len(theirs) > 1:
-		return "the system has more than one AppArmor profile for bubblewrap (" + strings.Join(theirs, ", ") + "), and AppArmor may apply none of them; keep one"
-	case !container && apparmor && len(profiles) > 0:
-		// The node's next to the system's would stop both.
-		return "AppArmor refuses user namespaces to programs without a profile, and " + profiles[0] + " is there for bubblewrap; load it with 'sudo apparmor_parser -r " + profiles[0] + "', and add no second one. If it is loaded, 'sudo journalctl -k --grep apparmor' shows what it refuses"
+	case !container && apparmor && ours && ubuntus:
+		// As after an upgrade of Ubuntu.
+		return "the system has its own AppArmor profile for bubblewrap (" + ubuntuProfile + "), and the node's clashes with it; remove the node's with 'sudo apparmor_parser -R " + nodeProfile + " && sudo rm " + nodeProfile + "'"
+	case !container && apparmor && bwrap == packagedBwrap && ubuntus:
+		return load(ubuntuProfile)
+	case !container && apparmor && bwrap == packagedBwrap && ours:
+		return load(nodeProfile)
 	case container && apparmor:
 		return containerFix + ", and make sure the container's host has one AppArmor profile for /usr/bin/bwrap, its own or the node's"
 	case container:
@@ -357,7 +308,7 @@ func usernsFix(read func(path string) string, bwrap string, profiles []string, c
 	case apparmor && bwrap != packagedBwrap:
 		return "AppArmor refuses user namespaces to programs without a profile, and has none for " + bwrap + "; install the bubblewrap package, whose " + packagedBwrap + " the node uses first, and the node's AppArmor profile for it (the Linux packages ship it)"
 	case apparmor:
-		return "AppArmor refuses user namespaces to programs without a profile; install the node's AppArmor profile for /usr/bin/bwrap (the Linux packages ship it)"
+		return "AppArmor refuses user namespaces to programs without a profile; install the node's AppArmor profile for /usr/bin/bwrap (the Linux packages ship it), unless the system has one for it: with two, AppArmor may apply neither"
 	case read("/proc/sys/user/max_user_namespaces") == "0":
 		return "user namespaces are off; set the user.max_user_namespaces sysctl above 0"
 	case read("/proc/sys/kernel/unprivileged_userns_clone") == "0":

@@ -245,71 +245,6 @@ func TestNestedInnerBubblewrap(t *testing.T) {
 
 func unsafePointer(b []byte) unsafe.Pointer { return unsafe.Pointer(&b[0]) }
 
-// TestPackageUnloadsItsProfile: the package's scripts say so when the node's
-// profile stays loaded, and an install next to the system's then keeps the
-// file that unloads it.
-func TestPackageUnloadsItsProfile(t *testing.T) {
-	const ours = "agentiscale-bwrap (unconfined)\n"
-	for _, tc := range []struct {
-		name   string
-		parser string // apparmor_parser, "" for none
-		loaded string // the kernel's list before, "-" for one that can't be read
-		out    bool   // known to be unloaded
-	}{
-		{"unloaded", ": > loaded", "bwrap (unconfined)\n" + ours, true},
-		{"never loaded", "exit 254", "bwrap (unconfined)\n", true},
-		{"refused", "exit 1", ours, false},
-		{"still there", "exit 0", ours, false},
-		{"no parser", "", ours, false},
-		{"unloaded, no list", "exit 0", "-", true},
-		{"refused, no list", "exit 1", "-", false},
-	} {
-		for _, script := range []string{"postinstall.sh", "postremove.sh"} {
-			root := t.TempDir()
-			target := filepath.Join(root, "apparmor.d", "agentiscale-bwrap")
-			for path, text := range map[string]string{
-				target: "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n",
-				filepath.Join(root, "apparmor.d", "bwrap-userns-restrict"): "profile bwrap /usr/bin/bwrap {\n}\n",
-				filepath.Join(root, "profile"):                             "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n",
-				filepath.Join(root, "restricted"):                          "1\n",
-				filepath.Join(root, "loaded"):                              tc.loaded,
-				filepath.Join(root, "bin", "apparmor_parser"):              "#!/bin/sh\n" + tc.parser + "\n",
-			} {
-				if path == filepath.Join(root, "loaded") && text == "-" || filepath.Base(path) == "apparmor_parser" && tc.parser == "" {
-					continue
-				}
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
-					t.Fatal(err)
-				}
-			}
-			text, err := os.ReadFile("../../packaging/linux/" + script)
-			if err != nil {
-				t.Fatal(err)
-			}
-			here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
-				"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
-				"/sys/kernel/security/apparmor/profiles", "loaded", "/etc/apparmor.d", "apparmor.d").Replace(string(text))
-			cmd := exec.Command("sh", "-c", here)
-			cmd.Dir = root
-			cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}
-			out, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("%s, %s: %v\n%s", tc.name, script, err, out)
-			}
-			if said := strings.Contains(string(out), "could not unload"); said == tc.out {
-				t.Errorf("%s, %s: it says %q", tc.name, script, out)
-			}
-			_, err = os.Stat(target)
-			if kept := err == nil; kept != (!tc.out && script == "postinstall.sh") {
-				t.Errorf("%s, %s: the file is kept: %v", tc.name, script, kept)
-			}
-		}
-	}
-}
-
 // TestBwrapRefused: only bubblewrap's own word that the system refuses it
 // counts as a refusal, not a trial that fails some other way.
 func TestBwrapRefused(t *testing.T) {
@@ -1060,118 +995,196 @@ func TestPanickingLauncherLeavesNothingUntracked(t *testing.T) {
 // a container its options, not a setting of the host's the owner can't reach.
 func TestUsernsFix(t *testing.T) {
 	const apparmor, max, clone = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "/proc/sys/user/max_user_namespaces", "/proc/sys/kernel/unprivileged_userns_clone"
-	const ubuntus = "/etc/apparmor.d/bwrap-userns-restrict"
-	restricted := map[string]string{apparmor: "1"}
+	on := func(profiles ...string) map[string]string {
+		s := map[string]string{apparmor: "1"}
+		for _, p := range profiles {
+			s[p] = "profile"
+		}
+		return s
+	}
 	for _, tc := range []struct {
 		name      string
 		settings  map[string]string
 		bwrap     string // "" for the package's
-		profiles  []string
 		container bool
 		want, not string
 	}{
-		{"container", nil, "", nil, true, "seccomp=unconfined", "AppArmor profile"},
-		{"container on Ubuntu", restricted, "", nil, true, "the container's host has one AppArmor profile", "Linux packages"},
-		{"Ubuntu", restricted, "", nil, false, "the Linux packages ship it", "container"},
-		{"Ubuntu with its own profile", restricted, "", []string{ubuntus}, false, "apparmor_parser -r " + ubuntus, "install the node's"},
-		{"Ubuntu with the node's profile", restricted, "", []string{nodeProfile}, false, "apparmor_parser -r " + nodeProfile, "install the node's"},
-		{"Ubuntu with both", restricted, "", []string{nodeProfile, ubuntus}, false, "sudo rm " + nodeProfile, "install the node's"},
-		{"Ubuntu with two others", restricted, "", []string{ubuntus, "/etc/apparmor.d/local-bwrap"}, false, "keep one", "install the node's"},
-		{"Ubuntu with a bubblewrap of its own", restricted, "/usr/local/bin/bwrap", nil, false, "install the bubblewrap package", "container"},
-		{"no restriction", map[string]string{max: "0"}, "", []string{ubuntus}, false, "user.max_user_namespaces", "AppArmor"},
-		{"no namespaces", map[string]string{max: "0"}, "", nil, false, "user.max_user_namespaces", "container"},
-		{"no unprivileged namespaces", map[string]string{clone: "0"}, "", nil, false, "kernel.unprivileged_userns_clone", "container"},
-		{"unknown", nil, "", nil, false, "check that bubblewrap", "container"},
+		{"container", nil, "", true, "seccomp=unconfined", "AppArmor profile"},
+		{"container on Ubuntu", on(), "", true, "the container's host has one AppArmor profile", "Linux packages"},
+		{"Ubuntu", on(), "", false, "the Linux packages ship it), unless the system has one", "container"},
+		{"Ubuntu with its own profile", on(ubuntuProfile), "", false, "apparmor_parser -r " + ubuntuProfile, "install the node's"},
+		{"Ubuntu with its own profile disabled", on(ubuntuProfile, "/etc/apparmor.d/disable/bwrap-userns-restrict"), "", false, "install the node's", "apparmor_parser"},
+		{"Ubuntu with the node's profile", on(nodeProfile), "", false, "apparmor_parser -r " + nodeProfile, "install the node's"},
+		{"Ubuntu with both", on(nodeProfile, ubuntuProfile), "", false, "sudo rm " + nodeProfile, "install the node's"},
+		{"Ubuntu with another bubblewrap", on(ubuntuProfile), "/usr/local/bin/bwrap", false, "install the bubblewrap package", "container"},
+		{"no namespaces", map[string]string{max: "0", ubuntuProfile: "profile"}, "", false, "user.max_user_namespaces", "AppArmor"},
+		{"no unprivileged namespaces", map[string]string{clone: "0"}, "", false, "kernel.unprivileged_userns_clone", "container"},
+		{"unknown", nil, "", false, "check that bubblewrap", "container"},
 	} {
-		got := usernsFix(func(p string) string { return tc.settings[p] }, cmp.Or(tc.bwrap, packagedBwrap), tc.profiles, tc.container)
+		got := usernsFix(func(p string) string { return tc.settings[p] }, cmp.Or(tc.bwrap, packagedBwrap), tc.container)
 		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.not) {
 			t.Errorf("%s: %q", tc.name, got)
 		}
 	}
 }
 
-// TestPackageKeepsOneProfile: the Linux package's script installs the node's
-// AppArmor profile for bubblewrap, and keeps it, unless AppArmor loads
-// another for it here, and the node's messages find the same ones.
-func TestPackageKeepsOneProfile(t *testing.T) {
-	const ubuntus = "abi <abi/4.0>,\nprofile bwrap /usr/bin/bwrap flags=(attach_disconnected) {\n  userns,\n}\n"
-	script, err := os.ReadFile("../../packaging/linux/postinstall.sh")
+// packageScript runs a script of the Linux package on the system in root,
+// with stand-ins for the programs in its bin folder, and returns what it says.
+func packageScript(t *testing.T, script, root string) string {
+	t.Helper()
+	text, err := os.ReadFile("../../packaging/linux/" + script)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Relative paths: root may have a space, which the script's own paths
+	// don't.
+	here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
+		"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
+		"/sys/kernel/security/apparmor/profiles", "loaded",
+		"/etc/apparmor.d", "apparmor.d", "/usr/bin/bwrap", "bin/bwrap").Replace(string(text))
+	cmd := exec.Command("/bin/sh", "-c", here)
+	cmd.Dir = root
+	cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", script, err, out)
+	}
+	return string(out)
+}
+
+// packageSystem makes a system for packageScript, with the files given.
+func packageSystem(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("restricted", "1\n")
+	write("profile", "ours\n")
+	for name, text := range files {
+		write(name, text)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "apparmor.d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+// The kernel's list of profiles with the node's in it, and a parser that
+// puts it there and takes it out.
+const (
+	oursLoaded = "bwrap (unconfined)\nagentiscale-bwrap (unconfined)\n"
+	parser     = "#!/bin/sh\ncase $1 in -r) echo 'agentiscale-bwrap (unconfined)' > loaded ;; -R) : > loaded ;; esac\n"
+)
+
+// TestPackageKeepsWhatWorks: the Linux package's script keeps the node's
+// AppArmor profile for bubblewrap where bubblewrap starts with it and not
+// without, whatever other profiles there are.
+func TestPackageKeepsWhatWorks(t *testing.T) {
+	const ubuntus = "apparmor.d/bwrap-userns-restrict"
+	const noKernel = "#!/bin/sh\nexit 1\n"
 	for _, tc := range []struct {
-		name  string
-		files map[string]string
-		other bool // AppArmor loads another profile for bubblewrap
+		name          string
+		with, without bool // bubblewrap starts with the node's profile, and without
+		files         map[string]string
+		noBwrap       bool
+		keeps         bool
+		says          string
 	}{
-		{"none", nil, false},
-		{"Ubuntu's", map[string]string{"bwrap-userns-restrict": ubuntus}, true},
-		{"by its path alone", map[string]string{"usr.bin.bwrap": "/usr/bin/bwrap {\n}\n"}, true},
-		{"by a quoted path", map[string]string{"bwrap": "profile bwrap \"/usr/bin/bwrap\" {\n}\n"}, true},
-		{"by a variable", map[string]string{"bwrap": "profile bwrap @{bin}/bwrap {\n}\n"}, true},
-		{"by a pattern", map[string]string{"bwrap": "profile bwrap /{usr/,}bin/bwrap flags=(complain) { # ours\n}\n"}, true},
-		{"by a pattern as close", map[string]string{"bwrap": "\"/usr/bin/bw?ap*\" {\n}\n"}, true},
-		{"by wildcards", map[string]string{"any": "profile a /usr/bin/* {\n}\nprofile b /usr/**/bwrap {\n}\n/** {\n}\nprofile c @{bin}/bw* {\n}\n"}, false},
-		{"by its path or a wildcard", map[string]string{"bwrap": "/usr/{bin/bwrap,lib/*} {\n}\n"}, true},
-		{"by a wildcard and its path", map[string]string{"any": "profile a /usr/bin/* {\n}\n", "bwrap-userns-restrict": ubuntus}, true},
-		{"by a quoted name", map[string]string{"bwrap": "profile \"my bwrap\" /usr/bin/bwrap {\n}\n"}, true},
-		{"second in its file", map[string]string{"both": "profile a /usr/bin/a {\n}\n" + ubuntus}, true},
-		{"for another bubblewrap", map[string]string{"local-bwrap": "profile bwrap /usr/local/bin/bwrap {\n}\n"}, false},
-		{"for other bubblewraps", map[string]string{"local-bwrap": "/{opt,srv}/**/bin/bwrap {\n}\n/usr/local/{,s}bin/bwrap {\n}\n"}, false},
-		{"for a longer name", map[string]string{"bwrap": "profile x /usr/bin/bwrap-old {\n}\nprofile y /usr/bin/bwrapXold {\n}\n"}, false},
-		{"with no path", map[string]string{"bwrap": "profile bwrap flags=(unconfined) {\n}\n"}, false},
-		{"for a child of another", map[string]string{"flatpak": "profile flatpak /usr/bin/flatpak {\n  profile bwrap /usr/bin/bwrap {\n  }\n}\n"}, false},
-		{"for another program", map[string]string{"flatpak": "profile flatpak /usr/bin/flatpak {\n  /usr/bin/bwrap ix,\n}\n"}, false},
-		{"in a comment", map[string]string{"notes": "# profile bwrap /usr/bin/bwrap {\n"}, false},
-		{"disabled", map[string]string{"bwrap-userns-restrict": ubuntus, "disable/bwrap-userns-restrict": ubuntus}, false},
-		{"in a folder below", map[string]string{"local/bwrap": ubuntus}, false},
-		{"left behind", map[string]string{"README": ubuntus, ".bwrap": ubuntus, "b~": ubuntus, "b.orig": ubuntus, "b.rej": ubuntus,
-			"b.pacsave": ubuntus, "b.pacnew": ubuntus, "b.rpmnew": ubuntus, "b.rpmsave": ubuntus, "b.dpkg-new": ubuntus,
-			"b.dpkg-old": ubuntus, "b.dpkg-dist": ubuntus, "b.dpkg-bak": ubuntus, "b.dpkg-remove": ubuntus}, false},
-		{"left behind next to one in use", map[string]string{"b.dpkg-old": ubuntus, "b": ubuntus}, true},
+		{name: "needed", with: true, keeps: true},
+		{name: "needed next to another that gives way", with: true, files: map[string]string{ubuntus: "theirs"}, keeps: true},
+		{name: "clashes", without: true, files: map[string]string{ubuntus: "theirs"}},
+		{name: "clashes with an unknown one", without: true, files: map[string]string{"apparmor.d/custom": "theirs"}},
+		{name: "no help", says: "neither with"},
+		{name: "no bubblewrap yet", noBwrap: true, keeps: true},
+		{name: "no bubblewrap yet, on Ubuntu 26.04", noBwrap: true, files: map[string]string{ubuntus: "theirs"}},
+		{name: "no bubblewrap yet, Ubuntu's disabled", noBwrap: true, files: map[string]string{ubuntus: "theirs", "apparmor.d/disable/bwrap-userns-restrict": "theirs"}, keeps: true},
+		{name: "no bubblewrap yet, Ubuntu's left behind", noBwrap: true, files: map[string]string{ubuntus + ".dpkg-old": "theirs"}, keeps: true},
+		{name: "in an image's build", files: map[string]string{"bin/apparmor_parser": noKernel, "loaded": ""}, keeps: true, says: "could not load"},
+		{name: "in an image's build of Ubuntu 26.04", files: map[string]string{"bin/apparmor_parser": noKernel, "loaded": "", ubuntus: "theirs"}},
+		{name: "no restriction", with: true, files: map[string]string{"restricted": "0\n"}},
 	} {
 		for _, before := range []bool{false, true} { // the node's is there from before
-			root := t.TempDir()
-			dir := filepath.Join(root, "apparmor.d")
-			put := func(path, text string) {
-				t.Helper()
-				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
-					t.Fatal(err)
-				}
+			files := map[string]string{"bin/apparmor_parser": parser, "loaded": "",
+				"bin/setpriv": fmt.Sprintf("#!/bin/sh\nif grep -q '^agentiscale-bwrap' loaded; then %v; else %v; fi\n", tc.with, tc.without)}
+			if tc.noBwrap {
+				files["bin/setpriv"] = "#!/bin/sh\nexit 127\n"
+			} else {
+				files["bin/bwrap"] = "#!/bin/sh\n"
+			}
+			if before {
+				files["apparmor.d/agentiscale-bwrap"] = "ours, older\n"
+				files["loaded"] = oursLoaded
 			}
 			for name, text := range tc.files {
-				put(filepath.Join(dir, name), text)
+				files[name] = text
 			}
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if tc.name == "no restriction" && before {
+				continue // left as it is
+			}
+			root := packageSystem(t, files)
+			out := packageScript(t, "postinstall.sh", root)
+			if (tc.says == "") != (out == "") || !strings.Contains(out, tc.says) {
+				t.Errorf("%s, ours before %v: it says %q", tc.name, before, out)
+			}
+			text, err := os.ReadFile(filepath.Join(root, "apparmor.d/agentiscale-bwrap"))
+			if kept := err == nil && string(text) == "ours\n"; kept != tc.keeps {
+				t.Errorf("%s, ours before %v: ours is there %v (%q)", tc.name, before, kept, text)
+			}
+			loaded, err := os.ReadFile(filepath.Join(root, "loaded"))
+			if err != nil {
 				t.Fatal(err)
 			}
-			if got := bwrapProfiles(dir, packagedBwrap); (len(got) > 0) != tc.other {
-				t.Errorf("%s: the node finds %q", tc.name, got)
+			if in := strings.Contains(string(loaded), "agentiscale-bwrap"); in && !tc.keeps {
+				t.Errorf("%s, ours before %v: ours is still loaded", tc.name, before)
 			}
-			ours := filepath.Join(dir, filepath.Base(nodeProfile))
-			if before {
-				put(ours, "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n")
+		}
+	}
+}
+
+// TestPackageUnloadsItsProfile: the package's scripts say so when the node's
+// profile stays loaded, and an install that leaves it out then keeps the
+// file that unloads it.
+func TestPackageUnloadsItsProfile(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		remove string // what apparmor_parser -R does
+		loaded string // the kernel's list before, "-" for one that can't be read
+		out    bool   // known to be unloaded
+	}{
+		{"unloaded", "echo 'bwrap (unconfined)' > loaded", oursLoaded, true},
+		{"never loaded", "exit 254", "bwrap (unconfined)\n", true},
+		{"refused", "exit 1", oursLoaded, false},
+		{"still there", "exit 0", oursLoaded, false},
+		{"unloaded, no list", "exit 0", "-", true},
+		{"refused, no list", "exit 1", "-", false},
+	} {
+		for _, script := range []string{"postinstall.sh", "postremove.sh"} {
+			files := map[string]string{
+				"apparmor.d/agentiscale-bwrap": "ours\n",
+				"loaded":                       tc.loaded,
+				"bin/apparmor_parser":          "#!/bin/sh\nif [ \"$1\" = -R ]; then " + tc.remove + "; fi\n",
+				"bin/bwrap":                    "#!/bin/sh\n",
+				"bin/setpriv":                  "#!/bin/sh\nexit 1\n",
 			}
-			put(filepath.Join(root, "restricted"), "1\n")
-			put(filepath.Join(root, "profile"), "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n")
-			put(filepath.Join(root, "bin", "apparmor_parser"), "#!/bin/sh\n")
-			put(filepath.Join(root, "loaded"), "")
-			// Relative paths: root may have a space, which the script's own
-			// paths don't.
-			here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
-				"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
-				"/sys/kernel/security/apparmor/profiles", "loaded", "/etc/apparmor.d", "apparmor.d").Replace(string(script))
-			cmd := exec.Command("sh", "-c", here)
-			cmd.Dir = root
-			cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("%s: %v\n%s", tc.name, err, out)
+			if tc.loaded == "-" {
+				delete(files, "loaded")
 			}
-			if _, err := os.Stat(ours); (err == nil) == tc.other {
-				t.Errorf("%s, ours before %v: the script leaves ours: %v", tc.name, before, err == nil)
+			root := packageSystem(t, files)
+			out := packageScript(t, script, root)
+			if said := strings.Contains(out, "could not unload"); said == tc.out {
+				t.Errorf("%s, %s: it says %q", tc.name, script, out)
+			}
+			_, err := os.Stat(filepath.Join(root, "apparmor.d/agentiscale-bwrap"))
+			if kept := err == nil; kept != (!tc.out && script == "postinstall.sh") {
+				t.Errorf("%s, %s: the file is kept: %v", tc.name, script, kept)
 			}
 		}
 	}

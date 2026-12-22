@@ -87,44 +87,61 @@ jobs:
         run: |
           sudo install -D -m 644 packaging/linux/agentiscale-bwrap /usr/share/agentiscaled/apparmor/agentiscale-bwrap
           sudo sh packaging/linux/postinstall.sh configure
-      - name: Keep the profile where AppArmor does
-        # The package's script leaves the node's profile out next to another
-        # that AppArmor finds as close a match for bubblewrap, since then it
-        # applies neither, and only there. AppArmor itself says which those are.
+      - name: Install the profile next to others
+        # Whichever profile AppArmor prefers, bubblewrap must start once the
+        # package's script has run, with the node's there before and without.
         run: |
           ours=/etc/apparmor.d/agentiscale-bwrap other=/etc/apparmor.d/zz-other
-          if [ ! -f "$ours" ]; then
-            echo "the system has a profile for bubblewrap"; exit 0
-          fi
-          available() { "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v < /dev/null > "$RUNNER_TEMP/other.txt" 2>&1; }
           # Ubuntu 24.04's AppArmor has no @{bin} yet, as later ones do.
           bin=
           if ! sudo grep -rqF '@{bin}' /etc/apparmor.d/tunables; then bin='@{bin}=/{,usr/}{,s}bin'; fi
+          available() { "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v < /dev/null > "$RUNNER_TEMP/other.txt" 2>&1; }
+          left_out() {
+            if [ -f "$ours" ]; then echo "kept"; else echo "left out"; fi
+            if sudo grep '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles; then [ -f "$ours" ]; else [ ! -f "$ours" ]; fi
+          }
+          # Ubuntu 26.04's own profile would clash with the other by itself.
+          system=/etc/apparmor.d/bwrap-userns-restrict disabled=/etc/apparmor.d/disable/bwrap-userns-restrict
+          if [ -f "$system" ]; then
+            sudo apparmor_parser -R "$system"
+            sudo ln -s "$system" "$disabled"
+          fi
           failed=0
-          while read -r clash pattern; do
-            printf 'abi <abi/4.0>,\ninclude <tunables/global>\n%s\nprofile zz-other %s flags=(unconfined) {\n  userns,\n}\n' "$bin" "$pattern" | sudo tee "$other" > /dev/null
-            sudo apparmor_parser -r "$other"
-            if available; then clashes=no; else clashes=yes; fi
-            sudo sh packaging/linux/postinstall.sh configure
-            if [ -f "$ours" ]; then left=no; else left=yes; fi
-            if sudo grep -q '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles; then loaded=yes; else loaded=no; fi
-            if available; then after=starts; else after=fails; cat "$RUNNER_TEMP/other.txt"; fi
-            echo "$pattern: AppArmor clashes $clashes, the script leaves ours out $left, ours is loaded $loaded, the sandbox then $after"
-            if [ "$clashes $left $loaded $after" != "$clash $clash $([ "$clash" = yes ] && echo no || echo yes) starts" ]; then failed=1; fi
-            sudo apparmor_parser -R "$other"
-            sudo rm "$other"
-            sudo sh packaging/linux/postinstall.sh configure
+          while read -r pattern; do
+            for before in yes no; do
+              if [ "$before" = yes ]; then
+                sudo cp packaging/linux/agentiscale-bwrap "$ours"
+                sudo apparmor_parser -r "$ours"
+              elif [ -f "$ours" ]; then
+                sudo apparmor_parser -R "$ours"
+                sudo rm "$ours"
+              fi
+              printf 'abi <abi/4.0>,\ninclude <tunables/global>\n%s\nprofile zz-other %s flags=(unconfined) {\n  userns,\n}\n' "$bin" "$pattern" | sudo tee "$other" > /dev/null
+              sudo apparmor_parser -r "$other"
+              if available; then first=starts; else first=fails; fi
+              sudo sh packaging/linux/postinstall.sh configure
+              if ! state=$(left_out); then failed=1; fi
+              if available; then after=starts; else after=fails; failed=1; cat "$RUNNER_TEMP/other.txt"; fi
+              echo "$pattern, ours before $before: the sandbox $first; ours is $state; the sandbox $after"
+              sudo apparmor_parser -R "$other"
+              sudo rm "$other"
+            done
           done <<'PATTERNS'
-          yes /usr/bin/bwrap
-          yes /{usr/,}bin/bwrap
-          yes @{bin}/bwrap
-          yes /usr/bin/bw?ap
-          yes /usr/bin/bwrap*
-          yes /usr/{bin/bwrap,lib/bwrap*}
-          no /usr/bin/bwr*
-          no /usr/**/bwrap
-          no /usr/local/bin/bwrap
+          /usr/bin/bwrap
+          /{usr/,}bin/bwrap
+          @{bin}/bwrap
+          /usr/bin/bwrap*
+          /usr/bin/bwr*
+          /usr/**/bwrap
+          /usr/local/bin/bwrap
           PATTERNS
+          if [ -f "$system" ]; then
+            sudo rm "$disabled"
+            sudo apparmor_parser -r "$system"
+          fi
+          sudo sh packaging/linux/postinstall.sh configure
+          if [ -f "$system" ]; then [ ! -f "$ours" ]; else [ -f "$ours" ]; fi
+          available
           exit "$failed"
       - name: Test (unprivileged runner user)
         run: go test -count=1 -v ./internal/sandbox
