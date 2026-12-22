@@ -2386,10 +2386,9 @@ func reviewRequest(id int64) inboxEvent {
 	return inboxEvent{ID: id, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 }
 
-// A node that has decided to stop for being idle gives back the events it
-// pulled meanwhile, deferred so that they spend no attempt, and stops
-// pulling; it does not hold or run them.
-func TestStoppingNodeGivesPulledEventsBack(t *testing.T) {
+// A node that has decided to stop for being idle pulls no more: its events
+// stay in the queue, and the inbox ends.
+func TestStoppingNodePullsNoMore(t *testing.T) {
 	h := newTriggerHarness(t)
 	gate := newWorkGate(time.Now().Add(-time.Hour))
 	if !gate.stopIfIdle(time.Minute, time.Now()) {
@@ -2406,8 +2405,8 @@ func TestStoppingNodeGivesPulledEventsBack(t *testing.T) {
 	}
 	h.inbox.mu.Lock()
 	defer h.inbox.mu.Unlock()
-	if len(h.inbox.deferred) != 2 || len(h.runner.tasks) != 0 || len(h.inbox.acked) != 0 {
-		t.Fatalf("deferred %v, tasks %d, acked %v", h.inbox.deferred, len(h.runner.tasks), h.inbox.acked)
+	if len(h.inbox.pulls) != 0 || len(h.inbox.events) != 2 || len(h.runner.tasks) != 0 {
+		t.Fatalf("pulls %d, events left %d, tasks %d", len(h.inbox.pulls), len(h.inbox.events), len(h.runner.tasks))
 	}
 }
 

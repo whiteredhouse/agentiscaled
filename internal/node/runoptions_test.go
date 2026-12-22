@@ -188,20 +188,31 @@ func TestWaitForStopPrefersAHalt(t *testing.T) {
 }
 
 // A node stopping for being idle waits for its inbox to end its last pull,
-// and takes a halt that comes meanwhile.
+// and takes a halt that comes meanwhile; when the control service refused
+// that pull as from a node no longer admitted, its answer decides before
+// the node stops.
 func TestAwaitInboxEnd(t *testing.T) {
+	no := func() bool { return false }
+	checked := 0
+	check := func(context.Context) *nodeHalt { checked++; return &nodeHalt{Message: "removed"} }
 	done := make(chan struct{})
 	time.AfterFunc(50*time.Millisecond, func() { close(done) })
 	start := time.Now()
-	if h := awaitInboxEnd(context.Background(), done, nil, time.Minute); h != nil || time.Since(start) < 50*time.Millisecond {
-		t.Fatalf("awaitInboxEnd = %v after %s", h, time.Since(start))
+	if h := awaitInboxEnd(context.Background(), done, nil, time.Minute, no, check); h != nil || time.Since(start) < 50*time.Millisecond || checked != 0 {
+		t.Fatalf("awaitInboxEnd = %v after %s, %d checks", h, time.Since(start), checked)
 	}
 	halts := make(chan nodeHalt, 1)
-	halts <- nodeHalt{Message: "removed"}
-	if h := awaitInboxEnd(context.Background(), make(chan struct{}), halts, time.Minute); h == nil || h.Message != "removed" {
+	halts <- nodeHalt{Message: "credential refused"}
+	if h := awaitInboxEnd(context.Background(), make(chan struct{}), halts, time.Minute, no, check); h == nil || h.Message != "credential refused" {
 		t.Fatalf("awaitInboxEnd with a halt = %v", h)
 	}
-	if h := awaitInboxEnd(context.Background(), make(chan struct{}), nil, 10*time.Millisecond); h != nil {
+	if h := awaitInboxEnd(context.Background(), make(chan struct{}), nil, 10*time.Millisecond, no, check); h != nil {
 		t.Fatalf("awaitInboxEnd past its limit = %v", h)
+	}
+	// The inbox ended for a refused pull, before the watch has decided.
+	ended := make(chan struct{})
+	close(ended)
+	if h := awaitInboxEnd(context.Background(), ended, make(chan nodeHalt), time.Minute, func() bool { return true }, check); h == nil || h.Message != "removed" || checked != 1 {
+		t.Fatalf("awaitInboxEnd after a refused pull = %v, %d checks", h, checked)
 	}
 }

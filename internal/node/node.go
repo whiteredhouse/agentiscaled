@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -942,6 +943,9 @@ func run(ctx context.Context, c config) error {
 	defer srv.Close()
 	// inboxDone closes once the trigger inbox, if any, has ended its events.
 	var inboxDone chan struct{}
+	// inboxRefused is set once the control service refused the inbox as
+	// from a node the network no longer admits.
+	var inboxRefused atomic.Bool
 	if host != nil {
 		localAPI, err := serveLocalHost(nodeCtx, node, nodeConfig, host, c.dataDir)
 		if err != nil {
@@ -953,6 +957,7 @@ func run(ctx context.Context, c config) error {
 		if c.control != "" && diag.network != "" {
 			inbox := &triggerInbox{
 				gone: func() {
+					inboxRefused.Store(true)
 					select {
 					case recheck <- struct{}{}:
 					default:
@@ -989,7 +994,7 @@ func run(ctx context.Context, c config) error {
 	if idled {
 		log.Printf("no task for %s; stopping the node", c.idleExit)
 		if inboxDone != nil {
-			halted = awaitInboxEnd(ctx, inboxDone, halts, inboxWait+10*time.Second)
+			halted = awaitInboxEnd(ctx, inboxDone, halts, inboxHTTPClient.Timeout+giveBackTimeout+5*time.Second, inboxRefused.Load, func(ctx context.Context) *nodeHalt { return diag.check(ctx, nil) })
 		}
 	}
 	stopNode()
@@ -1385,21 +1390,40 @@ func waitForStop(ctx context.Context, halts <-chan nodeHalt, idle <-chan struct{
 }
 
 // awaitInboxEnd waits, once the node has decided to stop for being idle,
-// for its trigger inbox to end (done), at most limit, before the node
-// stops: the inbox pulls no more then, and ends after the pull it has
-// made, giving back what that leased, where ending the pull could lose a
-// lease. It returns a halt that comes meanwhile (halts), if any.
-func awaitInboxEnd(ctx context.Context, done <-chan struct{}, halts <-chan nodeHalt, limit time.Duration) *nodeHalt {
+// for its trigger inbox to end (done) before the node stops: the inbox
+// pulls no more then, and ends after the pull it has made, giving back what
+// that leased, where ending the pull could lose a lease. limit must exceed
+// the longest a pull and the giving back can take. It returns a halt that
+// comes meanwhile (halts). When the control service refused the inbox as
+// from a node the network no longer admits (refused), its answer (check)
+// decides before the node stops, which would end the network watch's own
+// check of it.
+func awaitInboxEnd(ctx context.Context, done <-chan struct{}, halts <-chan nodeHalt, limit time.Duration, refused func() bool, check func(context.Context) *nodeHalt) *nodeHalt {
 	select {
 	case <-done:
 	case h := <-halts:
 		return &h
 	case <-ctx.Done():
+		return nil
 	case <-time.After(limit):
 		log.Printf("triggers: the inbox's last pull has not ended; not waiting longer")
 	}
-	return nil
+	select {
+	case h := <-halts:
+		return &h
+	default:
+	}
+	if !refused() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, haltCheckTimeout)
+	defer cancel()
+	return check(ctx)
 }
+
+// haltCheckTimeout bounds the control service's answer that awaitInboxEnd
+// waits for.
+const haltCheckTimeout = 30 * time.Second
 
 // idleCheckEvery is how often a node that stops when idle (idleExit) looks
 // at whether it is busy.

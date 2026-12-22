@@ -637,13 +637,25 @@ func (t *triggerInbox) run(ctx context.Context) {
 	// node decides to stop.
 	pulling, stopPulling := context.WithCancel(ctx)
 	defer stopPulling()
+	stopped := t.gate.stopped()
 	go func() {
 		select {
-		case <-t.gate.stopped():
+		case <-stopped:
 			stopPulling()
 		case <-pulling.Done():
 		}
 	}()
+	// more says whether to pull again: not once ctx ends or the node has
+	// decided to stop, which it checks itself, not only through pulling,
+	// whose cancel may not have run yet.
+	more := func() bool {
+		select {
+		case <-stopped:
+			return false
+		default:
+			return pulling.Err() == nil
+		}
+	}
 	extending, stopExtending := context.WithCancel(ctx)
 	defer stopExtending()
 	go t.extendEvery(extending)
@@ -659,7 +671,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 		free <- struct{}{}
 	}
 	backoff := time.Second
-	for pulling.Err() == nil {
+	for more() {
 		n := takeFree(pulling, free)
 		if n == 0 {
 			return
@@ -686,6 +698,10 @@ func (t *triggerInbox) run(ctx context.Context) {
 		wait := inboxWait
 		if len(ids) < len(agents) {
 			wait = min(wait, inboxBusyWait)
+		}
+		if !more() {
+			giveBack(n)
+			return
 		}
 		events, err := t.inbox.pull(ctx, ids, wait, n)
 		var refused *inboxError
@@ -754,11 +770,14 @@ func (t *triggerInbox) run(ctx context.Context) {
 	}
 }
 
+// giveBackTimeout bounds how long returnUnhandled tries to give events back.
+const giveBackTimeout = 10 * time.Second
+
 // returnUnhandled defers the leases of events the node pulled but will not
 // handle, as it stops: the control service leases them again at once, to
 // another node or this one's next start, without spending an attempt.
 func (t *triggerInbox) returnUnhandled(ctx context.Context, events []inboxEvent) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), giveBackTimeout)
 	defer cancel()
 	for _, ev := range events {
 		if _, err := t.inbox.deferLease(ctx, ev.lease(), 0); err != nil {
