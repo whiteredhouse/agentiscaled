@@ -1008,13 +1008,14 @@ func TestAgentSetInPlaceLeavesTheOtherAgentsChecks(t *testing.T) {
 		t.Errorf("output:\n%s", &out)
 	}
 	after, _ := loadSettings(def)
-	if after.Agents[0].Description != "Again." || after.Agents[1].Dir != s.Agents[1].Dir || sup.stops != 1 || sup.starts != 1 || !sup.running {
+	if after.Agents[0].Description != "Again." || after.Agents[1].Dir != s.Agents[1].Dir || sup.stops == 0 || sup.starts != 1 || !sup.running {
 		t.Errorf("agents %+v, %d stops, %d starts, running %v", after.Agents, sup.stops, sup.starts, sup.running)
 	}
+	stops := sup.stops // launchd is told to stop before a start too
 	// The agent changed must still pass its own checks.
 	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "second", "-description", "Changed."}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), s.Agents[1].Dir) || sup.stops != 1 {
-		t.Errorf("a change of the agent whose directory is gone: %v, %d stops", err, sup.stops)
+	if err == nil || !strings.Contains(err.Error(), s.Agents[1].Dir) || sup.stops != stops {
+		t.Errorf("a change of the agent whose directory is gone: %v, %d stops more", err, sup.stops-stops)
 	}
 }
 
