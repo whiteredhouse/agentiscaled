@@ -97,9 +97,12 @@ jobs:
             echo "the system has a profile for bubblewrap"; exit 0
           fi
           available() { "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v < /dev/null > "$RUNNER_TEMP/other.txt" 2>&1; }
+          # Ubuntu 24.04's AppArmor has no @{bin} yet, as later ones do.
+          bin=
+          if ! sudo grep -rqF '@{bin}' /etc/apparmor.d/tunables; then bin='@{bin}=/{,usr/}{,s}bin'; fi
           failed=0
           while read -r clash pattern; do
-            printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile zz-other %s flags=(unconfined) {\n  userns,\n}\n' "$pattern" | sudo tee "$other" > /dev/null
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\n%s\nprofile zz-other %s flags=(unconfined) {\n  userns,\n}\n' "$bin" "$pattern" | sudo tee "$other" > /dev/null
             sudo apparmor_parser -r "$other"
             if available; then clashes=no; else clashes=yes; fi
             sudo sh packaging/linux/postinstall.sh configure
