@@ -143,7 +143,7 @@ jobs:
           CGO_ENABLED=0 go build -o "$context/$platform/agentiscale" ./cmd/agentiscale
           docker buildx build --load --platform "$platform" -t node-image -f Dockerfile "$context"
           docker run --rm --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
-            --security-opt apparmor=unconfined --security-opt no-new-privileges --cap-drop ALL \
+            --security-opt apparmor=agentiscaled --security-opt no-new-privileges --cap-drop ALL \
             -e AGENTISCALE_TEST_SANDBOX=1 node-image -test.run '^TestAvailable$' -test.v
       - name: Remove the profile with the package
         run: |

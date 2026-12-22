@@ -262,8 +262,11 @@ var bwrapDenied = regexp.MustCompile(`(?m)^bwrap: (No permissions to |.*: (Opera
 const usernsRestricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
 
 // containerFix is what lets bubblewrap make its sandbox in a container, whose
-// default limits refuse it user namespaces, mounts and a /proc of its own.
-const containerFix = "a container's default limits stop bubblewrap; start this one with --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined (see \"In a container\" in the node's Get started guide)"
+// default limits refuse it user namespaces, mounts and a /proc of its own,
+// with the AppArmor profile the container is to have.
+func containerFix(profile string) string {
+	return "a container's default limits stop bubblewrap; start this one with --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=" + profile + " (see \"In a container\" in the node's Get started guide)"
+}
 
 // inContainer says whether this process runs in a container, as Docker,
 // Podman and Kubernetes mark them.
@@ -291,9 +294,11 @@ func usernsFix(read func(path string) string, program string, container bool) st
 	apparmor := read(usernsRestricted) == "1"
 	switch {
 	case container && apparmor:
-		return containerFix + ". AppArmor restricts user namespaces on the container's host, so install the agentiscaled package there too: its AppArmor profile covers the node in a container"
+		// Unconfined, the container's first program has no profile, not
+		// even the one for its path.
+		return containerFix("agentiscaled") + ". That is the node's AppArmor profile: install the agentiscaled package on the container's host, which restricts user namespaces to programs with one"
 	case container:
-		return containerFix
+		return containerFix("unconfined")
 	case apparmor && strings.HasPrefix(read("/proc/self/attr/current"), "agentiscaled "):
 		return "the node has its AppArmor profile; 'sudo journalctl -k --grep apparmor' shows what AppArmor refuses all the same"
 	case apparmor && program == nodeProgram && read(nodeProfile) != "":

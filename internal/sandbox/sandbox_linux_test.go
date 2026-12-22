@@ -1001,8 +1001,8 @@ func TestUsernsFix(t *testing.T) {
 		container bool
 		want, not string
 	}{
-		{"container", nil, nodeProgram, true, "seccomp=unconfined", "AppArmor"},
-		{"container on Ubuntu", map[string]string{usernsRestricted: "1"}, nodeProgram, true, "install the agentiscaled package there too", "again"},
+		{"container", nil, nodeProgram, true, "apparmor=unconfined", "AppArmor"},
+		{"container on Ubuntu", map[string]string{usernsRestricted: "1"}, nodeProgram, true, "apparmor=agentiscaled", "apparmor=unconfined"},
 		{"Ubuntu, profile not loaded", map[string]string{usernsRestricted: "1", label: "unconfined", nodeProfile: "profile"}, nodeProgram, false, "apparmor_parser -r " + nodeProfile, "package"},
 		{"Ubuntu, no profile", map[string]string{usernsRestricted: "1", label: "unconfined"}, nodeProgram, false, "install the agentiscaled package again", "apparmor_parser"},
 		{"Ubuntu, another way installed", map[string]string{usernsRestricted: "1", label: "unconfined", nodeProfile: "profile"}, "/usr/local/bin/agentiscaled", false, "or give bubblewrap Ubuntu's own profile", "again"},
