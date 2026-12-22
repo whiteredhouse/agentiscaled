@@ -329,7 +329,7 @@ const packagedBwrap = "/usr/bin/bwrap"
 
 func bwrapPath() (string, error) {
 	// A fixed path, as Codex does: a bwrap earlier in PATH is not trusted.
-	for _, p := range []string{packagedBwrap, "/usr/local/bin/bwrap"} {
+	for _, p := range []string{"/usr/lib/agentiscaled/bwrap", packagedBwrap, "/usr/local/bin/bwrap"} {
 		if _, err := os.Stat(p); err == nil {
 			return p, nil
 		}
