@@ -642,6 +642,8 @@ type heldLease struct {
 	cancel context.CancelFunc
 	until  time.Time
 	timer  *time.Timer
+	// started says the event's agent task started (startTask).
+	started bool
 }
 
 // run pulls events and handles them until ctx ends or the network no
@@ -756,11 +758,14 @@ func (t *triggerInbox) run(ctx context.Context) {
 }
 
 // admit takes the events a pull leased, the node having n workers free
-// for them, into its care: each either gets a worker that handles it or,
+// for them, into its care until each one's agent task starts (startTask):
 // once the node stops (ctx) or has decided to stop for being idle (the
-// gate), goes back to the queue at once (giveBackUnstarted), not when its
-// lease ends, which would cost it an attempt. Nothing else drops a pulled
-// event. It reports false once the node stops pulling.
+// gate) before then, as while it confirms getting them, an event waits
+// for a worker or its task is prepared (its token, its GitHub reads), it
+// goes back to the queue at once (giveBackUnstarted), not when its lease
+// ends, which would cost it an attempt. Giving back an event its handling
+// already acknowledged or gave back does nothing. It reports false once
+// the node stops pulling.
 func (t *triggerInbox) admit(ctx, handling context.Context, events []inboxEvent, n int, free chan struct{}, workers *sync.WaitGroup) bool {
 	if len(events) == 0 {
 		return ctx.Err() == nil
@@ -796,10 +801,32 @@ func (t *triggerInbox) admit(ctx, handling context.Context, events []inboxEvent,
 				return
 			}
 			t.handle(contexts[i], ev)
+			if ctx.Err() != nil && !t.taskStarted(ev.lease()) {
+				t.giveBackUnstarted(ctx, []inboxEvent{ev})
+				return
+			}
 			t.release(ev.lease())
 		})
 	}
 	return ctx.Err() == nil
+}
+
+// startTask records that the agent task of the event of lease l starts.
+func (t *triggerInbox) startTask(l inboxLease) {
+	t.mu.Lock()
+	if h, ok := t.held[l]; ok {
+		h.started = true
+	}
+	t.mu.Unlock()
+}
+
+// taskStarted says whether the agent task of the event of lease l
+// started.
+func (t *triggerInbox) taskStarted(l inboxLease) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h, ok := t.held[l]
+	return ok && h.started
 }
 
 // giveBackUnstarted lets go of events the node pulled and started no task
@@ -1008,6 +1035,12 @@ func (t *triggerInbox) dispatch(ctx context.Context, ev inboxEvent, repo, text s
 		defer t.grants.revoke(id)
 		grant = id
 	}
+	// From here the event is the task's: a node that stops now no longer
+	// gives it back (admit).
+	if ctx.Err() != nil {
+		return agent.Name, "", false, ctx.Err()
+	}
+	t.startTask(ev.lease())
 	answer, done, err := t.runner.runTask(ctx, agent.Name, agent.ID, text, ev.Source+":"+repo, grant)
 	if errors.Is(err, errTaskRefused) {
 		log.Printf("triggers: %s: %v", ev.Subject, err)

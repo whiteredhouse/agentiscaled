@@ -75,7 +75,9 @@ type fakeInbox struct {
 	// ignoreMax answers a pull with every queued event, as a control
 	// service from before max does.
 	ignoreMax bool
-	tokens    int
+	// onToken, when set, runs as each token request arrives.
+	onToken func()
+	tokens  int
 	// recorded are the reviews recorded, by event, with the attempt that
 	// recorded each; recordedDiffs the diffs they named, and
 	// recordedRuns the reviews, in order; outcomes how their posts went,
@@ -461,6 +463,9 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.tokens++
+		if f.onToken != nil {
+			f.onToken()
+		}
 		f.tokenAccess = append(f.tokenAccess, req.Access)
 		if f.tokenLimited > 0 {
 			f.tokenLimited--
@@ -2564,8 +2569,8 @@ func TestTriggerInboxConfirmsReceipt(t *testing.T) {
 // A node that stops, or decides to stop for being idle, at any point
 // between a pull and the start of an event's task gives the event back at
 // once (admit), so it spends no attempt: as the pull's answer arrives,
-// while the pull is on its way, while it confirms getting the events, and
-// while an event waits for a free worker.
+// while the pull is on its way, while it confirms getting the events,
+// while the task is prepared, and while an event waits for a free worker.
 func TestStoppingNodeGivesBackUnstartedEvents(t *testing.T) {
 	agents := []triggerAgent{
 		{ID: "reviewer", Name: "reviewer", Sources: triggerSources},
@@ -2597,6 +2602,10 @@ func TestStoppingNodeGivesBackUnstartedEvents(t *testing.T) {
 		}},
 		{"while confirming the receipt", func(h *triggerHarness, stop context.CancelFunc) (int, int) {
 			h.inbox.onReceipt = stop
+			return 2, 0
+		}},
+		{"while the task is prepared", func(h *triggerHarness, stop context.CancelFunc) (int, int) {
+			h.inbox.onToken = stop
 			return 2, 0
 		}},
 		{"while an event waits for a worker", func(h *triggerHarness, stop context.CancelFunc) (int, int) {
