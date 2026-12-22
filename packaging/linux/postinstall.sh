@@ -9,12 +9,18 @@ set -e
 profile=/usr/share/agentiscaled/apparmor/agentiscale-bwrap
 target=/etc/apparmor.d/agentiscale-bwrap
 
-# has_profile says whether another enabled profile is for bubblewrap: one
-# whose header line names its path.
+# has_profile says whether another profile that AppArmor loads is for
+# bubblewrap: one whose header line names its path. As apparmor_parser does,
+# it passes over disabled profiles and what packages and editors leave
+# behind. bwrapProfiles in internal/sandbox reads them alike.
 has_profile() {
   for f in /etc/apparmor.d/*; do
-    [ -f "$f" ] && [ "$f" != "$target" ] && [ ! -e "/etc/apparmor.d/disable/${f##*/}" ] || continue
-    if grep -qE '^[[:space:]]*(profile[[:space:]]+([^[:space:]]+[[:space:]]+)?)?[^[:space:]#]*bin/bwrap([[:space:]][^#]*)?\{' "$f"; then
+    case "$f" in
+      "$target" | */README | *~ | *.orig | *.rej | *.pacsave | *.pacnew | *.rpmnew | *.rpmsave | \
+        *.dpkg-new | *.dpkg-old | *.dpkg-dist | *.dpkg-bak | *.dpkg-remove) continue ;;
+    esac
+    [ -f "$f" ] && [ ! -e "/etc/apparmor.d/disable/${f##*/}" ] || continue
+    if grep -qE '^[[:space:]]*(profile[[:space:]]+([^[:space:]]+[[:space:]]+)?)?[^[:space:]#]*bin\}?/bwrap"?([[:space:]][^#]*)?\{' "$f"; then
       return 0
     fi
   done

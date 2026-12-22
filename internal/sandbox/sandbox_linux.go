@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -194,7 +195,7 @@ func Available() error {
 	if out, err := r.CombinedOutput(cmd); err != nil {
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
-			Fix:    usernsFix(systemSetting, inContainer()),
+			Fix:    usernsFix(systemSetting, bwrapProfiles("/etc/apparmor.d"), inContainer()),
 		}
 	}
 	return nil
@@ -246,16 +247,60 @@ func inContainer() bool {
 	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
 }
 
+// nodeProfile is the node's AppArmor profile for bubblewrap, where the Linux
+// packages install it.
+const nodeProfile = "/etc/apparmor.d/agentiscale-bwrap"
+
+// bwrapProfile matches the header line of an AppArmor profile for bubblewrap.
+var bwrapProfile = regexp.MustCompile(`(?m)^[ \t]*(profile[ \t]+([^\s]+[ \t]+)?)?[^\s#]*bin\}?/bwrap"?([ \t][^#\n]*)?\{`)
+
+// ignoredProfiles are the endings of the files in its folder that AppArmor
+// doesn't load: what packages and editors leave behind (apparmor_parser(8)).
+var ignoredProfiles = []string{"~", ".orig", ".rej", ".pacsave", ".pacnew", ".rpmnew", ".rpmsave",
+	".dpkg-new", ".dpkg-old", ".dpkg-dist", ".dpkg-bak", ".dpkg-remove"}
+
+// bwrapProfiles are the files in dir, AppArmor's folder of profiles, that
+// it loads and that hold a profile for bubblewrap. has_profile in
+// packaging/linux/postinstall.sh reads them alike.
+func bwrapProfiles(dir string) []string {
+	entries, _ := os.ReadDir(dir)
+	var found []string
+	for _, e := range entries {
+		name, path := e.Name(), filepath.Join(dir, e.Name())
+		if name[0] == '.' || name == "README" || slices.ContainsFunc(ignoredProfiles, func(end string) bool { return strings.HasSuffix(name, end) }) {
+			continue
+		}
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, "disable", name)); err == nil {
+			continue
+		}
+		if b, err := os.ReadFile(path); err == nil && bwrapProfile.Match(b) {
+			found = append(found, path)
+		}
+	}
+	return found
+}
+
 // usernsFix names what most likely stops bubblewrap making its sandbox. read
-// gives a system setting's file, and container says that this is one (inContainer).
-func usernsFix(read func(path string) string, container bool) string {
+// gives a system setting's file, profiles are the AppArmor profiles for
+// bubblewrap here (bwrapProfiles), and container says that this is one
+// (inContainer).
+func usernsFix(read func(path string) string, profiles []string, container bool) string {
 	apparmor := read(usernsRestricted) == "1"
-	const ours, ubuntus = "/etc/apparmor.d/agentiscale-bwrap", "/etc/apparmor.d/bwrap-userns-restrict"
+	ours := slices.Contains(profiles, nodeProfile)
+	theirs := slices.DeleteFunc(slices.Clone(profiles), func(p string) bool { return p == nodeProfile })
 	switch {
-	case !container && apparmor && read(ours) != "" && read(ubuntus) != "":
+	case !container && apparmor && ours && len(theirs) > 0:
 		// As after an upgrade of Ubuntu: with two profiles for one program
 		// AppArmor applies neither.
-		return "the system has its own AppArmor profile for /usr/bin/bwrap, and the node's clashes with it; remove the node's with 'sudo apparmor_parser -R " + ours + " && sudo rm " + ours + "'"
+		return "the system has its own AppArmor profile for bubblewrap (" + theirs[0] + "), and the node's clashes with it; remove the node's with 'sudo apparmor_parser -R " + nodeProfile + " && sudo rm " + nodeProfile + "'"
+	case !container && apparmor && len(theirs) > 1:
+		return "the system has more than one AppArmor profile for bubblewrap (" + strings.Join(theirs, ", ") + "), and AppArmor may apply none of them; keep one"
+	case !container && apparmor && len(profiles) > 0:
+		// The node's next to the system's would stop both.
+		return "AppArmor refuses user namespaces to programs without a profile, and " + profiles[0] + " is there for bubblewrap; load it with 'sudo apparmor_parser -r " + profiles[0] + "', and add no second one. If it is loaded, 'sudo journalctl -k --grep apparmor' shows what it refuses"
 	case container && apparmor:
 		return containerFix + ", and make sure the container's host has one AppArmor profile for /usr/bin/bwrap, its own or the node's"
 	case container:
