@@ -778,8 +778,20 @@ func (t *triggerInbox) run(ctx context.Context) {
 				select {
 				case <-free:
 				case <-ctx.Done():
-					return
 				}
+			}
+			// The node stopping before an event's worker starts, as while
+			// it confirmed getting them, leaves the event and those after
+			// it unhandled: they go back to the queue now, not when their
+			// leases end, which would cost each an attempt the receipt
+			// spent.
+			if ctx.Err() != nil {
+				log.Printf("triggers: stopping; giving %d events back", len(events)-i)
+				for _, ev := range events[i:] {
+					t.release(ev.lease())
+				}
+				t.returnUnhandled(ctx, events[i:])
+				return
 			}
 			workers.Go(func() {
 				defer func() { free <- struct{}{} }()

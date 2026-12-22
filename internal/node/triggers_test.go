@@ -68,7 +68,11 @@ type fakeInbox struct {
 	// when set, answers receipts as a control service from before them.
 	received    [][]inboxLease
 	receivedOld bool
-	tokens      int
+	// receipts counts the receipt requests, answered or not; onReceipt,
+	// when set, runs as each arrives.
+	receipts  int
+	onReceipt func()
+	tokens    int
 	// recorded are the reviews recorded, by event, with the attempt that
 	// recorded each; recordedDiffs the diffs they named, and
 	// recordedRuns the reviews, in order; outcomes how their posts went,
@@ -206,8 +210,12 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 	})
 	mux.HandleFunc("POST /v1/node-inbox/received", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
-		old := f.receivedOld
+		old, on := f.receivedOld, f.onReceipt
+		f.receipts++
 		f.mu.Unlock()
+		if on != nil {
+			on()
+		}
 		if old {
 			http.NotFound(w, r)
 			return
@@ -2564,14 +2572,15 @@ func TestTriggerInboxConfirmsReceipt(t *testing.T) {
 		cancel()
 		<-done
 		h.inbox.mu.Lock()
-		received, acked := h.inbox.received, len(h.inbox.acked)
+		received, acked, receipts := h.inbox.received, len(h.inbox.acked), h.inbox.receipts
 		h.inbox.mu.Unlock()
 		if acked != 3 {
 			t.Fatalf("old %v: acked %d", old, acked)
 		}
 		switch {
-		case old && len(received) != 0:
-			t.Fatalf("receipts to an old control service: %v", received)
+		case old && (len(received) != 0 || receipts != 1):
+			// Only the first of its two pulls sent one.
+			t.Fatalf("receipts to an old control service: %d sent, %v answered", receipts, received)
 		case old && time.Until(time.Unix(0, h.t.noReceiptsUntil.Load())) < noReceiptsFor-time.Minute:
 			t.Fatal("the node goes on sending receipts to an old control service")
 		case old:
@@ -2590,5 +2599,38 @@ func TestTriggerInboxConfirmsReceipt(t *testing.T) {
 		case !old && (len(received) != 2 || len(received[0]) != 2 || received[1][0].ID != 3):
 			t.Fatalf("receipts %v", received)
 		}
+	}
+}
+
+// A node that stops while it confirms getting events handles none of them
+// and gives each back at once, so the attempt its receipt spent returns
+// to the event at once too.
+func TestTriggerInboxStoppingDuringReceiptGivesEventsBack(t *testing.T) {
+	h := newTriggerHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.inbox.mu.Lock()
+	h.inbox.events = []inboxEvent{prEvent(1, nil)}
+	h.inbox.onReceipt = cancel
+	h.inbox.mu.Unlock()
+	done := make(chan struct{})
+	go func() { h.t.run(ctx); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the loop went on after the node stopped")
+	}
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	if h.inbox.receipts != 1 || len(h.inbox.deferred) != 1 || h.inbox.deferred[0] != (inboxLease{ID: 1, Attempt: 1}) || len(h.inbox.acked) != 0 {
+		t.Fatalf("receipts %d, given back %v, acked %v", h.inbox.receipts, h.inbox.deferred, h.inbox.acked)
+	}
+	if len(h.runner.tasks) != 0 {
+		t.Fatalf("tasks ran: %d", len(h.runner.tasks))
+	}
+	h.t.mu.Lock()
+	defer h.t.mu.Unlock()
+	if len(h.t.held) != 0 {
+		t.Fatalf("leases still held: %v", h.t.held)
 	}
 }

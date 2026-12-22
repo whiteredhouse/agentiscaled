@@ -255,12 +255,10 @@ func TestIdleExitStopsTheNode(t *testing.T) {
 	started := time.Now()
 	p := startNodeCommand(t, dir, os.Args[0], []string{"AGENTISCALED_TEST_MAIN=1"}, []string{"-idle-exit", "2s", "-exit-on-halt"})
 	p.waitLog(t, "agentiscaled running", 30*time.Second)
-	exited := make(chan error, 1)
-	go func() { exited <- p.cmd.Wait() }()
 	select {
-	case err := <-exited:
-		if err != nil {
-			t.Fatalf("the node exited with %v:\n%s", err, p.output())
+	case <-p.exited():
+		if p.err != nil {
+			t.Fatalf("the node exited with %v:\n%s", p.err, p.output())
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatalf("the node did not stop when idle:\n%s", p.output())

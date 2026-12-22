@@ -324,6 +324,22 @@ type nodeProcess struct {
 	cmd       *exec.Cmd
 	log       string
 	logOffset int64 // position before this process began appending
+	// waiting is the one wait for cmd (exited); err its result once done
+	// is closed.
+	waiting sync.Once
+	done    chan struct{}
+	err     error
+}
+
+// exited is closed once the process exited, err then saying how. It is
+// the only wait for the process, so a test and its cleanup can both use
+// it.
+func (p *nodeProcess) exited() <-chan struct{} {
+	p.waiting.Do(func() {
+		p.done = make(chan struct{})
+		go func() { p.err = p.cmd.Wait(); close(p.done) }()
+	})
+	return p.done
 }
 
 func startNode(t *testing.T, dir string) *nodeProcess {
@@ -363,17 +379,17 @@ func startNodeCommand(t *testing.T, dir, program string, env, args []string) *no
 }
 
 func (p *nodeProcess) stop() {
-	if p.cmd.ProcessState != nil {
+	select {
+	case <-p.exited():
 		return
+	default:
 	}
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() { _ = p.cmd.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-p.exited():
 	case <-time.After(10 * time.Second):
 		_ = p.cmd.Process.Kill()
-		<-done
+		<-p.exited()
 	}
 }
 
