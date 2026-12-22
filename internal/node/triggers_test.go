@@ -64,7 +64,11 @@ type fakeInbox struct {
 	sources      [][]string
 	pullStatus   int
 	extendStatus int
-	tokens       int
+	// received are the leases receipts named, by receipt; receivedOld,
+	// when set, answers receipts as a control service from before them.
+	received    [][]inboxLease
+	receivedOld bool
+	tokens      int
 	// recorded are the reviews recorded, by event, with the attempt that
 	// recorded each; recordedDiffs the diffs they named, and
 	// recordedRuns the reviews, in order; outcomes how their posts went,
@@ -199,6 +203,24 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		f.acked = append(f.acked, l...)
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusOK, map[string]any{"acked": l})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/received", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		old := f.receivedOld
+		f.mu.Unlock()
+		if old {
+			http.NotFound(w, r)
+			return
+		}
+		l, ok := leases(r, "agentiscale-node-inbox-received")
+		if !ok {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		f.received = append(f.received, l)
+		f.mu.Unlock()
+		writeTestJSON(w, http.StatusOK, map[string]any{"received": l})
 	})
 	mux.HandleFunc("POST /v1/node-inbox/extend", func(w http.ResponseWriter, r *http.Request) {
 		l, ok := leases(r, "agentiscale-node-inbox-extend")
@@ -2496,5 +2518,57 @@ func TestIdleStopEndsTheWaitBetweenPulls(t *testing.T) {
 	case <-stopped:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the inbox went on waiting after the node decided to stop")
+	}
+}
+
+// A node confirms it got the events of a pull right away, so that their
+// leases spend their attempts; a control service from before receipts
+// gets none after its first 404.
+func TestTriggerInboxConfirmsReceipt(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		h := newTriggerHarness(t)
+		h.inbox.receivedOld = old
+		h.inbox.events = []inboxEvent{prEvent(1, nil), prEvent(2, nil)}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { h.t.run(ctx); close(done) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			h.inbox.mu.Lock()
+			acked := len(h.inbox.acked)
+			h.inbox.mu.Unlock()
+			if acked == 2 || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		h.inbox.mu.Lock()
+		h.inbox.events = []inboxEvent{prEvent(3, nil)}
+		h.inbox.mu.Unlock()
+		for time.Now().Before(deadline) {
+			h.inbox.mu.Lock()
+			acked := len(h.inbox.acked)
+			h.inbox.mu.Unlock()
+			if acked == 3 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+		<-done
+		h.inbox.mu.Lock()
+		received, acked := h.inbox.received, len(h.inbox.acked)
+		h.inbox.mu.Unlock()
+		if acked != 3 {
+			t.Fatalf("old %v: acked %d", old, acked)
+		}
+		switch {
+		case old && len(received) != 0:
+			t.Fatalf("receipts to an old control service: %v", received)
+		case old && !h.t.noReceipts.Load():
+			t.Fatal("the node goes on sending receipts to an old control service")
+		case !old && (len(received) != 2 || len(received[0]) != 2 || received[1][0].ID != 3):
+			t.Fatalf("receipts %v", received)
+		}
 	}
 }

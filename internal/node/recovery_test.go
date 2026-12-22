@@ -81,6 +81,7 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("AGENTISCALED_TEST_MAIN") == "1" {
 		watchPoll, watchCheckAfter, watchCheckEvery = 50*time.Millisecond, 300*time.Millisecond, 500*time.Millisecond
+		idleCheckEvery = 100 * time.Millisecond
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if err := RunSaved(ctx, os.Args[2:]); err != nil {
@@ -334,6 +335,12 @@ func startNode(t *testing.T, dir string) *nodeProcess {
 // or a built agentiscaled), with env added to the test's environment.
 func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodeProcess {
 	t.Helper()
+	return startNodeCommand(t, dir, program, env, nil)
+}
+
+// startNodeCommand is startNodeProgram with more options for `run` (args).
+func startNodeCommand(t *testing.T, dir, program string, env, args []string) *nodeProcess {
+	t.Helper()
 	logPath := filepath.Join(dir, logFile)
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -344,7 +351,7 @@ func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodePro
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(program, "run", "-data-dir", dir)
+	cmd := exec.Command(program, append([]string{"run", "-data-dir", dir}, args...)...)
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout, cmd.Stderr = f, f
 	if err := cmd.Start(); err != nil {

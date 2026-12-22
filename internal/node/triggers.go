@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -344,6 +345,21 @@ func (c inboxClient) extend(ctx context.Context, leases []inboxLease) ([]extende
 	return out.Extended, err
 }
 
+// received tells the control service the node got the events of leases,
+// right after the pull: a lease spends one of its event's attempts only
+// once its node says so, so a pull whose answer never reached the node, as
+// when it stopped mid-pull, spends none. A control service from before
+// receipts answers 404, and counts each lease as it makes it.
+func (c inboxClient) received(ctx context.Context, leases []inboxLease) error {
+	var out struct {
+		Received []inboxLease `json:"received"`
+	}
+	_, err := c.call(ctx, "/v1/node-inbox/received", func(pid string, ts int64) []byte {
+		return inboxLeasesPayload("agentiscale-node-inbox-received", c.network, pid, ts, leases)
+	}, map[string]any{"leases": leases}, &out)
+	return err
+}
+
 // deferLease gives the event of lease back to the control service until
 // delay from now, without spending an attempt, and reports whether it
 // still held the lease to give back.
@@ -566,6 +582,9 @@ func (q *taskQuestion) Error() string {
 
 // triggerInbox takes the node's events and hands each to its agent.
 type triggerInbox struct {
+	// noReceipts is set once the control service turned down a receipt
+	// as one from before receipts (confirmReceipt).
+	noReceipts atomic.Bool
 	// gate counts the events the node holds for its idle stop; once it is
 	// closed, the inbox takes no more.
 	gate  *workGate
@@ -742,6 +761,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 			giveBack(n)
 			return
 		}
+		t.confirmReceipt(ctx, events)
 		contexts := make([]context.Context, len(events))
 		for i, ev := range events {
 			contexts[i] = t.hold(handling, ev)
@@ -767,6 +787,31 @@ func (t *triggerInbox) run(ctx context.Context) {
 			})
 		}
 		giveBack(max(0, n-len(events)))
+	}
+}
+
+// confirmReceipt tells the control service the node got events, so that
+// their leases spend their attempts (inboxClient.received). It is best
+// effort: a lease the receipt misses is confirmed by the node's next call
+// that names it. Once the control service answers 404, as one from before
+// receipts does, the node sends none again.
+func (t *triggerInbox) confirmReceipt(ctx context.Context, events []inboxEvent) {
+	if len(events) == 0 || t.noReceipts.Load() {
+		return
+	}
+	leases := make([]inboxLease, len(events))
+	for i, ev := range events {
+		leases[i] = ev.lease()
+	}
+	ctx, cancel := context.WithTimeout(ctx, giveBackTimeout)
+	defer cancel()
+	err := t.inbox.received(ctx, leases)
+	var refused *inboxError
+	switch {
+	case errors.As(err, &refused) && refused.Status == http.StatusNotFound && refused.Code == "":
+		t.noReceipts.Store(true)
+	case err != nil:
+		log.Printf("triggers: confirm getting %d events: %v; their next calls confirm them", len(events), err)
 	}
 }
 

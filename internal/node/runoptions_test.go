@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/agentmesh/export/standalone"
 )
 
 // writeFiles writes each file of files, by path under dir, with its text.
@@ -221,4 +223,48 @@ func TestAwaitInboxEnd(t *testing.T) {
 	if h := awaitInboxEnd(context.Background(), ended, watched, time.Minute, func() bool { return true }, none); h == nil || h.Message != "removed" {
 		t.Fatalf("awaitInboxEnd with a halt found during the check = %v", h)
 	}
+}
+
+// A node run with -idle-exit stops by itself once it has had no work for
+// that long, and exits cleanly: the whole stop, as `agentiscaled run`
+// makes it.
+func TestIdleExitStopsTheNode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts a mesh and a node")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	mesh, err := standalone.New(standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startMesh(t, ctx, mesh)
+	defer mesh.Close()
+	joinToken := filepath.Join(t.TempDir(), "join-token")
+	if err := os.WriteFile(joinToken, []byte(mesh.JoinToken()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := shortTempDir(t)
+	c := config{dataDir: dir, controlPlane: mesh.PublicURL(), bootstrapTokenPath: joinToken, listen: "/ip4/127.0.0.1/tcp/0", logLevel: "info", machineName: "idle"}
+	if _, err := enrollOnly(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, MeshURL: mesh.PublicURL()})
+	p := startNodeCommand(t, dir, os.Args[0], []string{"AGENTISCALED_TEST_MAIN=1"}, []string{"-idle-exit", "2s", "-exit-on-halt"})
+	p.waitLog(t, "agentiscaled running", 30*time.Second)
+	running := time.Now()
+	exited := make(chan error, 1)
+	go func() { exited <- p.cmd.Wait() }()
+	select {
+	case err := <-exited:
+		if err != nil {
+			t.Fatalf("the node exited with %v:\n%s", err, p.output())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the node did not stop when idle:\n%s", p.output())
+	}
+	if took := time.Since(running); took < 2*time.Second {
+		t.Fatalf("the node stopped after %s, before its idle time", took)
+	}
+	p.waitLog(t, "no task for 2s; stopping the node", time.Second)
 }
