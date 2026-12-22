@@ -15,6 +15,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -101,7 +102,8 @@ type reloadRequest struct {
 	// Agents are all the agents the node is to serve, as saved.
 	Agents []agentConfig `json:"agents"`
 	// Definitions are, by agent ID, the definition files the node copies
-	// into those agents' state for them, as 'agent add -definition' does.
+	// into those agents' state for them, as the copies that the agents'
+	// Definition names (definitionCopyOf).
 	Definitions map[string]string `json:"definitions,omitempty"`
 	// Base is the revision of the agents' settings the change was made
 	// from (agentsRevision): the node refuses a change made from settings
@@ -111,6 +113,12 @@ type reloadRequest struct {
 	// Force stops an agent that has a task running or waiting for an
 	// answer, which the stop cancels.
 	Force bool `json:"force,omitempty"`
+}
+
+// leaves says that the change leaves a, one of r.Agents, as it is among the
+// agents the settings have, was, its definition included.
+func (r reloadRequest) leaves(was []agentConfig, a agentConfig) bool {
+	return r.Definitions[a.stateKey()] == "" && slices.ContainsFunc(was, func(o agentConfig) bool { return reflect.DeepEqual(o, a) })
 }
 
 func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, src localAgentSource, dataDir string) (*http.Server, error) {
@@ -260,8 +268,10 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 // reloadPath is where a node takes a reload. It names the version of the
 // request: a node takes only requests whose every setting it knows
 // (serveReload), and nodes from before that check took /agents/reload, so
-// a command never sends one of them a change it would save in part.
-const reloadPath = "/agents/reload/v2"
+// a command never sends one of them a change it would save in part. Nodes
+// that took /agents/reload/v2 copy a definition to a fixed name, whatever
+// the agent's settings name (definitionCopyOf).
+const reloadPath = "/agents/reload/v3"
 
 // maxReloadRequest bounds the body of a reload request.
 const maxReloadRequest = 1 << 20

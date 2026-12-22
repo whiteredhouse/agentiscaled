@@ -554,10 +554,12 @@ func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, servic
 	return checkAgent(ctx, a, dataDir, service, a.ownerVars(pinned))
 }
 
-// checkKeptAgent is checkSavedAgent for a saved agent that `up` starts the
-// node with. One that can't start is no reason to keep the node down, which
-// starts it unavailable and its other agents as usual (newAgents): it is
-// left as saved, and out says why. It fails only for what stops the node
+// checkKeptAgent is checkSavedAgent for a saved agent that a command leaves
+// as it is while it starts the node (`up`) or restarts it with a change of
+// another agent (saveAndRestart). One that can't start is no reason to keep
+// the node down or to refuse the change: the node starts it unavailable and
+// its other agents as usual (newAgents). It is left as saved, and out says
+// why. It fails only for what stops the node
 // from starting at all: a name it can't serve, or an agent.env it can't read.
 func checkKeptAgent(ctx context.Context, a *agentConfig, dataDir string, service bool, out io.Writer) error {
 	checked := *a

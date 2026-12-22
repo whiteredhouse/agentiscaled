@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -351,31 +350,23 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 	}
 	// An agent saved without a name, or without an ID, is keyed by the
 	// name the node gives it, as when it started.
-	keyOf := func(a agentConfig) string {
-		a.Name = a.effectiveName()
-		return a.stateKey()
-	}
+	keyOf := agentConfig.stateKey
 
-	// The new definitions go where their agents are made from; undo puts
-	// the copies back as they were.
-	var restores []func() error
-	undoDefinitions := func() error {
-		var errs []error
-		for _, restore := range restores {
-			errs = append(errs, restore())
-		}
-		return errors.Join(errs...)
+	// The new definitions go beside those the settings name, where their
+	// agents are made from. One that can't be dropped again is never read.
+	drop, err := copyDefinitions(h.dataDir, saved, req.Definitions)
+	if err != nil {
+		return refuse(err)
 	}
-	for _, key := range slices.Sorted(maps.Keys(req.Definitions)) {
-		if !slices.ContainsFunc(saved, func(a agentConfig) bool { return keyOf(a) == key }) {
-			return refuse(errors.Join(fmt.Errorf("a definition for %s, which is not among the agents", caller.ShownAgentName(key)), undoDefinitions()))
-		}
-		restores = append(restores, keepDefinitionCopies(h.dataDir, key))
-		if _, err := copyDefinition(h.dataDir, key, req.Definitions[key]); err != nil {
-			return refuse(errors.Join(fmt.Errorf("agent %s: %w", caller.ShownAgentName(key), err), undoDefinitions()))
+	dropDefinitions := func() {
+		if err := drop(); err != nil {
+			log.Printf("remove the definition of a change not made: %v", err)
 		}
 	}
-	refuseUndone := func(err error) (reloadAnswer, error) { return refuse(errors.Join(err, undoDefinitions())) }
+	refuseUndone := func(err error) (reloadAnswer, error) {
+		dropDefinitions()
+		return refuse(err)
+	}
 
 	h.mu.RLock()
 	current := slices.Clone(h.running)
@@ -405,6 +396,19 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 			fresh = append(fresh, keyOf(saved[i]))
 		}
 		svc, err := newAgent(h.ctx, &agents[i], h.dataDir, pinned, h.egress)
+		if err != nil && h.ctx.Err() == nil && req.leaves(s.Agents, saved[i]) {
+			// An agent the change leaves as it is that can't start does
+			// not stop the change of another (as in newAgents): the node
+			// goes on with the one it serves, such as one whose
+			// definition's copy went bad since, or serves it as unavailable.
+			log.Print(err)
+			if r != nil && reflect.DeepEqual(r.saved, saved[i]) {
+				next[i], keep[r] = r, true
+				answer.Kept = append(answer.Kept, a.Name)
+				continue
+			}
+			svc, err = unavailableAgent(&agents[i], h.dataDir, err)
+		}
 		if err != nil {
 			return refuseUndone(err)
 		}
@@ -437,13 +441,11 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 		reopen()
 		slices.Sort(busy)
 		err := fmt.Errorf("the change stops %s, which has a task running or waiting for an answer: let it finish first, such as with 'agentiscaled agent drain %s -wait', or change it anyway with -force", strings.Join(busy, ", "), busy[0])
-		if uerr := undoDefinitions(); uerr != nil {
-			return refuse(errors.Join(err, uerr))
-		}
+		dropDefinitions()
 		return reloadAnswer{}, &reloadError{Kind: reloadBusy, Err: err.Error()}
 	}
-	// The settings name the new agents before any agent stops, and are put
-	// back with the definitions if the change is taken back.
+	// The settings name the new agents, and with them their definitions,
+	// before any agent stops, and are put back if the change is taken back.
 	restoreSettings := keepSettingsFile(h.dataDir)
 	s.Agents = saved
 	if err := saveSettings(h.dataDir, s); err != nil {
@@ -452,7 +454,14 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 		reopen()
 		return refuseUndone(errors.Join(fmt.Errorf("save settings: %w", err), restoreSettings()))
 	}
-	undo := func() error { return errors.Join(restoreSettings(), undoDefinitions()) }
+	undo := func() error {
+		// Settings that could not be put back may name the new definitions.
+		if err := restoreSettings(); err != nil {
+			return err
+		}
+		dropDefinitions()
+		return nil
+	}
 
 	// The drain of a new agent's ID, left by an agent that may still run
 	// until it stops below, goes once the new one takes over, and comes
@@ -524,29 +533,34 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 
 	// What the change leaves behind: the state of a removed agent, which
 	// an agent added later under its ID must not take over, and the copy
-	// of a definition taken away or replaced by one of the other format.
+	// of a definition taken away or replaced.
+	report := func(a agentConfig, err error) {
+		if err != nil {
+			log.Printf("agent %s: remove a definition it no longer uses: %v", a.effectiveName(), err)
+		}
+	}
 	for _, r := range stopping {
 		key := keyOf(r.saved)
 		if !slices.ContainsFunc(saved, func(a agentConfig) bool { return keyOf(a) == key }) {
-			removeDefinitionCopies(h.dataDir, key)
+			report(r.saved, removeDefinitionCopies(h.dataDir, key))
 			if _, err := removeDrain(h.dataDir, key); err != nil {
 				log.Printf("agent %s: lift its drain: %v", r.Name, err)
 			}
 		}
 	}
 	for _, a := range saved {
-		removeOtherDefinitionCopies(h.dataDir, keyOf(a), a.Definition)
+		report(a, removeOtherDefinitionCopies(h.dataDir, keyOf(a), a.Definition))
 	}
 	answer.Revision = agentsRevision(saved)
 	return answer, nil
 }
 
 // takeBack undoes a reload whose start failed: it withdraws the agents it
-// started, puts the settings and definition copies back (undo) and serves
-// again, as they were, the agents it stopped, so the node serves what it
-// served and the change is refused. Only an agent that cannot be served
-// again, or a file that cannot be put back, leaves the node partly
-// changed.
+// started, puts the settings back, which name the definitions as they were
+// (undo), and serves again, as they were, the agents it stopped, so the node
+// serves what it served and the change is refused. Only an agent that cannot
+// be served again, or settings that cannot be put back, leave the node
+// partly changed.
 func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]bool, stopping, started []*runningAgent, startErr error, undo func() error) (reloadAnswer, error) {
 	for _, r := range started {
 		if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {

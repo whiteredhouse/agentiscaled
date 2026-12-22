@@ -327,7 +327,9 @@ does not know before it changes anything, as a node older than the command does
 after an upgrade that has not restarted it; the command then saves the change and
 restarts the node instead, as it does for a node that cannot apply changes in
 place. A node run in the foreground is not restarted: the command says the change
-is saved and applies when the node next starts. Stopping an agent cancels its tasks,
+is saved and applies when the node next starts. Another agent that can't start,
+such as one whose directory is gone, doesn't stop the change: the command says so
+when it restarts the node, which then fails that agent's tasks with why. Stopping an agent cancels its tasks,
 so the command refuses while the agent it stops (the one it changes, removes
 or, with `add -replace`, replaces) has a task running or waiting for an answer,
 and names it. Let it finish, such as with `agent drain <name> -wait`, or pass

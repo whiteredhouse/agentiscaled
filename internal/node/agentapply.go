@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -92,10 +91,9 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) (live bool, er
 // restarts the node's background service, after the busy check of every
 // agent, which the restart stops, unless force: the last step before the
 // stop, so that no agent checked before it can have begun a task since.
-// If the restart fails, it
-// puts the settings and definitions back as they were before the previous
-// service starts again, which reads them. A node that runs without the
-// background service takes the change when it is next started.
+// If the restart fails, it puts the settings back as they were before the
+// previous service starts again, which reads them. A node that runs without
+// the background service takes the change when it is next started.
 func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool, err error) {
 	dir := e.dataDir
 	unlock, err := lockSettings(ctx, dir, out, false)
@@ -133,17 +131,15 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 			return false, err
 		}
 	}
-	keyOf := func(a agentConfig) string {
-		a.Name = a.effectiveName()
-		return a.stateKey()
-	}
+	keyOf := agentConfig.stateKey
 	has := func(agents []agentConfig, key string) bool {
 		return slices.ContainsFunc(agents, func(a agentConfig) bool { return keyOf(a) == key })
 	}
-	// A restart starts every agent again, so the ones the change leaves
-	// must pass their checks too; checked as copies, so that what the
-	// check resolves is not saved. A node restarted by hand checks them
-	// when it starts.
+	// A restart starts every agent again. One the change leaves as it is
+	// that can't start does not stop the change of another: out says why,
+	// and the node serves it as unavailable. They are checked as copies, so
+	// that what the check resolves is not saved. A node restarted by hand
+	// checks them when it starts.
 	for _, a := range e.agents {
 		if !installed {
 			break
@@ -152,7 +148,7 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 		if i < 0 || !reflect.DeepEqual(e.saved.Agents[i], a) {
 			continue
 		}
-		if err := checkSavedAgent(ctx, &a, dir, true); err != nil {
+		if err := checkKeptAgent(ctx, &a, dir, true, out); err != nil {
 			return false, err
 		}
 	}
@@ -176,19 +172,9 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	var restores []func() error
-	undoDefinitions := func() error {
-		var errs []error
-		for _, restore := range restores {
-			errs = append(errs, restore())
-		}
-		return errors.Join(errs...)
-	}
-	for _, key := range slices.Sorted(maps.Keys(e.definitions)) {
-		restores = append(restores, keepDefinitionCopies(dir, key))
-		if _, err := copyDefinition(dir, key, e.definitions[key]); err != nil {
-			return false, errors.Join(err, undoDefinitions())
-		}
+	dropDefinitions, err := copyDefinitions(dir, e.agents, e.definitions)
+	if err != nil {
+		return false, err
 	}
 	next := e.saved
 	// The node this restarts may start while this command still holds the
@@ -197,17 +183,22 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 	next.Agents = slices.Clone(e.agents)
 	giveAgentUIDs(next.Agents)
 	if err := saveSettings(dir, next); err != nil {
-		return false, errors.Join(fmt.Errorf("save settings: %w", err), undoDefinitions())
+		return false, errors.Join(fmt.Errorf("save settings: %w", err), dropDefinitions())
 	}
 	// What the change leaves behind, once no node serves it: the state of
 	// a removed agent, which an agent added later under its ID must not
-	// take over, and the copy of a definition taken away or replaced by one
-	// of the other format. A new agent starts out taking tasks, whatever an
-	// agent of its ID left before.
+	// take over, and the copy of a definition taken away or replaced. A new
+	// agent starts out taking tasks, whatever an agent of its ID left
+	// before.
 	tidy := func() {
+		report := func(a agentConfig, err error) {
+			if err != nil {
+				fmt.Fprintf(out, "Could not remove a definition %s no longer uses: %v\n", caller.ShownAgentName(a.effectiveName()), err)
+			}
+		}
 		for _, a := range e.saved.Agents {
 			if key := keyOf(a); !has(e.agents, key) && !served[a.effectiveName()] {
-				removeDefinitionCopies(dir, key)
+				report(a, removeDefinitionCopies(dir, key))
 				if _, err := removeDrain(dir, key); err != nil {
 					fmt.Fprintf(out, "Could not lift the drain of %s: %v\n", caller.ShownAgentName(a.Name), err)
 				}
@@ -215,7 +206,7 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 		}
 		for _, a := range e.agents {
 			key := keyOf(a)
-			removeOtherDefinitionCopies(dir, key, a.Definition)
+			report(a, removeOtherDefinitionCopies(dir, key, a.Definition))
 			if !has(e.saved.Agents, key) {
 				_, _ = removeDrain(dir, key)
 			}
@@ -231,22 +222,22 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 	}
 	exe, err := stableExecutable()
 	if err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
+		return false, errors.Join(err, putBack(dir, e.saved, dropDefinitions, out))
 	}
 	if err := busyCheck(); err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
+		return false, errors.Join(err, putBack(dir, e.saved, dropDefinitions, out))
 	}
 	// A command cancelled by now, -force or not, stops nothing.
 	if err := ctx.Err(); err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
+		return false, errors.Join(err, putBack(dir, e.saved, dropDefinitions, out))
 	}
 	if err := svc.stop(); err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
+		return false, errors.Join(err, putBack(dir, e.saved, dropDefinitions, out))
 	}
 	if err := svc.start(serviceSpec{exe: exe, dataDir: dir, path: next.Path}); err != nil {
 		errs := []error{fmt.Errorf("restart the background service: %w", err)}
-		if perr := putBack(dir, e.saved, undoDefinitions); perr != nil {
-			errs = append(errs, perr, errors.New("the previous background service was not restarted, since it would not find its agents' definitions"))
+		if perr := putBack(dir, e.saved, dropDefinitions, out); perr != nil {
+			errs = append(errs, perr, errors.New("the previous background service was not restarted, since its settings still have the change"))
 			return false, errors.Join(errs...)
 		}
 		if running {
@@ -263,13 +254,17 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 	return true, nil
 }
 
-// putBack saves the settings as they were and puts the definitions back,
-// after a change that failed.
-func putBack(dataDir string, saved settings, undoDefinitions func() error) error {
+// putBack saves the settings as they were after a change that failed, and
+// then drops the definitions it brought, which no settings name any more:
+// one that stays is no reason to call the change half undone.
+func putBack(dataDir string, saved settings, dropDefinitions func() error, out io.Writer) error {
 	if err := saveSettings(dataDir, saved); err != nil {
 		return fmt.Errorf("put back the previous settings: %w", err)
 	}
-	return undoDefinitions()
+	if err := dropDefinitions(); err != nil {
+		fmt.Fprintf(out, "Could not remove the new definition, which no agent uses: %v\n", err)
+	}
+	return nil
 }
 
 // errReloadUnavailable says no node running from dataDir changes its

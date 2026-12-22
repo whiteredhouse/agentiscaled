@@ -70,14 +70,19 @@ import (
 //     runs it at once.
 //   - I7, a crash brings nothing back: a sign-in, the settings (each
 //     agent's level), a definition, a drain or the API token, once
-//     replaced or removed, stays so after a crash at any point. The node
-//     changes those files only through the durable steps (durable.go),
-//     each synced before the next. A step that fails before its change
-//     changes nothing; a sync that fails after its change stops the
-//     process, as a crash would, and the node starts again from what the
-//     disk holds, so what it runs never differs from what it reads.
+//     replaced or removed, stays so after a crash at any point. A change
+//     of an agent takes effect as the settings are saved, its definition
+//     with it: the new copy has a name of its own, which only the new
+//     settings name (definitionCopyOf). The node changes those files only
+//     through the durable steps (durable.go), each synced before the
+//     next. A step that fails before its change changes nothing; a sync
+//     that fails after its change stops the process, as a crash would,
+//     and the node starts again from what the disk holds, so what it runs
+//     never differs from what it reads.
 //     (TestStateFilesChangeOnlyDurably, TestStateWritesFailWhole, which
-//     fails each write at each of its calls in turn)
+//     fails each write at each of its calls in turn, and
+//     TestDefinitionChangesWithItsSettings, which does the same to a
+//     whole change)
 
 // The isolation levels of the runtime standard (RT-LVL-1): what enforces
 // the boundary around an agent's runs.

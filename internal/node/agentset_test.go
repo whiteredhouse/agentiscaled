@@ -196,7 +196,7 @@ func TestAgentSetDefinition(t *testing.T) {
 	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "writer", "-definition", path}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	copyPath := filepath.Join(def, "agents", "writer", "definition.toml")
+	copyPath := definitionCopyFor(t, def, "writer", path)
 	s, _ := loadSettings(def)
 	if a := s.Agents[0]; a.Definition != copyPath || a.Name != "writer" {
 		t.Fatalf("after set -definition: %+v", a)
@@ -309,10 +309,10 @@ func TestAgentSetRepairsAnAgent(t *testing.T) {
 		t.Fatalf("set from a .md definition to a .toml one: %v", err)
 	}
 	s, _ := loadSettings(def)
-	if a := s.Agents[0]; a.Definition != filepath.Join(def, "agents", "writer", "definition.toml") {
+	if a := s.Agents[0]; a.Definition != definitionCopyFor(t, def, "writer", toml) {
 		t.Fatalf("after the switch: %+v", a)
 	}
-	if _, err := os.Stat(filepath.Join(def, "agents", "writer", "definition.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(definitionCopyFor(t, def, "writer", md)); !os.IsNotExist(err) {
 		t.Errorf("the .md copy stays: %v", err)
 	}
 	if err := os.RemoveAll(work); err != nil {
@@ -335,7 +335,7 @@ func TestAgentSetRollsBackAFailedStart(t *testing.T) {
 	project := t.TempDir()
 	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
 	changed := writeDefinition(t, project, ".claude/agents/changed.md", strings.Replace(claudeAgentFile, "name: security-reviewer", "name: changed", 1))
-	copied, err := copyDefinition(def, "writer", md)
+	copied, err := saveDefinition(def, "writer", md)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +477,7 @@ func TestAgentAddOvertakenBeforeItSignsIn(t *testing.T) {
 	for !strings.Contains(out.String(), "Waiting for another agentiscaled command") {
 		time.Sleep(5 * time.Millisecond)
 	}
-	copied, err := copyDefinition(def, "writer", first)
+	copied, err := saveDefinition(def, "writer", first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,39 +648,6 @@ func TestAgentSetMovesOneAgentToAnotherCodexHome(t *testing.T) {
 	}
 }
 
-// The restore of a definition's copy acts once, so that a second call,
-// after a restarted node may read it, neither removes nor rewrites it.
-func TestDefinitionRestoreActsOnce(t *testing.T) {
-	dir := t.TempDir()
-	project := t.TempDir()
-	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
-	copied, err := copyDefinition(dir, "writer", md)
-	if err != nil {
-		t.Fatal(err)
-	}
-	restore := keepDefinitionCopies(dir, "writer")
-	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	if _, err := copyDefinition(dir, "writer", toml); err != nil {
-		t.Fatal(err)
-	}
-	if err := restore(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(copied); err != nil {
-		t.Fatalf("after the restore: %v", err)
-	}
-	if _, err := os.Stat(definitionCopy(dir, "writer", toml)); !os.IsNotExist(err) {
-		t.Errorf("the new format's copy stays: %v", err)
-	}
-	write(t, copied, "touched")
-	if err := restore(); err != nil {
-		t.Fatal(err)
-	}
-	if b, _ := os.ReadFile(copied); string(b) != "touched" {
-		t.Errorf("a second restore rewrote the copy: %q", b)
-	}
-}
-
 // One command waits while another holds the node's settings lock, and
 // gives up after settingsLockWait.
 func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
@@ -739,7 +706,7 @@ func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
 	project := t.TempDir()
 	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
 	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	copied, err := copyDefinition(def, "writer", md)
+	copied, err := saveDefinition(def, "writer", md)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,15 +740,15 @@ func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
 	}
 }
 
-// A definition that cannot be put back is an error, and the previous
-// service is not restarted to look for it: neither recovery nor set says
-// that all is as it was.
-func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
+// Settings that cannot be put back are an error, and the previous service
+// is not restarted with them: neither recovery nor set says that all is as
+// it was. The definition they name stays, and so does the one before.
+func TestAgentSetReportsSettingsItCouldNotPutBack(t *testing.T) {
 	def, command := agentSetNode(t)
 	project := t.TempDir()
 	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
 	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	copied, err := copyDefinition(def, "writer", md)
+	copied, err := saveDefinition(def, "writer", md)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -796,21 +763,29 @@ func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
 	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if slices.Contains(args, "restart") || slices.Contains(args, "bootstrap") {
 			starts++
-			// The restore's write of the old copy fails from here on.
-			failRenamesTo(t, copied)
-			_ = os.Remove(copied)
+			// The write of the old settings fails from here on.
+			failRenamesTo(t, filepath.Join(def, settingsFile))
 		}
 		return supervised(ctx, name, args...)
 	}
 	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml, "-force"}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "put back the agent's previous definition") || strings.Contains(err.Error(), "as they were") {
+	if err == nil || !strings.Contains(err.Error(), "put back the previous settings") || strings.Contains(err.Error(), "as they were") {
 		t.Fatalf("set whose restore fails: %v", err)
 	}
-	if strings.Count(err.Error(), "put back the agent's previous definition") != 1 {
+	if strings.Count(err.Error(), "put back the previous settings") != 1 {
 		t.Errorf("the restore's error more than once: %v", err)
 	}
 	if starts != 1 || supervisor.running {
-		t.Errorf("starts %d, running %v: want no recovery start without the definition", starts, supervisor.running)
+		t.Errorf("starts %d, running %v: want no recovery start with the new settings", starts, supervisor.running)
+	}
+	s, _ = loadSettings(def)
+	for _, path := range []string{copied, definitionCopy(def, "writer", s.Agents[0].Definition)} {
+		if _, err := loadDefinition(path); err != nil {
+			t.Error(err)
+		}
+	}
+	if s.Agents[0].Definition == copied {
+		t.Error("the settings were put back")
 	}
 }
 

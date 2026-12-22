@@ -242,7 +242,7 @@ func TestReloadReplacesAnAgentWhoseDefinitionChanged(t *testing.T) {
 	h, reg, def := hostNode(t)
 	project := t.TempDir()
 	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	copied, err := copyDefinition(def, "two", toml)
+	copied, err := saveDefinition(def, "two", toml)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestReloadServesAgainEveryAgentItCan(t *testing.T) {
 func TestReloadTakenBackKeepsTheDefinitionItHad(t *testing.T) {
 	h, reg, def := hostNode(t)
 	toml := writeDefinition(t, t.TempDir(), ".codex/agents/docs-writer.toml", codexAgentFile)
-	copied, err := copyDefinition(def, "two", toml)
+	copied, err := saveDefinition(def, "two", toml)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,7 +487,7 @@ func TestReloadForgetsARemovedAgent(t *testing.T) {
 	toml := writeDefinition(t, t.TempDir(), ".codex/agents/docs-writer.toml", codexAgentFile)
 	s, _ := loadSettings(def)
 	agents := slices.Clone(s.Agents)
-	agents[1].Definition = definitionCopy(def, "two", toml)
+	agents[1].Definition = definitionCopyFor(t, def, "two", toml)
 	if _, err := h.reload(reloadRequest{Agents: agents, Definitions: map[string]string{"two": toml}, Base: agentsRevision(s.Agents)}); err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +521,7 @@ func TestReloadTakenBackPutsTheSettingsBack(t *testing.T) {
 	toml := writeDefinition(t, t.TempDir(), ".codex/agents/docs-writer.toml", codexAgentFile)
 	s, _ := loadSettings(def)
 	agents := slices.Clone(s.Agents)
-	agents[1].Definition = definitionCopy(def, "two", toml)
+	agents[1].Definition = definitionCopyFor(t, def, "two", toml)
 	if _, err := h.reload(reloadRequest{Agents: agents, Definitions: map[string]string{"two": toml}, Base: agentsRevision(s.Agents)}); err != nil {
 		t.Fatal(err)
 	}
@@ -531,6 +531,7 @@ func TestReloadTakenBackPutsTheSettingsBack(t *testing.T) {
 	changed := writeDefinition(t, t.TempDir(), ".codex/agents/docs-writer.toml", strings.Replace(codexAgentFile, "docs", "API docs", 1))
 	next := slices.Clone(agents)
 	next[1].Name = "renamed"
+	next[1].Definition = definitionCopyFor(t, def, "two", changed)
 	reg.refuse = []string{"renamed"}
 	if _, err := h.reload(reloadRequest{Agents: next, Definitions: map[string]string{"two": changed}, Base: savedRevision(t, def)}); reloadKind(err) != reloadRefused {
 		t.Fatalf("a rename the network refuses: %v", err)
@@ -540,6 +541,9 @@ func TestReloadTakenBackPutsTheSettingsBack(t *testing.T) {
 	}
 	if copied, _ := os.ReadFile(agents[1].Definition); !bytes.Equal(copied, original) {
 		t.Errorf("definition after the change was taken back:\n%s", copied)
+	}
+	if _, err := os.Stat(next[1].Definition); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the definition of the change taken back stays: %v", err)
 	}
 }
 
@@ -593,6 +597,63 @@ func TestReloadKeepsTheDrainOfAnAgentItDoesNotServe(t *testing.T) {
 	if h.proxy("two") == nil || loadDrain(drainPath(def, "two")) == nil {
 		t.Errorf("two served %v, drain %v", h.proxy("two") != nil, loadDrain(drainPath(def, "two")))
 	}
+}
+
+// R5: an agent the change leaves as it is that can't be made again does not
+// stop the change of another: the node goes on with the one it serves, or
+// serves one it does not serve as unavailable.
+func TestReloadLeavesAnotherAgentThatCantStart(t *testing.T) {
+	h, reg, def := hostNode(t)
+	toml := writeDefinition(t, t.TempDir(), ".codex/agents/docs-writer.toml", codexAgentFile)
+	copied, err := saveDefinition(def, "two", toml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Definition = copied; return a })
+	if _, err := reloadSaved(t, h, false); err != nil {
+		t.Fatal(err)
+	}
+	pendingAgents.Delete(def)
+	change := func(description string) {
+		t.Helper()
+		changeAgents(t, def, func(a []agentConfig) []agentConfig { a[0].Description = description; return a })
+		if _, err := reloadSaved(t, h, false); err != nil {
+			t.Fatalf("a change of one: %v", err)
+		}
+		pendingAgents.Delete(def)
+		if s, _ := loadSettings(def); s.Agents[0].Description != description || h.proxy("one") == nil {
+			t.Errorf("one is not changed: %+v", s.Agents[0])
+		}
+	}
+
+	served := serviceOf(h, "two")
+	write(t, copied, "broken")
+	change("First.")
+	if serviceOf(h, "two") != served || served.unavailable != nil {
+		t.Error("the agent served was replaced")
+	}
+
+	// two cannot be served again once stopped: the node is partly changed.
+	reg.refuse = []string{"dos", "two"}
+	write(t, copied, codexAgentFile)
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Name = "dos"; return a })
+	if _, err := reloadSaved(t, h, false); reloadKind(err) != reloadPartial {
+		t.Fatalf("partly changed: %v", err)
+	}
+	pendingAgents.Delete(def)
+	reg.refuse = nil
+	write(t, copied, "broken")
+	change("Second.")
+	if two := serviceOf(h, "two"); two == nil || two.unavailable == nil {
+		t.Errorf("two is not served as unavailable: %+v", two)
+	}
+
+	// The same agent, changed, must pass its checks.
+	changeAgents(t, def, func(a []agentConfig) []agentConfig { a[1].Description = "Changed."; return a })
+	if _, err := reloadSaved(t, h, false); reloadKind(err) != reloadRefused {
+		t.Errorf("a change of the agent that can't start: %v", err)
+	}
+	pendingAgents.Delete(def)
 }
 
 // R4: a reload holds the settings lock, as every writer of the settings
@@ -924,7 +985,8 @@ func TestAgentRemoveAppliesInPlace(t *testing.T) {
 
 // R5, R9: a change the node applies in place leaves its other agents
 // running as they are, so one that no longer passes its checks does not
-// stop it; a restart starts every agent again, so then it does.
+// stop it. Nor does it stop a change that restarts the node, which serves
+// that agent as unavailable: the command says so.
 func TestAgentSetInPlaceLeavesTheOtherAgentsChecks(t *testing.T) {
 	def, sup, n := inPlaceNode(t)
 	s, _ := loadSettings(def)
@@ -938,13 +1000,21 @@ func TestAgentSetInPlaceLeavesTheOtherAgentsChecks(t *testing.T) {
 		t.Errorf("reloads %v, %d starts", n.reloads, sup.starts)
 	}
 	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
-	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
-	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Again."}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), s.Agents[1].Dir) {
-		t.Fatalf("restart with an agent whose directory is gone: %v", err)
+	var out bytes.Buffer
+	if err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Again."}, &out); err != nil {
+		t.Fatalf("restart with an agent whose directory is gone: %v\n%s", err, &out)
 	}
-	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
-		t.Errorf("refused, the settings changed or the node stopped (%d stops)", sup.stops)
+	if !strings.Contains(out.String(), "Agent second has a problem") || !strings.Contains(out.String(), s.Agents[1].Dir) || strings.Contains(out.String(), "Agent helper has a problem") {
+		t.Errorf("output:\n%s", &out)
+	}
+	after, _ := loadSettings(def)
+	if after.Agents[0].Description != "Again." || after.Agents[1].Dir != s.Agents[1].Dir || sup.stops != 1 || sup.starts != 1 || !sup.running {
+		t.Errorf("agents %+v, %d stops, %d starts, running %v", after.Agents, sup.stops, sup.starts, sup.running)
+	}
+	// The agent changed must still pass its own checks.
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "second", "-description", "Changed."}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), s.Agents[1].Dir) || sup.stops != 1 {
+		t.Errorf("a change of the agent whose directory is gone: %v, %d stops", err, sup.stops)
 	}
 }
 

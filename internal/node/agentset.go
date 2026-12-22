@@ -266,7 +266,10 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	if defPath != "" {
-		next.agents[slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == key })].Definition = definitionCopy(dataAbs, key, defPath)
+		i := slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == key })
+		if next.agents[i].Definition, err = definitionCopyOf(dataAbs, key, defPath); err != nil {
+			return err
+		}
 	}
 	if err := agentsTogether(next.agents, dataAbs); err != nil {
 		return err

@@ -277,7 +277,10 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	var definitions map[string]string
 	if defPath != "" {
 		definitions = map[string]string{offer.id: defPath}
-		next.agents[slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == offer.id })].Definition = definitionCopy(offer.dataDir, offer.id, defPath)
+		i := slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == offer.id })
+		if next.agents[i].Definition, err = definitionCopyOf(offer.dataDir, offer.id, defPath); err != nil {
+			return err
+		}
 	}
 	if err := agentsTogether(next.agents, offer.dataDir); err != nil {
 		return err

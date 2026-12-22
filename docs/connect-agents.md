@@ -865,11 +865,13 @@ the project the file is in (`~/work/my-project`); `-name`, `-description` and
 `codex exec`.
 
 `agent add` copies the file into the agent's own state in the node's data
-directory (`<data-dir>/agents/<service-key>/definition.md` or `.toml`), which the
-agent's directory may not overlap, so no task can change the agent's role and
-no edit, branch switch or delete in the project changes it unseen. The node
-runs the agent with that copy, and `agent list` shows its path. To take a
-changed file, run `agent set <name> -definition <file>`. `agent remove`,
+directory (`<data-dir>/agents/<service-key>/definition-<hash>.md` or `.toml`,
+named by its content), which the agent's directory may not overlap, so no task
+can change the agent's role and no edit, branch switch or delete in the project
+changes it unseen. The node runs the agent with that copy, and `agent list -wide`
+shows its path. To take a changed file, run `agent set <name> -definition <file>`:
+the new copy goes beside the old one, and the agent changes to it as the node's
+settings are saved, never halfway. `agent remove`,
 `agent set <name> -definition=`, or `agent add -replace` of the same name
 without `-definition`, deletes the copy.
 
