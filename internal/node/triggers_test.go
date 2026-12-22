@@ -2385,3 +2385,65 @@ func reviewRequest(id int64) inboxEvent {
 	b, _ := json.Marshal(map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99, "command": "review"})
 	return inboxEvent{ID: id, Source: "github", Agent: "reviewer", Event: "issue_comment", Action: "created", Subject: "acme/app#7", Data: b, Attempt: 1, LeasedUntil: time.Now().Add(5 * time.Minute)}
 }
+
+// A node that has decided to stop for being idle gives back the events it
+// pulled meanwhile, deferred so that they spend no attempt, and stops
+// pulling; it does not hold or run them.
+func TestStoppingNodeGivesPulledEventsBack(t *testing.T) {
+	h := newTriggerHarness(t)
+	gate := newWorkGate(time.Now().Add(-time.Hour))
+	if !gate.stopIfIdle(time.Minute, time.Now()) {
+		t.Fatal("the gate did not close")
+	}
+	h.t.gate = gate
+	h.inbox.events = []inboxEvent{prEvent(1, nil), prEvent(2, nil)}
+	stopped := make(chan struct{})
+	go func() { h.t.run(context.Background()); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop went on after the node decided to stop")
+	}
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	if len(h.inbox.deferred) != 2 || len(h.runner.tasks) != 0 || len(h.inbox.acked) != 0 {
+		t.Fatalf("deferred %v, tasks %d, acked %v", h.inbox.deferred, len(h.runner.tasks), h.inbox.acked)
+	}
+}
+
+// cancelAfter is a transport that cancels a context once a response to path
+// arrives, as when the node stops while a pull is answered. The request
+// itself is sent apart from its context, so the answer is read in full.
+type cancelAfter struct {
+	path   string
+	cancel context.CancelFunc
+}
+
+func (c cancelAfter) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(r.Clone(context.WithoutCancel(r.Context())))
+	if err == nil && r.URL.Path == c.path {
+		c.cancel()
+	}
+	return resp, err
+}
+
+// Events a pull leased just as the node stops go back to the queue at once.
+func TestStoppingNodeGivesBackWhatAPullLeased(t *testing.T) {
+	h := newTriggerHarness(t)
+	h.inbox.events = []inboxEvent{prEvent(1, nil), prEvent(2, nil)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.t.inbox.http = &http.Client{Transport: cancelAfter{path: "/v1/node-inbox", cancel: cancel}}
+	stopped := make(chan struct{})
+	go func() { h.t.run(ctx); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop went on after the node stopped")
+	}
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	if len(h.inbox.deferred) != 2 || len(h.runner.tasks) != 0 || len(h.inbox.acked) != 0 {
+		t.Fatalf("deferred %v, tasks %d, acked %v", h.inbox.deferred, len(h.runner.tasks), h.inbox.acked)
+	}
+}

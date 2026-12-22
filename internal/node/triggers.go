@@ -566,6 +566,9 @@ func (q *taskQuestion) Error() string {
 
 // triggerInbox takes the node's events and hands each to its agent.
 type triggerInbox struct {
+	// gate counts the events the node holds for its idle stop; once it is
+	// closed, the inbox takes no more.
+	gate  *workGate
 	inbox inboxClient
 	// agents are the agents that take triggers, as the node hosts them
 	// now: it is read again for each event before its task.
@@ -577,6 +580,11 @@ type triggerInbox struct {
 	// agentiscale-github server. Without it the task has only what its
 	// text says.
 	grants *githubGrants
+	// relayOnly takes GitHub events only when the control service reads
+	// and posts GitHub for the node (inboxEvent.GitHubReads and
+	// GitHubPosts), so that the node never holds a GitHub token: any other
+	// is dropped (relay_required).
+	relayOnly bool
 	// gone, when set, tells the node the control service refused the
 	// inbox as from a node its network no longer admits: the node's watch
 	// checks at once and halts the node, which stops its agents' tasks,
@@ -668,6 +676,13 @@ func (t *triggerInbox) run(ctx context.Context) {
 		var refused *inboxError
 		switch {
 		case ctx.Err() != nil:
+			// The node is stopping, maybe after the pull leased events:
+			// they go back to the queue now, not when their leases end,
+			// which would cost each an attempt.
+			if len(events) > 0 {
+				log.Printf("triggers: stopping; giving %d events back", len(events))
+				t.returnUnhandled(ctx, events)
+			}
 			return
 		case errors.As(err, &refused) && refused.gone():
 			// The node's own watch halts it; no event is for it now, and
@@ -688,9 +703,21 @@ func (t *triggerInbox) run(ctx context.Context) {
 			continue
 		}
 		backoff = time.Second
+		// A node that has decided to stop for being idle leaves what it
+		// pulled meanwhile: the events go back to the queue when their
+		// leases end.
+		if len(events) > 0 && !t.gate.begin() {
+			log.Printf("triggers: the node is stopping; giving %d events back", len(events))
+			t.returnUnhandled(ctx, events)
+			giveBack(n)
+			return
+		}
 		contexts := make([]context.Context, len(events))
 		for i, ev := range events {
 			contexts[i] = t.hold(handling, ev)
+		}
+		if len(events) > 0 {
+			t.gate.end()
 		}
 		for i, ev := range events {
 			if i >= n {
@@ -710,6 +737,19 @@ func (t *triggerInbox) run(ctx context.Context) {
 			})
 		}
 		giveBack(max(0, n-len(events)))
+	}
+}
+
+// returnUnhandled defers the leases of events the node pulled but will not
+// handle, as it stops: the control service leases them again at once, to
+// another node or this one's next start, without spending an attempt.
+func (t *triggerInbox) returnUnhandled(ctx context.Context, events []inboxEvent) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for _, ev := range events {
+		if _, err := t.inbox.deferLease(ctx, ev.lease(), 0); err != nil {
+			log.Printf("triggers: event %d: give it back: %v; it waits for its lease to end", ev.ID, err)
+		}
 	}
 }
 
@@ -745,6 +785,9 @@ func (t *triggerInbox) hold(ctx context.Context, ev inboxEvent) context.Context 
 	if t.held == nil {
 		t.held = make(map[inboxLease]*heldLease)
 	}
+	if _, ok := t.held[ev.lease()]; !ok {
+		t.gate.add()
+	}
 	t.held[ev.lease()] = h
 	t.mu.Unlock()
 	return evCtx
@@ -772,6 +815,7 @@ func (t *triggerInbox) release(l inboxLease) {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
+		t.gate.end()
 	}
 	t.mu.Unlock()
 }
@@ -823,6 +867,7 @@ func (t *triggerInbox) extendHeld(ctx context.Context) bool {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
+		t.gate.end()
 	}
 	return true
 }
