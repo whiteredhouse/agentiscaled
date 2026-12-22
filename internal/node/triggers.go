@@ -727,14 +727,8 @@ func (t *triggerInbox) run(ctx context.Context) {
 		var refused *inboxError
 		switch {
 		case ctx.Err() != nil:
-			// The node is stopping, maybe after the pull leased events:
-			// they go back to the queue now, not when their leases end,
-			// which would cost each an attempt.
-			if len(events) > 0 {
-				log.Printf("triggers: stopping; giving %d events back", len(events))
-				t.returnUnhandled(ctx, events)
-			}
-			return
+			// The node is stopping, maybe after the pull leased events,
+			// which admit gives back.
 		case errors.As(err, &refused) && refused.gone():
 			// The node's own watch halts it; no event is for it now, and
 			// none it holds is its to finish.
@@ -754,53 +748,68 @@ func (t *triggerInbox) run(ctx context.Context) {
 			continue
 		}
 		backoff = time.Second
-		// A node that has decided to stop for being idle leaves what it
-		// pulled meanwhile: the events go back to the queue at once.
-		if len(events) > 0 && !t.gate.begin() {
-			log.Printf("triggers: the node is stopping; giving %d events back", len(events))
-			t.returnUnhandled(ctx, events)
-			giveBack(n)
+		if !t.admit(ctx, handling, events, n, free, &workers) {
 			return
-		}
-		t.confirmReceipt(ctx, events)
-		contexts := make([]context.Context, len(events))
-		for i, ev := range events {
-			contexts[i] = t.hold(handling, ev)
-		}
-		if len(events) > 0 {
-			t.gate.end()
-		}
-		for i, ev := range events {
-			if i >= n {
-				// A control service from before max sends more than the
-				// node asked for: they wait for a worker, their leases
-				// extended meanwhile.
-				select {
-				case <-free:
-				case <-ctx.Done():
-				}
-			}
-			// The node stopping before an event's worker starts, as while
-			// it confirmed getting them, leaves the event and those after
-			// it unhandled: they go back to the queue now, not when their
-			// leases end, which would cost each an attempt the receipt
-			// spent.
-			if ctx.Err() != nil {
-				log.Printf("triggers: stopping; giving %d events back", len(events)-i)
-				for _, ev := range events[i:] {
-					t.release(ev.lease())
-				}
-				t.returnUnhandled(ctx, events[i:])
-				return
-			}
-			workers.Go(func() {
-				defer func() { free <- struct{}{} }()
-				t.handle(contexts[i], ev)
-				t.release(ev.lease())
-			})
 		}
 		giveBack(max(0, n-len(events)))
 	}
+}
+
+// admit takes the events a pull leased, the node having n workers free
+// for them, into its care: each either gets a worker that handles it or,
+// once the node stops (ctx) or has decided to stop for being idle (the
+// gate), goes back to the queue at once (giveBackUnstarted), not when its
+// lease ends, which would cost it an attempt. Nothing else drops a pulled
+// event. It reports false once the node stops pulling.
+func (t *triggerInbox) admit(ctx, handling context.Context, events []inboxEvent, n int, free chan struct{}, workers *sync.WaitGroup) bool {
+	if len(events) == 0 {
+		return ctx.Err() == nil
+	}
+	if ctx.Err() != nil || !t.gate.begin() {
+		t.giveBackUnstarted(ctx, events)
+		return false
+	}
+	t.confirmReceipt(ctx, events)
+	contexts := make([]context.Context, len(events))
+	for i, ev := range events {
+		contexts[i] = t.hold(handling, ev)
+	}
+	t.gate.end()
+	for i, ev := range events {
+		if i >= n {
+			// A control service from before max sends more than the node
+			// asked for: they wait for a worker, their leases extended
+			// meanwhile.
+			select {
+			case <-free:
+			case <-ctx.Done():
+				t.giveBackUnstarted(ctx, events[i:])
+				return false
+			}
+		}
+		workers.Go(func() {
+			defer func() { free <- struct{}{} }()
+			// The node may have stopped since, as while it confirmed
+			// getting the events.
+			if ctx.Err() != nil {
+				t.giveBackUnstarted(ctx, []inboxEvent{ev})
+				return
+			}
+			t.handle(contexts[i], ev)
+			t.release(ev.lease())
+		})
+	}
+	return ctx.Err() == nil
+}
+
+// giveBackUnstarted lets go of events the node pulled and started no task
+// for, and gives them back to the queue (returnUnhandled).
+func (t *triggerInbox) giveBackUnstarted(ctx context.Context, events []inboxEvent) {
+	log.Printf("triggers: the node is stopping; giving %d events back", len(events))
+	for _, ev := range events {
+		t.release(ev.lease())
+	}
+	t.returnUnhandled(ctx, events)
 }
 
 // confirmReceipt tells the control service the node got events, so that

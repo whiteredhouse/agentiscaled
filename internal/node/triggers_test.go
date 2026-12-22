@@ -72,6 +72,9 @@ type fakeInbox struct {
 	// when set, runs as each arrives.
 	receipts  int
 	onReceipt func()
+	// ignoreMax answers a pull with every queued event, as a control
+	// service from before max does.
+	ignoreMax bool
 	tokens    int
 	// recorded are the reviews recorded, by event, with the attempt that
 	// recorded each; recordedDiffs the diffs they named, and
@@ -184,7 +187,7 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		f.sources = append(f.sources, req.Sources)
 		events := f.events
 		f.events = nil
-		if req.Max > 0 && len(events) > req.Max {
+		if req.Max > 0 && len(events) > req.Max && !f.ignoreMax {
 			events, f.events = events[:req.Max], events[req.Max:]
 		}
 		if events == nil {
@@ -2456,27 +2459,6 @@ func (c cancelAfter) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-// Events a pull leased just as the node stops go back to the queue at once.
-func TestStoppingNodeGivesBackWhatAPullLeased(t *testing.T) {
-	h := newTriggerHarness(t)
-	h.inbox.events = []inboxEvent{prEvent(1, nil), prEvent(2, nil)}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h.t.inbox.http = &http.Client{Transport: cancelAfter{path: "/v1/node-inbox", cancel: cancel}}
-	stopped := make(chan struct{})
-	go func() { h.t.run(ctx); close(stopped) }()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the loop went on after the node stopped")
-	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
-	if len(h.inbox.deferred) != 2 || len(h.runner.tasks) != 0 || len(h.inbox.acked) != 0 {
-		t.Fatalf("deferred %v, tasks %d, acked %v", h.inbox.deferred, len(h.runner.tasks), h.inbox.acked)
-	}
-}
-
 // closeGateOnPull is a transport that has the node decide to stop for being
 // idle while a pull is on its way, before the control service leases
 // anything for it.
@@ -2487,29 +2469,6 @@ func (c closeGateOnPull) RoundTrip(r *http.Request) (*http.Response, error) {
 		c.gate.stopIfIdle(time.Minute, time.Now())
 	}
 	return http.DefaultTransport.RoundTrip(r)
-}
-
-// A node that decides to stop for being idle while a pull is on its way
-// lets the pull finish, rather than cancel it and lose what it leased,
-// gives the events back and ends.
-func TestIdleStopEndsThePullItMade(t *testing.T) {
-	h := newTriggerHarness(t)
-	gate := newWorkGate(time.Now().Add(-time.Hour))
-	h.t.gate = gate
-	h.inbox.events = []inboxEvent{prEvent(1, nil), prEvent(2, nil)}
-	h.t.inbox.http = &http.Client{Transport: closeGateOnPull{gate}}
-	stopped := make(chan struct{})
-	go func() { h.t.run(context.Background()); close(stopped) }()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the inbox went on after the node decided to stop")
-	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
-	if len(h.inbox.deferred) != 2 || len(h.runner.tasks) != 0 || len(h.inbox.acked) != 0 || len(h.inbox.pulls) != 1 {
-		t.Fatalf("deferred %v, tasks %d, acked %v, pulls %d", h.inbox.deferred, len(h.runner.tasks), h.inbox.acked, len(h.inbox.pulls))
-	}
 }
 
 // Once the node decides to stop, the inbox no longer waits to pull again.
@@ -2602,35 +2561,95 @@ func TestTriggerInboxConfirmsReceipt(t *testing.T) {
 	}
 }
 
-// A node that stops while it confirms getting events handles none of them
-// and gives each back at once, so the attempt its receipt spent returns
-// to the event at once too.
-func TestTriggerInboxStoppingDuringReceiptGivesEventsBack(t *testing.T) {
-	h := newTriggerHarness(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	h.inbox.mu.Lock()
-	h.inbox.events = []inboxEvent{prEvent(1, nil)}
-	h.inbox.onReceipt = cancel
-	h.inbox.mu.Unlock()
-	done := make(chan struct{})
-	go func() { h.t.run(ctx); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the loop went on after the node stopped")
+// A node that stops, or decides to stop for being idle, at any point
+// between a pull and the start of an event's task gives the event back at
+// once (admit), so it spends no attempt: as the pull's answer arrives,
+// while the pull is on its way, while it confirms getting the events, and
+// while an event waits for a free worker.
+func TestStoppingNodeGivesBackUnstartedEvents(t *testing.T) {
+	agents := []triggerAgent{
+		{ID: "reviewer", Name: "reviewer", Sources: triggerSources},
+		{ID: "reviewer-2", Name: "reviewer", Sources: triggerSources},
+		{ID: "reviewer-3", Name: "reviewer", Sources: triggerSources},
 	}
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
-	if h.inbox.receipts != 1 || len(h.inbox.deferred) != 1 || h.inbox.deferred[0] != (inboxLease{ID: 1, Attempt: 1}) || len(h.inbox.acked) != 0 {
-		t.Fatalf("receipts %d, given back %v, acked %v", h.inbox.receipts, h.inbox.deferred, h.inbox.acked)
+	events := func(n int) []inboxEvent {
+		out := make([]inboxEvent, n)
+		for i := range out {
+			out[i] = prEvent(int64(i+1), nil)
+			out[i].Agent = agents[i].ID
+		}
+		return out
 	}
-	if len(h.runner.tasks) != 0 {
-		t.Fatalf("tasks ran: %d", len(h.runner.tasks))
-	}
-	h.t.mu.Lock()
-	defer h.t.mu.Unlock()
-	if len(h.t.held) != 0 {
-		t.Fatalf("leases still held: %v", h.t.held)
+	for _, tc := range []struct {
+		name string
+		// setUp arranges for the node to stop with stop, and returns how
+		// many events the pull leases and how many of them start a task.
+		setUp func(h *triggerHarness, stop context.CancelFunc) (pulled, started int)
+	}{
+		{"as the pull's answer arrives", func(h *triggerHarness, stop context.CancelFunc) (int, int) {
+			h.t.inbox.http = &http.Client{Transport: cancelAfter{path: "/v1/node-inbox", cancel: stop}}
+			return 2, 0
+		}},
+		{"deciding to stop for being idle during the pull", func(h *triggerHarness, _ context.CancelFunc) (int, int) {
+			h.t.gate = newWorkGate(time.Now().Add(-time.Hour))
+			h.t.inbox.http = &http.Client{Transport: closeGateOnPull{h.t.gate}}
+			return 2, 0
+		}},
+		{"while confirming the receipt", func(h *triggerHarness, stop context.CancelFunc) (int, int) {
+			h.inbox.onReceipt = stop
+			return 2, 0
+		}},
+		{"while an event waits for a worker", func(h *triggerHarness, stop context.CancelFunc) (int, int) {
+			// A control service from before max sends more events than
+			// workers; the workers' tasks run until the node stops.
+			h.inbox.ignoreMax = true
+			h.runner.block = true
+			h.runner.onTask = func() {
+				h.runner.mu.Lock()
+				n := len(h.runner.tasks)
+				h.runner.mu.Unlock()
+				if n == triggerWorkers {
+					stop()
+				}
+			}
+			return triggerWorkers + 1, triggerWorkers
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTriggerHarness(t)
+			h.t.agents = func() []triggerAgent { return agents }
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			pulled, started := tc.setUp(h, stop)
+			h.inbox.mu.Lock()
+			h.inbox.events = events(pulled)
+			h.inbox.mu.Unlock()
+			done := make(chan struct{})
+			go func() { h.t.run(ctx); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the loop went on after the node stopped")
+			}
+			h.inbox.mu.Lock()
+			deferred, acked, pulls := slices.Clone(h.inbox.deferred), len(h.inbox.acked), len(h.inbox.pulls)
+			h.inbox.mu.Unlock()
+			h.runner.mu.Lock()
+			tasks := len(h.runner.tasks)
+			h.runner.mu.Unlock()
+			if tasks != started || acked != 0 || pulls != 1 {
+				t.Fatalf("tasks %d, acked %d, pulls %d", tasks, acked, pulls)
+			}
+			for _, ev := range events(pulled)[started:] {
+				if !slices.Contains(deferred, ev.lease()) {
+					t.Fatalf("event %d not given back: %v", ev.ID, deferred)
+				}
+			}
+			h.t.mu.Lock()
+			defer h.t.mu.Unlock()
+			if len(h.t.held) != 0 {
+				t.Fatalf("leases still held: %v", h.t.held)
+			}
+		})
 	}
 }
