@@ -11,6 +11,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
       - run: |
           uname -r; docker version --format '{{.Server.Version}}'; sysctl kernel.apparmor_restrict_unprivileged_userns kernel.apparmor_restrict_unprivileged_unconfined || true
           sudo aa-status 2>/dev/null | grep -iE 'bwrap|userns|docker' || true
@@ -22,11 +26,13 @@ jobs:
             docker run --rm --security-opt seccomp=unconfined --security-opt systempaths=unconfined "$@" p sh -c \
               'cat /proc/self/attr/current; bwrap --unshare-user --unshare-net --unshare-pid --ro-bind / / --proc /proc --dev /dev --disable-userns cat /proc/self/attr/current' 2>&1 || echo "FAILED"
           }
-          for aa in unconfined agentiscale-bwrap; do
-            t --security-opt apparmor=$aa
-            t --security-opt apparmor=$aa --security-opt no-new-privileges
-            t --security-opt apparmor=$aa --cap-drop ALL
-            t --security-opt apparmor=$aa --security-opt no-new-privileges --cap-drop ALL
-          done
-          t
-          sudo dmesg | grep -i apparmor | tail -30
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
+          mkdir -p ctx/linux/amd64; cp LICENSE NOTICE ctx/; cp Dockerfile ctx/; cp "$RUNNER_TEMP/sandbox.test" ctx/linux/amd64/agentiscaled; cp "$RUNNER_TEMP/sandbox.test" ctx/linux/amd64/agentiscale
+          docker buildx build --load -q -t real ctx
+          N="--security-opt no-new-privileges"; C="--cap-drop ALL"; U="--security-opt seccomp=unconfined --security-opt systempaths=unconfined"
+          for img in p real; do for opts in "" "$N" "$C" "$N $C"; do for aa in unconfined agentiscale-bwrap; do
+            echo "=== $img aa=$aa $opts"
+            docker run --rm $U --security-opt apparmor=$aa $opts --entrypoint sh $img -c 'bwrap --unshare-user --unshare-net --unshare-pid --ro-bind / / --proc /proc --dev /dev --disable-userns cat /proc/self/attr/current' 2>&1 | sed 's/^/  sh: /'
+            docker run --rm $U --security-opt apparmor=$aa $opts -e AGENTISCALE_TEST_SANDBOX=1 -v "$RUNNER_TEMP/sandbox.test:/sandbox.test:ro" --entrypoint /sandbox.test $img -test.run '^TestAvailable$' -test.v 2>&1 | grep -E 'PASS:|bwrap: ' | cut -c1-180
+          done; done; done
+          sudo dmesg | grep -iE 'apparmor="(DENIED|AUDIT)"' | tail -12
