@@ -569,6 +569,18 @@ channel events.
 Check the image with
 `gh attestation verify oci://ghcr.io/whiteredhouse/agentiscaled:<version> -R whiteredhouse/agentiscaled`.
 
+## A node that runs only while there is work
+
+On a machine that starts the node only when its agents have work, such as a container
+started on demand, `agentiscaled run` takes options that keep such a node cheap and
+leave no work behind when it stops:
+
+| Option | What it does |
+| --- | --- |
+| `-idle-exit <duration>` | Stop once no agent has run a task, and no trigger event has been held, for this long. Once it decides to stop, the node refuses new tasks and leaves new trigger events to their queue. |
+| `-github-relay-only` | Take a GitHub event only when the control service reads GitHub and posts the answer for the node, which then never holds a GitHub token. Any other GitHub event is dropped with the reason `relay_required`. |
+| `-exit-on-halt` | Exit with an error when the network removes the node or no longer accepts its credential, instead of waiting for `agentiscaled reset`, including at a start that finds such a halt from before. |
+
 ## Nodes that join with a workload token
 
 A trusted workload can add short-lived nodes to your network without storing a join

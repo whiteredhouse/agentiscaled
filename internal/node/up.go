@@ -161,12 +161,22 @@ func networkFromMeshURL(meshURL string) string {
 }
 
 // RunSaved is `agentiscaled run`, what the background service starts: the
-// node in the foreground with the settings `up` saved.
+// node in the foreground with the settings `up` saved. Its other options
+// suit a machine that runs the node only while there is work, such as a
+// container started on demand: a stop once idle, GitHub events only
+// through the control service, and an exit when
+// the network halts the node.
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	idleExit := fs.Duration("idle-exit", 0, "Stop once no agent has run a task, and no trigger event has been held, for this long; 0 never stops for that")
+	relayOnly := fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
+	exitOnHalt := fs.Bool("exit-on-halt", false, "Exit with an error when the network removes the node or refuses its credential, instead of waiting for a reset")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *idleExit < 0 {
+		return errors.New("-idle-exit must not be negative")
 	}
 	s, err := loadSettings(*dataDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -177,7 +187,9 @@ func RunSaved(ctx context.Context, args []string) error {
 	if s, err = saveAgentUIDs(*dataDir, s); err != nil {
 		return err
 	}
-	return run(ctx, s.config(*dataDir))
+	c := s.config(*dataDir)
+	c.idleExit, c.relayOnly, c.haltExits = *idleExit, *relayOnly, *exitOnHalt
+	return run(ctx, c)
 }
 
 // saveAgentUIDs gives each of the saved agents that has no ID in the

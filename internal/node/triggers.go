@@ -566,6 +566,9 @@ func (q *taskQuestion) Error() string {
 
 // triggerInbox takes the node's events and hands each to its agent.
 type triggerInbox struct {
+	// gate counts the events the node holds for its idle stop; once it is
+	// closed, the inbox takes no more.
+	gate  *workGate
 	inbox inboxClient
 	// agents are the agents that take triggers, as the node hosts them
 	// now: it is read again for each event before its task.
@@ -577,6 +580,11 @@ type triggerInbox struct {
 	// agentiscale-github server. Without it the task has only what its
 	// text says.
 	grants *githubGrants
+	// relayOnly takes GitHub events only when the control service reads
+	// and posts GitHub for the node (inboxEvent.GitHubReads and
+	// GitHubPosts), so that the node never holds a GitHub token: any other
+	// is dropped (relay_required).
+	relayOnly bool
 	// gone, when set, tells the node the control service refused the
 	// inbox as from a node its network no longer admits: the node's watch
 	// checks at once and halts the node, which stops its agents' tasks,
@@ -619,8 +627,35 @@ type heldLease struct {
 // run pulls events and handles them until ctx ends or the network no
 // longer admits the node. It pulls whenever a worker is free, for as many
 // events as are free, so a long task holds up only its own worker; it
-// extends every lease it holds until its event is handled.
+// extends every lease it holds until its event is handled. Once the node
+// decides to stop for being idle (gate) it pulls no more, and ends after
+// the pull it has made, if any, giving back what that leased: cancelling
+// the pull instead could lose a lease the control service has made, which
+// would then spend an attempt.
 func (t *triggerInbox) run(ctx context.Context) {
+	// pulling ends the waits between pulls, not a pull itself, once the
+	// node decides to stop.
+	pulling, stopPulling := context.WithCancel(ctx)
+	defer stopPulling()
+	stopped := t.gate.stopped()
+	go func() {
+		select {
+		case <-stopped:
+			stopPulling()
+		case <-pulling.Done():
+		}
+	}()
+	// more says whether to pull again: not once ctx ends or the node has
+	// decided to stop, which it checks itself, not only through pulling,
+	// whose cancel may not have run yet.
+	more := func() bool {
+		select {
+		case <-stopped:
+			return false
+		default:
+			return pulling.Err() == nil
+		}
+	}
 	extending, stopExtending := context.WithCancel(ctx)
 	defer stopExtending()
 	go t.extendEvery(extending)
@@ -636,8 +671,8 @@ func (t *triggerInbox) run(ctx context.Context) {
 		free <- struct{}{}
 	}
 	backoff := time.Second
-	for ctx.Err() == nil {
-		n := takeFree(ctx, free)
+	for more() {
+		n := takeFree(pulling, free)
 		if n == 0 {
 			return
 		}
@@ -649,7 +684,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 		agents := t.agents()
 		if len(agents) == 0 {
 			giveBack(n)
-			if !sleepCtx(ctx, inboxIdleCheck) {
+			if !sleepCtx(pulling, inboxIdleCheck) {
 				return
 			}
 			continue
@@ -664,10 +699,21 @@ func (t *triggerInbox) run(ctx context.Context) {
 		if len(ids) < len(agents) {
 			wait = min(wait, inboxBusyWait)
 		}
+		if !more() {
+			giveBack(n)
+			return
+		}
 		events, err := t.inbox.pull(ctx, ids, wait, n)
 		var refused *inboxError
 		switch {
 		case ctx.Err() != nil:
+			// The node is stopping, maybe after the pull leased events:
+			// they go back to the queue now, not when their leases end,
+			// which would cost each an attempt.
+			if len(events) > 0 {
+				log.Printf("triggers: stopping; giving %d events back", len(events))
+				t.returnUnhandled(ctx, events)
+			}
 			return
 		case errors.As(err, &refused) && refused.gone():
 			// The node's own watch halts it; no event is for it now, and
@@ -681,16 +727,27 @@ func (t *triggerInbox) run(ctx context.Context) {
 		case err != nil:
 			giveBack(n)
 			log.Printf("triggers: inbox: %v; trying again in %s", err, backoff)
-			if !sleepCtx(ctx, backoff) {
+			if !sleepCtx(pulling, backoff) {
 				return
 			}
 			backoff = min(2*backoff, inboxMaxBackoff)
 			continue
 		}
 		backoff = time.Second
+		// A node that has decided to stop for being idle leaves what it
+		// pulled meanwhile: the events go back to the queue at once.
+		if len(events) > 0 && !t.gate.begin() {
+			log.Printf("triggers: the node is stopping; giving %d events back", len(events))
+			t.returnUnhandled(ctx, events)
+			giveBack(n)
+			return
+		}
 		contexts := make([]context.Context, len(events))
 		for i, ev := range events {
 			contexts[i] = t.hold(handling, ev)
+		}
+		if len(events) > 0 {
+			t.gate.end()
 		}
 		for i, ev := range events {
 			if i >= n {
@@ -710,6 +767,22 @@ func (t *triggerInbox) run(ctx context.Context) {
 			})
 		}
 		giveBack(max(0, n-len(events)))
+	}
+}
+
+// giveBackTimeout bounds how long returnUnhandled tries to give events back.
+const giveBackTimeout = 10 * time.Second
+
+// returnUnhandled defers the leases of events the node pulled but will not
+// handle, as it stops: the control service leases them again at once, to
+// another node or this one's next start, without spending an attempt.
+func (t *triggerInbox) returnUnhandled(ctx context.Context, events []inboxEvent) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), giveBackTimeout)
+	defer cancel()
+	for _, ev := range events {
+		if _, err := t.inbox.deferLease(ctx, ev.lease(), 0); err != nil {
+			log.Printf("triggers: event %d: give it back: %v; it waits for its lease to end", ev.ID, err)
+		}
 	}
 }
 
@@ -745,6 +818,9 @@ func (t *triggerInbox) hold(ctx context.Context, ev inboxEvent) context.Context 
 	if t.held == nil {
 		t.held = make(map[inboxLease]*heldLease)
 	}
+	if _, ok := t.held[ev.lease()]; !ok {
+		t.gate.add()
+	}
 	t.held[ev.lease()] = h
 	t.mu.Unlock()
 	return evCtx
@@ -772,6 +848,7 @@ func (t *triggerInbox) release(l inboxLease) {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
+		t.gate.end()
 	}
 	t.mu.Unlock()
 }
@@ -823,6 +900,7 @@ func (t *triggerInbox) extendHeld(ctx context.Context) bool {
 		h.timer.Stop()
 		h.cancel()
 		delete(t.held, l)
+		t.gate.end()
 	}
 	return true
 }
