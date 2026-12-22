@@ -562,7 +562,7 @@ func TestReloadRefusesAChangeMadeFromOlderSettings(t *testing.T) {
 	second := slices.Clone(s.Agents)
 	second[1].Description = "Second."
 	_, err := h.reload(reloadRequest{Agents: second, Base: old})
-	if reloadKind(err) != reloadRefused || !strings.Contains(err.Error(), "changed since") {
+	if reloadKind(err) != reloadRefused || !strings.Contains(err.Error(), "agents changed while") {
 		t.Fatalf("a change made from older settings: %v", err)
 	}
 	if after, _ := loadSettings(def); after.Agents[0].Description != "First." || after.Agents[1].Description != "" {

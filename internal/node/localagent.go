@@ -15,7 +15,6 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -113,12 +112,6 @@ type reloadRequest struct {
 	// Force stops an agent that has a task running or waiting for an
 	// answer, which the stop cancels.
 	Force bool `json:"force,omitempty"`
-}
-
-// leaves says that the change leaves a, one of r.Agents, as it is among the
-// agents the settings have, was, its definition included.
-func (r reloadRequest) leaves(was []agentConfig, a agentConfig) bool {
-	return r.Definitions[a.stateKey()] == "" && slices.ContainsFunc(was, func(o agentConfig) bool { return reflect.DeepEqual(o, a) })
 }
 
 func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, src localAgentSource, dataDir string) (*http.Server, error) {

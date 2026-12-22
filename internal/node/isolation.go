@@ -81,8 +81,8 @@ import (
 //     never differs from what it reads.
 //     (TestStateFilesChangeOnlyDurably, TestStateWritesFailWhole, which
 //     fails each write at each of its calls in turn, and
-//     TestDefinitionChangesWithItsSettings, which does the same to a
-//     whole change)
+//     TestAgentsChangeIsWhole, which does the same to a whole change of
+//     the agents, agentsChange.apply)
 
 // The isolation levels of the runtime standard (RT-LVL-1): what enforces
 // the boundary around an agent's runs.
