@@ -467,3 +467,44 @@ func TestOwnerSignsCodexInBesideTheProfile(t *testing.T) {
 		t.Errorf("at none the owner signs in to %v (%v)", cmd, err)
 	}
 }
+
+// A task cancelled while its sign-in is renewed doesn't lose the sign-in
+// (rule I2): OpenAI has spent the old refresh token by then, so the node
+// waits for the new one and keeps it for the agent's next turn. A turn
+// already cancelled asks for no renewal.
+func TestCancelledTurnKeepsTheRenewedSignIn(t *testing.T) {
+	id := codexIDToken("user-1", "acct-1")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	o := newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
+		if req["refresh_token"] != "old" {
+			http.Error(w, `{"error":{"code":"refresh_token_reused"}}`, http.StatusUnauthorized)
+			return
+		}
+		cancel()
+		// Long enough for a request that ends with ctx to end first.
+		time.Sleep(100 * time.Millisecond)
+		renewed(id, codexAccess(time.Now().Add(24*time.Hour)), "new")(w, req)
+	})
+	profile := t.TempDir()
+	write(t, filepath.Join(profile, "auth.json"), string(codexAuthJSON(id, codexAccess(time.Now().Add(time.Minute)), "old", "acct-1", nil)))
+	until := time.Now().Add(15 * time.Minute)
+	cancelled, stop := context.WithCancel(t.Context())
+	stop()
+	if _, err := codexRunSignIn(cancelled, profile, until); err == nil || o.calls.Load() != 0 {
+		t.Fatalf("a turn already cancelled: %v after %d renewals", err, o.calls.Load())
+	}
+	if _, err := codexRunSignIn(ctx, profile, until); err != nil {
+		t.Fatalf("the cancelled turn's renewal: %v", err)
+	}
+	b, err := os.ReadFile(filepath.Join(profile, "auth.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, tokens := readAuth(t, b); tokens["refresh_token"] != "new" {
+		t.Errorf("the profile kept %v", tokens["refresh_token"])
+	}
+	if _, err := codexRunSignIn(t.Context(), profile, until); err != nil || o.calls.Load() != 1 {
+		t.Errorf("the next turn: %v after %d renewals", err, o.calls.Load())
+	}
+}

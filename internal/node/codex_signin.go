@@ -26,7 +26,9 @@ import (
 // sandbox can renew the sign-in, spend it, or hand anything back: the
 // run's copy goes with its task. The node renews the profile's sign-in
 // itself, before a turn whose access token would expire during it, by
-// asking OpenAI over its own TLS connection, outside any sandbox.
+// asking OpenAI over its own TLS connection, outside any sandbox. A renewal
+// once asked for is seen through, whatever becomes of the turn
+// (requestCodexRenewal).
 
 // codexIssuer and codexClientID are OpenAI's sign-in issuer and Codex's
 // OAuth client there, which renew a ChatGPT sign-in.
@@ -39,8 +41,11 @@ const (
 // codexTokenClient.
 var (
 	codexTokenURL    = codexIssuer + "/oauth/token"
-	codexTokenClient = &http.Client{Timeout: 45 * time.Second}
+	codexTokenClient = &http.Client{}
 )
+
+// codexRenewalTimeout bounds a renewal, which a cancelled turn doesn't end.
+const codexRenewalTimeout = 45 * time.Second
 
 // codexExpiryMargin is how long before its expiry an access token is
 // renewed: Codex renews one itself within 5 minutes of it, which a run,
@@ -205,7 +210,10 @@ const maxCodexRenewal = 1 << 20
 
 // requestCodexRenewal asks OpenAI to renew the sign-in t, as Codex does:
 // the node's own request, over TLS to OpenAI's sign-in, so the answer is
-// OpenAI's.
+// OpenAI's. OpenAI spends the refresh token as it answers, so a request that
+// is under way goes on when ctx is cancelled, as when the turn's task is:
+// an answer nobody read would lose the agent's sign-in. A ctx already
+// cancelled asks nothing.
 func requestCodexRenewal(ctx context.Context, t *codexTokens) (codexRenewal, error) {
 	if p := t.Provenance; p != nil && (strings.TrimRight(p.Issuer, "/") != codexIssuer || p.ClientID != codexClientID) {
 		return codexRenewal{}, fmt.Errorf("it is from %s, which the node doesn't renew", p.Issuer)
@@ -213,6 +221,11 @@ func requestCodexRenewal(ctx context.Context, t *codexTokens) (codexRenewal, err
 	if t.RefreshToken == "" {
 		return codexRenewal{}, errors.New("it has no refresh token")
 	}
+	if err := ctx.Err(); err != nil {
+		return codexRenewal{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), codexRenewalTimeout)
+	defer cancel()
 	body, err := json.Marshal(map[string]string{"grant_type": "refresh_token", "client_id": codexClientID, "refresh_token": t.RefreshToken})
 	if err != nil {
 		return codexRenewal{}, err
