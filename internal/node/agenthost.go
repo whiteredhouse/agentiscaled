@@ -309,7 +309,7 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 	if err := c.apply(h.ctx, by, nil); err != nil {
 		return refuse(err)
 	}
-	by.answer.Revision = agentsRevision(c.agents)
+	by.answer.Revision = agentsRevision(req.Agents)
 	return by.answer, nil
 }
 
@@ -341,9 +341,9 @@ type inPlace struct {
 // and refuses the change if one can't be made. An agent it would stop that
 // has a task running or waiting for an answer makes it refuse, unless
 // force; from that check on, each takes no new task.
-func (p *inPlace) prepare(c *agentsChange) error {
+func (p *inPlace) prepare(c *settingsChange) error {
 	h := p.h
-	agents := slices.Clone(c.agents)
+	agents := slices.Clone(c.after.Agents)
 	for i := range agents {
 		agents[i].Name = agents[i].effectiveName()
 	}
@@ -371,7 +371,7 @@ func (p *inPlace) prepare(c *agentsChange) error {
 	p.next = make([]*runningAgent, len(agents))
 	p.made = map[int]*hostedAgent{}
 	p.keep = map[*runningAgent]bool{}
-	for i, saved := range c.agents {
+	for i, saved := range c.after.Agents {
 		r := byKey[saved.stateKey()]
 		same := r != nil && reflect.DeepEqual(r.saved, saved)
 		keep := func() {
@@ -430,7 +430,7 @@ func (p *inPlace) prepare(c *agentsChange) error {
 
 // serve stops the removed and changed agents and starts the changed and
 // new ones.
-func (p *inPlace) serve(c *agentsChange) error {
+func (p *inPlace) serve(c *settingsChange) error {
 	h := p.h
 	p.stopped = true
 	for _, r := range p.stopping {
@@ -445,7 +445,7 @@ func (p *inPlace) serve(c *agentsChange) error {
 	h.running = slices.DeleteFunc(h.running, func(r *runningAgent) bool { return !p.keep[r] })
 	h.mu.Unlock()
 
-	for i, saved := range c.agents {
+	for i, saved := range c.after.Agents {
 		a := p.made[i]
 		if a == nil {
 			continue
@@ -474,7 +474,7 @@ func (p *inPlace) serve(c *agentsChange) error {
 // partly changed. With settings that still have the change (stuck) the node
 // stops, as after a sync that failed: its next start serves them, and it
 // never runs agents they don't have (rule I7).
-func (p *inPlace) takeBack(_ *agentsChange, startErr, stuck error) error {
+func (p *inPlace) takeBack(_ *settingsChange, startErr, stuck error) error {
 	h := p.h
 	if stuck != nil {
 		syncFailed(fmt.Errorf("%v; %w", startErr, stuck))

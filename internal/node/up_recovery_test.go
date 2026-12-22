@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	meshnode "github.com/google/agentmesh/export/node"
 	"io"
 	"os"
@@ -176,6 +177,144 @@ func TestUpRestoresRunningServiceAfterStartFailure(t *testing.T) {
 	}
 }
 
+// Rule I7: up changes the settings as one change too (TestAgentsChangeIsWhole):
+// stopped or failing at each of its calls to the operating system in turn,
+// it leaves the settings before it or those after, the service that runs has
+// started with what they say, and one that ran before runs again unless the
+// change is made. Only where no node ran do the settings stay when the service
+// doesn't start.
+func TestUpChangeIsWhole(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		fresh, running, unserv, off bool // fresh: no settings yet; unserv: the service can't start with the change; off: -foreground
+		args                        []string
+		fails, stays                bool
+	}{
+		{name: "running", running: true},
+		{name: "running, not started", running: true, unserv: true, fails: true},
+		{name: "running, not joined", running: true, args: []string{"-network", "another-network"}, fails: true},
+		{name: "running, to the foreground", running: true, off: true},
+		{name: "stopped"},
+		{name: "stopped, not started", unserv: true, fails: true, stays: true},
+		{name: "new", fresh: true},
+		{name: "new, not started", fresh: true, unserv: true, fails: true, stays: true},
+		{name: "running without settings, not started", fresh: true, running: true, unserv: true, fails: true, stays: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := func(t *testing.T) (change func() error, check func(stopped bool) (after bool)) {
+				dir, _ := seededUpSettings(t)
+				path := filepath.Join(dir, settingsFile)
+				if tc.fresh {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				before, _ := os.ReadFile(path)
+				sup := installTestSupervisor(t, dir, tc.running)
+				// No node runs here to wait for: up stops once it has started
+				// the service with the change.
+				ctx, cancel := context.WithCancel(t.Context())
+				t.Cleanup(cancel)
+				startedWith := before
+				run := commandRunner
+				commandRunner = func(c context.Context, command string, args ...string) ([]byte, error) {
+					starts := sup.starts
+					now, _ := os.ReadFile(path)
+					changed := !bytes.Equal(now, before)
+					if sup.failStarts = 0; tc.unserv && changed {
+						sup.failStarts = 1
+					}
+					b, err := run(c, command, args...)
+					if sup.starts > starts {
+						startedWith = now
+						if err == nil && changed {
+							cancel()
+						}
+					}
+					return b, err
+				}
+				args := append([]string{"-y", "-clients", "none", "-log-level", "debug"}, tc.args...)
+				if tc.off {
+					args = append(args, "-foreground")
+				}
+				return func() error {
+						err := RunUp(ctx, args, io.Discard)
+						if errors.Is(err, context.Canceled) && sup.running {
+							return nil // after the change
+						}
+						return err
+					}, func(stopped bool) bool {
+						t.Helper()
+						now, _ := os.ReadFile(path)
+						after := !bytes.Equal(now, before)
+						if s, err := loadSettings(dir); after && (err != nil || s.LogLevel != "debug" || s.PeerID == "") {
+							t.Errorf("settings neither as before nor as after: %+v, %v", s, err)
+						}
+						if sup.running && !bytes.Equal(startedWith, now) {
+							t.Errorf("the service runs with\n%s\nand the settings are\n%s", startedWith, now)
+						}
+						if tc.running && !tc.fresh && !after && !stopped && !sup.running {
+							t.Error("the service was not started again")
+						}
+						return after
+					}
+			}
+
+			change, check := start(t)
+			steps := recordSteps(t)
+			err := change()
+			calls := slices.Clone(*steps)
+			if after := check(false); (err != nil) != tc.fails || after != (!tc.fails || tc.stays) {
+				t.Fatalf("up: %v; saved %v", err, after)
+			}
+			for n := 1; n <= len(calls); n++ {
+				t.Run(fmt.Sprintf("call %d (%s)", n, calls[n-1].op), func(t *testing.T) {
+					change, check := start(t)
+					stop := stopOnSyncFailure(t)
+					was := fileSteps
+					failStep(t, n)
+					err := runUntilStopped(change)
+					fileSteps = was
+					if after := check(*stop); err == nil && !*stop && !after {
+						t.Error("the change was reported as made and is not")
+					}
+				})
+			}
+		})
+	}
+}
+
+// An agent up sets up starts out taking tasks (R11), also under an ID whose
+// earlier agent was removed while its node went on serving it, which keeps
+// that agent's drain.
+func TestUpLiftsADrainLeftUnderItsNewAgentsID(t *testing.T) {
+	dir, _ := seededUpSettings(t)
+	installTestSupervisor(t, dir, false)
+	home, command := t.TempDir(), filepath.Join(t.TempDir(), "codex")
+	write(t, filepath.Join(home, "auth.json"), "{}")
+	write(t, command, "#!/bin/sh\necho codex-cli-test\n")
+	if err := os.Chmod(command, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("PATH", filepath.Dir(command)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := saveDrain(dir, "codex", drainMark{Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	upWizardInput(t, "y\n\n\n"+t.TempDir()+"\n\n\n\n")
+	var out bytes.Buffer
+	if err := RunUp(t.Context(), []string{"-clients", "none", "-foreground", "-skill=false"}, &out); err != nil {
+		t.Fatalf("up: %v\n%s", err, &out)
+	}
+	s, err := loadSettings(dir)
+	if err != nil || len(s.Agents) != 1 || s.Agents[0].stateKey() != "codex" {
+		t.Fatalf("agents %+v, %v\n%s", s.Agents, err, &out)
+	}
+	if loadDrain(drainPath(dir, "codex")) != nil {
+		t.Error("the new agent starts out drained")
+	}
+}
+
 // A service that failed to start and can't be stopped may run with the
 // updated settings, so up leaves them: a node never runs with others than its
 // settings.
@@ -195,7 +334,7 @@ func TestUpKeepsTheSettingsOfAServiceItCantStop(t *testing.T) {
 		return b, err
 	}
 	err := RunUp(context.Background(), []string{"-y", "-clients", "none", "-log-level", "debug"}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "test service start failed") || !strings.Contains(err.Error(), "the updated settings stay") {
+	if err == nil || !strings.Contains(err.Error(), "test service start failed") || !strings.Contains(err.Error(), "The change is saved") {
 		t.Fatalf("up: %v", err)
 	}
 	if got, err := loadSettings(dir); err != nil || got.LogLevel != "debug" || !supervisor.running || supervisor.starts != 1 {

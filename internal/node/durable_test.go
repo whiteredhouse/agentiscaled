@@ -249,13 +249,15 @@ func TestStateFilesChangeOnlyDurably(t *testing.T) {
 	direct := map[string]bool{"Rename": true, "Link": true, "Remove": true, "RemoveAll": true, "Mkdir": true, "MkdirAll": true, "WriteFile": true, "Chmod": true, "Symlink": true, "Truncate": true}
 	allowed := map[string]bool{"dropTemp": true, "dropLeftovers": true}
 	for file, funcs := range map[string][]string{
-		"codex_signin.go": nil,
-		"durable.go":      nil,
-		"isolation.go":    {"writeToken", "readToken"},
-		"up.go":           {"saveSettings", "loadSettingsToChange"},
-		"drain.go":        {"saveDrain", "removeDrain"},
-		"node.go":         {"apiTokenFor"},
-		"definition.go":   {"copyDefinition", "copyDefinitions", "removeDefinitionCopies", "removeOtherDefinitionCopies"},
+		"codex_signin.go":   nil,
+		"durable.go":        nil,
+		"isolation.go":      {"writeToken", "readToken"},
+		"up.go":             {"saveSettings", "loadSettingsToChange"},
+		"settingschange.go": nil,
+		"servicechange.go":  nil,
+		"drain.go":          {"saveDrain", "removeDrain"},
+		"node.go":           {"apiTokenFor"},
+		"definition.go":     {"copyDefinition", "copyDefinitions", "removeDefinitionCopies", "removeOtherDefinitionCopies"},
 	} {
 		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
