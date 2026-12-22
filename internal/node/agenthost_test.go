@@ -1248,6 +1248,26 @@ func TestAgentDrainWaitsForTheSettingsLock(t *testing.T) {
 	again()
 }
 
+// R11: a removed agent keeps its drain also when the node that runs does
+// not say what it serves, which only -force changes.
+func TestAgentRemoveKeepsTheDrainWhenTheNodeDoesNotSay(t *testing.T) {
+	def, _, n := inPlaceNode(t)
+	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
+	n.mute = true
+	s, _ := loadSettings(def)
+	s.Foreground = true
+	writeSettings(t, def, s)
+	if err := saveDrain(def, "second", drainMark{Since: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := RunAgent(shortCtx(t), []string{"remove", "-data-dir", def, "second", "-force"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := loadSettings(def); len(after.Agents) != 1 || loadDrain(drainPath(def, "second")) == nil {
+		t.Errorf("agents %+v, drain %v", after.Agents, loadDrain(drainPath(def, "second")))
+	}
+}
+
 // R11: remove on a node that runs in the foreground and cannot reload,
 // such as one run with -agent, keeps the agent's drain while the node
 // says it still serves it; an agent added anew under its ID later starts

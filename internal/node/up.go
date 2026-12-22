@@ -66,38 +66,34 @@ type settings struct {
 const settingsFile = "agentiscaled.json"
 
 func loadSettings(dataDir string) (settings, error) {
-	var s settings
-	b, err := os.ReadFile(filepath.Join(dataDir, settingsFile))
+	s, _, err := loadSettingsToChange(dataDir)
+	return s, err
+}
+
+// loadSettingsToChange is loadSettings for a change that may have to be
+// taken back: restore puts the settings file back as it was read here, in
+// one step. It comes from the same read as the settings, so a change that
+// has them can be taken back.
+func loadSettingsToChange(dataDir string) (s settings, restore func() error, err error) {
+	path := filepath.Join(dataDir, settingsFile)
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return s, err
+		return s, nil, err
 	}
 	if err := json.Unmarshal(b, &s); err != nil {
-		return s, err
+		return s, nil, err
 	}
 	// An agent saved without a name has the one the node gives it, for
 	// every command that reads the settings.
 	for i := range s.Agents {
 		s.Agents[i].Name = s.Agents[i].effectiveName()
 	}
-	return s, nil
-}
-
-// keepSettingsFile reads the node's settings file now, and gives a function
-// that puts it back as it was, for a change that saves new settings and
-// then fails, such as a start of the background service that fails after
-// bringUp saved them.
-func keepSettingsFile(dataDir string) (restore func() error) {
-	path := filepath.Join(dataDir, settingsFile)
-	kept, err := os.ReadFile(path)
-	return func() error {
-		if err != nil {
+	return s, func() error {
+		if now, err := os.ReadFile(path); err == nil && bytes.Equal(now, b) {
 			return nil
 		}
-		if now, err := os.ReadFile(path); err == nil && bytes.Equal(now, kept) {
-			return nil
-		}
-		return replaceFile(path, kept)
-	}
+		return replaceFile(path, b)
+	}, nil
 }
 
 // stateKeyOf is the state key (agentConfig.stateKey) of the saved agent
@@ -464,6 +460,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			return
 		}
 		if settingsChanged {
+			// The updated service may run all the same, or the system may
+			// try its start again: not while the settings are put back, and
+			// with one that can't be stopped the settings it reads stay.
+			if err := svc.stop(); err != nil {
+				runErr = errors.Join(runErr, fmt.Errorf("stop the updated background service: %w", err), errors.New("the updated settings stay, since it may run with them"))
+				return
+			}
 			if err := saveSettings(c.dataDir, saved); err != nil {
 				runErr = errors.Join(runErr, fmt.Errorf("restore previous node settings: %w", err))
 				return

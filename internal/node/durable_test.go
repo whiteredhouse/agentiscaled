@@ -252,7 +252,7 @@ func TestStateFilesChangeOnlyDurably(t *testing.T) {
 		"codex_signin.go": nil,
 		"durable.go":      nil,
 		"isolation.go":    {"writeToken", "readToken"},
-		"up.go":           {"saveSettings", "keepSettingsFile"},
+		"up.go":           {"saveSettings", "loadSettingsToChange"},
 		"drain.go":        {"saveDrain", "removeDrain"},
 		"node.go":         {"apiTokenFor"},
 		"definition.go":   {"copyDefinition", "copyDefinitions", "removeDefinitionCopies", "removeOtherDefinitionCopies"},

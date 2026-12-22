@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,12 +28,20 @@ func TestAgentsChangeIsWhole(t *testing.T) {
 		name            string
 		inPlace, unserv bool // unserv: the node can't serve the change
 		service         bool
+		// stops says how a stop of the service fails: "", "before" the
+		// change, once, with the service stopped all the same, or "after" it
+		// failed to start and runs all the same.
+		stops string
+		// stays: the change fails, and stands.
+		stays bool
 	}{
 		{name: "in place", inPlace: true},
 		{name: "in place, not served", inPlace: true, unserv: true},
 		{name: "restarted by hand"},
 		{name: "service", service: true},
 		{name: "service, not started", service: true, unserv: true},
+		{name: "service, not stopped", service: true, unserv: true, stops: "before"},
+		{name: "service, neither started nor stopped", service: true, unserv: true, stops: "after", stays: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// start makes the node before the change, and gives the change
@@ -62,17 +71,28 @@ func TestAgentsChangeIsWhole(t *testing.T) {
 					s.Foreground = false
 					writeSettings(t, def, s)
 					sup := installTestSupervisor(t, def, true)
-					startedWith := s.Agents
+					startedWith, stopFailed := s.Agents, false
 					run := commandRunner
 					commandRunner = func(ctx context.Context, command string, args ...string) ([]byte, error) {
 						starts := sup.starts
 						now, _ := loadSettings(def)
-						if sup.failStarts = 0; tc.unserv && !reflect.DeepEqual(now.Agents, s.Agents) {
+						changed := !reflect.DeepEqual(now.Agents, s.Agents)
+						if slices.Contains(args, "stop") || slices.Contains(args, "bootout") {
+							if tc.stops == "after" && changed && starts > 0 || tc.stops == "before" && !stopFailed {
+								stopFailed = true
+								sup.running = tc.stops == "after"
+								return nil, errors.New("test service stop failed")
+							}
+						}
+						if sup.failStarts = 0; tc.unserv && changed {
 							sup.failStarts = 1
 						}
 						b, err := run(ctx, command, args...)
 						if sup.starts > starts {
 							startedWith = now.Agents
+							if err != nil && tc.stops == "after" {
+								sup.running, sup.unloaded = true, false
+							}
 						}
 						return b, err
 					}
@@ -156,11 +176,12 @@ func TestAgentsChangeIsWhole(t *testing.T) {
 			steps := recordSteps(t)
 			err := change()
 			calls := slices.Clone(*steps)
-			if after := whole(t, def); (err != nil) != tc.unserv || after != !tc.unserv {
+			after := whole(t, def)
+			if (err != nil) != tc.unserv || after != (!tc.unserv || tc.stays) {
 				t.Fatalf("the change: %v; saved %v", err, after)
 			}
-			runsSaved(t, def, !tc.unserv, false, serves)
-			if tc.unserv {
+			runsSaved(t, def, after, false, serves)
+			if !after {
 				asBefore(t, def)
 			}
 			for n := 1; n <= len(calls); n++ {

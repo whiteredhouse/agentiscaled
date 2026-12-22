@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -172,6 +173,33 @@ func TestUpRestoresRunningServiceAfterStartFailure(t *testing.T) {
 				t.Fatalf("restarted a previously stopped service: %d starts", supervisor.starts)
 			}
 		})
+	}
+}
+
+// A service that failed to start and can't be stopped may run with the
+// updated settings, so up leaves them: a node never runs with others than its
+// settings.
+func TestUpKeepsTheSettingsOfAServiceItCantStop(t *testing.T) {
+	dir, _ := seededUpSettings(t)
+	supervisor := installTestSupervisor(t, dir, true)
+	run := commandRunner
+	commandRunner = func(ctx context.Context, command string, args ...string) ([]byte, error) {
+		starts := supervisor.starts
+		if starts > 0 && (slices.Contains(args, "stop") || slices.Contains(args, "bootout")) {
+			return nil, errors.New("test service stop failed")
+		}
+		b, err := run(ctx, command, args...)
+		if supervisor.starts > starts {
+			return nil, errors.New("test service start failed")
+		}
+		return b, err
+	}
+	err := RunUp(context.Background(), []string{"-y", "-clients", "none", "-log-level", "debug"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "test service start failed") || !strings.Contains(err.Error(), "the updated settings stay") {
+		t.Fatalf("up: %v", err)
+	}
+	if got, err := loadSettings(dir); err != nil || got.LogLevel != "debug" || !supervisor.running || supervisor.starts != 1 {
+		t.Fatalf("settings %+v, %v; running %v after %d starts", got, err, supervisor.running, supervisor.starts)
 	}
 }
 

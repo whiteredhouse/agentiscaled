@@ -36,9 +36,9 @@ type agentsChange struct {
 	// alsoGone are agents that before does not have, which the node served
 	// until the change; an agentServer adds them.
 	alsoGone []agentConfig
-	// stillServed are the names of the agents that a node goes on serving
-	// after the change, until it is restarted by hand.
-	stillServed map[string]bool
+	// stillServed says that a node may go on serving an agent after the
+	// change, until it is restarted by hand; nil when none does.
+	stillServed func(name string) bool
 }
 
 // agentServer is how the node comes to serve the agents of a change.
@@ -48,7 +48,8 @@ type agentServer interface {
 	// brings are in place.
 	prepare(c *agentsChange) error
 	// serve makes the node serve the agents of the settings, which have
-	// the change.
+	// the change. It gives a *standsError when it can't tell that no node
+	// runs with the change.
 	serve(c *agentsChange) error
 	// takeBack is called when a change that prepare accepted failed for
 	// err, and gives the error to report. The settings are as they were, and
@@ -57,6 +58,17 @@ type agentServer interface {
 	// other agents than they have (rule I7).
 	takeBack(c *agentsChange, err, stuck error) error
 }
+
+// standsError is a failure to serve a change after which a node may be
+// running with it all the same. The change then stands: its settings are what
+// such a node runs with, and what the next one to start serves.
+type standsError struct{ err error }
+
+func (e *standsError) Error() string {
+	return e.err.Error() + "\nThe change is saved, since the node may already run with it: 'agentiscaled status' says whether it runs"
+}
+
+func (e *standsError) Unwrap() error { return e.err }
 
 // apply makes the change, holding the settings lock from the check of its
 // base until it is served or taken back, so no other writer of the settings
@@ -69,7 +81,8 @@ type agentServer interface {
 //     as after a crash, serves all of it, and one that starts before, none.
 //  3. by makes the node serve it. If that fails, the settings, and what step
 //     1 did, are put back. If the settings can't be, no node goes on running
-//     with others: the next one to start serves the change.
+//     with others: the next one to start serves the change. If a node may
+//     run with the change all the same, it stands (standsError).
 //  4. What no agent of the settings uses any more goes: the definitions, and
 //     the drains of the agents removed. What a crash leaves of it is never
 //     read, except a drain, which step 1 of a later change removes.
@@ -79,7 +92,8 @@ func (c *agentsChange) apply(ctx context.Context, by agentServer, out io.Writer)
 		return fmt.Errorf("lock the settings: %w", err)
 	}
 	defer unlock()
-	if c.before, err = loadSettings(c.dataDir); err != nil {
+	var restoreSettings func() error
+	if c.before, restoreSettings, err = loadSettingsToChange(c.dataDir); err != nil {
 		return fmt.Errorf("load settings: %w", err)
 	}
 	// Only a change made from the agents as they are now: one made before
@@ -108,7 +122,6 @@ func (c *agentsChange) apply(ctx context.Context, by agentServer, out io.Writer)
 		return err
 	}
 
-	restoreSettings := keepSettingsFile(c.dataDir)
 	restoreDrains, err := c.liftDrains()
 	if err == nil {
 		after := c.before
@@ -118,6 +131,11 @@ func (c *agentsChange) apply(ctx context.Context, by agentServer, out io.Writer)
 		} else {
 			err = by.serve(c)
 		}
+	}
+	var stands *standsError
+	if errors.As(err, &stands) {
+		c.tidy()
+		return err
 	}
 	if err != nil {
 		if stuck := restoreSettings(); stuck != nil {
@@ -187,7 +205,7 @@ func (c *agentsChange) tidy() {
 		}
 	}
 	for _, a := range slices.Concat(c.before.Agents, c.alsoGone) {
-		if hasAgent(c.agents, a) || c.stillServed[a.effectiveName()] {
+		if hasAgent(c.agents, a) || c.stillServed != nil && c.stillServed(a.effectiveName()) {
 			continue
 		}
 		report(a, "the definition", removeDefinitionCopies(c.dataDir, a.stateKey()))

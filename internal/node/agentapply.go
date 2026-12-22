@@ -147,14 +147,19 @@ func (r *withRestart) prepare(c *agentsChange) error {
 		// A node that runs but cannot reload, such as one run with -agent,
 		// serves its agents until it restarts: a new agent must not take the
 		// name, and the state, of one it still serves.
-		c.stillServed = map[string]bool{}
-		if activity, answer := askNodeActivity(r.ctx, r.dataDir); answer == nodeAnswered {
-			for name := range activity {
-				c.stillServed[name] = true
+		activity, answer := askNodeActivity(r.ctx, r.dataDir)
+		c.stillServed = func(name string) bool {
+			switch answer {
+			case nodeAnswered:
+				_, served := activity[name]
+				return served
+			case nodeSilent:
+				return false
 			}
+			return true // a node runs and does not say what it serves
 		}
 		for _, a := range c.agents {
-			if !hasAgent(c.before.Agents, a) && c.stillServed[a.effectiveName()] {
+			if _, served := activity[a.effectiveName()]; served && !hasAgent(c.before.Agents, a) {
 				return fmt.Errorf("the running node still offers an agent named %s until it restarts: restart it first, or pick another name", caller.QuotedAgentName(a.effectiveName()))
 			}
 		}
@@ -179,7 +184,15 @@ func (r *withRestart) prepare(c *agentsChange) error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
-	return r.svc.stop()
+	if err := r.svc.stop(); err != nil {
+		err = fmt.Errorf("stop the background service: %w", err)
+		// It may have stopped all the same: the settings are as they were.
+		if r.running {
+			err = errors.Join(err, r.start(c))
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *withRestart) start(c *agentsChange) error {
@@ -192,9 +205,13 @@ func (r *withRestart) serve(c *agentsChange) error {
 		return nil
 	}
 	if err := r.start(c); err != nil {
-		// The system may try the start again by itself: not while the
-		// settings are put back.
-		return errors.Join(fmt.Errorf("restart the background service: %w", err), r.svc.stop())
+		// The service may run all the same, or the system may try its start
+		// again: not while the settings are put back.
+		err = fmt.Errorf("restart the background service: %w", err)
+		if serr := r.svc.stop(); serr != nil {
+			return &standsError{errors.Join(err, fmt.Errorf("stop it again: %w", serr))}
+		}
+		return err
 	}
 	fmt.Fprintf(r.out, "Restarted %s.\n", r.svc.name())
 	return nil
