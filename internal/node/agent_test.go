@@ -535,6 +535,8 @@ func TestCodexRuntimeIsReadOnlyAndUnconfigured(t *testing.T) {
 		" project_doc_max_bytes=0 ", ` shell_environment_policy.inherit="core" `,
 		" skills.include_instructions=false ", " skills.bundled.enabled=false ", ` skills.config=[{path="` + skill + `", enabled=false}`,
 		` default_permissions="agentiscale-read-only" `,
+		// Web search serves the index only, never a live fetch (RT-CFG-7).
+		` web_search="cached" `,
 		// The fake Codex is installed in dir, which it may read.
 		` permissions.agentiscale-read-only={extends=":read-only", filesystem={":root"="deny", ":minimal"="read", ":workspace_roots"="read", ` + tomlString(codexInstallDir(codex)) + `="read", "` + filepath.Join(dir, "agent-codex") + `"="deny"}} `,
 		" -C " + dir + " "} {
@@ -773,13 +775,16 @@ func TestCodexAPIKeyWithTheOwnersConfig(t *testing.T) {
 	if !codexEnvSignedIn(owner) || codexEnvSignedIn(agentPolicy{}) {
 		t.Error("CODEX_API_KEY must count with the owner's configuration only")
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), owner, nil); err != nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(owner), nil); err != nil {
 		t.Errorf("owner's config with CODEX_API_KEY: %v", err)
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), agentPolicy{}, nil); err == nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(agentPolicy{}), nil); err == nil {
 		t.Error("the agent's own config took the node's CODEX_API_KEY as its sign-in")
 	}
-	cmd, shown := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)
+	cmd, shown, err := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Join(cmd.Args[1:], " ") != "login --with-api-key" || cmd.Stdin == nil || !strings.HasPrefix(shown, "printenv CODEX_API_KEY | ") {
 		t.Errorf("login %q, shown %q", cmd.Args, shown)
 	}
@@ -827,7 +832,7 @@ func TestCardDescription(t *testing.T) {
 func TestNewAgentsRefusesClashes(t *testing.T) {
 	dir := t.TempDir()
 	same := config{dataDir: dir, agents: []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir()}, {Runtime: "claude", Name: "helper", Dir: t.TempDir()}}}
-	if _, err := newAgents(t.Context(), &same); err == nil || !strings.Contains(err.Error(), "name of its own") {
+	if _, err := newAgents(t.Context(), &same, testEgress(t)); err == nil || !strings.Contains(err.Error(), "name of its own") {
 		t.Fatalf("two agents named helper: %v", err)
 	}
 }
@@ -891,7 +896,11 @@ func TestTriggerTasksNeedTheAgentToTakeThem(t *testing.T) {
 	if refused := h.await(t, task.ID, a2a.TaskStateRejected); !strings.Contains(statusText(refused), "takes no trigger events") {
 		t.Fatalf("%q", statusText(refused))
 	}
-	h.svc.takesTriggers = true
+	// An agent that takes only Slack's events refuses a GitHub one.
+	h.svc.triggers = []string{triggerSlack}
+	task = h.send(t, "", "review", trigger("uid-1"))
+	h.await(t, task.ID, a2a.TaskStateRejected)
+	h.svc.triggers = triggerSources
 	for _, id := range []any{"uid-2", "", nil, 7} {
 		task := h.send(t, "", "review", trigger(id))
 		h.await(t, task.ID, a2a.TaskStateRejected)

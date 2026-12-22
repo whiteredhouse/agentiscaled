@@ -115,7 +115,8 @@ func newACPFromLine(ctx context.Context, line, dataDir string, policy agentPolic
 	if err != nil {
 		return nil, err
 	}
-	a := agentConfig{Runtime: "acp", Name: runtimeDefaultName("acp", program), Command: program, Args: args, Dir: dataDir}
+	// At none: the node holds no ACP agent in its sandbox.
+	a := agentConfig{Runtime: "acp", Name: runtimeDefaultName("acp", program), Command: program, Args: args, Dir: dataDir, Isolation: isolationNone}
 	a.setPolicy(policy)
 	return a.newRuntime(ctx, dataDir, nil)
 }
@@ -482,7 +483,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 			if err := writeExecutable(program, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir(), OwnConfig: true}
+			a := agentConfig{Runtime: "acp", Name: "agent", Command: program, Dir: t.TempDir(), OwnConfig: true, Isolation: isolationNone}
 			c := config{dataDir: t.TempDir(), agents: []agentConfig{a}}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -490,7 +491,7 @@ func TestACPProbeFollowsCaller(t *testing.T) {
 			go func() {
 				switch entry {
 				case "node startup":
-					_, err := newAgents(ctx, &c)
+					_, err := newAgents(ctx, &c, testEgress(t))
 					done <- err
 				case "agent add":
 					done <- addAgent(ctx, &c, a, false, false, agentNew)

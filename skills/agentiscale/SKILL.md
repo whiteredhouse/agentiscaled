@@ -59,6 +59,10 @@ command:
   sandbox blocks the node's socket. Use the `agentiscale` server if you have it;
   otherwise ask the person to allow `agentiscale task` commands, or to connect
   you with `agentiscaled client connect`.
+- `no network of its own here` or `is not open to an agent's task`: you are an
+  agent of the network working on a task, which calls other agents only as
+  that task. Use the `agentiscale-network` server; without it, this task may
+  not call other agents.
 
 If you have none of these, say so and point the person to
 `agentiscaled up` (join this machine) or `agentiscaled client connect` (connect

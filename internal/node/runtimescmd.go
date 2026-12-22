@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"strings"
 	"text/tabwriter"
 )
 
@@ -14,6 +15,9 @@ const runtimesUsage = `usage: agentiscaled runtime list
 
 list: List supported runtimes and look up their default commands on PATH.
 CONFIG DIR is the user config directory selected by the current shell.
+CHANNELS are the channels whose events (GitHub, Slack) an agent on the
+runtime takes once it runs with -owner-config=false -network=false, as the
+runtime standard's Features that need rules says (docs/runtime-standard.md).
 
 check: Check that an agent that speaks ACP keeps the agentiscale runtime
 contract (docs/add-agentiscale-support.md).
@@ -36,12 +40,13 @@ func RunRuntimes(ctx context.Context, args []string, out io.Writer) error {
 	}
 
 	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(table, "RUNTIME\tCOMMAND\tEXECUTABLE\tCONFIG DIR")
+	fmt.Fprintln(table, "RUNTIME\tCOMMAND\tEXECUTABLE\tCONFIG DIR\tCHANNELS")
 	for _, name := range runtimeNames() {
 		spec := runtimes[name]
+		channels := runtimeChannels(name)
 		if spec.defaultCommand == "" {
 			// An ACP agent's command is the owner's choice (-command).
-			fmt.Fprintf(table, "%s\t-\tset with -command\t-\n", name)
+			fmt.Fprintf(table, "%s\t-\tset with -command\t-\t%s\n", name, channels)
 			continue
 		}
 		executable, err := exec.LookPath(spec.defaultCommand)
@@ -52,7 +57,18 @@ func RunRuntimes(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			configDir = "unavailable"
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", name, spec.defaultCommand, executable, homeRelative(configDir))
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\n", name, spec.defaultCommand, executable, homeRelative(configDir), channels)
 	}
 	return table.Flush()
+}
+
+// runtimeChannels lists the trigger sources whose events an isolated agent
+// (-owner-config=false -network=false) on runtime rt takes, as triggersOf
+// decides them, or "-" when it takes none.
+func runtimeChannels(rt string) string {
+	sources := triggersOf(agentConfig{Runtime: rt, ACP: rt == "acp", OwnConfig: true, NoNetwork: true, UID: "x"})
+	if len(sources) == 0 {
+		return "-"
+	}
+	return strings.Join(sources, ", ")
 }

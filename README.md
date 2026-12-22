@@ -74,7 +74,7 @@ token](docs/getting-started.md#nodes-that-join-with-a-workload-token).
 | `agentiscaled agent add\|remove\|list` | Offer an agent (Codex, Claude Code, Antigravity, OpenCode, Grok Build, or any agent that speaks ACP) from this machine to your network, or stop offering it |
 | `agentiscaled agent set\|rename` | Change an agent's settings, such as its name, runtime or directory, keeping the rest and its state ([Change an agent](docs/getting-started.md#change-an-agent)) |
 | `agentiscaled agent drain\|undrain` | Let an agent finish its tasks but take no new ones, for example before maintenance, and let it take tasks again ([Drain an agent](docs/getting-started.md#drain-an-agent)) |
-| `agentiscaled runtime list` | List supported agent runtimes, their executables on `PATH`, and their config directories for the current shell |
+| `agentiscaled runtime list` | List supported agent runtimes, their executables on `PATH`, their config directories for the current shell, and the channels (GitHub, Slack) an isolated agent on each takes events from |
 | `agentiscaled runtime check` | Check that an agent that speaks ACP keeps the agentiscale runtime contract ([Add agentiscale support to your agent](docs/add-agentiscale-support.md)) |
 | `agentiscaled status` | Show the node, its network and its mesh connection |
 | `agentiscaled down` | Stop and remove the background service; the node keeps its identity |

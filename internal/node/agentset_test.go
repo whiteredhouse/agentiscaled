@@ -196,7 +196,7 @@ func TestAgentSetDefinition(t *testing.T) {
 	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "writer", "-definition", path}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	copyPath := filepath.Join(def, "agents", "writer", "definition.toml")
+	copyPath := definitionCopyFor(t, def, "writer", path)
 	s, _ := loadSettings(def)
 	if a := s.Agents[0]; a.Definition != copyPath || a.Name != "writer" {
 		t.Fatalf("after set -definition: %+v", a)
@@ -309,10 +309,10 @@ func TestAgentSetRepairsAnAgent(t *testing.T) {
 		t.Fatalf("set from a .md definition to a .toml one: %v", err)
 	}
 	s, _ := loadSettings(def)
-	if a := s.Agents[0]; a.Definition != filepath.Join(def, "agents", "writer", "definition.toml") {
+	if a := s.Agents[0]; a.Definition != definitionCopyFor(t, def, "writer", toml) {
 		t.Fatalf("after the switch: %+v", a)
 	}
-	if _, err := os.Stat(filepath.Join(def, "agents", "writer", "definition.md")); !os.IsNotExist(err) {
+	if _, err := os.Stat(definitionCopyFor(t, def, "writer", md)); !os.IsNotExist(err) {
 		t.Errorf("the .md copy stays: %v", err)
 	}
 	if err := os.RemoveAll(work); err != nil {
@@ -335,7 +335,7 @@ func TestAgentSetRollsBackAFailedStart(t *testing.T) {
 	project := t.TempDir()
 	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
 	changed := writeDefinition(t, project, ".claude/agents/changed.md", strings.Replace(claudeAgentFile, "name: security-reviewer", "name: changed", 1))
-	copied, err := copyDefinition(def, "writer", md)
+	copied, err := saveDefinition(def, "writer", md)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -477,7 +477,7 @@ func TestAgentAddOvertakenBeforeItSignsIn(t *testing.T) {
 	for !strings.Contains(out.String(), "Waiting for another agentiscaled command") {
 		time.Sleep(5 * time.Millisecond)
 	}
-	copied, err := copyDefinition(def, "writer", first)
+	copied, err := saveDefinition(def, "writer", first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -525,7 +525,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 		{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command},
 		{Runtime: "codex", Name: "own", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + own}},
 	}}
-	agents, err := newAgents(t.Context(), c)
+	agents, err := newAgents(t.Context(), c, testEgress(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,7 +546,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.agents = []agentConfig{{Runtime: "codex", Name: "plain", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + nodeHome}}}
-	if agents, err = newAgents(t.Context(), c); err != nil {
+	if agents, err = newAgents(t.Context(), c, testEgress(t)); err != nil {
 		t.Fatal(err)
 	}
 	if r := agents[0].svc.rt.(*codexRuntime); r.home != own || codexHomeOfRun(r) != own {
@@ -562,7 +562,7 @@ func TestAgentsRunWithTheirOwnCodexHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.agents = []agentConfig{*parsedAgent(t, agent)}
-	if agents, err = newAgents(t.Context(), c); err != nil {
+	if agents, err = newAgents(t.Context(), c, testEgress(t)); err != nil {
 		t.Fatal(err)
 	}
 	if r := agents[0].svc.rt.(*codexRuntime); r.home != nodeHome || codexHomeOfRun(r) != nodeHome {
@@ -648,39 +648,6 @@ func TestAgentSetMovesOneAgentToAnotherCodexHome(t *testing.T) {
 	}
 }
 
-// The restore of a definition's copy acts once, so that a second call,
-// after a restarted node may read it, neither removes nor rewrites it.
-func TestDefinitionRestoreActsOnce(t *testing.T) {
-	dir := t.TempDir()
-	project := t.TempDir()
-	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
-	copied, err := copyDefinition(dir, "writer", md)
-	if err != nil {
-		t.Fatal(err)
-	}
-	restore := keepDefinitionCopies(dir, "writer")
-	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	if _, err := copyDefinition(dir, "writer", toml); err != nil {
-		t.Fatal(err)
-	}
-	if err := restore(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(copied); err != nil {
-		t.Fatalf("after the restore: %v", err)
-	}
-	if _, err := os.Stat(definitionCopy(dir, "writer", toml)); !os.IsNotExist(err) {
-		t.Errorf("the new format's copy stays: %v", err)
-	}
-	write(t, copied, "touched")
-	if err := restore(); err != nil {
-		t.Fatal(err)
-	}
-	if b, _ := os.ReadFile(copied); string(b) != "touched" {
-		t.Errorf("a second restore rewrote the copy: %q", b)
-	}
-}
-
 // One command waits while another holds the node's settings lock, and
 // gives up after settingsLockWait.
 func TestSettingsLockWaitsForTheOtherCommand(t *testing.T) {
@@ -739,7 +706,7 @@ func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
 	project := t.TempDir()
 	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
 	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	copied, err := copyDefinition(def, "writer", md)
+	copied, err := saveDefinition(def, "writer", md)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -773,15 +740,15 @@ func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
 	}
 }
 
-// A definition that cannot be put back is an error, and the previous
-// service is not restarted to look for it: neither recovery nor set says
-// that all is as it was.
-func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
+// Settings that cannot be put back are an error, and the previous service
+// is not restarted with them: neither recovery nor set says that all is as
+// it was. The definition they name stays, and so does the one before.
+func TestAgentSetReportsSettingsItCouldNotPutBack(t *testing.T) {
 	def, command := agentSetNode(t)
 	project := t.TempDir()
 	md := writeDefinition(t, project, ".claude/agents/security-reviewer.md", claudeAgentFile)
 	toml := writeDefinition(t, project, ".codex/agents/docs-writer.toml", codexAgentFile)
-	copied, err := copyDefinition(def, "writer", md)
+	copied, err := saveDefinition(def, "writer", md)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -796,21 +763,29 @@ func TestAgentSetReportsADefinitionItCouldNotPutBack(t *testing.T) {
 	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if slices.Contains(args, "restart") || slices.Contains(args, "bootstrap") {
 			starts++
-			// The restore's write of the old copy fails from here on.
-			write(t, filepath.Join(copied+".tmp", "blocked"), "")
-			_ = os.Remove(copied)
+			// The write of the old settings fails from here on.
+			failRenamesTo(t, filepath.Join(def, settingsFile))
 		}
 		return supervised(ctx, name, args...)
 	}
 	err = RunAgent(context.Background(), []string{"set", "-data-dir", def, "writer", "-definition", toml, "-force"}, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "put back the agent's previous definition") || strings.Contains(err.Error(), "as they were") {
+	if err == nil || !strings.Contains(err.Error(), "put back the previous settings") || strings.Contains(err.Error(), "as they were") {
 		t.Fatalf("set whose restore fails: %v", err)
 	}
-	if strings.Count(err.Error(), "put back the agent's previous definition") != 1 {
+	if strings.Count(err.Error(), "put back the previous settings") != 1 {
 		t.Errorf("the restore's error more than once: %v", err)
 	}
 	if starts != 1 || supervisor.running {
-		t.Errorf("starts %d, running %v: want no recovery start without the definition", starts, supervisor.running)
+		t.Errorf("starts %d, running %v: want no recovery start with the new settings", starts, supervisor.running)
+	}
+	s, _ = loadSettings(def)
+	for _, path := range []string{copied, definitionCopy(def, "writer", s.Agents[0].Definition)} {
+		if _, err := loadDefinition(path); err != nil {
+			t.Error(err)
+		}
+	}
+	if s.Agents[0].Definition == copied {
+		t.Error("the settings were put back")
 	}
 }
 
@@ -860,6 +835,63 @@ func TestAgentNetworkSetting(t *testing.T) {
 		if a := parsedAgent(t, agent); a.NoNetwork != tc.want {
 			t.Errorf("run %v: NoNetwork %v, want %v", tc.args, a.NoNetwork, tc.want)
 		}
+	}
+}
+
+// A change that stops an agent taking channel events says so, since the
+// console's rules for it then send it nothing; one that keeps it says nothing.
+func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
+	acceptAnyIsolation(t)
+	def, command := agentSetNode(t)
+	ctx := context.Background()
+	// The isolated agent's own Codex sign-in.
+	write(t, filepath.Join(agentStateDir(def, "helper"), "profile", "auth.json"), "{}")
+	if err := RunAgent(ctx, []string{"add", "-data-dir", def, "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-owner-config=false", "-network=false"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := loadSettings(def); !takesTriggers(s.Agents[0]) {
+		t.Fatalf("an isolated codex agent without the network takes no events: %+v", s.Agents[0])
+	}
+	var out bytes.Buffer
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-dir-skills=false"}, &out); err != nil {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	if strings.Contains(out.String(), "no longer") {
+		t.Errorf("a change that keeps events:\n%s", &out)
+	}
+	out.Reset()
+	if err := RunAgent(ctx, []string{"set", "-data-dir", def, "helper", "-network"}, &out); err != nil {
+		t.Fatalf("set: %v\n%s", err, &out)
+	}
+	// The node runs in the foreground and is not running, so the change
+	// applies when it next starts.
+	if !strings.Contains(out.String(), `Agent "helper" will no longer take GitHub or Slack events when the node next starts`) {
+		t.Errorf("a change that stops events when the node next starts:\n%s", &out)
+	}
+}
+
+// The note names only the channels an agent lost, and none when it lost
+// none; until the node serves the change, it says the agent stops then.
+func TestLostTriggersNote(t *testing.T) {
+	both := []string{triggerGitHub, triggerSlack}
+	for _, tc := range []struct {
+		before, after []string
+		want, not     string
+	}{
+		{both, both, "", ""},
+		{nil, both, "", ""},
+		{both, nil, "no longer takes GitHub or Slack events", ""},
+		{both, []string{triggerSlack}, "no longer takes GitHub events", "Slack"},
+		{both, []string{triggerGitHub}, "Its Slack rules", "GitHub"},
+	} {
+		got := lostTriggersNote("helper", tc.before, tc.after, true)
+		if tc.want == "" && got != "" || tc.want != "" && !strings.Contains(got, tc.want) || tc.not != "" && strings.Contains(got, tc.not) {
+			t.Errorf("%v -> %v: %q, want %q without %q", tc.before, tc.after, got, tc.want, tc.not)
+		}
+	}
+	later := lostTriggersNote("helper", both, []string{triggerSlack}, false)
+	if !strings.Contains(later, `Agent "helper" will no longer take GitHub events when the node next starts`) || strings.Contains(later, "no longer takes") || strings.Contains(later, "Slack") {
+		t.Errorf("before the node serves the change: %q", later)
 	}
 }
 
@@ -957,7 +989,7 @@ func TestGrokACP(t *testing.T) {
 		t.Fatalf("list: %v\n%s", err, out)
 	}
 	saved := s.Agents[0]
-	if _, err := newAgent(ctx, &saved, def, nil); err != nil {
+	if _, err := newAgent(ctx, &saved, def, nil, testEgress(t)); err != nil {
 		t.Fatalf("start the saved agent: %v", err)
 	}
 	// -command replaces Grok Build's line.

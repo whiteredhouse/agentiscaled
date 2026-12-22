@@ -96,7 +96,7 @@ func codexOnHostileCheckout(t *testing.T, command string, policy agentPolicy, wr
 	profileDir := codexTempDir(t)
 	// With the owner's configuration, CODEX_API_KEY is the owner's sign-in
 	// and the runtime starts on it.
-	if _, err := newCodexRuntime(command, profileDir, policy, nil); err == nil && !policy.OwnerConfig {
+	if _, err := newCodexRuntime(command, profileDir, atNone(policy), nil); err == nil && !policy.OwnerConfig {
 		t.Fatal("the runtime started without the agent's own sign-in")
 	}
 	// The run's sign-in: the agent's own, or with the owner's configuration
@@ -109,7 +109,7 @@ func codexOnHostileCheckout(t *testing.T, command string, policy agentPolicy, wr
 	} else {
 		write(t, filepath.Join(profileDir, "auth.json"), `{"OPENAI_API_KEY": "agent-key"}`)
 	}
-	rt, err := newCodexRuntime(command, profileDir, policy, nil)
+	rt, err := newCodexRuntime(command, profileDir, atNone(policy), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +380,7 @@ func TestCodexResumesTheTaskAfterAQuestion(t *testing.T) {
 			} else {
 				write(t, filepath.Join(profileDir, "auth.json"), `{"OPENAI_API_KEY": "agent-key"}`)
 			}
-			rt, err := newCodexRuntime(command, profileDir, policy, nil)
+			rt, err := newCodexRuntime(command, profileDir, atNone(policy), nil)
 			if err != nil {
 				t.Fatal(err)
 			}

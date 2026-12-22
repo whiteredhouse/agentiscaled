@@ -3,9 +3,11 @@ package node
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -90,19 +92,21 @@ func TestLoadDefinition(t *testing.T) {
 func TestDefinitionRemovalIsScopedToTheService(t *testing.T) {
 	t.Parallel()
 	data := t.TempDir()
-	first, err := copyDefinition(data, "reviewer", writeDefinition(t, t.TempDir(), "role.md", claudeAgentFile))
+	first, err := saveDefinition(data, "reviewer", writeDefinition(t, t.TempDir(), "role.md", claudeAgentFile))
 	if err != nil {
 		t.Fatal(err)
 	}
 	const alias = "other/../reviewer"
-	second, err := copyDefinition(data, alias, writeDefinition(t, t.TempDir(), "role.toml", codexAgentFile))
+	second, err := saveDefinition(data, alias, writeDefinition(t, t.TempDir(), "role.toml", codexAgentFile))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if filepath.Dir(second) != agentStateDir(data, alias) {
 		t.Fatalf("definition copy %q is outside its service state", second)
 	}
-	removeDefinitionCopies(data, alias)
+	if err := removeDefinitionCopies(data, alias); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(second); !os.IsNotExist(err) {
 		t.Fatalf("removed definition %s: %v", second, err)
 	}
@@ -283,16 +287,16 @@ func TestAgentAddDefinition(t *testing.T) {
 		t.Fatalf("agents: %+v", s.Agents)
 	}
 	a := s.Agents[0]
-	if a.Runtime != "codex" || a.Name != "docs-writer" || a.Description != "" || a.Dir != project || !strings.HasSuffix(a.Definition, "/agents/docs-writer/definition.toml") {
+	if a.Runtime != "codex" || a.Name != "docs-writer" || a.Description != "" || a.Dir != project || a.Definition != definitionCopyFor(t, def, "docs-writer", path) {
 		t.Fatalf("agent: %+v", a)
 	}
 	// The node runs it with its own copy, out of the agent's directory, and
 	// its card has the copy's description.
-	copyPath := filepath.Join(def, "agents", "docs-writer", "definition.toml")
+	copyPath := a.Definition
 	if b, err := os.ReadFile(copyPath); err != nil || string(b) != codexAgentFile {
 		t.Fatalf("copy: %q, %v", b, err)
 	}
-	svc, err := newAgent(t.Context(), &a, def, nil)
+	svc, err := newAgent(t.Context(), &a, def, nil, testEgress(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +314,7 @@ func TestAgentAddDefinition(t *testing.T) {
 	// until the next add.
 	out.Reset()
 	if err := RunAgent(context.Background(), []string{"list"}, &out); err != nil || !strings.Contains(out.String(), "DEFINITION") ||
-		!strings.Contains(out.String(), "agents/docs-writer/definition.toml") || strings.Contains(out.String(), ".codex/agents") ||
+		!strings.Contains(out.String(), filepath.Base(copyPath)) || strings.Contains(out.String(), ".codex/agents") ||
 		!regexp.MustCompile(`(?m)^docs-writer +codex +\S+ +gpt-5-codex +\S+ +\S`).MatchString(out.String()) {
 		t.Fatalf("list: %v\n%s", err, &out)
 	}
@@ -321,14 +325,14 @@ func TestAgentAddDefinition(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newAgent(t.Context(), &a, def, nil); err != nil {
+	if _, err := newAgent(t.Context(), &a, def, nil, testEgress(t)); err != nil {
 		t.Fatalf("agent without its source: %v", err)
 	}
 	// The node reads only the copy in the agent's state, whatever the
 	// settings name.
 	moved := a
-	moved.Definition = filepath.Join(project, "elsewhere", "definition.toml")
-	if _, err := newAgent(t.Context(), &moved, def, nil); err != nil {
+	moved.Definition = filepath.Join(project, "elsewhere", filepath.Base(copyPath))
+	if _, err := newAgent(t.Context(), &moved, def, nil, testEgress(t)); err != nil {
 		t.Fatalf("agent with another directory in its definition: %v", err)
 	}
 	write(t, path, codexAgentFile)
@@ -338,7 +342,7 @@ func TestAgentAddDefinition(t *testing.T) {
 		t.Fatal(err)
 	}
 	s, _ = loadSettings(def)
-	if a := s.Agents[1]; a.Name != "writer" || a.Description != "Writes." || a.Dir != other || !strings.HasSuffix(a.Definition, "/agents/writer/definition.toml") {
+	if a := s.Agents[1]; a.Name != "writer" || a.Description != "Writes." || a.Dir != other || a.Definition != definitionCopyFor(t, def, "writer", path) {
 		t.Fatalf("agent with flags: %+v", a)
 	}
 	// A Claude Code agent file on codex says what codex ignores.
@@ -357,7 +361,7 @@ func TestAgentAddDefinition(t *testing.T) {
 	if err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-replace", "-name", "writer", "-dir", other, "-command", command}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(def, "agents", "writer", "definition.toml")); !os.IsNotExist(err) {
+	if _, err := os.Stat(definitionCopyFor(t, def, "writer", path)); !os.IsNotExist(err) {
 		t.Errorf("copy after add without a definition: %v", err)
 	}
 	if err := RunAgent(context.Background(), []string{"remove", "docs-writer"}, io.Discard); err != nil {
@@ -495,4 +499,180 @@ func argCount(args []string, arg string) int {
 		}
 	}
 	return n
+}
+
+// definitionCopyFor is the copy that the agent with key gets of source.
+func definitionCopyFor(t *testing.T, dataDir, key, source string) string {
+	t.Helper()
+	path, err := definitionCopyOf(dataDir, key, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// saveDefinition copies source to the state of the agent with key, and
+// gives the copy as the agent's settings name it.
+func saveDefinition(dataDir, key, source string) (string, error) {
+	path, err := definitionCopyOf(dataDir, key, source)
+	if err != nil {
+		return "", err
+	}
+	return path, copyDefinition(dataDir, key, source, path)
+}
+
+// Rule I7: a changed definition and the rest of the change take effect
+// together, as the settings are saved. A change made by a running node or by
+// the command, stopped or failing at each of its calls to the operating
+// system in turn, leaves the agent whole as it was or whole as it was to be,
+// and the same change made again completes it and leaves one copy.
+func TestDefinitionChangesWithItsSettings(t *testing.T) {
+	const before, after = "Before.", "After."
+	other := strings.Replace(codexAgentFile, "You write docs.", "You write poems.", 1)
+	for _, tc := range []struct {
+		name, file, content string
+		fixedName           bool // the copy it had is definition.toml, as made before
+	}{
+		{"same format", "role.toml", other, false},
+		{"other format", "role.md", claudeAgentFile, false},
+		{"from a fixed name", "role.toml", other, true},
+	} {
+		for _, inPlace := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, in place %v", tc.name, inPlace), func(t *testing.T) {
+				// start makes a node whose agent two has the definition
+				// before the change, and gives its data directory and the
+				// change.
+				start := func(t *testing.T) (def string, change func() error) {
+					h, _, def := hostNode(t)
+					source := writeDefinition(t, t.TempDir(), tc.file, tc.content)
+					old, err := saveDefinition(def, "two", writeDefinition(t, t.TempDir(), "old.toml", codexAgentFile))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.fixedName {
+						fixed := filepath.Join(filepath.Dir(old), "definition.toml")
+						if err := os.Rename(old, fixed); err != nil {
+							t.Fatal(err)
+						}
+						old = fixed
+					}
+					changeAgents(t, def, func(a []agentConfig) []agentConfig {
+						a[1].Definition, a[1].Description = old, before
+						return a
+					})
+					if _, err := reloadSaved(t, h, false); err != nil {
+						t.Fatal(err)
+					}
+					pendingAgents.Delete(def)
+					return def, func() error {
+						s, err := loadSettings(def)
+						if err != nil {
+							t.Fatal(err)
+						}
+						agents := slices.Clone(s.Agents)
+						agents[1].Description = after
+						if agents[1].Definition, err = definitionCopyOf(def, "two", source); err != nil {
+							t.Fatal(err)
+						}
+						definitions := map[string]string{"two": source}
+						if inPlace {
+							_, err = h.reload(reloadRequest{Agents: agents, Definitions: definitions, Base: agentsRevision(s.Agents)})
+						} else {
+							_, err = saveAndRestart(t.Context(), agentEdit{dataDir: def, saved: s, agents: agents, definitions: definitions}, io.Discard)
+						}
+						return err
+					}
+				}
+				// state is the agent's description and definition, which
+				// the settings name.
+				state := func(def string) (description, content string) {
+					s, err := loadSettings(def)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b, err := os.ReadFile(definitionCopy(def, "two", s.Agents[1].Definition))
+					if err != nil {
+						t.Fatalf("the definition the settings name: %v", err)
+					}
+					return s.Agents[1].Description, string(b)
+				}
+				whole := func(t *testing.T, def string, err error) {
+					t.Helper()
+					switch description, content := state(def); {
+					case description == before && content == codexAgentFile:
+					case description == after && content == tc.content && err == nil:
+					default:
+						t.Errorf("after %v: description %q with definition\n%s", err, description, content)
+					}
+				}
+
+				def, change := start(t)
+				steps := recordSteps(t)
+				if err := change(); err != nil {
+					t.Fatal(err)
+				}
+				calls := slices.Clone(*steps)
+				if description, _ := state(def); description != after {
+					t.Fatalf("the change was not saved: %q", description)
+				}
+				for n := 1; n <= len(calls); n++ {
+					t.Run(fmt.Sprintf("call %d (%s)", n, calls[n-1].op), func(t *testing.T) {
+						def, change := start(t)
+						stop := stopOnSyncFailure(t)
+						was := fileSteps
+						failStep(t, n)
+						err := runUntilStopped(change)
+						fileSteps = was
+						whole(t, def, err)
+						if *stop {
+							// The node that stopped is gone; the change is
+							// made again without one.
+							s, _ := loadSettings(def)
+							agents := slices.Clone(s.Agents)
+							agents[1].Description = after
+							source := writeDefinition(t, t.TempDir(), tc.file, tc.content)
+							agents[1].Definition = definitionCopyFor(t, def, "two", source)
+							_, err = saveAndRestart(t.Context(), agentEdit{dataDir: def, saved: s, agents: agents, definitions: map[string]string{"two": source}}, io.Discard)
+						} else {
+							err = change()
+						}
+						if err != nil {
+							t.Fatalf("again: %v", err)
+						}
+						if description, content := state(def); description != after || content != tc.content {
+							t.Errorf("again: description %q with definition\n%s", description, content)
+						}
+						if copies, _ := filepath.Glob(filepath.Join(agentStateDir(def, "two"), "definition*")); len(copies) != 1 {
+							t.Errorf("copies: %q", copies)
+						}
+					})
+				}
+			})
+		}
+	}
+}
+
+// A definition that changed after the command checked it is refused, by a
+// running node and by the command, and changes nothing.
+func TestDefinitionThatChangedSinceItsCheckIsRefused(t *testing.T) {
+	h, _, def := hostNode(t)
+	source := writeDefinition(t, t.TempDir(), "role.toml", codexAgentFile)
+	s, _ := loadSettings(def)
+	agents := slices.Clone(s.Agents)
+	agents[1].Definition = definitionCopyFor(t, def, "two", source)
+	write(t, source, strings.Replace(codexAgentFile, "You write docs.", "You write poems.", 1))
+	definitions := map[string]string{"two": source}
+	_, inPlace := h.reload(reloadRequest{Agents: agents, Definitions: definitions, Base: agentsRevision(s.Agents)})
+	_, restarted := saveAndRestart(t.Context(), agentEdit{dataDir: def, saved: s, agents: agents, definitions: definitions}, io.Discard)
+	for _, err := range []error{inPlace, restarted} {
+		if err == nil || !strings.Contains(err.Error(), "changed while this command ran") {
+			t.Errorf("a definition that changed: %v", err)
+		}
+	}
+	if now, _ := loadSettings(def); !reflect.DeepEqual(now.Agents, s.Agents) {
+		t.Errorf("agents: %+v", now.Agents)
+	}
+	if copies, _ := filepath.Glob(filepath.Join(agentStateDir(def, "two"), "definition*")); len(copies) != 0 {
+		t.Errorf("copies: %q", copies)
+	}
 }

@@ -66,42 +66,37 @@ type settings struct {
 const settingsFile = "agentiscaled.json"
 
 func loadSettings(dataDir string) (settings, error) {
-	var s settings
-	b, err := os.ReadFile(filepath.Join(dataDir, settingsFile))
-	if err != nil {
-		return s, err
+	s, _, err := loadSettingsToChange(dataDir)
+	return s, err
+}
+
+// loadSettingsToChange is loadSettings for a change that may have to be
+// taken back: restore puts the settings file back as it was read here, in
+// one step. It comes from the same read as the settings, so a change that
+// has them can be taken back. For a node without settings yet, restore comes
+// with os.ErrNotExist, and removes those saved since.
+func loadSettingsToChange(dataDir string) (s settings, restore func() error, err error) {
+	path := filepath.Join(dataDir, settingsFile)
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, func() error { return durableRemove(path) }, err
+	} else if err != nil {
+		return s, nil, err
 	}
 	if err := json.Unmarshal(b, &s); err != nil {
-		return s, err
+		return s, nil, err
 	}
 	// An agent saved without a name has the one the node gives it, for
 	// every command that reads the settings.
 	for i := range s.Agents {
 		s.Agents[i].Name = s.Agents[i].effectiveName()
 	}
-	return s, nil
-}
-
-// keepSettingsFile reads the node's settings file now, and gives a function
-// that puts it back as it was, for a change that saves new settings and
-// then fails, such as a start of the background service that fails after
-// bringUp saved them.
-func keepSettingsFile(dataDir string) (restore func() error) {
-	path := filepath.Join(dataDir, settingsFile)
-	kept, err := os.ReadFile(path)
-	return func() error {
-		if err != nil {
+	return s, func() error {
+		if now, err := os.ReadFile(path); err == nil && bytes.Equal(now, b) {
 			return nil
 		}
-		if now, err := os.ReadFile(path); err == nil && bytes.Equal(now, kept) {
-			return nil
-		}
-		tmp := path + ".tmp"
-		if err := os.WriteFile(tmp, kept, 0o600); err != nil {
-			return err
-		}
-		return os.Rename(tmp, path)
-	}
+		return replaceFile(path, b)
+	}, nil
 }
 
 // stateKeyOf is the state key (agentConfig.stateKey) of the saved agent
@@ -120,12 +115,9 @@ func saveSettings(dataDir string, s settings) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(dataDir, settingsFile)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	// The settings hold each agent's isolation level: a crash must never
+	// bring back older ones (rule I7).
+	return replaceFile(filepath.Join(dataDir, settingsFile), append(b, '\n'))
 }
 
 func (s settings) config(dataDir string) config {
@@ -287,7 +279,7 @@ func (k agentChange) replaces(a, o agentConfig) bool {
 	return o.Name == a.Name
 }
 
-func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) (runErr error) {
+func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) error {
 	var c config
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	nodeFlags(fs, &c)
@@ -322,7 +314,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 	defer unlock()
-	saved, err := loadSettings(c.dataDir)
+	saved, restore, err := loadSettingsToChange(c.dataDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("load settings: %w", err)
 	}
@@ -358,9 +350,14 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		c.listen = "/ip4/0.0.0.0/udp/0/quic-v1,/ip4/0.0.0.0/tcp/0"
 	}
 	for i := range c.agents {
-		if err := checkSavedAgent(ctx, &c.agents[i], c.dataDir, !*noService); err != nil {
+		if err := checkKeptAgent(ctx, &c.agents[i], c.dataDir, !*noService, out); err != nil {
 			return err
 		}
+	}
+	// What the node would refuse to start with is refused before anything
+	// else is asked or done.
+	if err := agentsTogether(c.agents, c.dataDir); err != nil {
+		return err
 	}
 	if err := checkClients(*clients); err != nil {
 		return err
@@ -435,57 +432,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 
-	// The node checks its agents together when it starts; a change it
-	// would refuse is refused here, before anything is saved or stopped.
-	if err := agentsTogether(c.agents, c.dataDir); err != nil {
-		return err
-	}
-
-	exe, err := stableExecutable()
-	if err != nil {
-		return err
-	}
-	svc := newService(c.dataDir)
-	wasRunning := false
-	if svc != nil {
-		_, wasRunning = svc.state(context.Background())
-		// Unload an installed job even between automatic restart attempts.
-		if svc.installed() {
-			if err := svc.stop(); err != nil {
-				return err
-			}
-		}
-	}
-	settingsChanged, nodeUp := false, false
-	// Once the store must be opened, recover only a service we actually stopped.
-	// Restore its settings before restarting it; surface recovery failures too.
-	defer func() {
-		// Once the node is up, what fails after it, such as Ctrl-C while
-		// connecting a client, leaves the node as it is.
-		if runErr == nil || nodeUp || !wasRunning || !haveSaved {
-			return
-		}
-		if settingsChanged {
-			if err := saveSettings(c.dataDir, saved); err != nil {
-				runErr = errors.Join(runErr, fmt.Errorf("restore previous node settings: %w", err))
-				return
-			}
-		}
-		if err := svc.start(serviceSpec{exe: exe, dataDir: c.dataDir, path: saved.Path}); err != nil {
-			runErr = errors.Join(runErr, fmt.Errorf("restart previous background service: %w", err))
-		} else {
-			fmt.Fprintln(out, "Restored the previous background service and settings.")
-		}
-	}()
-	if joined == nil {
-		j, err := ensureJoined(ctx, &c, auth, out)
-		if err != nil {
-			return err
-		}
-		joined = &j
-		fmt.Fprintf(out, "This node is %s in network %s.\n", j.peerID, j.networkID)
-	}
-	s := settings{
+	after := settings{
 		Control:    c.control,
 		ConfigFile: c.configFile,
 		BindAddr:   c.bindAddr,
@@ -500,35 +447,39 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		Clients:        *clients,
 		Foreground:     *noService,
 		NoSkill:        noSkill,
-		PeerID:         joined.peerID,
-		NetworkID:      joined.networkID,
-		MeshURL:        joined.meshURL,
 	}
-	giveAgentUIDs(s.Agents)
-	if err := saveSettings(c.dataDir, s); err != nil {
-		return fmt.Errorf("save settings: %w", err)
+	by := &withUp{serviceChange: serviceChange{dataDir: c.dataDir, out: out, svc: newService(c.dataDir)}, ctx: ctx, foreground: *noService, haveSaved: haveSaved}
+	// The node joins once its service, which holds its store, is stopped.
+	by.join = func() (joinedNode, error) {
+		if joined != nil {
+			return *joined, nil
+		}
+		j, err := ensureJoined(ctx, &c, auth, out)
+		if err == nil {
+			fmt.Fprintf(out, "This node is %s in network %s.\n", j.peerID, j.networkID)
+		}
+		return j, err
 	}
-	settingsChanged = true
+	change := settingsChange{dataDir: c.dataDir, before: saved, restore: restore, after: after,
+		warn: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+	if err := change.apply(by); err != nil {
+		return err
+	}
+	// The change is made: what fails from here on, such as Ctrl-C while
+	// connecting a client, leaves the node as it is.
+	svc := by.svc
 	if *noService || svc == nil {
 		if svc == nil {
 			fmt.Fprintln(out, "No background service on this system; run the node yourself:")
 		} else {
 			fmt.Fprintln(out, "Run the node with:")
 		}
-		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(exe), shellQuote(c.dataDir))
-		nodeUp = true
+		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(by.exe), shellQuote(c.dataDir))
 		if opts.askClients || *clients != "none" {
 			return nextSteps(ctx, out, ask, *clients, c, skill)
 		}
 		return nil
 	}
-	if err := svc.start(serviceSpec{exe: exe, dataDir: c.dataDir, path: s.Path}); err != nil {
-		if wasRunning && haveSaved {
-			return fmt.Errorf("start updated background service: %w", err)
-		}
-		return fmt.Errorf("start the background service: %w\nThe node has joined; run it yourself with:\n  %s run -data-dir %s", err, shellQuote(exe), shellQuote(c.dataDir))
-	}
-	nodeUp = true
 	fmt.Fprintf(out, "Started the background service %s; it starts again when you log in.\n", svc.name())
 	if hint := svc.hint(); hint != "" {
 		fmt.Fprintln(out, hint)
@@ -540,6 +491,63 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	}
 	if opts.askClients || *clients != "none" {
 		return nextSteps(ctx, out, ask, *clients, c, skill)
+	}
+	return nil
+}
+
+// withUp serves the settings that `up` saves with the node's background
+// service, which it installs where there is none yet. With foreground, or on
+// a system without such a service, the owner runs the node.
+type withUp struct {
+	serviceChange
+	ctx        context.Context
+	foreground bool
+	// haveSaved says that the node has settings to go back to.
+	haveSaved bool
+	// join joins the node to its network, if it has not yet.
+	join func() (joinedNode, error)
+}
+
+// prepare stops the service, if one is installed, and joins the node.
+func (u *withUp) prepare(c *settingsChange) error {
+	giveAgentUIDs(c.after.Agents)
+	var err error
+	if u.exe, err = stableExecutable(); err != nil {
+		return err
+	}
+	if err := u.ctx.Err(); err != nil {
+		return err
+	}
+	if u.svc != nil {
+		_, running := u.svc.state(context.Background())
+		u.running = running && u.haveSaved
+		// An installed service is stopped also between the system's
+		// attempts to start it.
+		if u.svc.installed() {
+			if err := u.stop(c); err != nil {
+				return err
+			}
+		}
+	}
+	joined, err := u.join()
+	if err != nil {
+		return u.startAgain(c, err)
+	}
+	c.after.PeerID, c.after.NetworkID, c.after.MeshURL = joined.peerID, joined.networkID, joined.meshURL
+	return nil
+}
+
+func (u *withUp) serve(c *settingsChange) error {
+	if u.foreground || u.svc == nil {
+		return nil
+	}
+	if u.running {
+		return u.serviceChange.serve(c)
+	}
+	// No node ran that taking the change back would bring back: what the
+	// owner set up stays, for them to run.
+	if err := u.start(c.after); err != nil {
+		return &standsError{fmt.Errorf("start the background service: %w\nThe node has joined; run it yourself with:\n  %s run -data-dir %s", err, shellQuote(u.exe), shellQuote(u.dataDir))}
 	}
 	return nil
 }
@@ -556,6 +564,33 @@ func checkSavedAgent(ctx context.Context, a *agentConfig, dataDir string, servic
 	return checkAgent(ctx, a, dataDir, service, a.ownerVars(pinned))
 }
 
+// checkKeptAgent is checkSavedAgent for a saved agent that a command leaves
+// as it is while it starts the node (`up`) or restarts it with a change of
+// another agent (saveAndRestart). One that can't start is no reason to keep
+// the node down or to refuse the change: the node starts it unavailable and
+// its other agents as usual (newAgents). It is left as saved, and out says
+// why. It fails only for what stops the node
+// from starting at all: a name it can't serve, or an agent.env it can't read.
+func checkKeptAgent(ctx context.Context, a *agentConfig, dataDir string, service bool, out io.Writer) error {
+	checked := *a
+	err := checkSavedAgent(ctx, &checked, dataDir, service)
+	if err == nil {
+		*a = checked
+		return nil
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	if nameErr := agentNameError(a.effectiveName()); nameErr != nil {
+		return nameErr
+	}
+	if _, pinErr := agentPins(*a, dataDir); pinErr != nil {
+		return pinErr
+	}
+	fmt.Fprintf(out, "Agent %s has a problem, and its tasks will fail until it is fixed and the node restarted; the node's other agents are not affected: %v\n", caller.ShownAgentName(a.effectiveName()), err)
+	return nil
+}
+
 // addAgent checks a new or changed agent, with the owner's configuration as
 // this shell has it, or with savedEnv as it was saved with a, and puts it
 // among the node's agents as change allows: in place of the one with its
@@ -566,6 +601,11 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	// this shell's, and is checked as the node starts it with that.
 	if !savedEnv {
 		a.Env = agentOwnerEnv(a.Runtime, a.policy())
+	}
+	// An agent this node can't hold at its level is refused before it is
+	// saved; one saved earlier refuses its tasks instead (newAgent).
+	if err := agentIsolationError(a); err != nil {
+		return err
 	}
 	if err := checkSavedAgent(ctx, &a, c.dataDir, service); err != nil {
 		return err
@@ -698,21 +738,42 @@ func checkAgent(ctx context.Context, a *agentConfig, dataDir string, service boo
 	} else {
 		return fmt.Errorf("agent command %q not found: %w", command, err)
 	}
-	policy := a.policy()
+	// How the agent's CLI is checked here: never outside the sandbox for
+	// an agent the node can't hold (rule I1).
+	policy := a.checkedPolicy(dataDir, agentIsolationError(*a))
 	if a.Definition != "" {
 		if _, err := loadDefinition(definitionCopy(dataDir, a.stateKey(), a.Definition)); err != nil {
 			return fmt.Errorf("agent %s: its definition: %w; give it again with 'agentiscaled agent set %s -definition FILE'", a.Name, err, a.Name)
 		}
 	}
-	// The runtime checks the rest, such as the agent's own sign-in.
-	if _, err = a.newRuntime(ctx, dataDir, env); err != nil {
+	profileDir := agentProfileDir(dataDir, a.stateKey())
+	// The runtime checks the rest, such as the agent's own sign-in: the
+	// node does, for an os agent, in its sandbox.
+	signedIn := func() bool {
+		return spec.signedIn == nil || spec.signedIn(a.Command, profileDir, policy, env)
+	}
+	if checkedInNode(*a, dataDir) {
+		check, err := askNodeCheck(ctx, dataDir, *a)
+		switch {
+		case errors.Is(err, errNoNodeToCheck):
+			// The node checks it as it starts it.
+			return nil
+		case err != nil:
+			return err
+		case check.Err != "":
+			return errors.New(check.Err)
+		}
+		signedIn = func() bool { return check.SignedIn }
+	} else if _, err = a.newRuntime(ctx, dataDir, env); err != nil {
 		return err
 	}
 	// A credential in this shell's environment does not reach the
 	// background service.
-	profileDir := agentProfileDir(dataDir, a.stateKey())
-	if service && spec.signedIn != nil && !spec.signedIn(a.Command, profileDir, policy, env) {
-		_, shown := spec.login(context.Background(), a.Command, profileDir, policy, env)
+	if service && !signedIn() {
+		_, shown, err := spec.login(context.Background(), a.Command, profileDir, policy, env)
+		if err != nil {
+			return err
+		}
 		return fmt.Errorf("%s is signed in only through this shell's environment, which the background service does not get: run\n  %s\nor use -foreground and start 'agentiscaled run' from this shell", a.Runtime, shown)
 	}
 	return nil

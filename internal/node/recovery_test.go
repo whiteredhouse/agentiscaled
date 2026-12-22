@@ -29,6 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -36,6 +37,16 @@ import (
 // TestMain lets a test start the node as its own process, the way the
 // background service does, with its output in a log file.
 func TestMain(m *testing.M) {
+	// A run's sandbox starts as the test binary re-executed.
+	sandbox.Main()
+	// Tests see no sandbox, whatever this machine has, so that an agent
+	// at the default os is refused alike everywhere; the tests of the
+	// sandbox itself take the machine's (useMachineSandbox).
+	sandboxAvailable = func() error { return errNoTestSandbox }
+	// A failed sync stops the test it is in, not the whole test binary.
+	syncFailed = func(err error) { panic(fmt.Sprintf("the disk failed to keep a change: %v", err)) }
+	// and the level rules of Linux, whatever this system is.
+	levelSystem = "linux"
 	// Tests see only Codex installed, whatever this machine has.
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this
@@ -83,8 +94,16 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "set up the fake ACP agent:", err)
 		os.Exit(1)
 	}
+	// The test binary owns the sandbox for its whole run, as one node
+	// does (ownSandbox); a test that runs a node claims it for that node.
+	sandboxState, err := os.MkdirTemp("", "node-sandbox-")
+	if err != nil {
+		panic(err)
+	}
+	sandbox.Recover(sandboxState)
 	code := m.Run()
 	cleanup()
+	os.RemoveAll(sandboxState)
 	os.Exit(code)
 }
 
@@ -585,7 +604,7 @@ func TestResetKeepsEverythingButTheIdentity(t *testing.T) {
 	before := settings{
 		Control: "https://control.test", BindAddr: "", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "debug",
 		Agents: []agentConfig{{Runtime: "codex", Dir: agentDir, Command: codex, Name: "helper", Description: "Answers questions",
-			IgnoreDirInstructions: true, IgnoreDirSkills: true, OwnConfig: true, Env: []string{"SOME_VAR=1"}}},
+			IgnoreDirInstructions: true, IgnoreDirSkills: true, OwnConfig: true, Isolation: isolationNone, Env: []string{"SOME_VAR=1"}}},
 		MachineName: "laptop", Path: "/usr/bin:/bin",
 		PeerID: oldPeer, NetworkID: uuid.NewString(), MeshURL: "https://old.mesh.test",
 	}
@@ -643,7 +662,7 @@ func TestResetKeepsEverythingButTheIdentity(t *testing.T) {
 
 	// The agent, signed in on its own, takes a task with no new sign-in.
 	c := after.config(dir)
-	agent, err := newAgent(t.Context(), &c.agents[0], dir, nil)
+	agent, err := newAgent(t.Context(), &c.agents[0], dir, nil, testEgress(t))
 	if err != nil {
 		t.Fatalf("agent after reset: %v", err)
 	}

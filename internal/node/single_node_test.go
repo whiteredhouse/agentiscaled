@@ -28,7 +28,7 @@ func TestUpPreservesHostedAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(agentProfileDir(dir, "helper"), "auth.json"), "{}")
-	want := settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "debug", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Command: command, Name: "helper", UID: "a1", Description: "Helps", OwnConfig: true, IgnoreDirSkills: true, Env: []string{"CODEX_HOME=/saved/config"}}}, PeerID: pid, NetworkID: "saved-network", MeshURL: mesh.srv.URL}
+	want := settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "debug", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Command: command, Name: "helper", UID: "a1", Description: "Helps", OwnConfig: true, Isolation: isolationNone, IgnoreDirSkills: true, Env: []string{"CODEX_HOME=/saved/config"}}}, PeerID: pid, NetworkID: "saved-network", MeshURL: mesh.srv.URL}
 	writeSettings(t, dir, want)
 	want.Clients, want.Foreground = "none", true // the choices this up is given
 	var out bytes.Buffer

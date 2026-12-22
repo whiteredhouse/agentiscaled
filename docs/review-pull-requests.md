@@ -131,9 +131,12 @@ none to build on.
 ## What the agent can access
 
 What a pull request says can try to steer the agent, so the console offers,
-and the node runs events on, only a codex or claude agent with its own isolated
+and the node runs events on, only an agent with its own isolated
 configuration (`-owner-config=false`) and no access to the network's other
-agents (`-network=false`). It runs read-only, without your sign-ins, tools,
+agents (`-network=false`), on a runtime that supports reviews (the
+[runtime standard](runtime-standard.md#features-that-need-rules) lists the
+rules it needs and which runtimes meet them; `agentiscaled runtime list`
+shows them under CHANNELS). It runs read-only, without your sign-ins, tools,
 skills or MCP servers, and signs in on its own, apart from you.
 
 The node holds no GitHub token. The control service, which keeps the App's
@@ -259,7 +262,7 @@ later ends as deferred, and one whose node stopped answering, as lost.
 
 | Way | What starts a review | Where it runs | Who can use it |
 | :- | :- | :- | :- |
-| [The GitHub App](#set-up) | Pull request activity, per the repository's rules, or an `@agentiscale-net review` comment | Your node, with the agent you pick | Your network's owner, once the App is installed and an isolated codex or claude agent added |
+| [The GitHub App](#set-up) | Pull request activity, per the repository's rules, or an `@agentiscale-net review` comment | Your node, with the agent you pick | Your network's owner, once the App is installed and an isolated agent added on a runtime that supports reviews |
 | [`task send`](connect-agents.md#call-an-agent-from-the-command-line) | You send an agent the diff, such as `git diff \| agentiscale task send reviewer -` | The agent's node | Anyone with a node on the network |
 | [A node in a GitHub Actions workflow](getting-started.md#a-github-actions-workflow) | Your workflow's events, such as every pull request | Your CI runner | Anyone whose network trusts the workflow |
 | [Your agent app](connect-agents.md#send-a-task-from-claude-desktop-to-codex) | You ask Claude Desktop, Codex or another client, which sends the task | The reviewer's node | Anyone who connected their app with `client connect` |

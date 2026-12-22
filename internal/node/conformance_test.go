@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
 // The conformance suite checks the rules of docs/runtime-standard.md that
@@ -31,6 +33,8 @@ type conformanceFake struct {
 	continued func(session string) bool
 	// prompt is the prompt of the last run.
 	prompt func() string
+	// env is the environment of the last run, one variable a line.
+	env func() string
 }
 
 // conformanceRuntime makes a runtime of one kind with a fake CLI whose turns
@@ -82,6 +86,7 @@ func recordFake(t *testing.T, rt runtime, record, resumeFlag string) conformance
 			return ok && got == session
 		},
 		prompt: func() string { return readRecord(t, record+".prompt") },
+		env:    func() string { return readRecord(t, record+".env") },
 	}
 }
 
@@ -128,11 +133,11 @@ func fakeGrokForConformance(t *testing.T, final string) conformanceFake {
 
 func fakeACPForConformance(t *testing.T, final string) conformanceFake {
 	dir := fakeDir(t)
-	finalFile, record, last := filepath.Join(dir, "final"), filepath.Join(dir, "prompts"), filepath.Join(dir, "prompt")
+	finalFile, record, last, envFile := filepath.Join(dir, "final"), filepath.Join(dir, "prompts"), filepath.Join(dir, "prompt"), filepath.Join(dir, "env")
 	if err := os.WriteFile(finalFile, []byte(final), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rt := newFakeACP(t, ownerPolicy, "-final-file", finalFile, "-record", record, "-last-prompt", last)
+	rt := newFakeACP(t, ownerPolicy, "-final-file", finalFile, "-record", record, "-last-prompt", last, "-env-file", envFile)
 	t.Cleanup(rt.releaseAll)
 	prompts := func() []string {
 		b, _ := os.ReadFile(record)
@@ -148,6 +153,7 @@ func fakeACPForConformance(t *testing.T, final string) conformanceFake {
 			return len(p) >= 2 && p[len(p)-1] == p[len(p)-2] && strings.HasSuffix(p[len(p)-1], " "+session)
 		},
 		prompt: func() string { return readRecord(t, last) },
+		env:    func() string { return readRecord(t, envFile) },
 	}
 }
 
@@ -239,6 +245,20 @@ func TestRuntimeConformance(t *testing.T) {
 				}
 				if n := f.runs(); n != 2 {
 					t.Errorf("RT-RUN-1: two turns ran the agent %d times", n)
+				}
+			})
+
+			// RT-NET-3: every run is marked, so that agentiscaled keeps
+			// to the run's turn there, with or without the network: it
+			// never serves the owner's agentiscale MCP server nor uses
+			// the node's socket.
+			t.Run("RT-NET-3", func(t *testing.T) {
+				f := c.fake(t, `{"status":"done","text":"ok"}`)
+				if _, err := conformanceTurn(t, f, "Check main.go", ""); err != nil {
+					t.Fatal(err)
+				}
+				if env := "\n" + f.env(); !strings.Contains(env, "\n"+caller.AgentRunEnv+"=1\n") {
+					t.Errorf("the run's environment lacks %s=1", caller.AgentRunEnv)
 				}
 			})
 		})
