@@ -160,7 +160,8 @@ type isolationManifest struct {
 	// tmpEnv name variables set to the run's temporary folder.
 	tmpEnv []string
 	// nestedOn are the systems where the CLI starts a sandbox of its own
-	// for the commands it runs inside the node's (sandbox.Policy.Nested).
+	// for the commands it runs inside the node's (sandbox.Policy.Nested),
+	// if the machine lets it (nested).
 	nestedOn []string
 	// homeEnv is the variable that locates the CLI's configuration and
 	// sign-in, which a run's and a check's copy of the profile replaces.
@@ -185,6 +186,27 @@ type isolationManifest struct {
 	// signInFiles name the files signIn gives; a run's copy of one it
 	// leaves out goes.
 	signInFiles []string
+}
+
+// nested says whether the CLI keeps a sandbox of its own inside the node's
+// on this machine. Where it can't, the node's is the only layer, which
+// enforces the whole policy (RT-LVL-2).
+func (m isolationManifest) nested() bool {
+	return slices.Contains(m.nestedOn, goruntime.GOOS) && sandboxCanNest()
+}
+
+// sandboxCanNest is sandbox.CanNest; tests replace it.
+var sandboxCanNest = sandbox.CanNest
+
+// oneLayerNote tells the owner of an os agent that its CLI, which keeps a
+// sandbox of its own on this system, can't here, why, and what that changes.
+// It is "" for any other agent.
+func oneLayerNote(a agentConfig) string {
+	m := isolationManifests[a.Runtime]
+	if a.isolation() != isolationOS || !slices.Contains(m.nestedOn, goruntime.GOOS) || m.nested() {
+		return ""
+	}
+	return fmt.Sprintf("Agent %s runs in the node's sandbox alone: this system's AppArmor rules let %s start no second one inside it for the commands it runs. The node's still holds those commands to the agent's policy, but they can read the task's copy of the agent's sign-in.", caller.QuotedAgentName(a.effectiveName()), a.Runtime)
 }
 
 // tokenSignIn is where an os agent's sign-in token is kept and passed
@@ -221,7 +243,8 @@ var isolationManifests = map[string]isolationManifest{
 		// sign-in alone, which signIn gives.
 		env: []string{"CODEX_HOME", networkTokenEnv, githubTokenEnv},
 		// On Linux Codex holds the commands it runs in its own
-		// bubblewrap sandbox, read-only, inside the node's. macOS lets
+		// bubblewrap sandbox, read-only, inside the node's, except where
+		// AppArmor refuses it that (Ubuntu 26.04). macOS lets
 		// a sandboxed process start no other sandbox, so there the
 		// node's is the only layer, for Codex and its commands alike.
 		nestedOn:    []string{"linux"},
@@ -800,7 +823,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		dropRunFolder(tmp)
 		return nil, err
 	}
-	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: slices.Contains(iso.manifest.nestedOn, goruntime.GOOS)}
+	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: iso.manifest.nested()}
 	ok = false
 	defer func() {
 		if !ok {
@@ -1197,7 +1220,7 @@ func sandboxedCheck(ctx context.Context, ps *agentChecks, cmd *exec.Cmd) (output
 		deny = append(deny, filepath.Join(home, ".ssh")+"/")
 	}
 	policy := &sandbox.Policy{Read: read, Write: []string{tmp}, Deny: deny, Dir: tmp,
-		Nested: slices.Contains(ps.manifest.nestedOn, goruntime.GOOS)}
+		Nested: ps.manifest.nested()}
 	run, err := policy.Prepare()
 	if err != nil {
 		dropRunFolder(tmp)

@@ -213,12 +213,20 @@ func TestOtherProcessesHidden(t *testing.T) {
 
 // TestNestedInnerBubblewrap: with Nested the CLI's own bubblewrap works
 // inside. With Landlock file rules (forced here) it does not, because a
-// Landlock domain that handles file access refuses every mount.
+// Landlock domain that handles file access refuses every mount. Where the
+// system's AppArmor profile refuses it (Ubuntu 26.04), CanNest says so.
 func TestNestedInnerBubblewrap(t *testing.T) {
 	f := setup(t)
 	f.p.Nested = true
 	inner := `bwrap --ro-bind / / --dev /dev --unshare-user --unshare-net --unshare-pid sh -c 'echo inner-ok'`
 	out, code := sh(t, f.p, inner)
+	if !CanNest() {
+		if systemSetting(usernsRestricted) != "1" || code == 0 {
+			t.Fatalf("CanNest is false, and the inner bubblewrap gives %d %s", code, out)
+		}
+		t.Logf("no inner bubblewrap here: %d %s", code, strings.TrimSpace(out))
+		return
+	}
 	if code != 0 || !strings.Contains(out, "inner-ok") {
 		t.Fatalf("inner bubblewrap with Nested: %d %s", code, out)
 	}

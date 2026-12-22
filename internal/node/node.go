@@ -638,6 +638,9 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	s.id = a.UID
 	if a.isolation() != isolationNone {
 		s.isolation = newAgentIsolation(*a, dataDir, egress)
+		if note := oneLayerNote(*a); note != "" {
+			log.Printf("sandbox: %s", note)
+		}
 	}
 	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime

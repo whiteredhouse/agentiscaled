@@ -43,7 +43,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        # 26.04 has an AppArmor profile of its own for bubblewrap, which lets
+        # no second one start inside the node's.
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04]
     runs-on: ${{ matrix.runner }}
     env:
       AGENTISCALE_TEST_SANDBOX: "1"
@@ -71,6 +73,9 @@ jobs:
         run: |
           if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 1 ]; then
             echo "no restriction on this runner"; exit 0
+          fi
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            echo "the system has a profile for bubblewrap"; exit 0
           fi
           if "$RUNNER_TEMP/sandbox.test" -test.run '^TestAvailable$' -test.v > "$RUNNER_TEMP/available.txt" 2>&1; then
             cat "$RUNNER_TEMP/available.txt"; echo "the sandbox started without the AppArmor profile"; exit 1
