@@ -250,9 +250,11 @@ func TestIdleExitStopsTheNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, MeshURL: mesh.PublicURL()})
+	// The idle time runs from some point after the process starts, so
+	// the stop can come no sooner than that after started.
+	started := time.Now()
 	p := startNodeCommand(t, dir, os.Args[0], []string{"AGENTISCALED_TEST_MAIN=1"}, []string{"-idle-exit", "2s", "-exit-on-halt"})
 	p.waitLog(t, "agentiscaled running", 30*time.Second)
-	running := time.Now()
 	exited := make(chan error, 1)
 	go func() { exited <- p.cmd.Wait() }()
 	select {
@@ -263,7 +265,7 @@ func TestIdleExitStopsTheNode(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatalf("the node did not stop when idle:\n%s", p.output())
 	}
-	if took := time.Since(running); took < 2*time.Second {
+	if took := time.Since(started); took < 2*time.Second {
 		t.Fatalf("the node stopped after %s, before its idle time", took)
 	}
 	p.waitLog(t, "no task for 2s; stopping the node", time.Second)
