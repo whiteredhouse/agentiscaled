@@ -582,9 +582,10 @@ func (q *taskQuestion) Error() string {
 
 // triggerInbox takes the node's events and hands each to its agent.
 type triggerInbox struct {
-	// noReceipts is set once the control service turned down a receipt
-	// as one from before receipts (confirmReceipt).
-	noReceipts atomic.Bool
+	// noReceiptsUntil is when, in Unix nanoseconds, the node sends
+	// receipts again after the control service turned one down as one
+	// from before receipts (confirmReceipt).
+	noReceiptsUntil atomic.Int64
 	// gate counts the events the node holds for its idle stop; once it is
 	// closed, the inbox takes no more.
 	gate  *workGate
@@ -794,9 +795,11 @@ func (t *triggerInbox) run(ctx context.Context) {
 // their leases spend their attempts (inboxClient.received). It is best
 // effort: a lease the receipt misses is confirmed by the node's next call
 // that names it. Once the control service answers 404, as one from before
-// receipts does, the node sends none again.
+// receipts does, the node sends none for noReceiptsFor: an update of the
+// control service may roll out meanwhile, its old and new versions
+// answering side by side.
 func (t *triggerInbox) confirmReceipt(ctx context.Context, events []inboxEvent) {
-	if len(events) == 0 || t.noReceipts.Load() {
+	if len(events) == 0 || time.Now().UnixNano() < t.noReceiptsUntil.Load() {
 		return
 	}
 	leases := make([]inboxLease, len(events))
@@ -809,11 +812,15 @@ func (t *triggerInbox) confirmReceipt(ctx context.Context, events []inboxEvent) 
 	var refused *inboxError
 	switch {
 	case errors.As(err, &refused) && refused.Status == http.StatusNotFound && refused.Code == "":
-		t.noReceipts.Store(true)
+		t.noReceiptsUntil.Store(time.Now().Add(noReceiptsFor).UnixNano())
 	case err != nil:
 		log.Printf("triggers: confirm getting %d events: %v; their next calls confirm them", len(events), err)
 	}
 }
+
+// noReceiptsFor is how long the node sends no receipts after the control
+// service turned one down as one from before receipts.
+const noReceiptsFor = 10 * time.Minute
 
 // giveBackTimeout bounds how long returnUnhandled tries to give events back.
 const giveBackTimeout = 10 * time.Second

@@ -2572,8 +2572,21 @@ func TestTriggerInboxConfirmsReceipt(t *testing.T) {
 		switch {
 		case old && len(received) != 0:
 			t.Fatalf("receipts to an old control service: %v", received)
-		case old && !h.t.noReceipts.Load():
+		case old && time.Until(time.Unix(0, h.t.noReceiptsUntil.Load())) < noReceiptsFor-time.Minute:
 			t.Fatal("the node goes on sending receipts to an old control service")
+		case old:
+			// Later, as after a rolling update, it tries again.
+			h.inbox.mu.Lock()
+			h.inbox.receivedOld = false
+			h.inbox.mu.Unlock()
+			h.t.noReceiptsUntil.Store(time.Now().Add(-time.Second).UnixNano())
+			h.t.confirmReceipt(context.Background(), []inboxEvent{prEvent(4, nil)})
+			h.inbox.mu.Lock()
+			got := len(h.inbox.received)
+			h.inbox.mu.Unlock()
+			if got != 1 {
+				t.Fatalf("no receipt once the wait passed: %d", got)
+			}
 		case !old && (len(received) != 2 || len(received[0]) != 2 || received[1][0].ID != 3):
 			t.Fatalf("receipts %v", received)
 		}
