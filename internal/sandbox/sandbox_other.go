@@ -23,7 +23,7 @@ func Main() {}
 func Available() error { return ErrUnsupported }
 
 // CanNest is false: there are no runs here.
-func CanNest() bool { return false }
+func CanNest() (bool, error) { return false, nil }
 
 // Prepare fails: this platform has no sandbox.
 func (p *Policy) Prepare() (*Run, error) { return nil, ErrUnsupported }

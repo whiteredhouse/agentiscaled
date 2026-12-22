@@ -171,7 +171,8 @@ func Available() error {
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		return &Unavailable{Reason: "no seccomp filter for " + runtime.GOARCH}
 	}
-	if _, err := bwrapPath(); err != nil {
+	bwrap, err := bwrapPath()
+	if err != nil {
 		return err
 	}
 	if landlockABI() < 1 {
@@ -195,7 +196,7 @@ func Available() error {
 	if out, err := r.CombinedOutput(cmd); err != nil {
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
-			Fix:    usernsFix(systemSetting, bwrapProfiles("/etc/apparmor.d"), inContainer()),
+			Fix:    usernsFix(systemSetting, bwrap, bwrapProfiles("/etc/apparmor.d", bwrap), inContainer()),
 		}
 	}
 	return nil
@@ -205,28 +206,56 @@ func Available() error {
 // bubblewrap of its own there. Where AppArmor restricts user namespaces, the
 // system's profile for bubblewrap may allow the node's and refuse one inside
 // it, as Ubuntu 26.04's does; a trial run says so. Elsewhere it can wherever
-// a run starts (Available).
-func CanNest() bool {
+// a run starts (Available). It answers false only where the system refuses
+// the inner one while the run itself starts; a trial that fails any other
+// way, as on a machine short of memory, is an error and says neither.
+func CanNest() (bool, error) {
 	if systemSetting(usernsRestricted) != "1" {
-		return true
+		return true, nil
 	}
 	bwrap, err := bwrapPath()
 	if err != nil {
-		return false
+		return false, err
 	}
+	out, err := nestedTrial(bwrap, "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "/bin/true")
+	if err == nil {
+		return true, nil
+	}
+	if !bwrapRefused(out, err) {
+		return false, fmt.Errorf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out)))
+	}
+	// The run's own bubblewrap says the same where it is the one refused.
+	if out, err := nestedTrial("/bin/true"); err != nil {
+		return false, fmt.Errorf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out)))
+	}
+	return false, nil
+}
+
+// nestedTrial runs args in a sandbox of no agent's, with Policy.Nested.
+func nestedTrial(args ...string) ([]byte, error) {
 	r, err := (&Policy{Nested: true}).prepare()
 	if err != nil {
-		return false
+		return nil, err
 	}
 	r.holdsNothing = true
 	defer r.Close()
-	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, bwrap, "--unshare-user", "--unshare-net", "--ro-bind", "/", "/", "/bin/true")
+	cmd, err := r.Command([]string{"PATH=/usr/bin:/bin"}, args...)
 	if err != nil {
-		return false
+		return nil, err
 	}
-	_, err = r.CombinedOutput(cmd)
-	return err == nil
+	return r.CombinedOutput(cmd)
 }
+
+// bwrapRefused says whether bubblewrap ended by itself, for want of a
+// permission: out is what it wrote and err how it ended.
+func bwrapRefused(out []byte, err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.Exited() && bwrapDenied.Match(out)
+}
+
+// bwrapDenied matches bubblewrap's messages for a system call refused with
+// EPERM or EACCES.
+var bwrapDenied = regexp.MustCompile(`(?m)^bwrap: (No permissions to |.*: (Operation not permitted|Permission denied)$)`)
 
 // usernsRestricted is 1 where AppArmor gives user namespaces no capabilities
 // unless a program's profile allows them.
@@ -251,8 +280,15 @@ func inContainer() bool {
 // packages install it.
 const nodeProfile = "/etc/apparmor.d/agentiscale-bwrap"
 
-// bwrapProfile matches the header line of an AppArmor profile for bubblewrap.
-var bwrapProfile = regexp.MustCompile(`(?m)^[ \t]*(profile[ \t]+([^\s]+[ \t]+)?)?[^\s#]*bin\}?/bwrap"?([ \t][^#\n]*)?\{`)
+// profileHeader matches the header line of an AppArmor profile that is
+// attached to a path, its fourth group. An indented one is a child profile,
+// for the program of the profile it is in alone.
+var profileHeader = regexp.MustCompile(`(?m)^(profile[ \t]+(("[^"\n]*"|[^\s"]+)[ \t]+)?)?"?([/@][^\s"#]*)"?([ \t][^#\n]*)?[ \t]\{[ \t]*(#.*)?$`)
+
+// attachedPath turns the pattern of paths a profile is attached to, as
+// /{usr/,}bin/bwrap, into a regular expression.
+var attachedPath = strings.NewReplacer("@{bin}", "/(|usr/)(|s)bin", "{", "(", "}", ")", ",", "|", "**", ".*", "*", "[^/]*", "?", "[^/]",
+	".", `\.`, "+", `\+`, "(", `\(`, ")", `\)`, "|", `\|`, "^", `\^`, "$", `\$`)
 
 // ignoredProfiles are the endings of the files in its folder that AppArmor
 // doesn't load: what packages and editors leave behind (apparmor_parser(8)).
@@ -260,9 +296,9 @@ var ignoredProfiles = []string{"~", ".orig", ".rej", ".pacsave", ".pacnew", ".rp
 	".dpkg-new", ".dpkg-old", ".dpkg-dist", ".dpkg-bak", ".dpkg-remove"}
 
 // bwrapProfiles are the files in dir, AppArmor's folder of profiles, that
-// it loads and that hold a profile for bubblewrap. has_profile in
-// packaging/linux/postinstall.sh reads them alike.
-func bwrapProfiles(dir string) []string {
+// it loads and that hold a profile for the bubblewrap at bwrap. has_profile
+// in packaging/linux/postinstall.sh reads them alike.
+func bwrapProfiles(dir, bwrap string) []string {
 	entries, _ := os.ReadDir(dir)
 	var found []string
 	for _, e := range entries {
@@ -276,18 +312,26 @@ func bwrapProfiles(dir string) []string {
 		if _, err := os.Stat(filepath.Join(dir, "disable", name)); err == nil {
 			continue
 		}
-		if b, err := os.ReadFile(path); err == nil && bwrapProfile.Match(b) {
-			found = append(found, path)
+		text, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, header := range profileHeader.FindAllSubmatch(text, -1) {
+			paths, err := regexp.Compile("^(?:" + attachedPath.Replace(string(header[4])) + ")$")
+			if err == nil && paths.MatchString(bwrap) {
+				found = append(found, path)
+				break
+			}
 		}
 	}
 	return found
 }
 
 // usernsFix names what most likely stops bubblewrap making its sandbox. read
-// gives a system setting's file, profiles are the AppArmor profiles for
-// bubblewrap here (bwrapProfiles), and container says that this is one
-// (inContainer).
-func usernsFix(read func(path string) string, profiles []string, container bool) string {
+// gives a system setting's file, bwrap is the bubblewrap the node uses,
+// profiles are the AppArmor profiles for it here (bwrapProfiles), and
+// container says that this is one (inContainer).
+func usernsFix(read func(path string) string, bwrap string, profiles []string, container bool) string {
 	apparmor := read(usernsRestricted) == "1"
 	ours := slices.Contains(profiles, nodeProfile)
 	theirs := slices.DeleteFunc(slices.Clone(profiles), func(p string) bool { return p == nodeProfile })
@@ -305,6 +349,8 @@ func usernsFix(read func(path string) string, profiles []string, container bool)
 		return containerFix + ", and make sure the container's host has one AppArmor profile for /usr/bin/bwrap, its own or the node's"
 	case container:
 		return containerFix
+	case apparmor && bwrap != packagedBwrap:
+		return "AppArmor refuses user namespaces to programs without a profile, and has none for " + bwrap + "; install the bubblewrap package, whose " + packagedBwrap + " the node uses first, and the node's AppArmor profile for it (the Linux packages ship it)"
 	case apparmor:
 		return "AppArmor refuses user namespaces to programs without a profile; install the node's AppArmor profile for /usr/bin/bwrap (the Linux packages ship it)"
 	case read("/proc/sys/user/max_user_namespaces") == "0":
@@ -321,9 +367,13 @@ func systemSetting(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
+// packagedBwrap is the bubblewrap of the system's package, which the node's
+// AppArmor profile is for.
+const packagedBwrap = "/usr/bin/bwrap"
+
 func bwrapPath() (string, error) {
 	// A fixed path, as Codex does: a bwrap earlier in PATH is not trusted.
-	for _, p := range []string{"/usr/bin/bwrap", "/usr/local/bin/bwrap"} {
+	for _, p := range []string{packagedBwrap, "/usr/local/bin/bwrap"} {
 		if _, err := os.Stat(p); err == nil {
 			return p, nil
 		}

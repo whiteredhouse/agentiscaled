@@ -9,10 +9,23 @@ set -e
 profile=/usr/share/agentiscaled/apparmor/agentiscale-bwrap
 target=/etc/apparmor.d/agentiscale-bwrap
 
+# attached writes what file $1's profiles are attached to, each as a regular
+# expression of its paths: AppArmor's patterns, as /{usr/,}bin/bwrap. Only a
+# header at the start of a line counts: an indented one is a child profile,
+# for the program of the profile it is in alone.
+attached() {
+  sed -nE \
+    -e 's/^(profile[[:space:]]+(("[^"]*"|[^[:space:]"]+)[[:space:]]+)?)?"?([/@][^[:space:]"#]*)"?([[:space:]][^#]*)?[[:space:]]\{[[:space:]]*(#.*)?$/\4/p' "$1" | sed -E \
+    -e 's/@\{bin\}/\/{,usr\/}{,s}bin/g' \
+    -e 's/[.+()|^$]/\\&/g' \
+    -e 's/\{/(/g' -e 's/\}/)/g' -e 's/,/|/g' \
+    -e 's/\?/[^\/]/g' -e 's/\*\*/<any>/g' -e 's/\*/[^\/]*/g' -e 's/<any>/.*/g'
+}
+
 # has_profile says whether another profile that AppArmor loads is for
-# bubblewrap: one whose header line names its path. As apparmor_parser does,
-# it passes over disabled profiles and what packages and editors leave
-# behind. bwrapProfiles in internal/sandbox reads them alike.
+# /usr/bin/bwrap, the program the node's is for. As apparmor_parser does, it
+# passes over disabled profiles and what packages and editors leave behind.
+# bwrapProfiles in internal/sandbox reads them alike.
 has_profile() {
   for f in /etc/apparmor.d/*; do
     case "$f" in
@@ -20,7 +33,12 @@ has_profile() {
         *.dpkg-new | *.dpkg-old | *.dpkg-dist | *.dpkg-bak | *.dpkg-remove) continue ;;
     esac
     [ -f "$f" ] && [ ! -e "/etc/apparmor.d/disable/${f##*/}" ] || continue
-    if grep -qE '^[[:space:]]*(profile[[:space:]]+([^[:space:]]+[[:space:]]+)?)?[^[:space:]#]*bin\}?/bwrap"?([[:space:]][^#]*)?\{' "$f"; then
+    if attached "$f" | {
+      while IFS= read -r paths; do
+        if echo /usr/bin/bwrap | grep -qxE -e "$paths" 2>/dev/null; then exit 0; fi
+      done
+      exit 1
+    }; then
       return 0
     fi
   done

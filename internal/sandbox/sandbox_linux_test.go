@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -220,7 +221,11 @@ func TestNestedInnerBubblewrap(t *testing.T) {
 	f.p.Nested = true
 	inner := `bwrap --ro-bind / / --dev /dev --unshare-user --unshare-net --unshare-pid sh -c 'echo inner-ok'`
 	out, code := sh(t, f.p, inner)
-	if !CanNest() {
+	can, err := CanNest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !can {
 		if systemSetting(usernsRestricted) != "1" || code == 0 {
 			t.Fatalf("CanNest is false, and the inner bubblewrap gives %d %s", code, out)
 		}
@@ -239,6 +244,30 @@ func TestNestedInnerBubblewrap(t *testing.T) {
 }
 
 func unsafePointer(b []byte) unsafe.Pointer { return unsafe.Pointer(&b[0]) }
+
+// TestBwrapRefused: only bubblewrap's own word that the system refuses it
+// counts as a refusal, not a trial that fails some other way.
+func TestBwrapRefused(t *testing.T) {
+	for _, tc := range []struct {
+		script string
+		want   bool
+	}{
+		{"echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; exit 1", true},
+		{"echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1", true},
+		{"echo 'bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.' >&2; exit 1", true},
+		{"echo 'bwrap: Creating new namespace failed: Resource temporarily unavailable' >&2; exit 1", false},
+		{"echo 'bwrap: Creating new namespace failed: No space left on device' >&2; exit 1", false},
+		{"echo 'sh: /usr/bin/bwrap: Permission denied' >&2; exit 126", false},
+		{"echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; kill -9 $$", false},
+		{"exit 1", false},
+		{"exit 0", false},
+	} {
+		out, err := exec.Command("sh", "-c", tc.script).CombinedOutput()
+		if got := bwrapRefused(out, err); got != tc.want {
+			t.Errorf("%s: %v", tc.script, got)
+		}
+	}
+}
 
 // TestNoServiceManagerOutside: the run can't hand work to the user's
 // service manager, which would start it outside the run (RT-LVL-2): the
@@ -971,23 +1000,25 @@ func TestUsernsFix(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		settings  map[string]string
+		bwrap     string // "" for the package's
 		profiles  []string
 		container bool
 		want, not string
 	}{
-		{"container", nil, nil, true, "seccomp=unconfined", "AppArmor profile"},
-		{"container on Ubuntu", restricted, nil, true, "the container's host has one AppArmor profile", "Linux packages"},
-		{"Ubuntu", restricted, nil, false, "the Linux packages ship it", "container"},
-		{"Ubuntu with its own profile", restricted, []string{ubuntus}, false, "apparmor_parser -r " + ubuntus, "install the node's"},
-		{"Ubuntu with the node's profile", restricted, []string{nodeProfile}, false, "apparmor_parser -r " + nodeProfile, "install the node's"},
-		{"Ubuntu with both", restricted, []string{nodeProfile, ubuntus}, false, "sudo rm " + nodeProfile, "install the node's"},
-		{"Ubuntu with two others", restricted, []string{ubuntus, "/etc/apparmor.d/local-bwrap"}, false, "keep one", "install the node's"},
-		{"no restriction", map[string]string{max: "0"}, []string{ubuntus}, false, "user.max_user_namespaces", "AppArmor"},
-		{"no namespaces", map[string]string{max: "0"}, nil, false, "user.max_user_namespaces", "container"},
-		{"no unprivileged namespaces", map[string]string{clone: "0"}, nil, false, "kernel.unprivileged_userns_clone", "container"},
-		{"unknown", nil, nil, false, "check that bubblewrap", "container"},
+		{"container", nil, "", nil, true, "seccomp=unconfined", "AppArmor profile"},
+		{"container on Ubuntu", restricted, "", nil, true, "the container's host has one AppArmor profile", "Linux packages"},
+		{"Ubuntu", restricted, "", nil, false, "the Linux packages ship it", "container"},
+		{"Ubuntu with its own profile", restricted, "", []string{ubuntus}, false, "apparmor_parser -r " + ubuntus, "install the node's"},
+		{"Ubuntu with the node's profile", restricted, "", []string{nodeProfile}, false, "apparmor_parser -r " + nodeProfile, "install the node's"},
+		{"Ubuntu with both", restricted, "", []string{nodeProfile, ubuntus}, false, "sudo rm " + nodeProfile, "install the node's"},
+		{"Ubuntu with two others", restricted, "", []string{ubuntus, "/etc/apparmor.d/local-bwrap"}, false, "keep one", "install the node's"},
+		{"Ubuntu with a bubblewrap of its own", restricted, "/usr/local/bin/bwrap", nil, false, "install the bubblewrap package", "container"},
+		{"no restriction", map[string]string{max: "0"}, "", []string{ubuntus}, false, "user.max_user_namespaces", "AppArmor"},
+		{"no namespaces", map[string]string{max: "0"}, "", nil, false, "user.max_user_namespaces", "container"},
+		{"no unprivileged namespaces", map[string]string{clone: "0"}, "", nil, false, "kernel.unprivileged_userns_clone", "container"},
+		{"unknown", nil, "", nil, false, "check that bubblewrap", "container"},
 	} {
-		got := usernsFix(func(p string) string { return tc.settings[p] }, tc.profiles, tc.container)
+		got := usernsFix(func(p string) string { return tc.settings[p] }, cmp.Or(tc.bwrap, packagedBwrap), tc.profiles, tc.container)
 		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.not) {
 			t.Errorf("%s: %q", tc.name, got)
 		}
@@ -1013,6 +1044,15 @@ func TestPackageKeepsOneProfile(t *testing.T) {
 		{"by its path alone", map[string]string{"usr.bin.bwrap": "/usr/bin/bwrap {\n}\n"}, true},
 		{"by a quoted path", map[string]string{"bwrap": "profile bwrap \"/usr/bin/bwrap\" {\n}\n"}, true},
 		{"by a variable", map[string]string{"bwrap": "profile bwrap @{bin}/bwrap {\n}\n"}, true},
+		{"by a pattern", map[string]string{"bwrap": "profile bwrap /{usr/,}bin/bwrap flags=(complain) { # ours\n}\n"}, true},
+		{"by a wildcard", map[string]string{"bwrap": "\"/usr/**/bw?ap\" {\n}\n"}, true},
+		{"by a quoted name", map[string]string{"bwrap": "profile \"my bwrap\" /usr/bin/bwrap {\n}\n"}, true},
+		{"second in its file", map[string]string{"both": "profile a /usr/bin/a {\n}\n" + ubuntus}, true},
+		{"for another bubblewrap", map[string]string{"local-bwrap": "profile bwrap /usr/local/bin/bwrap {\n}\n"}, false},
+		{"for other bubblewraps", map[string]string{"local-bwrap": "/{opt,srv}/**/bin/bwrap {\n}\n/usr/local/{,s}bin/bwrap {\n}\n"}, false},
+		{"for a longer name", map[string]string{"bwrap": "profile x /usr/bin/bwrap-old {\n}\nprofile y /usr/bin/bwrapXold {\n}\n"}, false},
+		{"with no path", map[string]string{"bwrap": "profile bwrap flags=(unconfined) {\n}\n"}, false},
+		{"for a child of another", map[string]string{"flatpak": "profile flatpak /usr/bin/flatpak {\n  profile bwrap /usr/bin/bwrap {\n  }\n}\n"}, false},
 		{"for another program", map[string]string{"flatpak": "profile flatpak /usr/bin/flatpak {\n  /usr/bin/bwrap ix,\n}\n"}, false},
 		{"in a comment", map[string]string{"notes": "# profile bwrap /usr/bin/bwrap {\n"}, false},
 		{"disabled", map[string]string{"bwrap-userns-restrict": ubuntus, "disable/bwrap-userns-restrict": ubuntus}, false},
@@ -1040,7 +1080,7 @@ func TestPackageKeepsOneProfile(t *testing.T) {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if got := bwrapProfiles(dir); (len(got) > 0) != tc.other {
+			if got := bwrapProfiles(dir, packagedBwrap); (len(got) > 0) != tc.other {
 				t.Errorf("%s: the node finds %q", tc.name, got)
 			}
 			ours := filepath.Join(dir, filepath.Base(nodeProfile))

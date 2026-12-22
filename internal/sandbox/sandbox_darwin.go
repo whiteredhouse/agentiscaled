@@ -79,7 +79,7 @@ func Available() error {
 }
 
 // CanNest is false: a process in Seatbelt can start no other sandbox.
-func CanNest() bool { return false }
+func CanNest() (bool, error) { return false, nil }
 
 // Prepare makes the run's profile and its network ends on the node.
 func (p *Policy) Prepare() (*Run, error) {

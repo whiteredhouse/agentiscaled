@@ -278,7 +278,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if note := oneLayerNote(a); note != "" && (a.Runtime != old.Runtime || a.isolation() != old.isolation()) {
+	if note := agentLayerNote(a); note != "" && (a.Runtime != old.Runtime || a.isolation() != old.isolation()) {
 		fmt.Fprintf(out, "\n%s\n", note)
 	}
 	// A node that serves its agents until it is restarted by hand does

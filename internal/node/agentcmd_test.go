@@ -18,7 +18,6 @@ import (
 	"testing"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
-	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 )
 
 func TestWithClients(t *testing.T) {
@@ -397,8 +396,8 @@ func TestAgentAddSaysItRunsInOneLayer(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("only on Linux does Codex start a sandbox of its own inside the node's")
 	}
-	available := sandboxAvailable
-	t.Cleanup(func() { sandboxAvailable, sandboxCanNest = available, sandbox.CanNest })
+	available, nests := sandboxAvailable, sandboxCanNest
+	t.Cleanup(func() { sandboxAvailable, sandboxCanNest = available, nests })
 	sandboxAvailable = func() error { return nil }
 	for _, canNest := range []bool{true, false} {
 		sandboxCanNest = func() bool { return canNest }

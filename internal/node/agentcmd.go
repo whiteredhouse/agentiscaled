@@ -289,7 +289,7 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if note := oneLayerNote(add); note != "" {
+	if note := agentLayerNote(add); note != "" {
 		fmt.Fprintf(out, "\n%s\n", note)
 	}
 	if !live {

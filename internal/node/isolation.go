@@ -195,18 +195,47 @@ func (m isolationManifest) nested() bool {
 	return slices.Contains(m.nestedOn, goruntime.GOOS) && sandboxCanNest()
 }
 
-// sandboxCanNest is sandbox.CanNest; tests replace it.
-var sandboxCanNest = sandbox.CanNest
+// sandboxCanNest is sandbox.CanNest, asked until it is sure; tests replace it.
+var sandboxCanNest = onceSure(sandbox.CanNest)
+
+// onceSure asks probe until it answers without an error and keeps that
+// answer while the node runs, so that agents' runs don't go back and forth
+// between one layer and two. While probe fails the answer is true, which
+// takes no layer away: if the system does refuse the second, the turn fails.
+func onceSure(probe func() (bool, error)) func() bool {
+	var mu sync.Mutex
+	var sure, can bool
+	return func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if !sure {
+			answer, err := probe()
+			if err != nil {
+				log.Printf("sandbox: could not tell whether this system lets a CLI start a sandbox of its own inside the node's, so it keeps its own: %v", err)
+				return true
+			}
+			sure, can = true, answer
+		}
+		return can
+	}
+}
 
 // oneLayerNote tells the owner of an os agent that its CLI, which keeps a
 // sandbox of its own on this system, can't here, why, and what that changes.
-// It is "" for any other agent.
-func oneLayerNote(a agentConfig) string {
-	m := isolationManifests[a.Runtime]
-	if a.isolation() != isolationOS || !slices.Contains(m.nestedOn, goruntime.GOOS) || m.nested() {
+// It is "" for any other agent. nested is isolationManifest.nested.
+func oneLayerNote(a agentConfig, nested bool) string {
+	if nested || a.isolation() != isolationOS || !slices.Contains(isolationManifests[a.Runtime].nestedOn, goruntime.GOOS) {
 		return ""
 	}
 	return fmt.Sprintf("Agent %s runs in the node's sandbox alone: this system's AppArmor rules let %s start no second one inside it for the commands it runs. The node's still holds those commands to the agent's policy, but they can read the task's copy of the agent's sign-in.", caller.QuotedAgentName(a.effectiveName()), a.Runtime)
+}
+
+// agentLayerNote is oneLayerNote for a command that adds or changes a.
+func agentLayerNote(a agentConfig) string {
+	if a.isolation() != isolationOS {
+		return ""
+	}
+	return oneLayerNote(a, isolationManifests[a.Runtime].nested())
 }
 
 // tokenSignIn is where an os agent's sign-in token is kept and passed
@@ -326,6 +355,8 @@ type agentIsolation struct {
 	// egress is the node's egress proxy, which the agent's runs reach the
 	// network through.
 	egress *nodeEgress
+	// oneLayer logs oneLayerNote, before the first run it is true of.
+	oneLayer sync.Once
 
 	mu     sync.Mutex
 	states map[a2a.TaskID]string
@@ -400,6 +431,16 @@ func newAgentIsolation(a agentConfig, dataDir string, egress *nodeEgress) *agent
 		states:   map[a2a.TaskID]string{},
 	}
 	return iso
+}
+
+// nested is isolationManifest.nested for the agent's runs. The first time
+// they lose the CLI's own sandbox to this system, it says so in the log.
+func (iso *agentIsolation) nested() bool {
+	nested := iso.manifest.nested()
+	if note := oneLayerNote(iso.agent, nested); note != "" {
+		iso.oneLayer.Do(func() { log.Printf("sandbox: %s", note) })
+	}
+	return nested
 }
 
 // clearTaskStates removes the task states the node's last run left, of
@@ -823,7 +864,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		dropRunFolder(tmp)
 		return nil, err
 	}
-	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: iso.manifest.nested()}
+	rs := &runSandbox{tmp: tmp, state: state, exe: exe, manifest: iso.manifest, nested: iso.nested()}
 	ok = false
 	defer func() {
 		if !ok {

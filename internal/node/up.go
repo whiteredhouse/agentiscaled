@@ -421,7 +421,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 				if err := addAgent(ctx, &c, offer.config(), !*noService, false, agentNew); err != nil {
 					return err
 				}
-				if note := oneLayerNote(offer.config()); note != "" {
+				if note := agentLayerNote(offer.config()); note != "" {
 					fmt.Fprintf(out, "\n%s\n", note)
 				}
 			}

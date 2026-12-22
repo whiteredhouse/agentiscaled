@@ -391,8 +391,9 @@ func bothLayerings(t *testing.T, test func(t *testing.T)) {
 		return
 	}
 	t.Run("one layer", func(t *testing.T) {
+		nests := sandboxCanNest
+		t.Cleanup(func() { sandboxCanNest = nests })
 		sandboxCanNest = func() bool { return false }
-		t.Cleanup(func() { sandboxCanNest = sandbox.CanNest })
 		test(t)
 	})
 }
@@ -401,7 +402,8 @@ func bothLayerings(t *testing.T, test func(t *testing.T)) {
 // node's sandbox alone where the system refuses it one of its own, and
 // nothing is said of an agent for which that changes nothing.
 func TestOneLayerNote(t *testing.T) {
-	t.Cleanup(func() { sandboxCanNest = sandbox.CanNest })
+	nests := sandboxCanNest
+	t.Cleanup(func() { sandboxCanNest = nests })
 	for _, c := range []struct {
 		what    string
 		a       agentConfig
@@ -414,13 +416,69 @@ func TestOneLayerNote(t *testing.T) {
 		{"claude, which starts none", agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true}, false, false},
 	} {
 		sandboxCanNest = func() bool { return c.canNest }
-		note := oneLayerNote(c.a)
+		note := agentLayerNote(c.a)
 		if (note != "") != c.want {
 			t.Errorf("%s: %q", c.what, note)
 		}
 		if c.want && (!strings.Contains(note, "helper") || !strings.Contains(note, "AppArmor") || !strings.Contains(note, "codex")) {
 			t.Errorf("%s: the note names no agent, reason or CLI: %q", c.what, note)
 		}
+	}
+}
+
+// TestCodexKeepsItsSandboxUntilRefused: a run of Codex loses Codex's own
+// sandbox only when the system is known to refuse it. A trial that fails
+// takes nothing away and is made again; one that answers decides for every
+// later run, and the owner reads in the log, once, that a layer is gone.
+func TestCodexKeepsItsSandboxUntilRefused(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("only on Linux does Codex start a sandbox of its own inside the node's")
+	}
+	type answer struct {
+		can bool
+		err error
+	}
+	failed := answer{err: errors.New("fork: resource temporarily unavailable")}
+	for _, c := range []struct {
+		what    string
+		answers []answer // of each trial, the last again
+		want    []bool   // nested, for each run
+		trials  int
+		notes   int
+	}{
+		{"refused", []answer{{can: false}, {can: true}}, []bool{false, false, false}, 1, 1},
+		{"allowed", []answer{{can: true}, {can: false}}, []bool{true, true, true}, 1, 0},
+		{"failed, then allowed", []answer{failed, failed, {can: true}, failed}, []bool{true, true, true, true}, 3, 0},
+		{"failed, then refused", []answer{failed, {can: false}, failed}, []bool{true, false, false}, 2, 1},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			var logged bytes.Buffer
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+			nests := sandboxCanNest
+			t.Cleanup(func() { sandboxCanNest = nests })
+			trials := 0
+			sandboxCanNest = onceSure(func() (bool, error) {
+				a := c.answers[min(trials, len(c.answers)-1)]
+				trials++
+				return a.can, a.err
+			})
+			iso := newAgentIsolation(agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}, t.TempDir(), nil)
+			for i, want := range c.want {
+				if got := iso.nested(); got != want {
+					t.Errorf("run %d is nested: %v", i+1, got)
+				}
+				if said := strings.Contains(logged.String(), "sandbox alone"); said == want {
+					t.Errorf("run %d is nested %v, and the log says: %q", i+1, want, &logged)
+				}
+			}
+			if trials != c.trials {
+				t.Errorf("%d trials, want %d", trials, c.trials)
+			}
+			if n := strings.Count(logged.String(), "sandbox alone"); n != c.notes {
+				t.Errorf("%d notes, want %d: %q", n, c.notes, &logged)
+			}
+		})
 	}
 }
 
