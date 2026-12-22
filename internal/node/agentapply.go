@@ -107,10 +107,8 @@ type withRestart struct {
 	out     io.Writer
 
 	svc                service
+	exe                string
 	installed, running bool
-	// startFailed says that serve stopped the service and could not start
-	// it again.
-	startFailed bool
 }
 
 // busyCheck refuses to stop an agent that has work, unless force. A restart
@@ -123,7 +121,9 @@ func (r *withRestart) busyCheck(c *agentsChange) error {
 	return busyAgentsError(r.ctx, r.dataDir, r.running && len(c.before.Agents) > 0)
 }
 
-func (r *withRestart) check(c *agentsChange) error {
+// prepare checks the change and stops the service, so that no node runs
+// while the settings change.
+func (r *withRestart) prepare(c *agentsChange) error {
 	r.svc = newService(r.dataDir)
 	r.installed = r.svc != nil && !c.before.Foreground && r.svc.installed()
 	if r.installed {
@@ -163,16 +163,11 @@ func (r *withRestart) check(c *agentsChange) error {
 	// and so give no agent an ID (saveAgentUIDs): every agent saved before
 	// IDs gets one here, not only the changed one.
 	giveAgentUIDs(c.agents)
-	return r.ctx.Err()
-}
-
-func (r *withRestart) serve(c *agentsChange) error {
 	if !r.installed {
-		fmt.Fprintf(r.out, "Restart the node to apply it: agentiscaled run -data-dir %s\n", shellQuote(r.dataDir))
-		return nil
+		return r.ctx.Err()
 	}
-	exe, err := stableExecutable()
-	if err != nil {
+	var err error
+	if r.exe, err = stableExecutable(); err != nil {
 		return err
 	}
 	// The last step before the stop, so that no agent checked before it can
@@ -184,30 +179,39 @@ func (r *withRestart) serve(c *agentsChange) error {
 	if err := r.ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.svc.stop(); err != nil {
-		return err
+	return r.svc.stop()
+}
+
+func (r *withRestart) start(c *agentsChange) error {
+	return r.svc.start(serviceSpec{exe: r.exe, dataDir: r.dataDir, path: c.before.Path})
+}
+
+func (r *withRestart) serve(c *agentsChange) error {
+	if !r.installed {
+		fmt.Fprintf(r.out, "Restart the node to apply it: agentiscaled run -data-dir %s\n", shellQuote(r.dataDir))
+		return nil
 	}
-	if err := r.svc.start(serviceSpec{exe: exe, dataDir: r.dataDir, path: c.before.Path}); err != nil {
-		r.startFailed = true
-		return fmt.Errorf("restart the background service: %w", err)
+	if err := r.start(c); err != nil {
+		// The system may try the start again by itself: not while the
+		// settings are put back.
+		return errors.Join(fmt.Errorf("restart the background service: %w", err), r.svc.stop())
 	}
 	fmt.Fprintf(r.out, "Restarted %s.\n", r.svc.name())
 	return nil
 }
 
-func (r *withRestart) takeBack(c *agentsChange, err, left error) error {
-	switch {
-	case left != nil && r.startFailed:
-		return errors.Join(err, left, errors.New("the previous background service was not restarted, since its settings may still have the change"))
-	case left != nil || !r.startFailed:
-		return errors.Join(err, left)
-	}
-	if r.running {
-		exe, serr := stableExecutable()
-		if serr == nil {
-			serr = r.svc.start(serviceSpec{exe: exe, dataDir: r.dataDir, path: c.before.Path})
+// takeBack starts the service again, if it ran, with the settings as they
+// were. With settings that still have the change it stays stopped.
+func (r *withRestart) takeBack(c *agentsChange, err, stuck error) error {
+	if stuck != nil {
+		err = errors.Join(err, stuck)
+		if r.installed {
+			err = errors.Join(err, errors.New("the previous background service was not restarted, since its settings still have the change"))
 		}
-		if serr != nil {
+		return err
+	}
+	if r.installed && r.running {
+		if serr := r.start(c); serr != nil {
 			err = errors.Join(err, fmt.Errorf("start the previous background service: %w", serr))
 		} else {
 			fmt.Fprintln(r.out, "Restored the previous background service and settings.")

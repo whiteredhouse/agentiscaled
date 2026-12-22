@@ -42,7 +42,9 @@ var fileSteps = struct {
 	syncDir func(dir string) error
 }{os.Rename, os.Link, os.Remove, os.Mkdir, syncDirOS}
 
-// syncFailed stops the process after a sync that failed; tests replace it.
+// syncFailed stops the process after a sync that failed, or when a node
+// can't put its settings back after a change of its agents that failed
+// (inPlace.takeBack); tests replace it.
 var syncFailed = func(err error) {
 	log.Fatalf("agentiscaled: stopping: the disk failed to keep a change (%v); the next start reads what it holds", err)
 }

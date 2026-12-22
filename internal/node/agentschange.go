@@ -43,16 +43,19 @@ type agentsChange struct {
 
 // agentServer is how the node comes to serve the agents of a change.
 type agentServer interface {
-	// check refuses the change before its settings are saved, and has then
-	// changed nothing. The definitions it brings are in place.
-	check(c *agentsChange) error
+	// prepare gets the node ready for the change before its settings are
+	// saved, or refuses it, having changed nothing. The definitions it
+	// brings are in place.
+	prepare(c *agentsChange) error
 	// serve makes the node serve the agents of the settings, which have
 	// the change.
 	serve(c *agentsChange) error
-	// takeBack is called when a change that check passed failed for err,
-	// after the files are as they were, or could not be put back for left:
-	// it makes the node serve what it served, and gives the error to report.
-	takeBack(c *agentsChange, err, left error) error
+	// takeBack is called when a change that prepare accepted failed for
+	// err, and gives the error to report. The settings are as they were, and
+	// the node is to serve what it served; or they could not be put back, for
+	// stuck, and still have the change: no node may then go on running with
+	// other agents than they have (rule I7).
+	takeBack(c *agentsChange, err, stuck error) error
 }
 
 // apply makes the change, holding the settings lock from the check of its
@@ -65,7 +68,8 @@ type agentServer interface {
 //  2. Saving the settings makes the change: a node that starts from here on,
 //     as after a crash, serves all of it, and one that starts before, none.
 //  3. by makes the node serve it. If that fails, the settings, and what step
-//     1 did, are put back.
+//     1 did, are put back. If the settings can't be, no node goes on running
+//     with others: the next one to start serves the change.
 //  4. What no agent of the settings uses any more goes: the definitions, and
 //     the drains of the agents removed. What a crash leaves of it is never
 //     read, except a drain, which step 1 of a later change removes.
@@ -99,7 +103,7 @@ func (c *agentsChange) apply(ctx context.Context, by agentServer, out io.Writer)
 			c.warn("Could not remove the new definition, which no agent uses: %v", err)
 		}
 	}
-	if err := by.check(c); err != nil {
+	if err := by.prepare(c); err != nil {
 		dropDefinitions()
 		return err
 	}
@@ -116,15 +120,15 @@ func (c *agentsChange) apply(ctx context.Context, by agentServer, out io.Writer)
 		}
 	}
 	if err != nil {
-		left := restoreSettings()
-		if left != nil {
-			// The settings may still have the change, so what they name stays.
-			left = fmt.Errorf("put back the previous settings: %w", left)
-		} else {
-			dropDefinitions()
-			left = restoreDrains()
+		if stuck := restoreSettings(); stuck != nil {
+			// What the settings name, which still have the change, stays.
+			return by.takeBack(c, err, fmt.Errorf("put back the previous settings: %w", stuck))
 		}
-		return by.takeBack(c, err, left)
+		dropDefinitions()
+		if derr := restoreDrains(); derr != nil {
+			c.warn("Could not put back the drain of an agent the settings don't have: %v", derr)
+		}
+		return by.takeBack(c, err, nil)
 	}
 	c.tidy()
 	return nil

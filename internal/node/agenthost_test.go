@@ -1084,22 +1084,27 @@ func TestAgentSetAppliesInPlaceInTheForeground(t *testing.T) {
 }
 
 // R2: the busy check of a restart is its last step before the stop: an
-// agent that began a task while the command checked the agents and saved
-// the change stops the restart, and the settings are put back.
+// agent that began a task while the command checked the agents and copied
+// the definition refuses the change, which leaves nothing.
 func TestAgentSetRestartChecksTheAgentsLast(t *testing.T) {
 	def, sup, n := inPlaceNode(t)
 	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
+	role := writeDefinition(t, t.TempDir(), "role.toml", codexAgentFile)
+	copied := definitionCopyFor(t, def, "helper", role)
 	n.working = func() []agentActivity {
 		state := activityIdle
-		if s, _ := loadSettings(def); s.Agents[0].Description == "Changed." {
-			state = activityBusy // a task that began once the change was saved
+		if _, err := os.Stat(copied); err == nil {
+			state = activityBusy // a task that began once the change was under way
 		}
 		return []agentActivity{{Name: "helper", State: activityIdle}, {Name: "second", State: state}}
 	}
 	before, _ := os.ReadFile(filepath.Join(def, settingsFile))
-	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-description", "Changed."}, io.Discard)
+	err := RunAgent(shortCtx(t), []string{"set", "-data-dir", def, "helper", "-definition", role}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "of second") {
 		t.Fatalf("restart while second began a task: %v", err)
+	}
+	if _, err := os.Stat(copied); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused definition stays: %v", err)
 	}
 	if after, _ := os.ReadFile(filepath.Join(def, settingsFile)); !bytes.Equal(after, before) || sup.stops != 0 {
 		t.Errorf("%d stops; settings:\n%s", sup.stops, after)

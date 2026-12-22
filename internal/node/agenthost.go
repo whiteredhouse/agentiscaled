@@ -337,11 +337,11 @@ type inPlace struct {
 	started []*runningAgent
 }
 
-// check makes the changed and new agents, as the node does when it starts,
+// prepare makes the changed and new agents, as the node does when it starts,
 // and refuses the change if one can't be made. An agent it would stop that
 // has a task running or waiting for an answer makes it refuse, unless
 // force; from that check on, each takes no new task.
-func (p *inPlace) check(c *agentsChange) error {
+func (p *inPlace) prepare(c *agentsChange) error {
 	h := p.h
 	agents := slices.Clone(c.agents)
 	for i := range agents {
@@ -470,15 +470,21 @@ func (p *inPlace) serve(c *agentsChange) error {
 
 // takeBack withdraws the agents serve started and serves again, as they
 // were, those it stopped, so the node serves what it served and the change
-// is refused. Only an agent that cannot be served again, or files that could
-// not be put back (left), leave the node partly changed.
-func (p *inPlace) takeBack(_ *agentsChange, startErr, left error) error {
+// is refused. Only an agent that cannot be served again leaves the node
+// partly changed. With settings that still have the change (stuck) the node
+// stops, as after a sync that failed: its next start serves them, and it
+// never runs agents they don't have (rule I7).
+func (p *inPlace) takeBack(_ *agentsChange, startErr, stuck error) error {
 	h := p.h
+	if stuck != nil {
+		syncFailed(fmt.Errorf("%v; %w", startErr, stuck))
+		return errors.Join(startErr, stuck)
+	}
 	if !p.stopped {
 		for _, r := range p.stopping {
 			r.svc.endClose()
 		}
-		return errors.Join(startErr, left)
+		return startErr
 	}
 	for _, r := range p.started {
 		if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
@@ -487,7 +493,7 @@ func (p *inPlace) takeBack(_ *agentsChange, startErr, left error) error {
 		r.stop()
 		<-r.done
 	}
-	againErrs := []error{left}
+	var againErrs []error
 	// Each agent is served again even when another cannot be.
 	again := map[*runningAgent]*runningAgent{}
 	for _, r := range p.stopping {
