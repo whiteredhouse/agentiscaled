@@ -1418,7 +1418,16 @@ func awaitInboxEnd(ctx context.Context, done <-chan struct{}, halts <-chan nodeH
 	}
 	ctx, cancel := context.WithTimeout(ctx, haltCheckTimeout)
 	defer cancel()
-	return check(ctx)
+	if h := check(ctx); h != nil {
+		return h
+	}
+	// The watch may have found the halt while the check ran.
+	select {
+	case h := <-halts:
+		return &h
+	default:
+		return nil
+	}
 }
 
 // haltCheckTimeout bounds the control service's answer that awaitInboxEnd

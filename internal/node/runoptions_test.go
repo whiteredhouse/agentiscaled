@@ -215,4 +215,10 @@ func TestAwaitInboxEnd(t *testing.T) {
 	if h := awaitInboxEnd(context.Background(), ended, make(chan nodeHalt), time.Minute, func() bool { return true }, check); h == nil || h.Message != "removed" || checked != 1 {
 		t.Fatalf("awaitInboxEnd after a refused pull = %v, %d checks", h, checked)
 	}
+	// The watch finds the halt while the check, which finds none, runs.
+	watched := make(chan nodeHalt, 1)
+	none := func(context.Context) *nodeHalt { watched <- nodeHalt{Message: "removed"}; return nil }
+	if h := awaitInboxEnd(context.Background(), ended, watched, time.Minute, func() bool { return true }, none); h == nil || h.Message != "removed" {
+		t.Fatalf("awaitInboxEnd with a halt found during the check = %v", h)
+	}
 }

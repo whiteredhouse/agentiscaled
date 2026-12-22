@@ -107,7 +107,10 @@ func (h *agentHost) serve(a *hostedAgent, saved agentConfig, register bool) (*ru
 		a.svc.network = h.network
 	}
 	a.svc.github = h.github
+	// A task of an earlier serve may still be ending and reading the gate.
+	a.svc.mu.Lock()
 	a.svc.gate = h.gate
+	a.svc.mu.Unlock()
 	target, done, err := serveAgent(ctx, a.svc, a.Name)
 	if err != nil {
 		cancel()
