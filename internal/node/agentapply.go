@@ -201,8 +201,9 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 	}
 	// What the change leaves behind, once no node serves it: the state of
 	// a removed agent, which an agent added later under its ID must not
-	// take over, and the copy of a definition taken away. A new agent
-	// starts out taking tasks, whatever an agent of its ID left before.
+	// take over, and the copy of a definition taken away or replaced by one
+	// of the other format. A new agent starts out taking tasks, whatever an
+	// agent of its ID left before.
 	tidy := func() {
 		for _, a := range e.saved.Agents {
 			if key := keyOf(a); !has(e.agents, key) && !served[a.effectiveName()] {
@@ -214,9 +215,7 @@ func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool,
 		}
 		for _, a := range e.agents {
 			key := keyOf(a)
-			if a.Definition == "" {
-				removeDefinitionCopies(dir, key)
-			}
+			removeOtherDefinitionCopies(dir, key, a.Definition)
 			if !has(e.saved.Agents, key) {
 				_, _ = removeDrain(dir, key)
 			}

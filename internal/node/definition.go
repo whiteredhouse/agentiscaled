@@ -104,7 +104,10 @@ func definitionCopy(dataDir, key, path string) string {
 }
 
 // copyDefinition copies the definition at source to the state of the agent
-// with key (agentConfig.stateKey) and returns the copy's path.
+// with key (agentConfig.stateKey) and returns the copy's path. A copy of the
+// other format stays: the saved settings name it until the change that
+// brings this one is saved, and removeOtherDefinitionCopies drops it then,
+// so a crash at any point leaves the copy the settings name (rule I7).
 func copyDefinition(dataDir, key, source string) (string, error) {
 	b, err := readDefinition(source)
 	if err != nil {
@@ -117,7 +120,6 @@ func copyDefinition(dataDir, key, source string) (string, error) {
 	if err := durableMkdirAll(filepath.Dir(dst)); err != nil {
 		return "", err
 	}
-	removeDefinitionCopies(dataDir, key)
 	if err := replaceFile(dst, b); err != nil {
 		return "", err
 	}
@@ -127,8 +129,19 @@ func copyDefinition(dataDir, key, source string) (string, error) {
 // removeDefinitionCopies removes the copy of a definition, of either
 // format, from the state of the agent with key.
 func removeDefinitionCopies(dataDir, key string) {
+	removeOtherDefinitionCopies(dataDir, key, "")
+}
+
+// removeOtherDefinitionCopies removes, once the settings are saved, the
+// copies of a definition that the agent with key no longer names: those
+// but the copy of definition (agentConfig.Definition), or all when it is "".
+func removeOtherDefinitionCopies(dataDir, key, definition string) {
 	for _, ext := range definitionExts {
-		_ = durableRemove(filepath.Join(agentStateDir(dataDir, key), "definition"+ext))
+		path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
+		if definition != "" && path == definitionCopy(dataDir, key, definition) {
+			continue
+		}
+		_ = durableRemove(path)
 	}
 }
 

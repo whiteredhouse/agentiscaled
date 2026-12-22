@@ -496,3 +496,47 @@ func argCount(args []string, arg string) int {
 	}
 	return n
 }
+
+// A definition of the other format leaves the saved one's copy in place
+// until the change is saved, so that a node stopped in between finds the
+// one its settings name; after the change only the new one is left (rule
+// I7).
+func TestReplacedDefinitionStaysUntilTheSettingsAreSaved(t *testing.T) {
+	def, command := agentSetNode(t)
+	md := writeDefinition(t, t.TempDir(), "role.md", claudeAgentFile)
+	toml := writeDefinition(t, t.TempDir(), "role.toml", codexAgentFile)
+	run := func(args ...string) error {
+		return RunAgent(t.Context(), append(args, "-data-dir", def), io.Discard)
+	}
+	if err := run("add", "codex", "-y", "-name", "writer", "-dir", t.TempDir(), "-command", command, "-definition", toml); err != nil {
+		t.Fatal(err)
+	}
+	was := fileSteps
+	t.Cleanup(func() { fileSteps = was })
+	saves := 0
+	fileSteps.rename = func(from, to string) error {
+		if to == filepath.Join(def, settingsFile) {
+			saves++
+			s, err := loadSettings(def)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadDefinition(definitionCopy(def, s.Agents[0].stateKey(), s.Agents[0].Definition)); err != nil {
+				t.Errorf("before the settings are saved: %v", err)
+			}
+		}
+		return was.rename(from, to)
+	}
+	if err := run("set", "writer", "-definition", md); err != nil {
+		t.Fatal(err)
+	}
+	if saves == 0 {
+		t.Fatal("the settings were not saved")
+	}
+	if _, err := os.Stat(definitionCopy(def, "writer", md)); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat(definitionCopy(def, "writer", toml)); !os.IsNotExist(err) {
+		t.Errorf("the replaced copy stayed: %v", err)
+	}
+}

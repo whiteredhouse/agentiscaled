@@ -524,7 +524,7 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 
 	// What the change leaves behind: the state of a removed agent, which
 	// an agent added later under its ID must not take over, and the copy
-	// of a definition taken away.
+	// of a definition taken away or replaced by one of the other format.
 	for _, r := range stopping {
 		key := keyOf(r.saved)
 		if !slices.ContainsFunc(saved, func(a agentConfig) bool { return keyOf(a) == key }) {
@@ -535,9 +535,7 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 		}
 	}
 	for _, a := range saved {
-		if a.Definition == "" {
-			removeDefinitionCopies(h.dataDir, keyOf(a))
-		}
+		removeOtherDefinitionCopies(h.dataDir, keyOf(a), a.Definition)
 	}
 	answer.Revision = agentsRevision(saved)
 	return answer, nil

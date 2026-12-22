@@ -92,7 +92,7 @@ func stateWrites() []stateWrite {
 				return err
 			}
 		}},
-		{name: "copy a definition", prepare: func(t *testing.T, root string) func() error {
+		{name: "copy a definition", whole: true, prepare: func(t *testing.T, root string) func() error {
 			md := writeDefinition(t, filepath.Join(root, "project"), ".claude/agents/security-reviewer.md", claudeAgentFile)
 			toml := writeDefinition(t, filepath.Join(root, "project"), ".codex/agents/docs-writer.toml", codexAgentFile)
 			if _, err := copyDefinition(filepath.Join(root, "data"), "writer", toml); err != nil {
@@ -101,6 +101,14 @@ func stateWrites() []stateWrite {
 			return func() error {
 				_, err := copyDefinition(filepath.Join(root, "data"), "writer", md)
 				return err
+			}
+		}},
+		{name: "drop a replaced definition", prepare: func(t *testing.T, root string) func() error {
+			write(t, definitionCopy(root, "writer", "old.toml"), codexAgentFile)
+			write(t, definitionCopy(root, "writer", "new.md"), claudeAgentFile)
+			return func() error {
+				removeOtherDefinitionCopies(root, "writer", "new.md")
+				return nil
 			}
 		}},
 	}
@@ -236,7 +244,7 @@ func TestStateFilesChangeOnlyDurably(t *testing.T) {
 		"up.go":           {"saveSettings", "keepSettingsFile"},
 		"drain.go":        {"saveDrain", "removeDrain"},
 		"node.go":         {"apiTokenFor"},
-		"definition.go":   {"copyDefinition", "removeDefinitionCopies", "keepDefinitionCopies", "writeFileAtomic"},
+		"definition.go":   {"copyDefinition", "removeDefinitionCopies", "removeOtherDefinitionCopies", "keepDefinitionCopies", "writeFileAtomic"},
 	} {
 		f, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
 		if err != nil {
