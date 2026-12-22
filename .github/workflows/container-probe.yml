@@ -1,0 +1,32 @@
+name: Container probe
+on:
+  push:
+    branches: [container-sandbox]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          uname -r; docker version --format '{{.Server.Version}}'; sysctl kernel.apparmor_restrict_unprivileged_userns kernel.apparmor_restrict_unprivileged_unconfined || true
+          sudo aa-status 2>/dev/null | grep -iE 'bwrap|userns|docker' || true
+          printf 'FROM debian:trixie-slim\nRUN apt-get update -qq && apt-get install -y -qq bubblewrap >/dev/null\nUSER 65532\n' | docker build -q -t p -
+          sudo install -m 644 packaging/linux/agentiscale-bwrap /etc/apparmor.d/agentiscale-bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
+          t() {
+            echo "=== $*"
+            docker run --rm --security-opt seccomp=unconfined --security-opt systempaths=unconfined "$@" p sh -c \
+              'cat /proc/self/attr/current; bwrap --unshare-user --unshare-net --unshare-pid --ro-bind / / --proc /proc --dev /dev --disable-userns cat /proc/self/attr/current' 2>&1 || echo "FAILED"
+          }
+          for aa in unconfined agentiscale-bwrap; do
+            t --security-opt apparmor=$aa
+            t --security-opt apparmor=$aa --security-opt no-new-privileges
+            t --security-opt apparmor=$aa --cap-drop ALL
+            t --security-opt apparmor=$aa --security-opt no-new-privileges --cap-drop ALL
+          done
+          t
+          sudo dmesg | grep -i apparmor | tail -30
