@@ -984,13 +984,13 @@ func run(ctx context.Context, c config) error {
 	if c.idleExit > 0 {
 		idle = watchIdle(nodeCtx, gate, c.idleExit, idleCheckEvery)
 	}
-	var halted *nodeHalt
-	select {
-	case <-ctx.Done():
-	case h := <-watchNetwork(nodeCtx, node, diag, recheck):
-		halted = &h
-	case <-idle:
+	halts := watchNetwork(nodeCtx, node, diag, recheck)
+	halted, idled := waitForStop(ctx, halts, idle)
+	if idled {
 		log.Printf("no task for %s; stopping the node", c.idleExit)
+		if inboxDone != nil {
+			halted = awaitInboxEnd(ctx, inboxDone, halts, inboxWait+10*time.Second)
+		}
 	}
 	stopNode()
 	stopAgents()
@@ -1362,6 +1362,43 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 		return agentCredential{}, errors.New("the mesh's rules give the agent's credential no access yet")
 	}
 	return agentCredential{token: base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), expires: resp.GetExpireTime().AsTime()}, nil
+}
+
+// waitForStop waits until ctx ends, the network halts the node (halts) or
+// the node has been idle long enough (idle), and says which: the halt, or
+// idled. A halt ready together with the idle stop wins, so that the node
+// records it, and with haltExits exits with its error.
+func waitForStop(ctx context.Context, halts <-chan nodeHalt, idle <-chan struct{}) (halted *nodeHalt, idled bool) {
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case h := <-halts:
+		return &h, false
+	case <-idle:
+		select {
+		case h := <-halts:
+			return &h, false
+		default:
+			return nil, true
+		}
+	}
+}
+
+// awaitInboxEnd waits, once the node has decided to stop for being idle,
+// for its trigger inbox to end (done), at most limit, before the node
+// stops: the inbox pulls no more then, and ends after the pull it has
+// made, giving back what that leased, where ending the pull could lose a
+// lease. It returns a halt that comes meanwhile (halts), if any.
+func awaitInboxEnd(ctx context.Context, done <-chan struct{}, halts <-chan nodeHalt, limit time.Duration) *nodeHalt {
+	select {
+	case <-done:
+	case h := <-halts:
+		return &h
+	case <-ctx.Done():
+	case <-time.After(limit):
+		log.Printf("triggers: the inbox's last pull has not ended; not waiting longer")
+	}
+	return nil
 }
 
 // idleCheckEvery is how often a node that stops when idle (idleExit) looks

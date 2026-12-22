@@ -2447,3 +2447,55 @@ func TestStoppingNodeGivesBackWhatAPullLeased(t *testing.T) {
 		t.Fatalf("deferred %v, tasks %d, acked %v", h.inbox.deferred, len(h.runner.tasks), h.inbox.acked)
 	}
 }
+
+// closeGateOnPull is a transport that has the node decide to stop for being
+// idle while a pull is on its way, before the control service leases
+// anything for it.
+type closeGateOnPull struct{ gate *workGate }
+
+func (c closeGateOnPull) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/v1/node-inbox" {
+		c.gate.stopIfIdle(time.Minute, time.Now())
+	}
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// A node that decides to stop for being idle while a pull is on its way
+// lets the pull finish, rather than cancel it and lose what it leased,
+// gives the events back and ends.
+func TestIdleStopEndsThePullItMade(t *testing.T) {
+	h := newTriggerHarness(t)
+	gate := newWorkGate(time.Now().Add(-time.Hour))
+	h.t.gate = gate
+	h.inbox.events = []inboxEvent{prEvent(1, nil), prEvent(2, nil)}
+	h.t.inbox.http = &http.Client{Transport: closeGateOnPull{gate}}
+	stopped := make(chan struct{})
+	go func() { h.t.run(context.Background()); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the inbox went on after the node decided to stop")
+	}
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	if len(h.inbox.deferred) != 2 || len(h.runner.tasks) != 0 || len(h.inbox.acked) != 0 || len(h.inbox.pulls) != 1 {
+		t.Fatalf("deferred %v, tasks %d, acked %v, pulls %d", h.inbox.deferred, len(h.runner.tasks), h.inbox.acked, len(h.inbox.pulls))
+	}
+}
+
+// Once the node decides to stop, the inbox no longer waits to pull again.
+func TestIdleStopEndsTheWaitBetweenPulls(t *testing.T) {
+	h := newTriggerHarness(t)
+	gate := newWorkGate(time.Now().Add(-time.Hour))
+	h.t.gate = gate
+	h.t.agents = func() []triggerAgent { return nil } // it waits inboxIdleCheck to look again
+	stopped := make(chan struct{})
+	go func() { h.t.run(context.Background()); close(stopped) }()
+	time.Sleep(50 * time.Millisecond)
+	gate.stopIfIdle(time.Minute, time.Now())
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the inbox went on waiting after the node decided to stop")
+	}
+}

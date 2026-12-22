@@ -627,8 +627,23 @@ type heldLease struct {
 // run pulls events and handles them until ctx ends or the network no
 // longer admits the node. It pulls whenever a worker is free, for as many
 // events as are free, so a long task holds up only its own worker; it
-// extends every lease it holds until its event is handled.
+// extends every lease it holds until its event is handled. Once the node
+// decides to stop for being idle (gate) it pulls no more, and ends after
+// the pull it has made, if any, giving back what that leased: cancelling
+// the pull instead could lose a lease the control service has made, which
+// would then spend an attempt.
 func (t *triggerInbox) run(ctx context.Context) {
+	// pulling ends the waits between pulls, not a pull itself, once the
+	// node decides to stop.
+	pulling, stopPulling := context.WithCancel(ctx)
+	defer stopPulling()
+	go func() {
+		select {
+		case <-t.gate.stopped():
+			stopPulling()
+		case <-pulling.Done():
+		}
+	}()
 	extending, stopExtending := context.WithCancel(ctx)
 	defer stopExtending()
 	go t.extendEvery(extending)
@@ -644,8 +659,8 @@ func (t *triggerInbox) run(ctx context.Context) {
 		free <- struct{}{}
 	}
 	backoff := time.Second
-	for ctx.Err() == nil {
-		n := takeFree(ctx, free)
+	for pulling.Err() == nil {
+		n := takeFree(pulling, free)
 		if n == 0 {
 			return
 		}
@@ -657,7 +672,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 		agents := t.agents()
 		if len(agents) == 0 {
 			giveBack(n)
-			if !sleepCtx(ctx, inboxIdleCheck) {
+			if !sleepCtx(pulling, inboxIdleCheck) {
 				return
 			}
 			continue
@@ -696,7 +711,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 		case err != nil:
 			giveBack(n)
 			log.Printf("triggers: inbox: %v; trying again in %s", err, backoff)
-			if !sleepCtx(ctx, backoff) {
+			if !sleepCtx(pulling, backoff) {
 				return
 			}
 			backoff = min(2*backoff, inboxMaxBackoff)
@@ -704,8 +719,7 @@ func (t *triggerInbox) run(ctx context.Context) {
 		}
 		backoff = time.Second
 		// A node that has decided to stop for being idle leaves what it
-		// pulled meanwhile: the events go back to the queue when their
-		// leases end.
+		// pulled meanwhile: the events go back to the queue at once.
 		if len(events) > 0 && !t.gate.begin() {
 			log.Printf("triggers: the node is stopping; giving %d events back", len(events))
 			t.returnUnhandled(ctx, events)

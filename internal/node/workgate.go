@@ -16,6 +16,8 @@ type workGate struct {
 	// last is when the node was last seen busy, or its work last ended.
 	last   time.Time
 	closed bool
+	// stop closes when the gate does (stopped).
+	stop chan struct{}
 }
 
 func newWorkGate(now time.Time) *workGate { return &workGate{last: now} }
@@ -63,6 +65,23 @@ func (g *workGate) restart(now time.Time) {
 	g.mu.Unlock()
 }
 
+// stopped is closed once the node has decided to stop; a nil gate's never
+// is.
+func (g *workGate) stopped() <-chan struct{} {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.stop == nil {
+		g.stop = make(chan struct{})
+		if g.closed {
+			close(g.stop)
+		}
+	}
+	return g.stop
+}
+
 // stopIfIdle closes the gate and says true if the node has had no work for
 // idle at now.
 func (g *workGate) stopIfIdle(idle time.Duration, now time.Time) bool {
@@ -79,5 +98,8 @@ func (g *workGate) stopIfIdle(idle time.Duration, now time.Time) bool {
 		return false
 	}
 	g.closed = true
+	if g.stop != nil {
+		close(g.stop)
+	}
 	return true
 }

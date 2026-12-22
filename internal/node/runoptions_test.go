@@ -168,3 +168,40 @@ func TestRunRefusesANegativeIdleExit(t *testing.T) {
 		t.Fatalf("run -idle-exit -1m = %v", err)
 	}
 }
+
+// A halt ready together with the idle stop wins, so that the node records
+// it and, with -exit-on-halt, exits with its error.
+func TestWaitForStopPrefersAHalt(t *testing.T) {
+	idle := make(chan struct{})
+	close(idle)
+	for range 200 {
+		halts := make(chan nodeHalt, 1)
+		halts <- nodeHalt{Message: "removed"}
+		halted, idled := waitForStop(context.Background(), halts, idle)
+		if halted == nil || halted.Message != "removed" || idled {
+			t.Fatalf("waitForStop = %v, %v", halted, idled)
+		}
+	}
+	if halted, idled := waitForStop(context.Background(), make(chan nodeHalt), idle); halted != nil || !idled {
+		t.Fatalf("idle alone: %v, %v", halted, idled)
+	}
+}
+
+// A node stopping for being idle waits for its inbox to end its last pull,
+// and takes a halt that comes meanwhile.
+func TestAwaitInboxEnd(t *testing.T) {
+	done := make(chan struct{})
+	time.AfterFunc(50*time.Millisecond, func() { close(done) })
+	start := time.Now()
+	if h := awaitInboxEnd(context.Background(), done, nil, time.Minute); h != nil || time.Since(start) < 50*time.Millisecond {
+		t.Fatalf("awaitInboxEnd = %v after %s", h, time.Since(start))
+	}
+	halts := make(chan nodeHalt, 1)
+	halts <- nodeHalt{Message: "removed"}
+	if h := awaitInboxEnd(context.Background(), make(chan struct{}), halts, time.Minute); h == nil || h.Message != "removed" {
+		t.Fatalf("awaitInboxEnd with a halt = %v", h)
+	}
+	if h := awaitInboxEnd(context.Background(), make(chan struct{}), nil, 10*time.Millisecond); h != nil {
+		t.Fatalf("awaitInboxEnd past its limit = %v", h)
+	}
+}
