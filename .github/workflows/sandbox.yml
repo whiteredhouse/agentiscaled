@@ -89,7 +89,8 @@ jobs:
           sudo sh packaging/linux/postinstall.sh configure
       - name: Install the profile next to others
         # Whichever profile AppArmor prefers, bubblewrap must start once the
-        # package's script has run, with the node's there before and without.
+        # package's script has run, and an upgrade, with the node's there
+        # before, must end as a new install does.
         run: |
           ours=/etc/apparmor.d/agentiscale-bwrap other=/etc/apparmor.d/zz-other
           # Ubuntu 24.04's AppArmor has no @{bin} yet, as later ones do.
@@ -121,6 +122,7 @@ jobs:
               if available; then first=starts; else first=fails; fi
               sudo sh packaging/linux/postinstall.sh configure
               if ! state=$(left_out); then failed=1; fi
+              if [ "$before" = yes ]; then upgraded=$state; elif [ "$state" != "$upgraded" ]; then failed=1; fi
               if available; then after=starts; else after=fails; failed=1; cat "$RUNNER_TEMP/other.txt"; fi
               echo "$pattern, ours before $before: the sandbox $first; ours is $state; the sandbox $after"
               sudo apparmor_parser -R "$other"
