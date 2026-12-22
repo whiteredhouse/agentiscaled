@@ -1042,10 +1042,13 @@ func TestPackageKeepsOneProfile(t *testing.T) {
 			put(filepath.Join(root, "restricted"), "1\n")
 			put(filepath.Join(root, "profile"), "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n")
 			put(filepath.Join(root, "bin", "apparmor_parser"), "#!/bin/sh\n")
-			here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", filepath.Join(root, "profile"),
-				"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", filepath.Join(root, "restricted"),
-				"/etc/apparmor.d", dir).Replace(string(script))
+			// Relative paths: root may have a space, which the script's own
+			// paths don't.
+			here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
+				"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
+				"/etc/apparmor.d", "apparmor.d").Replace(string(script))
 			cmd := exec.Command("sh", "-c", here)
+			cmd.Dir = root
 			cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("%s: %v\n%s", tc.name, err, out)
