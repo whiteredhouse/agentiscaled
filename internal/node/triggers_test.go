@@ -2528,7 +2528,14 @@ func TestTriggerInboxConfirmsReceipt(t *testing.T) {
 	for _, old := range []bool{false, true} {
 		h := newTriggerHarness(t)
 		h.inbox.receivedOld = old
-		h.inbox.events = []inboxEvent{prEvent(1, nil), prEvent(2, nil)}
+		// Two agents, so that the node handles both events of one pull
+		// at once: one agent would take one and defer the other.
+		h.t.agents = func() []triggerAgent {
+			return append(slices.Clone(reviewer), triggerAgent{ID: "reviewer-2", Name: "reviewer", Sources: triggerSources})
+		}
+		second := prEvent(2, nil)
+		second.Agent = "reviewer-2"
+		h.inbox.events = []inboxEvent{prEvent(1, nil), second}
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
 		go func() { h.t.run(ctx); close(done) }()
