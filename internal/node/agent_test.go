@@ -775,13 +775,16 @@ func TestCodexAPIKeyWithTheOwnersConfig(t *testing.T) {
 	if !codexEnvSignedIn(owner) || codexEnvSignedIn(agentPolicy{}) {
 		t.Error("CODEX_API_KEY must count with the owner's configuration only")
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), owner, nil); err != nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(owner), nil); err != nil {
 		t.Errorf("owner's config with CODEX_API_KEY: %v", err)
 	}
-	if _, err := newCodexRuntime(codex, t.TempDir(), agentPolicy{}, nil); err == nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(agentPolicy{}), nil); err == nil {
 		t.Error("the agent's own config took the node's CODEX_API_KEY as its sign-in")
 	}
-	cmd, shown := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)
+	cmd, shown, err := codexLogin(context.Background(), codex, t.TempDir(), owner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Join(cmd.Args[1:], " ") != "login --with-api-key" || cmd.Stdin == nil || !strings.HasPrefix(shown, "printenv CODEX_API_KEY | ") {
 		t.Errorf("login %q, shown %q", cmd.Args, shown)
 	}
@@ -829,7 +832,7 @@ func TestCardDescription(t *testing.T) {
 func TestNewAgentsRefusesClashes(t *testing.T) {
 	dir := t.TempDir()
 	same := config{dataDir: dir, agents: []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir()}, {Runtime: "claude", Name: "helper", Dir: t.TempDir()}}}
-	if _, err := newAgents(t.Context(), &same); err == nil || !strings.Contains(err.Error(), "name of its own") {
+	if _, err := newAgents(t.Context(), &same, testEgress(t)); err == nil || !strings.Contains(err.Error(), "name of its own") {
 		t.Fatalf("two agents named helper: %v", err)
 	}
 }

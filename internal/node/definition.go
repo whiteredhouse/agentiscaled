@@ -2,18 +2,22 @@ package node
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -94,107 +98,120 @@ func parseDefinition(path string, b []byte) (d *agentDefinition, err error) {
 	return d, nil
 }
 
-// definitionCopy is where the node keeps its copy of agent name's
-// definition, of the format of path's extension: in the agent's own state in
-// the data directory, out of reach of the agent's directory, so that no task
-// can change the agent's role, and no change in the project changes it
-// unseen.
-func definitionCopy(dataDir, key, path string) string {
-	return filepath.Join(agentStateDir(dataDir, key), "definition"+strings.ToLower(filepath.Ext(path)))
+// definitionCopy is the copy of its definition that the agent with key
+// (agentConfig.stateKey) runs with, as named (agentConfig.Definition) names
+// it. It is in the agent's own state in the data directory, out of reach of
+// the agent's directory, so that no task can change the agent's role, and no
+// change in the project changes it unseen; only the last element of named
+// counts. A copy's name has the hash of its content (definitionCopyOf); one
+// made before that is definition.md or definition.toml.
+func definitionCopy(dataDir, key, named string) string {
+	name := filepath.Base(named)
+	if !hashedDefinitionName.MatchString(name) {
+		name = "definition" + strings.ToLower(filepath.Ext(named))
+	}
+	return filepath.Join(agentStateDir(dataDir, key), name)
+}
+
+var (
+	hashedDefinitionName = regexp.MustCompile(`^definition-[0-9a-f]{16}\.(md|toml)$`)
+	definitionCopyName   = regexp.MustCompile(`^definition(-[0-9a-f]{16})?\.(md|toml)$`)
+)
+
+// definitionCopyOf is the copy that the agent with key gets of the
+// definition at source, as agentConfig.Definition names it. Its name has the
+// hash of its content, so a changed definition never takes the place of the
+// one the saved settings name: both are there until the settings are saved,
+// and saving them is the one step that changes the agent (rule I7).
+func definitionCopyOf(dataDir, key, source string) (string, error) {
+	path, _, err := definitionToCopy(dataDir, key, source)
+	return path, err
+}
+
+func definitionToCopy(dataDir, key, source string) (path string, b []byte, err error) {
+	if b, err = readDefinition(source); err != nil {
+		return "", nil, err
+	}
+	if _, err := parseDefinition(source, b); err != nil {
+		return "", nil, err
+	}
+	sum := sha256.Sum256(b)
+	name := "definition-" + hex.EncodeToString(sum[:8]) + strings.ToLower(filepath.Ext(source))
+	return filepath.Join(agentStateDir(dataDir, key), name), b, nil
 }
 
 // copyDefinition copies the definition at source to the state of the agent
-// with key (agentConfig.stateKey) and returns the copy's path.
-func copyDefinition(dataDir, key, source string) (string, error) {
-	b, err := readDefinition(source)
+// with key, as the copy that named names. A source that changed since it was
+// named is refused, so the agent runs with what the command checked.
+func copyDefinition(dataDir, key, source, named string) error {
+	dst, b, err := definitionToCopy(dataDir, key, source)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if _, err := parseDefinition(source, b); err != nil {
-		return "", err
+	if dst != definitionCopy(dataDir, key, named) {
+		return fmt.Errorf("agent definition %s changed while this command ran: run it again", source)
 	}
-	dst := definitionCopy(dataDir, key, source)
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return "", err
-	}
-	removeDefinitionCopies(dataDir, key)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		return "", err
-	}
-	return dst, nil
+	return replaceFileMaking(dst, b)
 }
 
-// removeDefinitionCopies removes the copy of a definition, of either
-// format, from the state of the agent with key.
-func removeDefinitionCopies(dataDir, key string) {
-	for _, ext := range definitionExts {
-		_ = os.Remove(filepath.Join(agentStateDir(dataDir, key), "definition"+ext))
+// copyDefinitions makes the copies of the definitions that a change brings,
+// by agent key, before its settings, which have agents, are saved. No copy
+// the settings name now is touched, so a crash leaves an agent with the
+// definition of the settings it has. drop removes the copies it added, for a
+// change that failed, once the settings are as they were. When it
+// fails it has dropped them.
+func copyDefinitions(dataDir string, agents []agentConfig, definitions map[string]string) (drop func() error, err error) {
+	var added []string
+	drop = func() error {
+		var errs []error
+		for _, path := range added {
+			errs = append(errs, durableRemove(path))
+		}
+		return errors.Join(errs...)
 	}
-}
-
-// definitionExts are the extensions of a definition's copy, one per format.
-var definitionExts = []string{".md", ".toml"}
-
-// keepDefinitionCopies reads the agent's copies of a definition now, and
-// gives a function that puts them back as they were, for a change that
-// replaces the copy and then fails. It acts once, however often it is
-// called, giving the same error each time, and puts each kept copy back in
-// one step (a rename over the file), so that a node restarted meanwhile
-// never finds one missing. It reports any copy it could not put back.
-func keepDefinitionCopies(dataDir, key string) (restore func() error) {
-	kept := map[string][]byte{}
-	for _, ext := range definitionExts {
-		path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
-		if b, err := os.ReadFile(path); err == nil {
-			kept[path] = b
+	for _, key := range slices.Sorted(maps.Keys(definitions)) {
+		i := slices.IndexFunc(agents, func(a agentConfig) bool { return a.stateKey() == key })
+		if i < 0 {
+			return nil, errors.Join(fmt.Errorf("a definition for %s, which is not among the agents", caller.ShownAgentName(key)), drop())
+		}
+		path := definitionCopy(dataDir, key, agents[i].Definition)
+		_, statErr := os.Lstat(path)
+		if err := copyDefinition(dataDir, key, definitions[key], agents[i].Definition); err != nil {
+			return nil, errors.Join(fmt.Errorf("agent %s: %w", caller.ShownAgentName(key), err), drop())
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			added = append(added, path)
 		}
 	}
-	var once sync.Once
-	var restoreErr error
-	return func() error {
-		once.Do(func() {
-			var errs []error
-			for _, ext := range definitionExts {
-				path := filepath.Join(agentStateDir(dataDir, key), "definition"+ext)
-				b, ok := kept[path]
-				if !ok {
-					if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-						errs = append(errs, err)
-					}
-					continue
-				}
-				if err := writeFileAtomic(path, b); err != nil {
-					errs = append(errs, err)
-				}
-			}
-			if err := errors.Join(errs...); err != nil {
-				restoreErr = fmt.Errorf("put back the agent's previous definition: %w", err)
-			}
-		})
-		return restoreErr
-	}
+	return drop, nil
 }
 
-// writeFileAtomic replaces path with b in one step: a rename over it of a
-// file written next to it, which it removes when that fails.
-func writeFileAtomic(path string, b []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+// removeDefinitionCopies removes every copy of a definition from the state
+// of the agent with key.
+func removeDefinitionCopies(dataDir, key string) error {
+	return removeOtherDefinitionCopies(dataDir, key, "")
+}
+
+// removeOtherDefinitionCopies removes, once the settings are saved, the
+// copies of a definition that the agent with key no longer names: those
+// but the copy of definition (agentConfig.Definition), or all when it is "".
+// One that stays, here or after a crash, is never read, and goes with the
+// next change of the node's agents.
+func removeOtherDefinitionCopies(dataDir, key, definition string) error {
+	dir := agentStateDir(dataDir, key)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	errs := []error{err}
+	for _, e := range entries {
+		path := filepath.Join(dir, e.Name())
+		if !definitionCopyName.MatchString(e.Name()) || definition != "" && path == definitionCopy(dataDir, key, definition) {
+			continue
+		}
+		errs = append(errs, durableRemove(path))
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // parseClaudeDefinition reads a Claude Code or OpenCode agent file: YAML

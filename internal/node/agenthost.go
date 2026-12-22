@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -32,8 +31,10 @@ type serviceRegistry interface {
 // changes in place (reload): agents that do not change keep running,
 // their tasks included.
 type agentHost struct {
-	ctx      context.Context
-	dataDir  string
+	ctx     context.Context
+	dataDir string
+	// egress is the node's egress proxy, for the os agents a reload makes.
+	egress   *nodeEgress
 	registry serviceRegistry
 	network  *taskNetwork
 	// github serves trigger tasks' GitHub reads to the agents.
@@ -285,133 +286,124 @@ var errReloadNotHere = errors.New("this node does not serve the agents of its se
 
 // reload makes the agents the node serves req.Agents, and its settings name
 // them: the node is the one writer of its agents' settings while it runs,
-// so they always say what it serves. It compares the agents by ID with the
-// ones it serves: one whose settings and definition copy are the same
-// keeps running untouched; the others it checks and makes first, as it
-// does when it starts, with the definitions of req.Definitions copied into
-// their state, and changes nothing if one fails. An agent it would stop
-// that has a task running or waiting for an answer makes it refuse, unless
-// req.Force, and from that check on, takes no new task. Then it saves the
-// settings, stops the removed and changed agents and serves the changed
-// and new ones; if one of those fails to start, it takes the whole change
-// back, files included (takeBack). Last, it removes what a removed agent
-// left: its definition copy and drain.
+// so they always say what it serves. It is an agentsChange that the node
+// serves in place (inPlace).
 func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 	h.reloading.Lock()
 	defer h.reloading.Unlock()
-	refuse := func(err error) (reloadAnswer, error) {
-		return reloadAnswer{}, &reloadError{Kind: reloadRefused, Err: err.Error()}
-	}
 	if !h.fromSettings {
 		return reloadAnswer{}, errReloadNotHere
+	}
+	refuse := func(err error) (reloadAnswer, error) {
+		var rerr *reloadError
+		if errors.As(err, &rerr) {
+			return reloadAnswer{}, rerr
+		}
+		return reloadAnswer{}, &reloadError{Kind: reloadRefused, Err: err.Error()}
 	}
 	if len(req.Agents) == 0 {
 		return refuse(errors.New("a reload needs the agents to serve; a node that serves none restarts"))
 	}
-	// The reload is one change of the settings, as a command's is: it
-	// holds the settings lock from its check of the revision until it
-	// has saved the change or put it back, so no other writer, such as a
-	// command that saves and restarts the node, comes in between.
-	unlockSettings, err := lockSettings(h.ctx, h.dataDir, nil, false)
-	if err != nil {
-		return refuse(fmt.Errorf("lock the settings: %w", err))
+	by := &inPlace{h: h, force: req.Force}
+	c := agentsChange{dataDir: h.dataDir, base: req.Base, agents: req.Agents, definitions: req.Definitions, warn: log.Printf}
+	if err := c.apply(h.ctx, by, nil); err != nil {
+		return refuse(err)
 	}
-	defer unlockSettings()
-	s, err := loadSettings(h.dataDir)
-	if err != nil {
-		return refuse(fmt.Errorf("load settings: %w", err))
-	}
-	// Only a change made from the settings as they are now: one made
-	// before another change, as when its command gave up waiting while
-	// another change went on, would undo that change unseen.
-	if req.Base != agentsRevision(s.Agents) {
-		return refuse(errors.New("the agents' settings changed since this command read them: run it again"))
-	}
-	saved := slices.Clone(req.Agents)
-	agents := slices.Clone(req.Agents)
+	by.answer.Revision = agentsRevision(req.Agents)
+	return by.answer, nil
+}
+
+// inPlace serves a change of a node's agents in the running node. It
+// compares the agents by ID with the ones the node serves: one whose
+// settings and definition copy are the same keeps running untouched.
+type inPlace struct {
+	h     *agentHost
+	force bool
+
+	answer reloadAnswer
+	// current are the agents the node serves before the change: keep are
+	// those it leaves, and stopping the others.
+	current  []*runningAgent
+	keep     map[*runningAgent]bool
+	stopping []*runningAgent
+	// made are the agents to start, by their place among the change's, and
+	// next those the node serves after it: the kept ones, and the started
+	// ones once they are.
+	made map[int]*hostedAgent
+	next []*runningAgent
+	// stopped says that serve stopped agents, and started are those it
+	// started.
+	stopped bool
+	started []*runningAgent
+}
+
+// prepare makes the changed and new agents, as the node does when it starts,
+// and refuses the change if one can't be made. An agent it would stop that
+// has a task running or waiting for an answer makes it refuse, unless
+// force; from that check on, each takes no new task.
+func (p *inPlace) prepare(c *settingsChange) error {
+	h := p.h
+	agents := slices.Clone(c.after.Agents)
 	for i := range agents {
 		agents[i].Name = agents[i].effectiveName()
-	}
-	if err := agentsTogether(agents, h.dataDir); err != nil {
-		return refuse(err)
 	}
 	pinned := map[string]string{}
 	if slices.ContainsFunc(agents, func(a agentConfig) bool { return a.policy().OwnerConfig }) {
 		if !h.ownerEnvRead {
 			if err := ownerEnv(h.ctx, h.dataDir); err != nil {
-				return refuse(err)
+				return err
 			}
 			h.ownerEnvRead = true
 		}
+		var err error
 		if pinned, err = pinnedOwnerVars(h.dataDir); err != nil {
-			return refuse(err)
+			return err
 		}
 	}
-	// An agent saved without a name, or without an ID, is keyed by the
-	// name the node gives it, as when it started.
-	keyOf := func(a agentConfig) string {
-		a.Name = a.effectiveName()
-		return a.stateKey()
-	}
-
-	// The new definitions go where their agents are made from; undo puts
-	// the copies back as they were.
-	var restores []func() error
-	undoDefinitions := func() error {
-		var errs []error
-		for _, restore := range restores {
-			errs = append(errs, restore())
-		}
-		return errors.Join(errs...)
-	}
-	for _, key := range slices.Sorted(maps.Keys(req.Definitions)) {
-		if !slices.ContainsFunc(saved, func(a agentConfig) bool { return keyOf(a) == key }) {
-			return refuse(errors.Join(fmt.Errorf("a definition for %s, which is not among the agents", caller.ShownAgentName(key)), undoDefinitions()))
-		}
-		restores = append(restores, keepDefinitionCopies(h.dataDir, key))
-		if _, err := copyDefinition(h.dataDir, key, req.Definitions[key]); err != nil {
-			return refuse(errors.Join(fmt.Errorf("agent %s: %w", caller.ShownAgentName(key), err), undoDefinitions()))
-		}
-	}
-	refuseUndone := func(err error) (reloadAnswer, error) { return refuse(errors.Join(err, undoDefinitions())) }
 
 	h.mu.RLock()
-	current := slices.Clone(h.running)
+	p.current = slices.Clone(h.running)
 	h.mu.RUnlock()
 	byKey := map[string]*runningAgent{}
-	for _, r := range current {
-		byKey[keyOf(r.saved)] = r
+	for _, r := range p.current {
+		byKey[r.saved.stateKey()] = r
 	}
-	var answer reloadAnswer
-	var fresh []string                         // keys of the new agents
-	next := make([]*runningAgent, len(agents)) // kept ones now, started ones below
-	made := map[int]*hostedAgent{}
-	keep := map[*runningAgent]bool{}
-	for i, a := range agents {
-		r := byKey[keyOf(saved[i])]
-		if r != nil && reflect.DeepEqual(r.saved, saved[i]) && r.definition == definitionHash(h.dataDir, saved[i]) {
-			next[i], keep[r] = r, true
-			answer.Kept = append(answer.Kept, a.Name)
+	p.next = make([]*runningAgent, len(agents))
+	p.made = map[int]*hostedAgent{}
+	p.keep = map[*runningAgent]bool{}
+	for i, saved := range c.after.Agents {
+		r := byKey[saved.stateKey()]
+		same := r != nil && reflect.DeepEqual(r.saved, saved)
+		keep := func() {
+			p.next[i], p.keep[r] = r, true
+			p.answer.Kept = append(p.answer.Kept, agents[i].Name)
+		}
+		if same && r.definition == definitionHash(h.dataDir, saved) {
+			keep()
 			continue
 		}
-		if !slices.ContainsFunc(s.Agents, func(o agentConfig) bool { return keyOf(o) == keyOf(saved[i]) }) {
-			// A new agent starts out taking tasks, whatever drain an
-			// agent of its ID left before, once it takes over (below).
-			// An agent the settings have is not new, also when the node
-			// does not serve it, as after a change it could not take
-			// back whole: it keeps its drain.
-			fresh = append(fresh, keyOf(saved[i]))
+		svc, err := newAgent(h.ctx, &agents[i], h.dataDir, pinned, h.egress)
+		if err != nil && h.ctx.Err() == nil && c.leaves(saved) {
+			// An agent the change leaves as it is that can't start does
+			// not stop the change of another (as in newAgents): the node
+			// goes on with the one it serves, such as one whose
+			// definition's copy went bad since, or serves it as unavailable.
+			log.Print(err)
+			if same {
+				keep()
+				continue
+			}
+			svc, err = unavailableAgent(&agents[i], h.dataDir, err)
 		}
-		svc, err := newAgent(h.ctx, &agents[i], h.dataDir, pinned)
 		if err != nil {
-			return refuseUndone(err)
+			return err
 		}
-		made[i] = &hostedAgent{agentConfig: agents[i], svc: svc}
+		p.made[i] = &hostedAgent{agentConfig: agents[i], svc: svc}
 	}
-	var stopping []*runningAgent
-	for _, r := range current {
-		if !keep[r] {
-			stopping = append(stopping, r)
+	for _, r := range p.current {
+		if !p.keep[r] {
+			p.stopping = append(p.stopping, r)
+			c.alsoGone = append(c.alsoGone, r.saved)
 		}
 	}
 
@@ -419,134 +411,82 @@ func (h *agentHost) reload(req reloadRequest) (reloadAnswer, error) {
 	// on, it takes no new task.
 	var closed []*runningAgent
 	var busy []string
-	for _, r := range stopping {
-		if r.svc.beginClose(req.Force) {
+	for _, r := range p.stopping {
+		if r.svc.beginClose(p.force) {
 			busy = append(busy, caller.ShownAgentName(r.Name))
 			continue
 		}
 		closed = append(closed, r)
 	}
-	reopen := func() {
-		for _, r := range closed {
-			r.svc.endClose()
-		}
+	if len(busy) == 0 {
+		return nil
 	}
-	if len(busy) > 0 {
-		reopen()
-		slices.Sort(busy)
-		err := fmt.Errorf("the change stops %s, which has a task running or waiting for an answer: let it finish first, such as with 'agentiscaled agent drain %s -wait', or change it anyway with -force", strings.Join(busy, ", "), busy[0])
-		if uerr := undoDefinitions(); uerr != nil {
-			return refuse(errors.Join(err, uerr))
-		}
-		return reloadAnswer{}, &reloadError{Kind: reloadBusy, Err: err.Error()}
+	for _, r := range closed {
+		r.svc.endClose()
 	}
-	// The settings name the new agents before any agent stops, and are put
-	// back with the definitions if the change is taken back.
-	restoreSettings := keepSettingsFile(h.dataDir)
-	s.Agents = saved
-	if err := saveSettings(h.dataDir, s); err != nil {
-		reopen()
-		return refuseUndone(fmt.Errorf("save settings: %w", err))
-	}
-	undo := func() error { return errors.Join(restoreSettings(), undoDefinitions()) }
+	slices.Sort(busy)
+	return &reloadError{Kind: reloadBusy, Err: fmt.Sprintf("the change stops %s, which has a task running or waiting for an answer: let it finish first, such as with 'agentiscaled agent drain %s -wait', or change it anyway with -force", strings.Join(busy, ", "), busy[0])}
+}
 
-	// The drain of a new agent's ID, left by an agent that may still run
-	// until it stops below, goes once the new one takes over, and comes
-	// back if the change is taken back.
-	liftDrains := func() (restore func() error, err error) {
-		kept := map[string]drainMark{}
-		restore = func() error {
-			var errs []error
-			for key, d := range kept {
-				errs = append(errs, saveDrain(h.dataDir, key, d))
-			}
-			return errors.Join(errs...)
-		}
-		for _, key := range fresh {
-			d := loadDrain(drainPath(h.dataDir, key))
-			if d == nil {
-				continue
-			}
-			if _, err := removeDrain(h.dataDir, key); err != nil {
-				return restore, err
-			}
-			kept[key] = *d
-		}
-		return restore, nil
-	}
-
-	for _, r := range stopping {
+// serve stops the removed and changed agents and starts the changed and
+// new ones.
+func (p *inPlace) serve(c *settingsChange) error {
+	h := p.h
+	p.stopped = true
+	for _, r := range p.stopping {
 		if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
 			log.Printf("agent %s: withdraw from the network: %v", r.Name, err)
 		}
 		r.stop()
 		<-r.done
-		answer.Stopped = append(answer.Stopped, r.Name)
+		p.answer.Stopped = append(p.answer.Stopped, r.Name)
 	}
 	h.mu.Lock()
-	h.running = slices.DeleteFunc(h.running, func(r *runningAgent) bool { return !keep[r] })
+	h.running = slices.DeleteFunc(h.running, func(r *runningAgent) bool { return !p.keep[r] })
 	h.mu.Unlock()
 
-	restoreDrains, startErr := liftDrains()
-	var started []*runningAgent
-	for i := range agents {
-		if startErr != nil {
-			break
-		}
-		a := made[i]
+	for i, saved := range c.after.Agents {
+		a := p.made[i]
 		if a == nil {
 			continue
 		}
 		// What a stopped agent of the same ID recorded until it stopped.
 		if err := a.svc.reloadDeliveries(); err != nil {
-			startErr = fmt.Errorf("agent %s: %w", a.Name, err)
-			break
+			return fmt.Errorf("agent %s: %w", a.Name, err)
 		}
-		r, _, err := h.serve(a, saved[i], true)
+		r, _, err := h.serve(a, saved, true)
 		if err != nil {
-			startErr = err
-			break
+			return err
 		}
-		next[i] = r
-		started = append(started, r)
-		answer.Started = append(answer.Started, a.Name)
-	}
-	if startErr != nil {
-		return h.takeBack(current, keep, stopping, started, startErr, func() error { return errors.Join(undo(), restoreDrains()) })
+		p.next[i] = r
+		p.started = append(p.started, r)
+		p.answer.Started = append(p.answer.Started, a.Name)
 	}
 	h.mu.Lock()
-	h.running = slices.DeleteFunc(next, func(r *runningAgent) bool { return r == nil })
+	h.running = p.next
 	h.mu.Unlock()
-
-	// What the change leaves behind: the state of a removed agent, which
-	// an agent added later under its ID must not take over, and the copy
-	// of a definition taken away.
-	for _, r := range stopping {
-		key := keyOf(r.saved)
-		if !slices.ContainsFunc(saved, func(a agentConfig) bool { return keyOf(a) == key }) {
-			removeDefinitionCopies(h.dataDir, key)
-			if _, err := removeDrain(h.dataDir, key); err != nil {
-				log.Printf("agent %s: lift its drain: %v", r.Name, err)
-			}
-		}
-	}
-	for _, a := range saved {
-		if a.Definition == "" {
-			removeDefinitionCopies(h.dataDir, keyOf(a))
-		}
-	}
-	answer.Revision = agentsRevision(saved)
-	return answer, nil
+	return nil
 }
 
-// takeBack undoes a reload whose start failed: it withdraws the agents it
-// started, puts the settings and definition copies back (undo) and serves
-// again, as they were, the agents it stopped, so the node serves what it
-// served and the change is refused. Only an agent that cannot be served
-// again, or a file that cannot be put back, leaves the node partly
-// changed.
-func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]bool, stopping, started []*runningAgent, startErr error, undo func() error) (reloadAnswer, error) {
-	for _, r := range started {
+// takeBack withdraws the agents serve started and serves again, as they
+// were, those it stopped, so the node serves what it served and the change
+// is refused. Only an agent that cannot be served again leaves the node
+// partly changed. With settings that still have the change (stuck) the node
+// stops, as after a sync that failed: its next start serves them, and it
+// never runs agents they don't have (rule I7).
+func (p *inPlace) takeBack(_ *settingsChange, startErr, stuck error) error {
+	h := p.h
+	if stuck != nil {
+		syncFailed(fmt.Errorf("%v; %w", startErr, stuck))
+		return errors.Join(startErr, stuck)
+	}
+	if !p.stopped {
+		for _, r := range p.stopping {
+			r.svc.endClose()
+		}
+		return startErr
+	}
+	for _, r := range p.started {
 		if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
 			log.Printf("agent %s: withdraw from the network: %v", r.Name, err)
 		}
@@ -554,12 +494,9 @@ func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]boo
 		<-r.done
 	}
 	var againErrs []error
-	if err := undo(); err != nil {
-		againErrs = append(againErrs, err)
-	}
 	// Each agent is served again even when another cannot be.
 	again := map[*runningAgent]*runningAgent{}
-	for _, r := range stopping {
+	for _, r := range p.stopping {
 		r.svc.endClose()
 		if err := r.svc.reloadDeliveries(); err != nil {
 			againErrs = append(againErrs, fmt.Errorf("agent %s: %w", r.Name, err))
@@ -574,11 +511,10 @@ func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]boo
 		served.definition = r.definition
 		again[r] = served
 	}
-	againErr := errors.Join(againErrs...)
 	var running []*runningAgent
-	for _, r := range current {
+	for _, r := range p.current {
 		switch {
-		case keep[r]:
+		case p.keep[r]:
 			running = append(running, r)
 		case again[r] != nil:
 			running = append(running, again[r])
@@ -587,8 +523,8 @@ func (h *agentHost) takeBack(current []*runningAgent, keep map[*runningAgent]boo
 	h.mu.Lock()
 	h.running = running
 	h.mu.Unlock()
-	if againErr != nil {
-		return reloadAnswer{}, &reloadError{Kind: reloadPartial, Err: fmt.Sprintf("%v; and the node could not take the change back whole: %v", startErr, againErr)}
+	if err := errors.Join(againErrs...); err != nil {
+		return &reloadError{Kind: reloadPartial, Err: fmt.Sprintf("%v; and the node could not take the change back whole: %v", startErr, err)}
 	}
-	return reloadAnswer{}, &reloadError{Kind: reloadRefused, Err: startErr.Error()}
+	return startErr
 }

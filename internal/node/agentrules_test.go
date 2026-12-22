@@ -67,7 +67,9 @@ func TestAgentConfigRules(t *testing.T) {
 				a.Env = []string{"CODEX_HOME=" + homes["saved"]}
 			}
 			if tc.private {
+				// Its private profile, at none: the tests have no sandbox.
 				a.setPolicy(agentPolicy{OwnerConfig: false, DirInstructions: true, DirSkills: true})
+				a.Isolation = isolationNone
 			}
 			if tc.pinned {
 				write(t, filepath.Join(data, agentEnvFile), "CODEX_HOME="+homes["pinned"]+"\n")
@@ -95,9 +97,14 @@ func TestAgentConfigRules(t *testing.T) {
 					checked = checkSavedAgent(context.Background(), &c, data, true)
 				}
 				c := &config{dataDir: data, agents: []agentConfig{a}}
-				agents, err := newAgents(context.Background(), c)
+				agents, err := newAgents(context.Background(), c, testEgress(t))
 				if err == nil {
-					home = agents[0].svc.rt.(*codexRuntime).home
+					// One that can't start starts unavailable, with why.
+					if u, ok := agents[0].svc.rt.(unavailableRuntime); ok {
+						err = u.why
+					} else {
+						home = agents[0].svc.rt.(*codexRuntime).home
+					}
 				}
 				return checked, err, home
 			}
@@ -178,7 +185,7 @@ func TestAgentSignInFollowsTheConfigRules(t *testing.T) {
 // both, as by the sign-in of agent add.
 func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 	def, command := agentSetNode(t)
-	private := agentConfig{Runtime: "codex", Name: "private", ID: "private", Dir: t.TempDir(), Command: command}
+	private := agentConfig{Runtime: "codex", Name: "private", ID: "private", Dir: t.TempDir(), Command: command, Isolation: isolationNone}
 	private.setPolicy(agentPolicy{DirInstructions: true, DirSkills: true})
 	write(t, filepath.Join(agentProfileDir(def, "private"), "auth.json"), "{}")
 	owner := agentConfig{Runtime: "codex", Name: "owner", ID: "owner", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + os.Getenv("CODEX_HOME")}}
@@ -193,14 +200,14 @@ func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 	s, _ := loadSettings(def)
 	s.Agents = []agentConfig{private}
 	writeSettings(t, def, s)
-	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}); err != nil {
+	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}, testEgress(t)); err != nil {
 		t.Fatalf("a node of private agents with an agent.env others can read: %v", err)
 	}
 	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "private", "-description", "Private."}, io.Discard); err != nil {
 		t.Fatalf("set on a node of private agents: %v", err)
 	}
 	w := &wizard{out: io.Discard}
-	o := &agentOffer{runtime: "codex", name: "second", id: "private", command: command, agentDir: t.TempDir(), dataDir: def, policy: agentPolicy{DirInstructions: true, DirSkills: true}}
+	o := &agentOffer{runtime: "codex", name: "second", id: "private", command: command, agentDir: t.TempDir(), dataDir: def, policy: agentPolicy{DirInstructions: true, DirSkills: true}, isolation: isolationNone}
 	if err := w.prepareAgent(context.Background(), o); err != nil {
 		t.Fatalf("the sign-in of a private agent: %v", err)
 	}
@@ -208,7 +215,7 @@ func TestAgentEnvMattersOnlyForOwnerConfigAgents(t *testing.T) {
 	s, _ = loadSettings(def)
 	s.Agents = append(s.Agents, owner)
 	writeSettings(t, def, s)
-	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+	if _, err := newAgents(context.Background(), &config{dataDir: def, agents: s.Agents}, testEgress(t)); err == nil || !strings.Contains(err.Error(), "chmod 600") {
 		t.Fatalf("a node with an owner-config agent: %v", err)
 	}
 	if err := RunAgent(context.Background(), []string{"set", "-data-dir", def, "private", "-description", "Again."}, io.Discard); err == nil || !strings.Contains(err.Error(), "chmod 600") {
@@ -236,7 +243,7 @@ func TestAgentRuntimesAreMadeApart(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			a := agentConfig{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: command, Env: []string{"CODEX_HOME=" + home}}
-			svc, err := newAgent(context.Background(), &a, data, nil)
+			svc, err := newAgent(context.Background(), &a, data, nil, testEgress(t))
 			if err != nil {
 				errs <- err
 				return
@@ -276,10 +283,10 @@ func TestRuntimeProbesTakeTheAgentsConfig(t *testing.T) {
 		}
 	}
 	owner := agentPolicy{OwnerConfig: true, DirInstructions: true, DirSkills: true}
-	if _, err := newCodexRuntime(codex, t.TempDir(), owner, ownerSettings{"CODEX_HOME": home}); err != nil {
+	if _, err := newCodexRuntime(codex, t.TempDir(), atNone(owner), ownerSettings{"CODEX_HOME": home}); err != nil {
 		t.Errorf("codex: %v", err)
 	}
-	if _, err := newClaudeRuntime(claude, t.TempDir(), owner, ownerSettings{"CLAUDE_CONFIG_DIR": home}); err != nil {
+	if _, err := newClaudeRuntime(claude, t.TempDir(), atNone(owner), ownerSettings{"CLAUDE_CONFIG_DIR": home}); err != nil {
 		t.Errorf("claude: %v", err)
 	}
 }

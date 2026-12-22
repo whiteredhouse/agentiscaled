@@ -76,18 +76,23 @@ func serveLocalHost(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mesh
 		activity: func() []agentActivity { return agentsActivity(host.services()) },
 		drains:   host.services,
 		reload:   host.reload,
+		check: func(ctx context.Context, a agentConfig) agentCheck {
+			return checkHere(ctx, a, dataDir, host.egress)
+		},
 	}, dataDir)
 }
 
 // localAgentSource is what the local agent API serves: how it reaches each
 // agent, their names, what they do, the ones a drain waits for, and how
-// the node reloads them; a nil one is not served.
+// the node reloads them and checks an agent for a command; a nil one is
+// not served.
 type localAgentSource struct {
 	proxy    func(caller.AgentName) *httputil.ReverseProxy
 	names    func() []caller.AgentName
 	activity func() []agentActivity
 	drains   func() []*agentService
 	reload   func(reloadRequest) (reloadAnswer, error)
+	check    func(context.Context, agentConfig) agentCheck
 }
 
 // reloadRequest asks the node to serve Agents and save them as its
@@ -96,7 +101,8 @@ type reloadRequest struct {
 	// Agents are all the agents the node is to serve, as saved.
 	Agents []agentConfig `json:"agents"`
 	// Definitions are, by agent ID, the definition files the node copies
-	// into those agents' state for them, as 'agent add -definition' does.
+	// into those agents' state for them, as the copies that the agents'
+	// Definition names (definitionCopyOf).
 	Definitions map[string]string `json:"definitions,omitempty"`
 	// Base is the revision of the agents' settings the change was made
 	// from (agentsRevision): the node refuses a change made from settings
@@ -145,6 +151,12 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 						}
 						info.Draining[name] = *a.Drain
 					}
+					if a.State == activityUnavailable {
+						if info.Unavailable == nil {
+							info.Unavailable = map[caller.AgentName]string{}
+						}
+						info.Unavailable[name] = a.Unavailable
+					}
 				}
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -157,6 +169,10 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 		}
 		if r.Method == http.MethodPost && r.URL.Path == reloadPath && src.reload != nil {
 			serveReload(w, r, src.reload)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == checkPath && src.check != nil {
+			serveCheck(w, r, src.check)
 			return
 		}
 		if r.Method == http.MethodGet && r.URL.Path == "/agents" && activity != nil {
@@ -245,8 +261,10 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 // reloadPath is where a node takes a reload. It names the version of the
 // request: a node takes only requests whose every setting it knows
 // (serveReload), and nodes from before that check took /agents/reload, so
-// a command never sends one of them a change it would save in part.
-const reloadPath = "/agents/reload/v2"
+// a command never sends one of them a change it would save in part. Nodes
+// that took /agents/reload/v2 copy a definition to a fixed name, whatever
+// the agent's settings name (definitionCopyOf).
+const reloadPath = "/agents/reload/v3"
 
 // maxReloadRequest bounds the body of a reload request.
 const maxReloadRequest = 1 << 20

@@ -372,7 +372,10 @@ func TestNewAgyRuntimeOwnConfiguration(t *testing.T) {
 	// The sign-in may open the owner's browser on their display.
 	t.Setenv("DISPLAY", ":7")
 	t.Setenv("XAUTHORITY", "")
-	cmd, shown := agyLogin(context.Background(), command, profile, own, nil)
+	cmd, shown, err := agyLogin(context.Background(), command, profile, own, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(cmd.Args[1:], []string{"login"}) || cmd.Dir != home || !slices.Contains(cmd.Env, "HOME="+home) || !slices.Contains(cmd.Env, agyFileTokenEnv+"=1") ||
 		!slices.Contains(cmd.Env, "DISPLAY=:7") || !slices.Contains(cmd.Env, "XAUTHORITY="+filepath.Join(os.Getenv("HOME"), ".Xauthority")) || slices.Contains(cmd.Env, "GEMINI_API_KEY=owner-key") {
 		t.Errorf("login %q in %s with %q", cmd.Args, cmd.Dir, cmd.Env)

@@ -30,9 +30,7 @@ func TestRemoteMCPToolThroughStdio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mesh.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	startMesh(t, ctx, mesh)
 	defer mesh.Close()
 	joinToken := filepath.Join(t.TempDir(), "join-token")
 	if err := os.WriteFile(joinToken, []byte(mesh.JoinToken()), 0o600); err != nil {

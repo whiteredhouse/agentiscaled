@@ -7,13 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
-	"slices"
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
@@ -42,13 +39,12 @@ type agentEdit struct {
 	unlock func()
 }
 
-// applyAgents applies a change of a node's agents. A running node that
-// serves the agents of its settings applies it itself, in place: it keeps
-// the agents the change leaves, their tasks included, and saves the
-// settings once it serves the change (agentHost.reload). Only when no
-// node can, because none runs, it serves no agent before or after the
-// change, or it is from before reloads, does the command save the
-// settings and restart the node, which stops every agent
+// applyAgents applies a change of a node's agents (agentsChange). A running
+// node that serves the agents of its settings applies it itself, in place:
+// it keeps the agents the change leaves, their tasks included
+// (agentHost.reload). Only when no node can, because none runs, it serves
+// no agent before or after the change, or it is from before reloads, does
+// the command apply it and restart the node, which stops every agent
 // (saveAndRestart).
 func applyAgents(ctx context.Context, e agentEdit, out io.Writer) (live bool, err error) {
 	// Every writer of the settings holds their lock: the node takes it
@@ -88,189 +84,116 @@ func applyAgents(ctx context.Context, e agentEdit, out io.Writer) (live bool, er
 }
 
 // saveAndRestart applies a change of a node's agents that no running node
-// applies in place: it saves the settings and the definitions and
-// restarts the node's background service, after the busy check of every
-// agent, which the restart stops, unless force: the last step before the
-// stop, so that no agent checked before it can have begun a task since.
-// If the restart fails, it
-// puts the settings and definitions back as they were before the previous
-// service starts again, which reads them. A node that runs without the
-// background service takes the change when it is next started.
+// applies in place (withRestart). live says that a node serves it: one that
+// runs without the background service takes it when it is next started.
 func saveAndRestart(ctx context.Context, e agentEdit, out io.Writer) (live bool, err error) {
-	dir := e.dataDir
-	unlock, err := lockSettings(ctx, dir, out, false)
-	if err != nil {
+	by := &withRestart{serviceChange: serviceChange{dataDir: e.dataDir, out: out}, ctx: ctx, force: e.force}
+	c := agentsChange{dataDir: e.dataDir, base: agentsRevision(e.saved.Agents), agents: e.agents, definitions: e.definitions,
+		warn: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
+	if err := c.apply(ctx, by, out); err != nil {
 		return false, err
 	}
-	defer unlock()
-	// The change was made from the agents the command read; the rest of
-	// the settings, such as the connected clients, are as they are now,
-	// and are what a failed restart puts back.
-	now, err := loadSettings(dir)
-	if err != nil {
-		return false, fmt.Errorf("load settings: %w", err)
-	}
-	if agentsRevision(now.Agents) != agentsRevision(e.saved.Agents) {
-		return false, errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
-	}
-	e.saved = now
-	svc := newService(dir)
-	installed := svc != nil && !e.saved.Foreground && svc.installed()
-	running := false
-	if installed {
-		_, running = svc.state(context.Background())
-	}
-	// A restart stops every agent, also one done by hand. A service that
-	// runs agents must say that none is busy (busyCheck).
-	busyCheck := func() error {
-		if e.force {
-			return nil
-		}
-		return busyAgentsError(ctx, dir, running && len(e.saved.Agents) > 0)
-	}
-	if !installed {
-		if err := busyCheck(); err != nil {
-			return false, err
-		}
-	}
-	keyOf := func(a agentConfig) string {
-		a.Name = a.effectiveName()
-		return a.stateKey()
-	}
-	has := func(agents []agentConfig, key string) bool {
-		return slices.ContainsFunc(agents, func(a agentConfig) bool { return keyOf(a) == key })
-	}
-	// A restart starts every agent again, so the ones the change leaves
-	// must pass their checks too; checked as copies, so that what the
-	// check resolves is not saved. A node restarted by hand checks them
-	// when it starts.
-	for _, a := range e.agents {
-		if !installed {
-			break
-		}
-		i := slices.IndexFunc(e.saved.Agents, func(o agentConfig) bool { return keyOf(o) == keyOf(a) })
-		if i < 0 || !reflect.DeepEqual(e.saved.Agents[i], a) {
-			continue
-		}
-		if err := checkSavedAgent(ctx, &a, dir, true); err != nil {
-			return false, err
-		}
-	}
-	// A node that runs but cannot reload, such as one run with -agent,
-	// serves its agents until it restarts: a new agent must not take the
-	// name, and the state, of one it still serves.
-	served := map[string]bool{}
-	if !installed {
-		if activity, answer := askNodeActivity(ctx, dir); answer == nodeAnswered {
-			for name := range activity {
-				served[name] = true
-			}
-		}
-		for _, a := range e.agents {
-			if !has(e.saved.Agents, keyOf(a)) && served[a.effectiveName()] {
-				return false, fmt.Errorf("the running node still offers an agent named %s until it restarts: restart it first, or pick another name", caller.QuotedAgentName(a.effectiveName()))
-			}
-		}
-	}
-
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	var restores []func() error
-	undoDefinitions := func() error {
-		var errs []error
-		for _, restore := range restores {
-			errs = append(errs, restore())
-		}
-		return errors.Join(errs...)
-	}
-	for _, key := range slices.Sorted(maps.Keys(e.definitions)) {
-		restores = append(restores, keepDefinitionCopies(dir, key))
-		if _, err := copyDefinition(dir, key, e.definitions[key]); err != nil {
-			return false, errors.Join(err, undoDefinitions())
-		}
-	}
-	next := e.saved
-	// The node this restarts may start while this command still holds the
-	// settings lock, and so give no agent an ID (saveAgentUIDs): every
-	// agent saved before IDs gets one here, not only the changed one.
-	next.Agents = slices.Clone(e.agents)
-	giveAgentUIDs(next.Agents)
-	if err := saveSettings(dir, next); err != nil {
-		return false, errors.Join(fmt.Errorf("save settings: %w", err), undoDefinitions())
-	}
-	// What the change leaves behind, once no node serves it: the state of
-	// a removed agent, which an agent added later under its ID must not
-	// take over, and the copy of a definition taken away. A new agent
-	// starts out taking tasks, whatever an agent of its ID left before.
-	tidy := func() {
-		for _, a := range e.saved.Agents {
-			if key := keyOf(a); !has(e.agents, key) && !served[a.effectiveName()] {
-				removeDefinitionCopies(dir, key)
-				if _, err := removeDrain(dir, key); err != nil {
-					fmt.Fprintf(out, "Could not lift the drain of %s: %v\n", caller.ShownAgentName(a.Name), err)
-				}
-			}
-		}
-		for _, a := range e.agents {
-			key := keyOf(a)
-			if a.Definition == "" {
-				removeDefinitionCopies(dir, key)
-			}
-			if !has(e.saved.Agents, key) {
-				_, _ = removeDrain(dir, key)
-			}
-		}
-	}
-
-	if !installed {
-		// A node run in the foreground serves its agents until it is
-		// restarted by hand, and reads their state until then.
-		tidy()
-		fmt.Fprintf(out, "Restart the node to apply it: agentiscaled run -data-dir %s\n", shellQuote(dir))
-		return false, nil
-	}
-	exe, err := stableExecutable()
-	if err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
-	}
-	if err := busyCheck(); err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
-	}
-	// A command cancelled by now, -force or not, stops nothing.
-	if err := ctx.Err(); err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
-	}
-	if err := svc.stop(); err != nil {
-		return false, errors.Join(err, putBack(dir, e.saved, undoDefinitions))
-	}
-	if err := svc.start(serviceSpec{exe: exe, dataDir: dir, path: next.Path}); err != nil {
-		errs := []error{fmt.Errorf("restart the background service: %w", err)}
-		if perr := putBack(dir, e.saved, undoDefinitions); perr != nil {
-			errs = append(errs, perr, errors.New("the previous background service was not restarted, since it would not find its agents' definitions"))
-			return false, errors.Join(errs...)
-		}
-		if running {
-			if serr := svc.start(serviceSpec{exe: exe, dataDir: dir, path: e.saved.Path}); serr != nil {
-				errs = append(errs, fmt.Errorf("start the previous background service: %w", serr))
-			} else {
-				fmt.Fprintln(out, "Restored the previous background service and settings.")
-			}
-		}
-		return false, fmt.Errorf("%w\nThe agents' settings are as they were.", errors.Join(errs...))
-	}
-	tidy()
-	fmt.Fprintf(out, "Restarted %s.\n", svc.name())
-	return true, nil
+	return by.installed, nil
 }
 
-// putBack saves the settings as they were and puts the definitions back,
-// after a change that failed.
-func putBack(dataDir string, saved settings, undoDefinitions func() error) error {
-	if err := saveSettings(dataDir, saved); err != nil {
-		return fmt.Errorf("put back the previous settings: %w", err)
+// withRestart serves a change of a node's agents by restarting the node's
+// background service, which stops every agent and serves those of its
+// settings. A node that runs without the service serves the change once it is
+// restarted by hand.
+type withRestart struct {
+	serviceChange
+	ctx   context.Context
+	force bool
+	// installed says that the service runs the node.
+	installed bool
+}
+
+// busyCheck refuses to stop an agent that has work, unless force. A restart
+// stops every agent, also one done by hand. A service that runs agents must
+// say that none is busy.
+func (r *withRestart) busyCheck(c *settingsChange) error {
+	if r.force {
+		return nil
 	}
-	return undoDefinitions()
+	return busyAgentsError(r.ctx, r.dataDir, r.running && len(c.before.Agents) > 0)
+}
+
+// prepare checks the change and stops the service, so that no node runs
+// while the settings change.
+func (r *withRestart) prepare(c *settingsChange) error {
+	r.svc = newService(r.dataDir)
+	r.installed = r.svc != nil && !c.before.Foreground && r.svc.installed()
+	if r.installed {
+		_, r.running = r.svc.state(context.Background())
+		// A restart starts every agent again, so out says which of those the
+		// change leaves as they are can't start. They are checked as copies,
+		// so that what the check resolves is not saved. A node restarted by
+		// hand says so itself.
+		for _, a := range c.after.Agents {
+			if !c.leaves(a) {
+				continue
+			}
+			if err := checkKeptAgent(r.ctx, &a, r.dataDir, true, r.out); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := r.busyCheck(c); err != nil {
+			return err
+		}
+		// A node that runs but cannot reload, such as one run with -agent,
+		// serves its agents until it restarts: a new agent must not take the
+		// name, and the state, of one it still serves.
+		activity, answer := askNodeActivity(r.ctx, r.dataDir)
+		c.stillServed = func(name string) bool {
+			switch answer {
+			case nodeAnswered:
+				_, served := activity[name]
+				return served
+			case nodeSilent:
+				return false
+			}
+			return true // a node runs and does not say what it serves
+		}
+		for _, a := range c.after.Agents {
+			if _, served := activity[a.effectiveName()]; served && !hasAgent(c.before.Agents, a) {
+				return fmt.Errorf("the running node still offers an agent named %s until it restarts: restart it first, or pick another name", caller.QuotedAgentName(a.effectiveName()))
+			}
+		}
+	}
+	// The node may start while this command still holds the settings lock,
+	// and so give no agent an ID (saveAgentUIDs): every agent saved before
+	// IDs gets one here, not only the changed one.
+	giveAgentUIDs(c.after.Agents)
+	if !r.installed {
+		return r.ctx.Err()
+	}
+	var err error
+	if r.exe, err = stableExecutable(); err != nil {
+		return err
+	}
+	// The last step before the stop, so that no agent checked before it can
+	// have begun a task since.
+	if err := r.busyCheck(c); err != nil {
+		return err
+	}
+	// A command cancelled by now, -force or not, stops nothing.
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	return r.stop(c)
+}
+
+func (r *withRestart) serve(c *settingsChange) error {
+	if !r.installed {
+		fmt.Fprintf(r.out, "Restart the node to apply it: agentiscaled run -data-dir %s\n", shellQuote(r.dataDir))
+		return nil
+	}
+	if err := r.serviceChange.serve(c); err != nil {
+		return err
+	}
+	fmt.Fprintf(r.out, "Restarted %s.\n", r.svc.name())
+	return nil
 }
 
 // errReloadUnavailable says no node running from dataDir changes its

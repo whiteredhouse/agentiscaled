@@ -91,7 +91,7 @@ configures it, holds only the commands the CLI starts, while the CLI's process,
 its file tools and its own requests stay outside, so it never makes `os` on its
 own; inside the node's sandbox it may stay on as a second layer for the
 commands, where the system allows one. A runtime whose CLI the node can't run
-inside its sandbox is refused `os` (RT-LVL-1); the status table says which.
+inside its sandbox is refused `os` (RT-LVL-1); the status by platform says which.
 
 The level and `-owner-config`, which says whose settings and sign-in the agent
 uses, go together like this:
@@ -142,7 +142,7 @@ index only (RT-CFG-7) goes to those endpoints too.
 | RT-LVL-5 | At `os` and `vm`, network requests go through a proxy that allows only the run's network policy (the table above): the runtime's model provider endpoints, the node's servers made for the run, and, in a writable run, the agent's allowlist, which is empty unless the owner sets it at `agent add`. A deny list that no allowlist overrides covers loopback, link-local and private addresses, also when a name resolves to one, except the run's own network endpoint; and cloud metadata names. It names no kinds of sites, such as paste sites: no such list can be complete, and the empty allowlist already keeps them out. The CLI's built-in web tools follow the same allowlist or are off, and a web search the model provider runs serves cached results or is off. |
 | RT-LVL-6 | At `vm`, each agent has a microVM of its own, with only the agent's directory mounted. The agent's sign-in is never inside: the provider relay holds it outside the VM and adds it to the requests to the model provider (RT-LVL-8), so `vm` requires the relay. The run's network policy also covers the CLI's requests. From inside, the node is reachable only through the run's network endpoint, with the run's bearer. A `vm` agent uses its own configuration, so `agent add` refuses it with `-owner-config`. |
 | RT-LVL-7 | The node's proxy ties every connection to one run, and through it to its agent, task and allowlist, by where the connection arrives, never by what the request says: each run has a listener of its own (on Linux a socket mounted into that run's sandbox alone; on macOS a loopback port that only that run's profile may reach), and a credential made for that run, which must match the listener it arrives on. Each run owns every connection opened under it, both ends of each CONNECT tunnel and each forwarded request. When the run is revoked (it ends, its task is cancelled, its agent is removed or changed, or its allowlist changes), the proxy closes its listener and every one of those connections at once, and no tunnel outlives the run's deadline. The proxy resolves each name itself, once, checks every address against the allowlist and the deny list, and dials the address it checked, never the name again, so a second answer to the same name (DNS rebinding) can't swap another address in; it checks the address of the socket it actually connected as well. Behind an upstream proxy it sends that upstream the checked address, not the name. TLS stays end to end, so the CLI still checks the certificate against the name. |
-| RT-LVL-8 | At `os` and `vm`, the agent's profile is four parts, each with its own rule, so that one task can neither change what the next runs with nor leave it anything to read. **Configuration** (settings, instruction files, skills, MCP servers, hooks, plugins) is written only by the node, at `agent add` and `agent set`, and is read-only to every run, read-only or not. **Credentials** are kept by the node apart from the profile, the agent's directory and the task state. Where the agent is promised that it can't read its sign-in, the node's provider relay holds that sign-in outside the sandbox and adds it to the requests to the model provider, and no credential is inside; without the relay, the CLI's sign-in is in the sandbox, readable by the agent, and nothing promises otherwise, so the level requires that sign-in to be the agent's own, revocable without touching any other, and scoped to what the agent needs, and the docs say that the agent can read it. A sign-in the CLI refreshes inside comes from untrusted task state, so the node copies it back to its store only when all of these hold: it is a regular file, opened without following links and within a size limit; it parses as that runtime's sign-in with no other fields; it belongs to the same account as the stored sign-in, as the provider confirms, not as the file says: the node asks the provider's account endpoint with the new sign-in, from outside the sandbox, or checks a claim the provider signed against the provider's published keys, and a sign-in it can't confirm this way isn't copied back; and it replaces the stored one atomically (written to a new file with the store's permissions, synced, then renamed over it). Otherwise the stored sign-in stays, and the agent signs in again when it expires. **Task state** (the CLI's sessions, caches and temporary files) is a copy made for each task from the configuration, kept for its answer turns and resumed sessions, and deleted when the task ends. **Retained session data** is only what the runtime names as needed to continue that task later: kept for that task alone, until a set expiry, and never readable by another task. A writable agent's directory persists between tasks by design; the level doesn't keep tasks apart there. |
+| RT-LVL-8 | At `os` and `vm`, the agent's profile is four parts, each with its own rule, so that one task can neither change what the next runs with nor leave it anything to read. **Configuration** (settings, instruction files, skills, MCP servers, hooks, plugins) is written only by the node, at `agent add` and `agent set`, and is read-only to every run, read-only or not. **Credentials** are kept by the node apart from the profile, the agent's directory and the task state. Where the agent is promised that it can't read its sign-in, the node's provider relay holds that sign-in outside the sandbox and adds it to the requests to the model provider, and no credential is inside; without the relay, the CLI's sign-in is in the sandbox, readable by the agent, and nothing promises otherwise, so the level requires that sign-in to be the agent's own, revocable without touching any other, and scoped to what the agent needs, and the docs say that the agent can read it. Only the node renews a sign-in: a run, and a check of the CLI, get a sign-in that can't renew itself (no refresh token), so nothing in the sandbox can renew it or spend it, and nothing a run writes is copied back to the store. Where a sign-in would expire during a run, the node renews it first, outside the sandbox, by asking the provider itself over TLS; it keeps the renewal only when the provider issued it for the same account, and replaces the stored one atomically (written to a new file with the store's permissions, synced, renamed over it, and the folder synced). The owner's new sign-in never goes into the store directly: it is written beside it and the node takes it in, under the same lock as its renewals and its copies for runs, so a sign-in of the owner's always wins over a renewal under way, and over its failure. A sign-in it can't renew stays as it is, and the agent signs in again when it expires. **Task state** (the CLI's sessions, caches and temporary files) is a copy made for each task from the configuration, kept for its answer turns and resumed sessions, and deleted when the task ends. **Retained session data** is only what the runtime names as needed to continue that task later: kept for that task alone, until a set expiry, and never readable by another task. A writable agent's directory persists between tasks by design; the level doesn't keep tasks apart there. |
 
 ## Versions
 
@@ -186,28 +186,29 @@ these rules: Yes in the status table. Partly is not enough, since these
 rules keep what strangers write from reaching what you have, and a part met
 is a way in. The code keeps
 one record of the rules each runtime meets (`runtimeRules` in
-`internal/node/runtime_rules.go`) and of the rules each feature needs
-(`channelRules`), and turns a feature on from them, never from a runtime's
-name. A test (`internal/node/standard_test.go`) checks that record against
+`internal/node/runtime_rules.go`, and `platformRules` for the level rules on
+each system) and of the rules each feature needs (`channelRules`), and turns a
+feature on from them, never from a runtime's name. A test (`internal/node/standard_test.go`) checks that record against
 the status table, and the lists below against the code. A runtime that
 comes to meet a feature's rules gets the feature by updating its row and
 its entry, with nothing else to change.
 
 Channel events, such as a GitHub pull request or comment or a Slack mention, are written by people outside your network, and the agent's answer is posted without anyone reading it first, so anything the agent can read may end up in it. The node gives them only to an agent with `-owner-config=false -network=false`, on a runtime that meets each channel's list below, which holds the read-only runs the node gives them, as RT-CFG-6 and RT-CFG-7 ask: the agent can't change anything or run code on your machine, reads only its own directory with none of your sign-ins, tools or MCP servers, and reaches no other agent and nothing on your machine or network.
 
-Channel tasks need enforced read-only execution and whole-process isolation
-(`os` or `vm`) on every runtime and platform that takes them. The level rules
-join the lists below in the same change that lets the node meet them, together
-with a status column for each platform and the node's check of it, so that no
-runtime loses its channels before one can meet them.
+Channel tasks also need enforced read-only execution and whole-process
+isolation: the agent runs at `os` or `vm`, and its runtime meets the level
+rules in each channel's list on the system the node runs on, as the status by
+platform says. On a system where it doesn't, the agent takes no channel's
+events there. An agent at `none` takes none anywhere.
 
-- **Slack events.** RT-CFG-5, RT-CFG-6 and RT-CFG-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
-- **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8 and RT-NET-5. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
+- **Slack events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-LVL-1, RT-LVL-2, RT-LVL-3, RT-LVL-4, RT-LVL-5 and RT-LVL-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
+- **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8, RT-NET-5, RT-LVL-1, RT-LVL-2, RT-LVL-3, RT-LVL-4, RT-LVL-5 and RT-LVL-7. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
 
 ## Status
 
-Where each runtime stands. Update this table in the pull request that changes
-it.
+Where each runtime stands on the rules other than the isolation levels, which
+the status by platform gives. Update these tables in the pull request that
+changes them.
 
 | ID | codex | claude | agy | opencode | grok | acp |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -227,14 +228,6 @@ it.
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Partly: only with `-owner-config=false`, whose settings deny reads of the data folder | Not checked | Not checked | Up to the agent |
-| RT-LVL-1 | No: on macOS `os` is refused until Codex is checked inside the node's sandbox | No | No | No | No | No |
-| RT-LVL-2 | No | No | No | No | No: Grok Build 2 hands headless turns to a background service started outside the run | Up to the agent |
-| RT-LVL-3 | No | No | No | No | No | Up to the agent |
-| RT-LVL-4 | Partly: Codex keeps the core environment at every level | No | No | No | No | Up to the agent |
-| RT-LVL-5 | No | No | No | No | No | Up to the agent |
-| RT-LVL-6 | No | No | No | No | No | No |
-| RT-LVL-7 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
-| RT-LVL-8 | No | No | No | No | No | No |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |
@@ -257,3 +250,21 @@ definition that asks for read-only runs with the owner's configuration is only
 passed on to the CLI: Codex then runs its read-only sandbox, which reads the
 whole disk, with the owner's web search and MCP servers, so such a run meets
 neither rule.
+
+## Status by platform
+
+The isolation levels are held by the node's sandbox, which differs from one
+system to another, so where each runtime stands on the RT-LVL rules is given
+for each platform. RT-LVL-1 is met by refusing a level the node can't hold as
+well as by holding it.
+
+| ID | codex Linux | codex macOS | claude Linux | claude macOS | agy Linux | agy macOS | opencode Linux | opencode macOS | grok Linux | grok macOS | acp Linux | acp macOS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| RT-LVL-1 | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| RT-LVL-2 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused; Grok Build 2 hands headless turns to a background service started outside the run | No: `os` is refused; Grok Build 2 hands headless turns to a background service started outside the run | No: `os` is refused | No: `os` is refused |
+| RT-LVL-3 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-4 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-5 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-6 | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused | No: `vm` is refused |
+| RT-LVL-7 | Yes | Yes | Yes | Yes | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |
+| RT-LVL-8 | Partly: the sign-in is kept in the profile, not apart from it; each turn gets the node's copy of it without its refresh token, which the node renews outside the sandbox when the access token would expire during the turn; nothing a run writes is copied back | Partly: the sign-in is kept in the profile, not apart from it; each turn gets the node's copy of it without its refresh token, which the node renews outside the sandbox when the access token would expire during the turn; nothing a run writes is copied back; the commands Codex runs share the node's sandbox with it and can read the access token | Partly: a task's state starts as a copy of the profile's settings, which the run can change for that task's later turns; the sign-in is a long-lived token the node keeps apart from the profile and gives each run, which never refreshes it | Partly: a task's state starts as a copy of the profile's settings, which the run can change for that task's later turns; the sign-in is a long-lived token the node keeps apart from the profile and gives each run, which never refreshes it | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused | No: `os` is refused |

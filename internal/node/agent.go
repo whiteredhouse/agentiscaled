@@ -134,6 +134,11 @@ type taskRequest struct {
 	// is the repository's copy it names: one whose instruction files and
 	// skills came with the pull request, so the run loads none of them.
 	GitHub *githubAccess
+	// Sandbox, if set, is the run's sandbox (an agent at -isolation os):
+	// the runtime starts its CLI only through it, gives the CLI the
+	// node's servers at the addresses it gives, and keeps the CLI's state
+	// in the task's state it names.
+	Sandbox *runSandbox
 }
 
 func (r taskRequest) progress(line string) {
@@ -171,6 +176,10 @@ type agentPolicy struct {
 	// (-agent-owner-config). Without it the agent has its own, in the node's
 	// data directory, and signs in on its own.
 	OwnerConfig bool
+	// checks says how the node checks the agent's CLI, for the start or
+	// command that made it (agentConfig.checkedPolicy); nil checks
+	// nothing.
+	checks *agentChecks
 }
 
 // agentStateDir is the node's state for one hosted service, by its key
@@ -229,7 +238,7 @@ var runtimes = map[string]struct {
 	// configuration of the runtime (env).
 	signedIn    func(command, profileDir string, policy agentPolicy, env ownerSettings) bool
 	envSignedIn func(policy agentPolicy) bool
-	login       func(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string)
+	login       func(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string, error)
 	// ownerEnv names the variables that locate the owner's configuration
 	// of the runtime. `up` keeps their values for the background service,
 	// which starts without the owner's shell, so that with
@@ -314,11 +323,19 @@ func (s ownerSettings) shown() string {
 
 // probe runs path with args, such as --version, as a runtime checks its
 // CLI, with the agent's configuration env, which a command that wraps the
-// CLI may read, and gives its output.
-func probe(env ownerSettings, path string, args ...string) ([]byte, error) {
+// CLI may read, and gives its output, as the agent's policy says
+// (sandboxedProbe).
+func probe(env ownerSettings, policy agentPolicy, path string, args ...string) ([]byte, error) {
 	cmd := exec.Command(path, args...)
 	cmd.Env = env.environ(os.Environ())
-	return cmd.Output()
+	// An os agent's CLI is checked in its sandbox, with the profile it
+	// runs with (sandboxedProbe).
+	output, done, err := sandboxedProbe(context.Background(), policy, cmd)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return output()
 }
 
 // agentOwnerEnv is what `up` keeps of the runtime's ownerEnv: each variable
@@ -382,6 +399,14 @@ type agentService struct {
 	// github serves trigger tasks' GitHub reads, which a task the node's
 	// trigger inbox sent claims (caller.TriggerGrantMetadataKey).
 	github *githubGrants
+	// isolation, for an agent at -isolation os, makes each run's
+	// sandbox.
+	isolation *agentIsolation
+	// unavailable, when set, is why the node couldn't start the agent
+	// (unavailableAgent): it ran no process of the agent's CLI, every
+	// turn fails with it before its prompt, and every list shows the
+	// agent unavailable with it.
+	unavailable error
 
 	mu      sync.Mutex
 	current *agentRun
@@ -801,7 +826,17 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			req.GitHub, dir = run.github, run.github.Dir
 		}
 		go func() {
+			// An agent at os runs in a sandbox made for this run, or not
+			// at all.
+			sb, err := s.sandboxFor(runCtx, dir, &req)
+			if err != nil {
+				release()
+				done <- runOutcome{turnResult{}, err}
+				return
+			}
+			req.Sandbox = sb
 			out, err := s.rt.Run(runCtx, dir, req)
+			sb.close()
 			release()
 			done <- runOutcome{out, err}
 		}()
@@ -958,6 +993,12 @@ func (s *agentService) shutdown() {
 		s.queueWaitEndLocked(id, a2a.TaskStateCanceled,
 			"cancelled: the agent was stopped while the task waited for an answer", "cancelled")
 		s.network.forget(id)
+		// Its state goes with it, as at any other end of a wait
+		// (endWaitLocked): the agent may next be removed or change its
+		// level, and nothing would remove it then.
+		if s.isolation != nil {
+			s.isolation.endTask(id)
+		}
 	}
 	ends := slices.Collect(maps.Values(s.ending))
 	updates := s.updates
@@ -988,6 +1029,9 @@ func (s *agentService) endTaskLocked(id a2a.TaskID) {
 	s.removeWaitLocked(id)
 	s.release(id)
 	s.network.forget(id)
+	if s.isolation != nil {
+		s.isolation.endTask(id)
+	}
 }
 
 func (s *agentService) removeWaitLocked(id a2a.TaskID) {
@@ -1010,6 +1054,9 @@ func (s *agentService) endWaitLocked(id a2a.TaskID, state a2a.TaskState, text, t
 	}
 	s.release(id)
 	s.network.forget(id)
+	if s.isolation != nil {
+		s.isolation.endTask(id)
+	}
 	go s.publishEnd(s.life, s.updates, end)
 }
 
@@ -1256,8 +1303,12 @@ func (s *agentService) fenceLocked(sender string, execCtx *a2asrv.ExecutorContex
 // list` shows it.
 type agentActivity struct {
 	Name string `json:"name"`
-	// State is busy while a turn of a task runs and idle otherwise.
+	// State is busy while a turn of a task runs, unavailable for an
+	// agent the node couldn't start, and idle otherwise.
 	State string `json:"state"`
+	// Unavailable, for an unavailable agent, is why: one line, at most
+	// caller.MaxUnavailableBytes.
+	Unavailable string `json:"unavailable,omitempty"`
 	// Since is when the running turn began.
 	Since *time.Time `json:"since,omitempty"`
 	// Waiting counts the tasks whose agent asked the caller a question and
@@ -1286,9 +1337,20 @@ type agentActivity struct {
 }
 
 const (
-	activityIdle = "idle"
-	activityBusy = "busy"
+	activityIdle        = "idle"
+	activityBusy        = "busy"
+	activityUnavailable = "unavailable"
 )
+
+// unavailableText is why, as lists and the network see it: one line,
+// with the home folder shown as ~ (caller.UnavailableText).
+func unavailableText(why error) string {
+	text := why.Error()
+	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
+		text = strings.ReplaceAll(text, home, "~")
+	}
+	return caller.UnavailableText(text)
+}
 
 // activity says what the agent is doing now.
 func (s *agentService) activity() agentActivity {
@@ -1328,6 +1390,11 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
 	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.triggers}
+	if s.unavailable != nil {
+		a.State = activityUnavailable
+		a.Unavailable = unavailableText(s.unavailable)
+		a.Triggers = nil
+	}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1347,7 +1414,7 @@ func (s *agentService) activityLocked(now time.Time) agentActivity {
 	// What callers see of the drain says whether work is left, so that
 	// every list tells draining from drained as agent list does.
 	if a.Drain != nil {
-		a.Drain.Drained = a.State == activityIdle && a.Waiting == 0
+		a.Drain.Drained = a.State != activityBusy && a.Waiting == 0
 	}
 	return a
 }
@@ -1356,8 +1423,12 @@ func (s *agentService) activityLocked(now time.Time) agentActivity {
 // which the owner's console shows. It carries no task content.
 func (a agentActivity) serviceStatus() *api.ServiceStatus {
 	st := &api.ServiceStatus{State: api.ServiceState_SERVICE_STATE_IDLE, InputRequired: uint32(a.Waiting)}
-	if a.State == activityBusy {
+	switch a.State {
+	case activityBusy:
 		st.State = api.ServiceState_SERVICE_STATE_BUSY
+	case activityUnavailable:
+		// Not ready for work: the service metadata says why.
+		st.State = api.ServiceState_SERVICE_STATE_UNSPECIFIED
 	}
 	if a.Since != nil {
 		st.Since = timestamppb.New(*a.Since)
@@ -1398,6 +1469,9 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	}
 	if a.Drain != nil {
 		md[caller.DrainMetadataKey] = a.Drain.Metadata()
+	}
+	if a.State == activityUnavailable {
+		md[caller.UnavailableMetadataKey] = caller.UnavailableText(a.Unavailable)
 	}
 	room := api.MaxServiceMetadataBytes - len(caller.SkillsMetadataKey)
 	for k, v := range md {

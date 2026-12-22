@@ -19,7 +19,7 @@ import (
 
 // agentSetFlags are the flags of `agent set` that change a setting, as
 // opposed to those that say how (-data-dir, -force, -y).
-var agentSetFlags = []string{"name", "runtime", "acp", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network"}
+var agentSetFlags = []string{"name", "runtime", "acp", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network", "isolation"}
 
 // runAgentSet is `agent set`: it changes the settings of an agent this
 // machine offers that it is given, and keeps the rest, the agent's state
@@ -41,6 +41,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime, as this shell finds it (such as CODEX_HOME); =false uses an isolated configuration in the node's data directory")
 	network := fs.Bool("network", true, networkFlagUsage("-owner-config"))
+	isolation := fs.String("isolation", "", isolationFlagUsage("-owner-config"))
 	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the change cancels")
 	assumeYes := fs.Bool("y", false, "Ask nothing, such as to sign a new runtime in")
 	fs.Usage = func() {
@@ -191,6 +192,12 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if set["network"] {
 		a.NoNetwork = !*network
 	}
+	if set["isolation"] {
+		if err := checkIsolationLevel("-isolation", *isolation); err != nil {
+			return err
+		}
+		a.Isolation = *isolation
+	}
 	ownerConfigChanged := p.OwnerConfig != old.policy().OwnerConfig
 	// -owner-config, given at all, takes the owner's configuration as this
 	// shell finds it, as `agent add` does; otherwise the saved one stays.
@@ -233,11 +240,13 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if now, err := loadSettings(dataAbs); err != nil || !reflect.DeepEqual(now.Agents, s.Agents) {
 		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
 	}
-	// A new runtime, or the agent's own configuration in place of the
-	// owner's, may need a sign-in, which a terminal can take now.
-	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged) {
+	// A new runtime, the agent's own configuration in place of the
+	// owner's, or a new level (an os agent may sign in another way) may
+	// need a sign-in, which a terminal can take now.
+	isolationChanged := a.isolation() != old.isolation()
+	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged || isolationChanged) {
 		ask := &wizard{in: bufio.NewReader(os.Stdin), out: out}
-		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
+		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), isolation: a.Isolation, id: key}
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
 		}
@@ -257,7 +266,10 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	if defPath != "" {
-		next.agents[slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == key })].Definition = definitionCopy(dataAbs, key, defPath)
+		i := slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == key })
+		if next.agents[i].Definition, err = definitionCopyOf(dataAbs, key, defPath); err != nil {
+			return err
+		}
 	}
 	if err := agentsTogether(next.agents, dataAbs); err != nil {
 		return err

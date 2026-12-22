@@ -768,6 +768,82 @@ its trusted `definition.md` or `definition.toml` in
 `<data-dir>/agents/<service-key>/` before starting it. Services named through
 `agent add` keep their existing definition and delivery-history paths.
 
+### Isolation levels
+
+`agent add` and `agent set` take `-isolation none|os|vm`, which says what holds
+the agent's runs apart from the rest of your machine:
+
+- `none` runs the agent's CLI as you would run it, held only by its own
+  settings and sandbox. It is the default for an agent with your
+  configuration.
+- `os` runs the agent's whole CLI, and everything it starts (its commands,
+  MCP servers and hooks), in a sandbox the node makes for each run. The run
+  reads its directory read-only and the system files its tools need, and
+  nothing else of your home folder; it writes only a temporary folder and its
+  task's copy of the agent's profile, which the node deletes when the task
+  ends; and it reaches the network only through the node's proxy, which lets
+  it reach its model provider and the node's servers for that run. It needs
+  `-owner-config=false`, and it is the default with it. The node checks the
+  CLI's version and sign-in in the same sandbox.
+- `vm` runs the agent in a microVM of its own. The node refuses it where it
+  can't start one.
+
+The node holds an agent at `os` only where it can: `agent add` refuses the
+level otherwise and says what to change, and an agent saved earlier fails
+each task before its prompt with the same message, while the node's other
+agents keep running. The [runtime standard's status by
+platform](runtime-standard.md#status-by-platform) says which runtimes the node
+holds at `os` on which systems; for the others, choose `-isolation none`:
+
+```
+agentiscaled agent set reviewer -isolation none
+```
+
+For an agent given on the node's command line (`agentiscaled -agent codex`), the
+flag is `-agent-isolation`.
+
+On Linux the sandbox is bubblewrap with Landlock and seccomp, so install the
+`bubblewrap` package (the agentiscaled packages recommend it). Where AppArmor
+refuses user namespaces to programs without a profile, as on Ubuntu 24.04,
+the agentiscaled packages install a profile that lets `/usr/bin/bwrap` make
+them; with the binary install, add the same profile from
+[packaging/linux/agentiscale-bwrap](../packaging/linux/agentiscale-bwrap) to
+`/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. On macOS the
+sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
+start a sandbox of its own inside it, so the node runs Codex with its own
+sandbox off and holds Codex's commands in the run's.
+
+The CLI's sign-in is in the sandbox at `os`, so the agent can read it: give
+the agent a sign-in of its own that you can revoke apart from yours. Each task
+starts from the agent's sign-in, so a sign-in that one task's run refreshes
+must not leave the next with a spent one:
+
+- Claude Code signs in at `os` with a long-lived token of its own, never with
+  `claude auth login`: `agent add` runs `claude setup-token` and asks you to
+  paste the token it prints. The node keeps the token next to the agent's
+  profile, readable only by you, and gives it to each run, which never
+  refreshes it. To sign the agent in again, run `claude setup-token` and save
+  the token as the file the node's error names.
+- Codex keeps its sign-in in the agent's `auth.json`, which only the node
+  writes. When you sign the agent in, `codex login` writes to the agent's
+  `sign-in` folder next to its profile, and the node takes that sign-in in at
+  the agent's next check or turn; a sign-in of yours always replaces the one
+  the node holds, even one it is renewing at that moment, and a turn whose
+  renewal failed meanwhile runs with yours. Each run gets a copy
+  without the refresh token, so it can use the sign-in but never renew it;
+  before a run whose access token would expire, the node renews the sign-in
+  itself from OpenAI, outside the sandbox, and keeps it only for the same
+  account. Nothing a run writes goes back. An API key's sign-in never renews.
+
+An agent the node can't start, such as one it can't hold at its level here
+or whose CLI is gone, runs nothing of its CLI. It stays on the network as
+unavailable: `agent list` and `network agent list` show it so, with why,
+and each task sent to it fails with that reason until the node starts it.
+
+Channel events go only to agents at `os` or `vm`
+([Features that need rules](runtime-standard.md#features-that-need-rules)):
+an agent at `none` takes none. `agent list` shows each agent's level.
+
 ### Give an agent a subagent's role
 
 A project's subagent definitions, Claude Code's `.claude/agents/<name>.md`,
@@ -789,11 +865,13 @@ the project the file is in (`~/work/my-project`); `-name`, `-description` and
 `codex exec`.
 
 `agent add` copies the file into the agent's own state in the node's data
-directory (`<data-dir>/agents/<service-key>/definition.md` or `.toml`), which the
-agent's directory may not overlap, so no task can change the agent's role and
-no edit, branch switch or delete in the project changes it unseen. The node
-runs the agent with that copy, and `agent list` shows its path. To take a
-changed file, run `agent set <name> -definition <file>`. `agent remove`,
+directory (`<data-dir>/agents/<service-key>/definition-<hash>.md` or `.toml`,
+named by its content), which the agent's directory may not overlap, so no task
+can change the agent's role and no edit, branch switch or delete in the project
+changes it unseen. The node runs the agent with that copy, and `agent list -wide`
+shows its path. To take a changed file, run `agent set <name> -definition <file>`:
+the new copy goes beside the old one, and the agent changes to it as the node's
+settings are saved, never halfway. `agent remove`,
 `agent set <name> -definition=`, or `agent add -replace` of the same name
 without `-definition`, deletes the copy.
 

@@ -134,22 +134,24 @@ func agySignedIn(command, profileDir string, policy agentPolicy, _ ownerSettings
 
 // agyLogin is `agy login`, agy's own sign-in flow, for the agent's own agy
 // configuration, whose HOME it creates first; with the owner's
-// configuration, the owner's own.
-func agyLogin(ctx context.Context, command, profileDir string, policy agentPolicy, _ ownerSettings) (*exec.Cmd, string) {
+// configuration, the owner's own. Where that HOME can't be made, the error
+// says so and nothing runs.
+func agyLogin(ctx context.Context, command, profileDir string, policy agentPolicy, _ ownerSettings) (*exec.Cmd, string, error) {
 	if policy.OwnerConfig {
-		return exec.CommandContext(ctx, command, "login"), shellQuote(command) + " login"
+		return exec.CommandContext(ctx, command, "login"), shellQuote(command) + " login", nil
 	}
 	home, err := agyHome(profileDir)
-	if err == nil {
-		err = os.MkdirAll(home, 0o700)
-	}
 	if err != nil {
-		home = filepath.Join(profileDir, "home")
+		return nil, "", err
+	}
+	shown := "HOME=" + shellQuote(home) + " " + agyFileTokenEnv + "=1 " + shellQuote(command) + " login"
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return nil, shown, fmt.Errorf("the folder for the agent's agy sign-in: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, command, "login")
 	cmd.Env = agyLoginEnv(os.Environ(), home)
 	cmd.Dir = home
-	return cmd, "HOME=" + shellQuote(home) + " " + agyFileTokenEnv + "=1 " + shellQuote(command) + " login"
+	return cmd, shown, nil
 }
 
 // agyLoginEnv is agyEnv with what the sign-in needs to open the owner's
@@ -225,7 +227,10 @@ func newAgyRuntime(command, profileDir string, policy agentPolicy, _ ownerSettin
 			return nil, fmt.Errorf("agy %s has no login command, which -owner-config=false needs to sign the agent in apart from you: update it with\n  %s update", version, path)
 		}
 		if !agySignedIn(path, profileDir, policy, nil) {
-			_, shown := agyLogin(context.Background(), path, profileDir, policy, nil)
+			_, shown, err := agyLogin(context.Background(), path, profileDir, policy, nil)
+			if err != nil {
+				return nil, err
+			}
 			return nil, fmt.Errorf("the agent's agy is not signed in. With -owner-config=false it signs in apart from your own agy, so that a remote request cannot reach your agy settings, skills, plugins or MCP servers: run\n  %s", shown)
 		}
 	}

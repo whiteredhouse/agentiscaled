@@ -1,0 +1,11 @@
+# Lets bubblewrap make the user namespaces the node's sandbox runs agents
+# in, where AppArmor refuses them to programs without a profile (Ubuntu
+# 23.10 and later). The agentiscaled package installs it only on such a
+# system.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile agentiscale-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/agentiscale-bwrap>
+}

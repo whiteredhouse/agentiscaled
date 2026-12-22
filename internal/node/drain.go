@@ -59,27 +59,11 @@ func loadDrain(path string) *drainMark {
 
 // saveDrain writes an agent's drain where the node reads it.
 func saveDrain(dataDir, name string, d drainMark) error {
-	dir := agentStateDir(dataDir, name)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	b, err := json.Marshal(drainFile{Reason: d.Reason, Since: d.Since, By: d.By})
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".drain-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp.Name(), drainPath(dataDir, name)); err != nil {
+	if err := replaceFileMaking(drainPath(dataDir, name), append(b, '\n')); err != nil {
 		return fmt.Errorf("save the drain: %w", err)
 	}
 	return nil
@@ -87,9 +71,12 @@ func saveDrain(dataDir, name string, d drainMark) error {
 
 // removeDrain lifts an agent's drain; it reports whether there was one.
 func removeDrain(dataDir, name string) (bool, error) {
-	err := os.Remove(drainPath(dataDir, name))
-	if errors.Is(err, fs.ErrNotExist) {
+	path := drainPath(dataDir, name)
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
-	return err == nil, err
+	if err := durableRemove(path); err != nil {
+		return false, err
+	}
+	return true, nil
 }
