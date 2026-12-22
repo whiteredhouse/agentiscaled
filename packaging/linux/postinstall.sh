@@ -9,21 +9,23 @@ set -e
 profile=/usr/share/agentiscaled/apparmor/agentiscale-bwrap
 target=/etc/apparmor.d/agentiscale-bwrap
 
-# attached writes what file $1's profiles are attached to, each as a regular
-# expression of its paths: AppArmor's patterns, as /{usr/,}bin/bwrap. Only a
-# header at the start of a line counts: an indented one is a child profile,
-# for the program of the profile it is in alone.
+# attached writes which paths file $1's profiles take as closely as one path
+# alone, each as a regular expression: AppArmor's patterns, as
+# /{usr/,}bin/bwrap. Of the profiles whose pattern matches a program AppArmor
+# applies the one that matches more of its path before a wildcard, so one with
+# a wildcard, unless at its end, gives way to the node's: here a wildcard
+# matches nothing. Only a header at the start of a line counts: an indented one
+# is a child profile, for the program of the profile it is in alone.
 attached() {
   sed -nE \
     -e 's/^(profile[[:space:]]+(("[^"]*"|[^[:space:]"]+)[[:space:]]+)?)?"?([/@][^[:space:]"#]*)"?([[:space:]][^#]*)?[[:space:]]\{[[:space:]]*(#.*)?$/\4/p' "$1" | sed -E \
     -e 's/@\{bin\}/\/{,usr\/}{,s}bin/g' \
-    -e 's/[.+()|^$]/\\&/g' \
-    -e 's/\{/(/g' -e 's/\}/)/g' -e 's/,/|/g' \
-    -e 's/\?/[^\/]/g' -e 's/\*\*/<any>/g' -e 's/\*/[^\/]*/g' -e 's/<any>/.*/g'
+    -e 's/\*+$//' -e 's/[.+*()|^$]/\\&/g' \
+    -e 's/\{/(/g' -e 's/\}/)/g' -e 's/,/|/g' -e 's/\?/[^\/]/g'
 }
 
-# has_profile says whether another profile that AppArmor loads is for
-# /usr/bin/bwrap, the program the node's is for. As apparmor_parser does, it
+# has_profile says whether another profile that AppArmor loads would clash with
+# the node's, for /usr/bin/bwrap, or stand in for it. As apparmor_parser does, it
 # passes over disabled profiles and what packages and editors leave behind.
 # bwrapProfiles in internal/sandbox reads them alike.
 has_profile() {
@@ -45,14 +47,30 @@ has_profile() {
   return 1
 }
 
+# unload takes the node's profile out of the kernel, and fails unless it is
+# known to be out. One that was never loaded is.
+unload() {
+  removed=no
+  if command -v apparmor_parser >/dev/null 2>&1 && apparmor_parser -R "$target" 2>/dev/null; then
+    removed=yes
+  fi
+  if loaded=$(cat /sys/kernel/security/apparmor/profiles 2>/dev/null); then
+    case "$loaded" in *"agentiscale-bwrap ("*) return 1 ;; *) return 0 ;; esac
+  fi
+  [ "$removed" = yes ]
+}
+
 if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] && [ -f "$profile" ]; then
   if has_profile; then
-    # Ours may be there from before the system had its own.
+    # Ours may be there from before the system had its own. Its file stays
+    # while it is loaded: it is what unloads it, and what the node's message
+    # about the clash goes by.
     if [ -f "$target" ]; then
-      if command -v apparmor_parser >/dev/null 2>&1; then
-        apparmor_parser -R "$target" 2>/dev/null || true
+      if unload; then
+        rm -f "$target"
+      else
+        echo "agentiscaled: could not unload $target, which clashes with the system's AppArmor profile for bubblewrap and stops it for every program; run 'sudo apparmor_parser -R $target && sudo rm $target'" >&2
       fi
-      rm -f "$target"
     fi
     exit 0
   fi

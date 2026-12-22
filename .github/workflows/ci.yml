@@ -267,6 +267,7 @@ jobs:
             sudo apparmor_parser -r /etc/apparmor.d/agentiscale-bwrap
             sudo sh packaging/linux/postinstall.sh configure
             [ ! -e /etc/apparmor.d/agentiscale-bwrap ]
+            if sudo grep '^agentiscale-bwrap (' /sys/kernel/security/apparmor/profiles; then exit 1; fi
           else
             sudo sh packaging/linux/postinstall.sh configure
           fi

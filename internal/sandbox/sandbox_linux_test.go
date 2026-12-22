@@ -245,6 +245,71 @@ func TestNestedInnerBubblewrap(t *testing.T) {
 
 func unsafePointer(b []byte) unsafe.Pointer { return unsafe.Pointer(&b[0]) }
 
+// TestPackageUnloadsItsProfile: the package's scripts say so when the node's
+// profile stays loaded, and an install next to the system's then keeps the
+// file that unloads it.
+func TestPackageUnloadsItsProfile(t *testing.T) {
+	const ours = "agentiscale-bwrap (unconfined)\n"
+	for _, tc := range []struct {
+		name   string
+		parser string // apparmor_parser, "" for none
+		loaded string // the kernel's list before, "-" for one that can't be read
+		out    bool   // known to be unloaded
+	}{
+		{"unloaded", ": > loaded", "bwrap (unconfined)\n" + ours, true},
+		{"never loaded", "exit 254", "bwrap (unconfined)\n", true},
+		{"refused", "exit 1", ours, false},
+		{"still there", "exit 0", ours, false},
+		{"no parser", "", ours, false},
+		{"unloaded, no list", "exit 0", "-", true},
+		{"refused, no list", "exit 1", "-", false},
+	} {
+		for _, script := range []string{"postinstall.sh", "postremove.sh"} {
+			root := t.TempDir()
+			target := filepath.Join(root, "apparmor.d", "agentiscale-bwrap")
+			for path, text := range map[string]string{
+				target: "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n",
+				filepath.Join(root, "apparmor.d", "bwrap-userns-restrict"): "profile bwrap /usr/bin/bwrap {\n}\n",
+				filepath.Join(root, "profile"):                             "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n",
+				filepath.Join(root, "restricted"):                          "1\n",
+				filepath.Join(root, "loaded"):                              tc.loaded,
+				filepath.Join(root, "bin", "apparmor_parser"):              "#!/bin/sh\n" + tc.parser + "\n",
+			} {
+				if path == filepath.Join(root, "loaded") && text == "-" || filepath.Base(path) == "apparmor_parser" && tc.parser == "" {
+					continue
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			text, err := os.ReadFile("../../packaging/linux/" + script)
+			if err != nil {
+				t.Fatal(err)
+			}
+			here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
+				"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
+				"/sys/kernel/security/apparmor/profiles", "loaded", "/etc/apparmor.d", "apparmor.d").Replace(string(text))
+			cmd := exec.Command("sh", "-c", here)
+			cmd.Dir = root
+			cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s, %s: %v\n%s", tc.name, script, err, out)
+			}
+			if said := strings.Contains(string(out), "could not unload"); said == tc.out {
+				t.Errorf("%s, %s: it says %q", tc.name, script, out)
+			}
+			_, err = os.Stat(target)
+			if kept := err == nil; kept != (!tc.out && script == "postinstall.sh") {
+				t.Errorf("%s, %s: the file is kept: %v", tc.name, script, kept)
+			}
+		}
+	}
+}
+
 // TestBwrapRefused: only bubblewrap's own word that the system refuses it
 // counts as a refusal, not a trial that fails some other way.
 func TestBwrapRefused(t *testing.T) {
@@ -1045,7 +1110,10 @@ func TestPackageKeepsOneProfile(t *testing.T) {
 		{"by a quoted path", map[string]string{"bwrap": "profile bwrap \"/usr/bin/bwrap\" {\n}\n"}, true},
 		{"by a variable", map[string]string{"bwrap": "profile bwrap @{bin}/bwrap {\n}\n"}, true},
 		{"by a pattern", map[string]string{"bwrap": "profile bwrap /{usr/,}bin/bwrap flags=(complain) { # ours\n}\n"}, true},
-		{"by a wildcard", map[string]string{"bwrap": "\"/usr/**/bw?ap\" {\n}\n"}, true},
+		{"by a pattern as close", map[string]string{"bwrap": "\"/usr/bin/bw?ap*\" {\n}\n"}, true},
+		{"by wildcards", map[string]string{"any": "profile a /usr/bin/* {\n}\nprofile b /usr/**/bwrap {\n}\n/** {\n}\nprofile c @{bin}/bw* {\n}\n"}, false},
+		{"by its path or a wildcard", map[string]string{"bwrap": "/usr/{bin/bwrap,lib/*} {\n}\n"}, true},
+		{"by a wildcard and its path", map[string]string{"any": "profile a /usr/bin/* {\n}\n", "bwrap-userns-restrict": ubuntus}, true},
 		{"by a quoted name", map[string]string{"bwrap": "profile \"my bwrap\" /usr/bin/bwrap {\n}\n"}, true},
 		{"second in its file", map[string]string{"both": "profile a /usr/bin/a {\n}\n" + ubuntus}, true},
 		{"for another bubblewrap", map[string]string{"local-bwrap": "profile bwrap /usr/local/bin/bwrap {\n}\n"}, false},
@@ -1090,11 +1158,12 @@ func TestPackageKeepsOneProfile(t *testing.T) {
 			put(filepath.Join(root, "restricted"), "1\n")
 			put(filepath.Join(root, "profile"), "profile agentiscale-bwrap /usr/bin/bwrap {\n}\n")
 			put(filepath.Join(root, "bin", "apparmor_parser"), "#!/bin/sh\n")
+			put(filepath.Join(root, "loaded"), "")
 			// Relative paths: root may have a space, which the script's own
 			// paths don't.
 			here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscale-bwrap", "profile",
 				"/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "restricted",
-				"/etc/apparmor.d", "apparmor.d").Replace(string(script))
+				"/sys/kernel/security/apparmor/profiles", "loaded", "/etc/apparmor.d", "apparmor.d").Replace(string(script))
 			cmd := exec.Command("sh", "-c", here)
 			cmd.Dir = root
 			cmd.Env = []string{"PATH=" + filepath.Join(root, "bin") + ":/usr/bin:/bin"}

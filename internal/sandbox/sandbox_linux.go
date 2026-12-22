@@ -286,9 +286,10 @@ const nodeProfile = "/etc/apparmor.d/agentiscale-bwrap"
 var profileHeader = regexp.MustCompile(`(?m)^(profile[ \t]+(("[^"\n]*"|[^\s"]+)[ \t]+)?)?"?([/@][^\s"#]*)"?([ \t][^#\n]*)?[ \t]\{[ \t]*(#.*)?$`)
 
 // attachedPath turns the pattern of paths a profile is attached to, as
-// /{usr/,}bin/bwrap, into a regular expression.
-var attachedPath = strings.NewReplacer("@{bin}", "/(|usr/)(|s)bin", "{", "(", "}", ")", ",", "|", "**", ".*", "*", "[^/]*", "?", "[^/]",
-	".", `\.`, "+", `\+`, "(", `\(`, ")", `\)`, "|", `\|`, "^", `\^`, "$", `\$`)
+// /{usr/,}bin/bwrap, into a regular expression, in which a wildcard matches
+// no path (bwrapProfiles).
+var attachedPath = strings.NewReplacer("@{bin}", "/(|usr/)(|s)bin", "{", "(", "}", ")", ",", "|", "?", "[^/]",
+	".", `\.`, "*", `\*`, "+", `\+`, "(", `\(`, ")", `\)`, "|", `\|`, "^", `\^`, "$", `\$`)
 
 // ignoredProfiles are the endings of the files in its folder that AppArmor
 // doesn't load: what packages and editors leave behind (apparmor_parser(8)).
@@ -296,8 +297,12 @@ var ignoredProfiles = []string{"~", ".orig", ".rej", ".pacsave", ".pacnew", ".rp
 	".dpkg-new", ".dpkg-old", ".dpkg-dist", ".dpkg-bak", ".dpkg-remove"}
 
 // bwrapProfiles are the files in dir, AppArmor's folder of profiles, that
-// it loads and that hold a profile for the bubblewrap at bwrap. has_profile
-// in packaging/linux/postinstall.sh reads them alike.
+// it loads and that hold a profile for the bubblewrap at bwrap, as close a
+// match as one for its path alone. Of the profiles whose pattern matches a
+// program AppArmor applies the one that matches more of its path before a
+// wildcard, and none where two match as much; so one with a wildcard, unless
+// at its end, gives way to the node's. has_profile in
+// packaging/linux/postinstall.sh reads them alike.
 func bwrapProfiles(dir, bwrap string) []string {
 	entries, _ := os.ReadDir(dir)
 	var found []string
@@ -317,7 +322,7 @@ func bwrapProfiles(dir, bwrap string) []string {
 			continue
 		}
 		for _, header := range profileHeader.FindAllSubmatch(text, -1) {
-			paths, err := regexp.Compile("^(?:" + attachedPath.Replace(string(header[4])) + ")$")
+			paths, err := regexp.Compile("^(?:" + attachedPath.Replace(strings.TrimRight(string(header[4]), "*")) + ")$")
 			if err == nil && paths.MatchString(bwrap) {
 				found = append(found, path)
 				break
