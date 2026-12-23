@@ -107,6 +107,15 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.ack(ctx, ev)
 		return
 	}
+	if t.relayOnly && !(ev.GitHubReads && ev.GitHubPosts) {
+		// A node that takes GitHub events only through the control
+		// service never asks for a token, which would sit where its
+		// agents run.
+		log.Printf("triggers: %s: the control service does not read and post GitHub for this node, which takes GitHub events only that way; dropping the event", ev.Subject)
+		t.fail(ctx, ev, "relay_required")
+		t.ack(ctx, ev)
+		return
+	}
 	// What the event says is enough to drop it, whatever its agent does.
 	if code, why := data.skipReason(); code != "" {
 		t.skip(ctx, ev, code, why)

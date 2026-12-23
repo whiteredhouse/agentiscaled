@@ -9,20 +9,5 @@
   "repository": "https://github.com/whiteredhouse/agentiscaled",
   "license": "Apache-2.0",
   "keywords": ["agents", "a2a", "mcp", "delegation"],
-  "userConfig": {
-    "data_dir": {
-      "type": "string",
-      "title": "Node data directory",
-      "description": "Data directory of the agentiscaled node the MCP server reaches. Leave empty for AGENTISCALE_DATA_DIR, or else your default node.",
-      "default": ""
-    }
-  },
-  "mcpServers": {
-    "agentiscale": {
-      "type": "stdio",
-      "command": "agentiscale",
-      "args": ["mcp"],
-      "env": {"AGENTISCALE_PLUGIN_DATA_DIR": "${user_config.data_dir}"}
-    }
-  }
+  "mcpServers": "./mcp.json"
 }

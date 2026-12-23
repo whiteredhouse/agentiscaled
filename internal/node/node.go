@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -27,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 	"github.com/whiteredhouse/agentiscaled/internal/runproc"
@@ -63,6 +65,29 @@ type config struct {
 	// signInToken is the owner's access token during `agentiscaled up`.
 	// It lives in memory for enrollment only and is never stored.
 	signInToken string
+
+	// Options of `agentiscaled run` for a node on a machine that runs it
+	// only while there is work. idleExit stops the node once none of its
+	// agents has run a task, and the trigger inbox has held no event, for
+	// that long; 0 never does. relayOnly takes GitHub events only when the
+	// control service reads and posts GitHub for the node
+	// (triggerInbox.relayOnly). haltExits ends the node when its network
+	// halts it, rather than waiting halted for its owner to reset it.
+	idleExit  time.Duration
+	relayOnly bool
+	haltExits bool
+}
+
+// halt records h and, for a node that exits when halted (haltExits),
+// returns it as the error; else waits as a halted node.
+func (c config) halt(ctx context.Context, h nodeHalt) error {
+	if !c.haltExits {
+		return halt(ctx, c.dataDir, h)
+	}
+	if err := saveHalt(c.dataDir, h); err != nil {
+		log.Printf("save %s: %v", haltFile, err)
+	}
+	return errors.New(h.Message)
 }
 
 // defaultControl is agentiscale's hosted control service.
@@ -81,6 +106,9 @@ func RunForeground(ctx context.Context) error {
 	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
 	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
 	flag.Parse()
+	if err := cli.ResolveFlags(fs); err != nil {
+		return err
+	}
 	if a, err := agent(); err != nil {
 		return err
 	} else if a != nil {
@@ -101,7 +129,7 @@ func nodeFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.joinCodePath, "join-code-path", "", "File holding a join code from your network; used only when the node has no identity yet")
 	fs.StringVar(&c.oidcTokenPath, "oidc-token-path", "", "File holding an OIDC token whose audience is the control service URL followed by /networks/ and the --network ID, from a GitHub Actions workflow or AWS IAM role your network trusts; used only when the node has no identity yet")
 	fs.StringVar(&c.networkID, "network", "", "ID of the network to join: the one an --oidc-token-path token is for, or, when you sign in, one of your networks other than your first")
-	fs.StringVar(&c.dataDir, "data-dir", flagDataDir(), "Directory for the node's key, identity and socket")
+	nodestate.DataDirFlagsVar(fs, &c.dataDir, "Directory for the node's key, identity and socket")
 	fs.StringVar(&c.configFile, "config", "", "Optional agentmesh-node.yaml (static services, labels)")
 	fs.StringVar(&c.bindAddr, "bind-addr", "", "Local TCP address, such as "+legacyBindAddr+", on which the node also serves its API and MCP over Streamable HTTP (default: only its Unix socket)")
 	fs.StringVar(&c.apiTokenPath, "api-token-path", "", "File holding the bearer token for the TCP node API (default <data-dir>/api-token, generated if missing)")
@@ -419,23 +447,8 @@ func agentDirApart(agentDir, dataDir string) error {
 	return nil
 }
 
-// realAbs is path made absolute with symlinks resolved, as far as it exists.
-func realAbs(path string) string {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
-	}
-	missing := ""
-	for p := abs; ; p = filepath.Dir(p) {
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			return filepath.Join(real, missing)
-		}
-		if filepath.Dir(p) == p {
-			return abs
-		}
-		missing = filepath.Join(filepath.Base(p), missing)
-	}
-}
+// realAbs is nodestate.RealAbs.
+func realAbs(path string) string { return nodestate.RealAbs(path) }
 
 // within says whether path is dir or inside it.
 func within(path, dir string) bool {
@@ -638,6 +651,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	s.id = a.UID
 	if a.isolation() != isolationNone {
 		s.isolation = newAgentIsolation(*a, dataDir, egress)
+		s.isolation.nested() // tells the owner now rather than at the first turn
 	}
 	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime
@@ -665,10 +679,12 @@ func defaultDataDir() string {
 	return nodestate.DefaultDataDir()
 }
 
-// flagDataDir is the default of a command's -data-dir, which
-// AGENTISCALE_DATA_DIR can set.
-func flagDataDir() string {
-	return nodestate.SelectedDataDir()
+// currentDataDir is the data directory of the client's current node
+// (nodestate.CurrentDataDir), which a client entry without -data-dir
+// reaches: the default node's when the client's settings cannot be read.
+func currentDataDir() string {
+	dir, _ := nodestate.CurrentDataDir()
+	return dir
 }
 
 // loggingSetup serializes meshnode.SetupLogging: it reads and writes
@@ -699,6 +715,10 @@ func run(ctx context.Context, c config) error {
 	if h, err := loadHalt(c.dataDir); err != nil {
 		return err
 	} else if h != nil {
+		// A node that exits on a halt exits on one it saved before, too.
+		if c.haltExits {
+			return errors.New(h.Message)
+		}
 		return waitHalted(ctx, *h)
 	}
 	if err := runproc.Contain(); err != nil {
@@ -788,7 +808,7 @@ func run(ctx context.Context, c config) error {
 		log.Printf("control plane sync before start failed, using stored config: %v", err)
 		if meshAnswerOf(err).suspect() {
 			if h := diag.check(ctx, err); h != nil {
-				return halt(ctx, c.dataDir, *h)
+				return c.halt(ctx, *h)
 			}
 		}
 	}
@@ -799,7 +819,7 @@ func run(ctx context.Context, c config) error {
 		return err
 	} else if h != nil {
 		node.Teardown()
-		return halt(ctx, c.dataDir, *h)
+		return c.halt(ctx, *h)
 	} else if ctx.Err() != nil {
 		return nil
 	}
@@ -812,6 +832,11 @@ func run(ctx context.Context, c config) error {
 		}
 	}
 	var host *agentHost
+	// gate counts the node's work for its idle stop, if it has one.
+	var gate *workGate
+	if c.idleExit > 0 {
+		gate = newWorkGate(time.Now())
+	}
 	// stopAgents stops the hosted agents, and lets the tasks they sent be
 	// cancelled while the node can still reach them.
 	stopAgents := func() {}
@@ -847,7 +872,7 @@ func run(ctx context.Context, c config) error {
 		if err != nil {
 			return fmt.Errorf("start the agents' GitHub reads API: %w", err)
 		}
-		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, egress: egress, registry: node, network: network, github: github, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
+		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, egress: egress, registry: node, network: network, github: github, gate: gate, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
 		host.started = func(ctx context.Context, a *hostedAgent) {
 			// Each agent's skills are read on their own, first right
 			// away, so that a slow directory never holds up the node or
@@ -910,6 +935,9 @@ func run(ctx context.Context, c config) error {
 	defer srv.Close()
 	// inboxDone closes once the trigger inbox, if any, has ended its events.
 	var inboxDone chan struct{}
+	// inboxRefused is set once the control service refused the inbox as
+	// from a node the network no longer admits.
+	var inboxRefused atomic.Bool
 	if host != nil {
 		localAPI, err := serveLocalHost(nodeCtx, node, nodeConfig, host, c.dataDir)
 		if err != nil {
@@ -921,6 +949,7 @@ func run(ctx context.Context, c config) error {
 		if c.control != "" && diag.network != "" {
 			inbox := &triggerInbox{
 				gone: func() {
+					inboxRefused.Store(true)
 					select {
 					case recheck <- struct{}{}:
 					default:
@@ -933,8 +962,10 @@ func run(ctx context.Context, c config) error {
 					BaseURL: "http://agentiscaled",
 					Local:   nodeclient.SocketClient(filepath.Join(c.dataDir, localAgentSocketName)),
 				}},
-				github: githubAPI{http: githubHTTPClient},
-				grants: host.github,
+				github:    githubAPI{http: githubHTTPClient},
+				grants:    host.github,
+				relayOnly: c.relayOnly,
+				gate:      gate,
 			}
 			inboxDone = make(chan struct{})
 			go func() {
@@ -945,11 +976,18 @@ func run(ctx context.Context, c config) error {
 	}
 	log.Printf("agentiscaled running")
 
-	var halted *nodeHalt
-	select {
-	case <-ctx.Done():
-	case h := <-watchNetwork(nodeCtx, node, diag, recheck):
-		halted = &h
+	// idle closes once the node has been idle for c.idleExit, if set.
+	var idle <-chan struct{}
+	if c.idleExit > 0 {
+		idle = watchIdle(nodeCtx, gate, c.idleExit, idleCheckEvery)
+	}
+	halts := watchNetwork(nodeCtx, node, diag, recheck)
+	halted, idled := waitForStop(ctx, halts, idle)
+	if idled {
+		log.Printf("no task for %s; stopping the node", c.idleExit)
+		if inboxDone != nil {
+			halted = awaitInboxEnd(ctx, inboxDone, halts, inboxHTTPClient.Timeout+giveBackTimeout+5*time.Second, inboxRefused.Load, func(ctx context.Context) *nodeHalt { return diag.check(ctx, nil) })
+		}
 	}
 	stopNode()
 	stopAgents()
@@ -972,7 +1010,7 @@ func run(ctx context.Context, c config) error {
 		return nil
 	}
 	teardown.Do(func() { node.Teardown() })
-	return halt(ctx, c.dataDir, *halted)
+	return c.halt(ctx, *halted)
 }
 
 // startNodeAPI requires the owned Unix listener: the CLI, `agentiscale mcp`,
@@ -1321,4 +1359,97 @@ func exchangeAgentToken(ctx context.Context, node *meshnode.AgentMeshNode, token
 		return agentCredential{}, errors.New("the mesh's rules give the agent's credential no access yet")
 	}
 	return agentCredential{token: base64.StdEncoding.EncodeToString(resp.GetBiscuitToken()), expires: resp.GetExpireTime().AsTime()}, nil
+}
+
+// waitForStop waits until ctx ends, the network halts the node (halts) or
+// the node has been idle long enough (idle), and says which: the halt, or
+// idled. A halt ready together with the idle stop wins, so that the node
+// records it, and with haltExits exits with its error.
+func waitForStop(ctx context.Context, halts <-chan nodeHalt, idle <-chan struct{}) (halted *nodeHalt, idled bool) {
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case h := <-halts:
+		return &h, false
+	case <-idle:
+		select {
+		case h := <-halts:
+			return &h, false
+		default:
+			return nil, true
+		}
+	}
+}
+
+// awaitInboxEnd waits, once the node has decided to stop for being idle,
+// for its trigger inbox to end (done) before the node stops: the inbox
+// pulls no more then, and ends after the pull it has made, giving back what
+// that leased, where ending the pull could lose a lease. limit must exceed
+// the longest a pull and the giving back can take. It returns a halt that
+// comes meanwhile (halts). When the control service refused the inbox as
+// from a node the network no longer admits (refused), its answer (check)
+// decides before the node stops, which would end the network watch's own
+// check of it.
+func awaitInboxEnd(ctx context.Context, done <-chan struct{}, halts <-chan nodeHalt, limit time.Duration, refused func() bool, check func(context.Context) *nodeHalt) *nodeHalt {
+	select {
+	case <-done:
+	case h := <-halts:
+		return &h
+	case <-ctx.Done():
+		return nil
+	case <-time.After(limit):
+		log.Printf("triggers: the inbox's last pull has not ended; not waiting longer")
+	}
+	select {
+	case h := <-halts:
+		return &h
+	default:
+	}
+	if !refused() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, haltCheckTimeout)
+	defer cancel()
+	if h := check(ctx); h != nil {
+		return h
+	}
+	// The watch may have found the halt while the check ran.
+	select {
+	case h := <-halts:
+		return &h
+	default:
+		return nil
+	}
+}
+
+// haltCheckTimeout bounds the control service's answer that awaitInboxEnd
+// waits for.
+const haltCheckTimeout = 30 * time.Second
+
+// idleCheckEvery is how often a node that stops when idle (idleExit) looks
+// at whether it is busy.
+var idleCheckEvery = 10 * time.Second
+
+// watchIdle closes the channel it returns once gate has had no work for
+// idle, looking every check, and closes gate to new work then; or never,
+// once ctx ends.
+func watchIdle(ctx context.Context, gate *workGate, idle, check time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	gate.restart(time.Now())
+	go func() {
+		tick := time.NewTicker(check)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-tick.C:
+				if gate.stopIfIdle(idle, now) {
+					close(done)
+					return
+				}
+			}
+		}
+	}()
+	return done
 }

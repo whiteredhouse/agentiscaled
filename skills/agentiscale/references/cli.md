@@ -49,8 +49,9 @@ agentiscale task send -json AGENT "request"     # ref, task_id, state, message, 
    task went: keep it as the command printed it.
 
 `agentiscale task cancel <task reference>` stops a task you no longer need,
-for example when the person changes their mind. `-data-dir DIR` selects a node
-that does not use the default data directory.
+for example when the person changes their mind. `-context NAME` or
+`-data-dir DIR` selects another node than the current one
+(`agentiscale context list`).
 
 **States.** The exit status of `task send` and `task wait` says how the task
 settled.

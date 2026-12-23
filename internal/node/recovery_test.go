@@ -81,6 +81,7 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("AGENTISCALED_TEST_MAIN") == "1" {
 		watchPoll, watchCheckAfter, watchCheckEvery = 50*time.Millisecond, 300*time.Millisecond, 500*time.Millisecond
+		idleCheckEvery = 100 * time.Millisecond
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if err := RunSaved(ctx, os.Args[2:]); err != nil {
@@ -323,6 +324,22 @@ type nodeProcess struct {
 	cmd       *exec.Cmd
 	log       string
 	logOffset int64 // position before this process began appending
+	// waiting is the one wait for cmd (exited); err its result once done
+	// is closed.
+	waiting sync.Once
+	done    chan struct{}
+	err     error
+}
+
+// exited is closed once the process exited, err then saying how. It is
+// the only wait for the process, so a test and its cleanup can both use
+// it.
+func (p *nodeProcess) exited() <-chan struct{} {
+	p.waiting.Do(func() {
+		p.done = make(chan struct{})
+		go func() { p.err = p.cmd.Wait(); close(p.done) }()
+	})
+	return p.done
 }
 
 func startNode(t *testing.T, dir string) *nodeProcess {
@@ -334,6 +351,12 @@ func startNode(t *testing.T, dir string) *nodeProcess {
 // or a built agentiscaled), with env added to the test's environment.
 func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodeProcess {
 	t.Helper()
+	return startNodeCommand(t, dir, program, env, nil)
+}
+
+// startNodeCommand is startNodeProgram with more options for `run` (args).
+func startNodeCommand(t *testing.T, dir, program string, env, args []string) *nodeProcess {
+	t.Helper()
 	logPath := filepath.Join(dir, logFile)
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -344,7 +367,7 @@ func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodePro
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(program, "run", "-data-dir", dir)
+	cmd := exec.Command(program, append([]string{"run", "-data-dir", dir}, args...)...)
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout, cmd.Stderr = f, f
 	if err := cmd.Start(); err != nil {
@@ -356,17 +379,17 @@ func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodePro
 }
 
 func (p *nodeProcess) stop() {
-	if p.cmd.ProcessState != nil {
+	select {
+	case <-p.exited():
 		return
+	default:
 	}
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() { _ = p.cmd.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-p.exited():
 	case <-time.After(10 * time.Second):
 		_ = p.cmd.Process.Kill()
-		<-done
+		<-p.exited()
 	}
 }
 

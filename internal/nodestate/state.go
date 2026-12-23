@@ -17,12 +17,6 @@ import (
 // takes -data-dir, unless the flag is given.
 const DataDirEnv = "AGENTISCALE_DATA_DIR"
 
-// PluginDataDirEnv is the data directory the Claude Code plugin's MCP
-// server reaches, from the plugin's data_dir setting. Claude Code sets it
-// for that server only, empty when the setting is, so that DataDirEnv in
-// its environment still counts then.
-const PluginDataDirEnv = "AGENTISCALE_PLUGIN_DATA_DIR"
-
 // DefaultDataDir locates this user's node data.
 func DefaultDataDir() string {
 	dir, err := os.UserConfigDir()
@@ -30,17 +24,6 @@ func DefaultDataDir() string {
 		return ".agentiscale"
 	}
 	return filepath.Join(dir, "agentiscale")
-}
-
-// SelectedDataDir is the default of a command's -data-dir: a nonempty
-// DataDirEnv, else DefaultDataDir. Only the flag's default changes: a node
-// in another directory than DefaultDataDir is still told apart from the
-// default one (its service, client entry and printed commands name it).
-func SelectedDataDir() string {
-	if dir := os.Getenv(DataDirEnv); dir != "" {
-		return dir
-	}
-	return DefaultDataDir()
 }
 
 // RuntimeConfigDir resolves the configured or default owner runtime directory.

@@ -213,12 +213,24 @@ func TestOtherProcessesHidden(t *testing.T) {
 
 // TestNestedInnerBubblewrap: with Nested the CLI's own bubblewrap works
 // inside. With Landlock file rules (forced here) it does not, because a
-// Landlock domain that handles file access refuses every mount.
+// Landlock domain that handles file access refuses every mount. Where the
+// system's AppArmor profile refuses it (Ubuntu 26.04), CanNest says so.
 func TestNestedInnerBubblewrap(t *testing.T) {
 	f := setup(t)
 	f.p.Nested = true
 	inner := `bwrap --ro-bind / / --dev /dev --unshare-user --unshare-net --unshare-pid sh -c 'echo inner-ok'`
 	out, code := sh(t, f.p, inner)
+	can, err := CanNest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !can {
+		if systemSetting(usernsRestricted) != "1" || code == 0 {
+			t.Fatalf("CanNest is false, and the inner bubblewrap gives %d %s", code, out)
+		}
+		t.Logf("no inner bubblewrap here: %d %s", code, strings.TrimSpace(out))
+		return
+	}
 	if code != 0 || !strings.Contains(out, "inner-ok") {
 		t.Fatalf("inner bubblewrap with Nested: %d %s", code, out)
 	}
@@ -231,6 +243,30 @@ func TestNestedInnerBubblewrap(t *testing.T) {
 }
 
 func unsafePointer(b []byte) unsafe.Pointer { return unsafe.Pointer(&b[0]) }
+
+// TestBwrapRefused: only bubblewrap's own word that the system refuses it
+// counts as a refusal, not a trial that fails some other way.
+func TestBwrapRefused(t *testing.T) {
+	for _, tc := range []struct {
+		script string
+		want   bool
+	}{
+		{"echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; exit 1", true},
+		{"echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1", true},
+		{"echo 'bwrap: No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces.' >&2; exit 1", true},
+		{"echo 'bwrap: Creating new namespace failed: Resource temporarily unavailable' >&2; exit 1", false},
+		{"echo 'bwrap: Creating new namespace failed: No space left on device' >&2; exit 1", false},
+		{"echo 'sh: /usr/bin/bwrap: Permission denied' >&2; exit 126", false},
+		{"echo 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2; kill -9 $$", false},
+		{"exit 1", false},
+		{"exit 0", false},
+	} {
+		out, err := exec.Command("sh", "-c", tc.script).CombinedOutput()
+		if got := bwrapRefused(out, err); got != tc.want {
+			t.Errorf("%s: %v", tc.script, got)
+		}
+	}
+}
 
 // TestNoServiceManagerOutside: the run can't hand work to the user's
 // service manager, which would start it outside the run (RT-LVL-2): the
@@ -952,4 +988,158 @@ func TestPanickingLauncherLeavesNothingUntracked(t *testing.T) {
 		t.Error("the placeholder stayed after Close")
 	}
 	checkJournalEmpty(t, dir)
+}
+
+// Where the sandbox can't start, the message names what to change there: in
+// a container its options, not a setting of the host's the owner can't reach.
+func TestUsernsFix(t *testing.T) {
+	const max, clone, label = "/proc/sys/user/max_user_namespaces", "/proc/sys/kernel/unprivileged_userns_clone", "/proc/self/attr/current"
+	for _, tc := range []struct {
+		name      string
+		settings  map[string]string
+		program   string
+		container bool
+		want, not string
+	}{
+		{"container", nil, nodeProgram, true, "apparmor=unconfined", "AppArmor"},
+		{"container on Ubuntu", map[string]string{usernsRestricted: "1"}, nodeProgram, true, "apparmor=agentiscaled", "apparmor=unconfined"},
+		{"Ubuntu, profile not loaded", map[string]string{usernsRestricted: "1", label: "unconfined", nodeProfile: "profile"}, nodeProgram, false, "apparmor_parser -r " + nodeProfile, "package"},
+		{"Ubuntu, no profile", map[string]string{usernsRestricted: "1", label: "unconfined"}, nodeProgram, false, "install the agentiscaled package again", "apparmor_parser"},
+		{"Ubuntu, another way installed", map[string]string{usernsRestricted: "1", label: "unconfined", nodeProfile: "profile"}, "/usr/local/bin/agentiscaled", false, "or give bubblewrap Ubuntu's own profile", "again"},
+		{"Ubuntu, with the profile", map[string]string{usernsRestricted: "1", label: "agentiscaled (unconfined)", nodeProfile: "profile"}, nodeProgram, false, "journalctl", "package"},
+		{"no namespaces", map[string]string{max: "0"}, nodeProgram, false, "user.max_user_namespaces", "AppArmor"},
+		{"no unprivileged namespaces", map[string]string{clone: "0"}, nodeProgram, false, "kernel.unprivileged_userns_clone", "container"},
+		{"unknown", nil, nodeProgram, false, "check that bubblewrap", "container"},
+	} {
+		got := usernsFix(func(p string) string { return tc.settings[p] }, tc.program, tc.container)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.not) {
+			t.Errorf("%s: %q", tc.name, got)
+		}
+	}
+}
+
+// TestPackageProfile: the Linux packages' scripts install the node's AppArmor
+// profile where AppArmor restricts user namespaces, keep it through an
+// upgrade and remove it with the package. They never fail the package, and
+// say so where the profile isn't loaded.
+func TestPackageProfile(t *testing.T) {
+	const older = "ours, older\n"
+	for _, tc := range []struct {
+		name       string
+		restricted string // the sysctl, "" where there is none
+		folder     bool   // /etc/apparmor.d is there
+		parser     string // apparmor_parser, "" where there is none
+		installs   bool
+		says       bool
+	}{
+		{"Ubuntu", "1", true, "exit 0", true, false},
+		{"refused by AppArmor", "1", true, "exit 1", true, true},
+		{"no parser", "1", true, "", true, true},
+		{"container on Ubuntu", "1", false, "", false, false},
+		{"restriction off", "0", true, "exit 1", false, false},
+		{"older AppArmor", "", true, "exit 1", false, false},
+		{"no AppArmor", "", false, "", false, false},
+	} {
+		for _, before := range []bool{false, true} {
+			if before && !tc.folder {
+				continue
+			}
+			root := t.TempDir()
+			target := filepath.Join(root, "apparmor.d", "agentiscaled")
+			write := func(name, text string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(root, name)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("profile", "ours\n")
+			if tc.restricted != "" {
+				write("restricted", tc.restricted+"\n")
+			}
+			if tc.folder {
+				write("apparmor.d/other", "theirs\n")
+			}
+			if before {
+				write("apparmor.d/agentiscaled", older)
+			}
+			if tc.parser != "" {
+				write("bin/apparmor_parser", "#!/bin/sh\necho \"$*\" >> parsed\n"+tc.parser+"\n")
+			}
+			run := func(script string, args ...string) string {
+				t.Helper()
+				text, err := os.ReadFile("../../packaging/linux/" + script)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Relative paths: root may have a space, which the script's
+				// own paths don't.
+				here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscaled", "profile",
+					usernsRestricted, "restricted", "/etc/apparmor.d", "apparmor.d",
+					"/sys/kernel/security/apparmor/profiles", "loaded").Replace(string(text))
+				cmd := exec.Command("/bin/sh", append([]string{"-c", here, script}, args...)...)
+				cmd.Dir = root
+				cmd.Env = []string{"PATH=bin:/usr/bin:/bin"}
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s, before %v: %s %q: %v\n%s", tc.name, before, script, args, err, out)
+				}
+				return string(out)
+			}
+			read := func(path string) string {
+				b, _ := os.ReadFile(path)
+				return string(b)
+			}
+
+			out := run("postinstall.sh", "configure")
+			want := ""
+			if before {
+				want = older
+			}
+			if tc.installs {
+				want = "ours\n"
+			}
+			if got := read(target); got != want {
+				t.Errorf("%s, before %v: the file is %q, want %q", tc.name, before, got, want)
+			}
+			if said := strings.Contains(out, "could not load"); said != tc.says {
+				t.Errorf("%s, before %v: it says %q", tc.name, before, out)
+			}
+			if tc.installs && tc.parser != "" && read(filepath.Join(root, "parsed")) != "-r -W apparmor.d/agentiscaled\n" {
+				t.Errorf("%s, before %v: apparmor_parser gets %q", tc.name, before, read(filepath.Join(root, "parsed")))
+			}
+
+			// deb: upgrade and its way back; rpm: 1 package left.
+			for _, keep := range []string{"upgrade", "failed-upgrade", "abort-upgrade", "1"} {
+				run("postremove.sh", keep)
+				if got := read(target); got != want {
+					t.Errorf("%s, before %v: after %s the file is %q, want %q", tc.name, before, keep, got, want)
+				}
+			}
+			// The kernel's list after apparmor_parser had its try.
+			for _, loaded := range []string{"", "other (enforce)\n", "other (enforce)\nagentiscaled (unconfined)\n"} {
+				if loaded != "" {
+					write("loaded", loaded)
+				}
+				for _, remove := range []string{"remove", "purge", "0"} {
+					if want != "" {
+						write("apparmor.d/agentiscaled", want)
+					}
+					out := run("postremove.sh", remove)
+					if _, err := os.Lstat(target); err == nil {
+						t.Errorf("%s, before %v: %s leaves the file", tc.name, before, remove)
+					}
+					stays := want != "" && strings.Contains(loaded, "agentiscaled")
+					if said := strings.Contains(out, "could not unload"); said != stays || !stays && out != "" {
+						t.Errorf("%s, before %v, loaded %q: %s says %q", tc.name, before, loaded, remove, out)
+					}
+				}
+			}
+			if tc.folder && read(filepath.Join(root, "apparmor.d", "other")) != "theirs\n" {
+				t.Errorf("%s, before %v: another profile changed", tc.name, before)
+			}
+		}
+	}
 }

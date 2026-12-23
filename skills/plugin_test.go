@@ -16,8 +16,7 @@ import (
 // The repository root is the agentiscale plugin, in two layouts that share
 // skills/: Agent Plugins 1.0 (plugin.json and mcp.json, read by Codex,
 // Cursor, GitHub Copilot and others) and Claude Code's
-// (.claude-plugin/plugin.json, whose server is mcp.json's with a data_dir
-// setting).
+// (.claude-plugin/plugin.json, which names mcp.json for its servers).
 const pluginRoot = ".."
 
 const (
@@ -102,26 +101,12 @@ func TestClaudePluginManifest(t *testing.T) {
 		}
 	}
 	for k := range claude {
-		if _, ok := portable[k]; !ok && k != "mcpServers" && k != "userConfig" {
+		if _, ok := portable[k]; !ok && k != "mcpServers" {
 			t.Errorf(".claude-plugin/plugin.json sets %q, which plugin.json lacks", k)
 		}
 	}
-	// Claude Code's server is mcp.json's with the data_dir setting, which
-	// `agentiscaled up` sets for a node outside the default data
-	// directory. Empty, it leaves AGENTISCALE_DATA_DIR to count.
-	servers, _ := readJSON(t, "mcp.json")["mcpServers"].(map[string]any)
-	server, _ := servers["agentiscale"].(map[string]any)
-	want := map[string]any{"agentiscale": map[string]any{}}
-	for k, v := range server {
-		want["agentiscale"].(map[string]any)[k] = v
-	}
-	want["agentiscale"].(map[string]any)["env"] = map[string]any{"AGENTISCALE_PLUGIN_DATA_DIR": "${user_config.data_dir}"}
-	if !reflect.DeepEqual(claude["mcpServers"], want) {
-		t.Errorf(".claude-plugin/plugin.json mcpServers = %v, want %v", claude["mcpServers"], want)
-	}
-	option, _ := claude["userConfig"].(map[string]any)["data_dir"].(map[string]any)
-	if option["type"] != "string" || option["default"] != "" || option["required"] == true {
-		t.Errorf("userConfig.data_dir = %v, want an optional string, empty by default", option)
+	if claude["mcpServers"] != "./mcp.json" {
+		t.Errorf(".claude-plugin/plugin.json mcpServers = %v, want ./mcp.json", claude["mcpServers"])
 	}
 }
 

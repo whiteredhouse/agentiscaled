@@ -40,13 +40,17 @@ const usage = `agentiscaled is the agentiscale node.
 Without a command, agentiscaled runs the node in the foreground with the
 flags given (see agentiscaled -h).
 
+The commands act on the current node, which 'up' sets and 'agentiscale
+context use' switches, unless -data-dir, -context, AGENTISCALE_DATA_DIR or
+AGENTISCALE_CONTEXT names another.
+
 Find and call the agents of your network, serve them to agent clients, and
 install the skill with agentiscale (see agentiscale help).
 `
 
 // clientCommands are the commands that agentiscale has, and agentiscaled
 // does not.
-var clientCommands = map[string]bool{"network": true, "task": true, "mcp": true, "skill": true}
+var clientCommands = map[string]bool{"network": true, "task": true, "mcp": true, "skill": true, "context": true}
 
 func main() {
 	// A run's sandbox starts as this binary re-executed (internal/sandbox).

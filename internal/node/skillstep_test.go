@@ -439,20 +439,17 @@ func TestSkillStepWithPlugin(t *testing.T) {
 func claudeWithPlugins(t *testing.T, list, install, update string) string {
 	t.Helper()
 	dir := t.TempDir()
-	state, calls, config := filepath.Join(dir, "plugins"), filepath.Join(dir, "calls"), filepath.Join(dir, "config")
+	state, calls := filepath.Join(dir, "plugins"), filepath.Join(dir, "calls")
 	if list != "" {
 		write(t, state, list+"\n")
 	}
 	// Builtins only: PATH holds nothing else.
 	script := "#!/bin/sh\n" +
 		"have() { printf '%s\\n' \"$1\" > '" + state + "'; }\n" +
-		// Join the arguments first: bash applies ${*#...} to each one.
-		"configured() { a=\"$*\"; printf '{\"inputs\":{\"data_dir\":\"%s\"}}\\n' \"${a#*--config data_dir=}\" > '" + config + "'; }\n" +
 		"printf '%s\\n' \"$*\" >> '" + calls + "'\n" +
 		"case \"$*\" in\n" +
 		"'plugin list --json') if [ -f '" + state + "' ]; then read -r l < '" + state + "'; printf '%s\\n' \"$l\"; else printf '[]\\n'; fi ;;\n" +
-		"'plugin install agentiscale@whiteredhouse --scope user'*) " + install + " ;;\n" +
-		"'plugin configure agentiscale@whiteredhouse --json') if [ -f '" + config + "' ]; then read -r l < '" + config + "'; printf '%s\\n' \"$l\"; else printf '{\"inputs\":{}}\\n'; fi ;;\n" +
+		"'plugin install agentiscale@whiteredhouse --scope user') " + install + " ;;\n" +
 		"'plugin update agentiscale@whiteredhouse --scope user') " + update + " ;;\n" +
 		"esac\n"
 	bin := filepath.SplitList(os.Getenv("PATH"))[0]
@@ -476,7 +473,7 @@ func TestSkillStepInstallsPlugin(t *testing.T) {
 	t.Run("plugin", func(t *testing.T) {
 		claudeDir, codexDir := withSkillHome(t, "codex")
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-		s := skillStep{targets: skillTargets(), install: true, dataDir: defaultDataDir()}
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
 		var out bytes.Buffer
 		s.run(&out)
 		if currentSkill(t, claudeDir) || !currentSkill(t, codexDir) {
@@ -493,7 +490,7 @@ func TestSkillStepInstallsPlugin(t *testing.T) {
 		// -clients none keeps MCP servers out, the plugin's too.
 		claudeDir, _ := withSkillHome(t)
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-		s := newSkillStep("none", defaultDataDir())
+		s := newSkillStep("none")
 		s.install = true
 		var out bytes.Buffer
 		s.run(&out)
@@ -503,14 +500,14 @@ func TestSkillStepInstallsPlugin(t *testing.T) {
 		if got := claudeCalls(t, calls); strings.Contains(got, "plugin install") {
 			t.Errorf("plugin installed with -clients none:\n%s", got)
 		}
-		if s := newSkillStep(clientsAuto, defaultDataDir()); s.dataDir == "" {
+		if s := newSkillStep(clientsAuto); !s.plugin {
 			t.Error("no plugin with the default clients")
 		}
 	})
 	t.Run("install fails", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, "", "printf 'no network\\n' >&2; exit 1", "")
-		s := skillStep{targets: skillTargets(), install: true, dataDir: defaultDataDir()}
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
 		var out bytes.Buffer
 		s.run(&out)
 		if !currentSkill(t, claudeDir) {
@@ -523,49 +520,13 @@ func TestSkillStepInstallsPlugin(t *testing.T) {
 	t.Run("installed but not listed", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, "", ":", "")
-		s := skillStep{targets: skillTargets(), install: true, dataDir: defaultDataDir()}
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
 		s.run(io.Discard)
 		if !currentSkill(t, claudeDir) {
 			t.Error("no copy when the plugin does not show up")
 		}
 	})
-	t.Run("node in another data directory", func(t *testing.T) {
-		// The plugin's data_dir setting names the node for its server.
-		claudeDir, _ := withSkillHome(t)
-		calls := claudeWithPlugins(t, "", "have '"+installed+"'; configured \"$@\"", "")
-		dir := filepath.Join(t.TempDir(), "node two")
-		s := skillStep{targets: skillTargets(), install: true, dataDir: dir}
-		var out bytes.Buffer
-		s.run(&out)
-		if currentSkill(t, claudeDir) || !strings.Contains(claudeCalls(t, calls), "plugin install agentiscale@whiteredhouse --scope user --config data_dir="+dir+"\n") {
-			t.Errorf("copy %v; calls:\n%s\n%s", currentSkill(t, claudeDir), claudeCalls(t, calls), &out)
-		}
-	})
-	t.Run("plugin without the data_dir setting", func(t *testing.T) {
-		// A plugin version from before the setting would reach the
-		// default node: up takes it out again and installs a copy.
-		claudeDir, _ := withSkillHome(t)
-		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-		s := skillStep{targets: skillTargets(), install: true, dataDir: filepath.Join(t.TempDir(), "node two")}
-		var out bytes.Buffer
-		s.run(&out)
-		if !currentSkill(t, claudeDir) || !strings.Contains(claudeCalls(t, calls), "plugin uninstall agentiscale@whiteredhouse --scope user\n") {
-			t.Errorf("copy %v; calls:\n%s\n%s", currentSkill(t, claudeDir), claudeCalls(t, calls), &out)
-		}
-		if !strings.Contains(out.String(), "cannot reach a node outside the default data directory") {
-			t.Errorf("did not say why: %q", &out)
-		}
-	})
-	t.Run("node in the default data directory", func(t *testing.T) {
-		withSkillHome(t)
-		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-		s := skillStep{targets: skillTargets(), install: true, dataDir: defaultDataDir()}
-		s.run(io.Discard)
-		if got := claudeCalls(t, calls); strings.Contains(got, "--config") || strings.Contains(got, "uninstall") {
-			t.Errorf("the default node needs no setting; calls:\n%s", got)
-		}
-	})
-	t.Run("no data directory", func(t *testing.T) {
+	t.Run("plugin off", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
 		s := skillStep{targets: skillTargets(), install: true}
@@ -578,7 +539,7 @@ func TestSkillStepInstallsPlugin(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
 		staleSkill(t, claudeDir)
-		s := skillStep{targets: skillTargets(), install: true, dataDir: defaultDataDir()}
+		s := skillStep{targets: skillTargets(), install: true, plugin: true}
 		s.run(io.Discard)
 		if !currentSkill(t, claudeDir) || strings.Contains(claudeCalls(t, calls), "install") {
 			t.Errorf("an owner with a copy keeps it, current; calls:\n%s", claudeCalls(t, calls))
@@ -588,7 +549,7 @@ func TestSkillStepInstallsPlugin(t *testing.T) {
 		withSkillHome(t, "codex")
 		claudeWithPlugins(t, "", "", "")
 		for _, plugin := range []bool{false, true} {
-			s := skillStep{targets: skillTargets(), dataDir: map[bool]string{true: defaultDataDir()}[plugin]}
+			s := skillStep{targets: skillTargets(), plugin: plugin}
 			var out bytes.Buffer
 			yes, err := s.offer(&wizard{in: bufio.NewReader(strings.NewReader("\n")), out: &out})
 			if err != nil || !yes {
@@ -633,7 +594,7 @@ func TestSkillStepUpdatesPlugin(t *testing.T) {
 			withSkillHome(t)
 			calls := claudeWithPlugins(t, tc.list, "", tc.update)
 			ReleaseVersion = tc.release
-			s := skillStep{targets: skillTargets(), dataDir: defaultDataDir()}
+			s := skillStep{targets: skillTargets(), plugin: true}
 			var out bytes.Buffer
 			s.run(&out)
 			got := strings.TrimPrefix(claudeCalls(t, calls), "plugin list --json\n")

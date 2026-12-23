@@ -129,12 +129,11 @@ func waitForPID(t *testing.T, pidFile string, ended chan error) int {
 	t.Helper()
 	deadline := time.After(30 * time.Second)
 	for {
+		// The tool may have made the file and not yet written to it.
 		if b, err := os.ReadFile(pidFile); err == nil {
-			pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-			if err != nil {
-				t.Fatal(err)
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				return pid
 			}
-			return pid
 		}
 		select {
 		case err := <-ended:

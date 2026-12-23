@@ -17,6 +17,7 @@ import (
 	"regexp"
 	goruntime "runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -147,11 +148,12 @@ func selectClients(value string) []agentClient {
 }
 
 // clientEntryName names this node's entry in a client's configuration:
-// agentiscale for the default data directory, so the documented setup and
-// the written one agree, and after the data directory otherwise, so two
-// nodes on one machine each get their own.
+// agentiscale for the client's current node, whose entry follows the
+// current node (mcpEntryFor), so the documented setup and the written one
+// agree, and after the data directory otherwise, for an entry that stays
+// with another node.
 func clientEntryName(dataDir string) string {
-	if realAbs(dataDir) == realAbs(defaultDataDir()) {
+	if realAbs(dataDir) == realAbs(currentDataDir()) {
 		return "agentiscale"
 	}
 	var b strings.Builder
@@ -176,9 +178,13 @@ func clientEntryName(dataDir string) string {
 	}
 }
 
+// mcpEntryFor is the entry that starts `agentiscale mcp` for the node in
+// dataDir. For the client's current node it has no -data-dir, so it reaches
+// whichever node is current when the client starts it; for another node it
+// names the node's directory.
 func mcpEntryFor(exe, dataDir string) mcpEntry {
 	args := []string{"mcp"}
-	if realAbs(dataDir) != realAbs(defaultDataDir()) {
+	if realAbs(dataDir) != realAbs(currentDataDir()) {
 		args = append(args, "-data-dir", dataDir)
 	}
 	return mcpEntry{Command: exe, Args: args}
@@ -195,32 +201,66 @@ func servesNode(e mcpEntry, dataDir string) bool {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	dir := fs.String("data-dir", e.Env[nodestate.DataDirEnv], "")
+	context := fs.String("context", "", "")
 	if err := fs.Parse(e.Args[1:]); err != nil {
 		return false
+	}
+	// An entry that sets or forwards its own home reads other client
+	// settings, so a context it names, or the current one, is unknown
+	// here; only a directory it names says its node.
+	ownHome := false
+	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+		if _, ok := e.Env[k]; ok || slices.Contains(e.Forwarded, k) {
+			ownHome = true
+		}
+	}
+	if *context != "" {
+		// A context it names is this node's only while the client's
+		// settings say so; an unknown one serves no node.
+		return !ownHome && contextServes(*context, dataDir)
 	}
 	if fs.NFlag() != 0 {
 		// An explicit empty directory leaves socket lookup relative to the
 		// client's working directory, which we cannot determine here.
 		return *dir != "" && realAbs(*dir) == realAbs(dataDir)
 	}
-	// Without the flag, a directory the client forwards from its own
-	// environment is unknown here: the entry may serve any node, so it
-	// serves none, and nothing removes or reuses it.
+	// Without the flag, a directory or context the client forwards from
+	// its own environment is unknown here: the entry may serve any node,
+	// so it serves none, and nothing removes or reuses it.
 	if slices.Contains(e.Forwarded, nodestate.DataDirEnv) {
 		return false
 	}
 	if *dir != "" {
 		return realAbs(*dir) == realAbs(dataDir)
 	}
+	if slices.Contains(e.Forwarded, nodestate.ContextEnv) || ownHome {
+		return false
+	}
+	if name := e.Env[nodestate.ContextEnv]; name != "" {
+		return contextServes(name, dataDir)
+	}
+	// Without a directory, it reaches the client's current node.
+	return realAbs(currentDataDir()) == realAbs(dataDir)
+}
 
-	// An entry that sets or forwards its own home may have a different
-	// default.
-	for _, k := range []string{"HOME", "XDG_CONFIG_HOME", "AppData"} {
+// follows tells whether an entry starts `agentiscale mcp` with nothing
+// that names a node, so that it reaches whichever node is current.
+func follows(e mcpEntry) bool {
+	if len(e.Args) != 1 {
+		return false
+	}
+	for _, k := range []string{nodestate.DataDirEnv, nodestate.ContextEnv, "HOME", "XDG_CONFIG_HOME", "AppData"} {
 		if _, ok := e.Env[k]; ok || slices.Contains(e.Forwarded, k) {
 			return false
 		}
 	}
-	return realAbs(defaultDataDir()) == realAbs(dataDir)
+	return true
+}
+
+// contextServes tells whether the named context is the node in dataDir's.
+func contextServes(name, dataDir string) bool {
+	named, err := nodestate.ContextDataDir(name)
+	return err == nil && realAbs(named) == realAbs(dataDir)
 }
 
 // connectClients adds this node to each client's MCP configuration, with
@@ -231,8 +271,11 @@ func servesNode(e mcpEntry, dataDir string) bool {
 // cannot be read, it says so and leaves the step to the owner. in is the
 // owner's answers, or nil when nobody may be asked.
 func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, clients []agentClient, exe, dataDir string) {
-	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	fmt.Fprintln(out, "\nAgent clients:")
+	if !clientSettingsReadable(out) {
+		return
+	}
+	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	for _, c := range clients {
 		if !c.installed() {
 			fmt.Fprintf(out, "  %s: not installed. To connect it later:\n%s", c.name(), c.step(name, e))
@@ -244,7 +287,26 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			continue
 		}
 		found := entryForNode(have, dataDir)
+		if follows(e) && found != "" && !follows(have[found]) && !oldClientEntry(have[found]) {
+			// An entry that names this node's directory, from before it was
+			// the current node, stays on it when the current node changes:
+			// the entry to keep or add is one that follows. (An old entry
+			// that starts agentiscaled gets agentiscale's command, and keeps
+			// the rest as it is.)
+			following := map[string]mcpEntry{}
+			for n, x := range have {
+				if follows(x) {
+					following[n] = x
+				}
+			}
+			found = entryForNode(following, dataDir)
+		}
 		old := found != "" && oldClientEntry(have[found])
+		if extra := extraEntries(have, dataDir, found); len(extra) > 0 {
+			// Such as one that names this node's directory, from before it
+			// was the current node, beside the one that follows it.
+			fmt.Fprintf(out, "  %s: has %s for this node too, so it starts this node's server more than once and lists its tools twice. Remove %s from its configuration.\n", c.name(), quotedList(extra), quotedList(extra))
+		}
 		switch {
 		case found != "" && have[found].Disabled && old:
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. It starts %s, whose MCP server is agentiscale's now: when you turn it on again, change its command to %s.\n", c.name(), found, have[found].Command, e.Command)
@@ -300,6 +362,18 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 	}
 }
 
+// clientSettingsReadable tells whether the client's settings, which say
+// the current node, can be read, and says why not when they cannot: which
+// entry serves which node depends on them, so without them no entry is
+// added, changed or removed.
+func clientSettingsReadable(out io.Writer) bool {
+	if _, err := nodestate.LoadClientSettings(); err != nil {
+		fmt.Fprintf(out, "  Left every agent client as it is: cannot tell which node is current (%v).\n", err)
+		return false
+	}
+	return true
+}
+
 // openApp is a client app that may rewrite its configuration while it is
 // open, from what it read at start, and so drop a server added meanwhile:
 // Claude Desktop does.
@@ -351,10 +425,10 @@ func waitForEnter(ctx context.Context, in *bufio.Reader) bool {
 }
 
 // dataDirFlag is the -data-dir flag a command for the node in dataDir
-// needs, with a leading space, or "" for the default data directory when
-// AGENTISCALE_DATA_DIR does not select another.
+// needs, with a leading space, or "" for the client's current node when
+// neither AGENTISCALE_DATA_DIR nor AGENTISCALE_CONTEXT selects another.
 func dataDirFlag(dataDir string) string {
-	if realAbs(dataDir) == realAbs(defaultDataDir()) && os.Getenv(nodestate.DataDirEnv) == "" {
+	if realAbs(dataDir) == realAbs(currentDataDir()) && os.Getenv(nodestate.DataDirEnv) == "" && os.Getenv(nodestate.ContextEnv) == "" {
 		return ""
 	}
 	return " -data-dir " + shellQuote(dataDir)
@@ -373,6 +447,31 @@ func entryForNode(have map[string]mcpEntry, dataDir string) string {
 		}
 	}
 	return found
+}
+
+// extraEntries are the entries turned on that serve the node, other than
+// found, in name order.
+func extraEntries(have map[string]mcpEntry, dataDir, found string) []string {
+	var extra []string
+	for n, e := range have {
+		if n != found && !e.Disabled && servesNode(e, dataDir) {
+			extra = append(extra, n)
+		}
+	}
+	slices.Sort(extra)
+	return extra
+}
+
+// quotedList is names quoted and joined with commas and "and".
+func quotedList(names []string) string {
+	q := make([]string, len(names))
+	for i, n := range names {
+		q[i] = strconv.Quote(n)
+	}
+	if len(q) < 2 {
+		return strings.Join(q, "")
+	}
+	return strings.Join(q[:len(q)-1], ", ") + " and " + q[len(q)-1]
 }
 
 // backupFile copies a configuration file next to itself before it is changed.

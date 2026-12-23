@@ -244,3 +244,39 @@ jobs:
           docker run --rm "$image" version | grep -q '^agentiscaled .*linux/amd64)$'
           docker run --rm --entrypoint agentiscale "$image" version | grep -q '^agentiscale .*linux/amd64)$'
           [ "$(docker run --rm --entrypoint id "$image" -u)" = 65532 ]
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Install the Linux package
+        # Where AppArmor restricts user namespaces, as here, the node's
+        # profile comes and goes with it, and stays through an upgrade.
+        run: |
+          loaded() { sudo grep '^agentiscaled (' /sys/kernel/security/apparmor/profiles; }
+          deb=$(ls "$PWD"/dist/*_amd64.deb)
+          [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ]
+          sudo dpkg --install "$deb"
+          loaded
+          sudo dpkg --install "$deb"
+          loaded
+          cmp packaging/linux/apparmor-profile /etc/apparmor.d/agentiscaled
+          agentiscaled version
+          sudo dpkg --remove agentiscaled
+          [ ! -e /etc/apparmor.d/agentiscaled ]
+          if loaded; then exit 1; fi
+          sudo dpkg --install "$deb"
+      - name: Start the node's sandbox in the container image
+        # With the options of docs/getting-started.md ("In a container") and
+        # the profile of the package installed above it starts; without them
+        # it is refused, and the message names them.
+        run: |
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
+          available() {
+            docker run --rm "$@" -e AGENTISCALE_TEST_SANDBOX=1 -v "$RUNNER_TEMP/sandbox.test:/usr/bin/agentiscaled:ro" \
+              "$IMAGE" -test.run '^TestAvailable$' -test.v
+          }
+          if available > "$RUNNER_TEMP/refused.txt" 2>&1; then
+            cat "$RUNNER_TEMP/refused.txt"; echo "the sandbox started in a container with the default limits"; exit 1
+          fi
+          cat "$RUNNER_TEMP/refused.txt"
+          grep -q -- '--security-opt seccomp=unconfined' "$RUNNER_TEMP/refused.txt"
+          grep -q -- '--security-opt apparmor=agentiscaled' "$RUNNER_TEMP/refused.txt"
+          available --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=agentiscaled \
+            --security-opt no-new-privileges --cap-drop ALL

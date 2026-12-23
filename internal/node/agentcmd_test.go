@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -386,5 +387,39 @@ func TestAgentListColumns(t *testing.T) {
 	}
 	if got := strings.Fields(list("-wide")[1]); len(got) < 3 || got[2] != "~/src/github.com/example-org/a-long-project-name" {
 		t.Fatalf("wide row: %q", got)
+	}
+}
+
+// TestAgentAddSaysItRunsInOneLayer: adding a Codex agent at os where the
+// system refuses Codex a sandbox of its own says so, with why.
+func TestAgentAddSaysItRunsInOneLayer(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("only on Linux does Codex start a sandbox of its own inside the node's")
+	}
+	available, nests := sandboxAvailable, sandboxCanNest
+	t.Cleanup(func() { sandboxAvailable, sandboxCanNest = available, nests })
+	sandboxAvailable = func() error { return nil }
+	for _, canNest := range []bool{true, false} {
+		sandboxCanNest = func() bool { return canNest }
+		def := withDefaultDataDir(t)
+		mesh := newStandInMesh(t, "fine")
+		command := filepath.Join(t.TempDir(), "codex")
+		write(t, command, "#!/bin/sh\necho codex-cli-test\n")
+		if err := os.Chmod(command, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(def, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pid := seedNode(t, def, mesh.srv.URL, mesh.key)
+		writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Clients: "none", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
+		var out bytes.Buffer
+		err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-owner-config=false"}, &out)
+		if err != nil {
+			t.Fatalf("add: %v\n%s", err, &out)
+		}
+		if said := strings.Contains(out.String(), "AppArmor rules let codex start no second one"); said == canNest {
+			t.Errorf("where Codex can start its own is %v: %s", canNest, &out)
+		}
 	}
 }

@@ -453,17 +453,26 @@ mentions](answer-slack-mentions.md).
 ## More than one node on a machine
 
 One node offers all the agents of a machine, so most machines need no other.
-A node in a data directory of its own, such as one run apart for testing, takes
-`-data-dir` on `up`, `agent`, `clients`, `status`, `down`, `reset`, `tasks` and
-`mcp`, and has its own identity, service and recovery target. Its server in your
-agent apps, if you connect it with `client connect -data-dir <dir>`, is named after
-the directory, such as `agentiscale-reviewer`.
+A node in a data directory of its own, such as one for another network or one run
+apart for testing, is set up with `agentiscaled up -data-dir <dir>`, and has its own
+identity, service and recovery target.
 
-Instead of `-data-dir` on each command, you can set `AGENTISCALE_DATA_DIR` to the
-node's directory: every command that takes `-data-dir` uses it unless you pass the
-flag (`runtime check` only with `-name`). The node it selects is still a node of its own, not the default one: its
-service, its server in your agent apps and the commands that `agentiscaled` prints
-name its directory, so they work from a shell without the variable.
+Once that node is the current one, `agentiscale`, your agent apps' agentiscale
+server and the `agentiscaled` commands (`agent`, `client`, `status`, `down`,
+`reset`) reach it without `-data-dir`. `up` makes it current when no other working
+node is, asks in a terminal when one is, and keeps the current node with `-y`
+(`-use` and `-use=false` decide yourself). Switch back with
+`agentiscale context use default`, and list the nodes with `agentiscale context list`
+([Choose the node agentiscale reaches](connect-agents.md#choose-the-node-agentiscale-reaches)).
+
+To reach a node that is not current, pass `-context <name>` (or `-data-dir <dir>`)
+to one command, or set `AGENTISCALE_CONTEXT` to its name (or `AGENTISCALE_DATA_DIR`
+to its directory) in a shell: every command that takes `-data-dir` uses it unless
+you pass a flag (`runtime check` uses `AGENTISCALE_DATA_DIR` only with `-name`).
+The commands that `agentiscaled` prints for a node that is not current name its
+directory, so they work from any shell. To keep a node in an agent app beside the
+current one, connect it with `client connect -data-dir <dir>`: its server is named
+after the directory, such as `agentiscale-reviewer`, and stays with that node.
 
 Nodes set up by older versions for one agent each, in directories such as
 `agentiscale-codex-2` or `agentiscale-<name>`, stay independent: this version does not
@@ -540,8 +549,47 @@ not share a data directory. A node that joins with a workload token takes
 
 The image has no agent runtimes. To offer an agent from the container, build on it
 and install the runtime's CLI, then pass the agent's flags (see `agentiscaled -h`).
+
+An agent at [`-isolation os`](connect-agents.md#isolation-levels), the default without
+your own configuration and the level that takes channel events, runs in a sandbox that
+bubblewrap makes. The image has bubblewrap, but a container's default limits stop it,
+and the node then refuses the level. To allow it, start the container with these options
+too:
+
+```sh
+  --security-opt seccomp=unconfined \
+  --security-opt systempaths=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt no-new-privileges --cap-drop ALL \
+```
+
+The first three let bubblewrap make the namespaces and mounts of the sandbox, and a
+`/proc` of its own. They also take limits off everything else in the container, the node
+included, so use them only for a container that offers agents at `os`; the last line
+takes away what the node never needs. On a host where AppArmor restricts user namespaces
+and has no profile for bubblewrap, such as Ubuntu 24.04, install the agentiscaled package
+on the host and start the container with `--security-opt apparmor=agentiscaled` instead:
+that is the AppArmor profile the package brings. The host needs Linux 5.13 or later with
+Landlock.
+
+Some platforms don't let you set these options. AWS Fargate is one: it takes no
+`dockerSecurityOptions`. An agent there can run at `-isolation none`, and takes no
+channel events.
+
 Check the image with
 `gh attestation verify oci://ghcr.io/whiteredhouse/agentiscaled:<version> -R whiteredhouse/agentiscaled`.
+
+## A node that runs only while there is work
+
+On a machine that starts the node only when its agents have work, such as a container
+started on demand, `agentiscaled run` takes options that keep such a node cheap and
+leave no work behind when it stops:
+
+| Option | What it does |
+| --- | --- |
+| `-idle-exit <duration>` | Stop once no agent has run a task, and no trigger event has been held, for this long. Once it decides to stop, the node refuses new tasks and leaves new trigger events to their queue. |
+| `-github-relay-only` | Take a GitHub event only when the control service reads GitHub and posts the answer for the node, which then never holds a GitHub token. Any other GitHub event is dropped with the reason `relay_required`. |
+| `-exit-on-halt` | Exit with an error when the network removes the node or no longer accepts its credential, instead of waiting for `agentiscaled reset`, including at a start that finds such a halt from before. |
 
 ## Nodes that join with a workload token
 

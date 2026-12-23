@@ -125,47 +125,19 @@ func claudeAgentiscalePlugin(command string) (claudePlugin, bool) {
 
 // installClaudePlugin installs the agentiscale plugin for the user's
 // Claude Code, run as command, from the whiteredhouse marketplace, which it
-// adds first. Both steps leave what is there already as it is. For a node
-// outside the default data directory the plugin's data_dir setting names
-// dataDir, which its MCP server then reaches; a plugin version without the
-// setting would reach the default node instead, so it is uninstalled again.
-func installClaudePlugin(command, dataDir string) error {
+// adds first. Both steps leave what is there already as it is. Its MCP
+// server reaches the current node, as every agentiscale client does.
+func installClaudePlugin(command string) error {
 	if _, err := claudeCommand(command, 2*time.Minute, "plugin", "marketplace", "add", pluginMarketplaceRepo); err != nil {
 		return err
 	}
-	args := []string{"plugin", "install", agentiscalePluginID, "--scope", "user"}
-	other := filepath.Clean(dataDir) != filepath.Clean(defaultDataDir())
-	if other {
-		args = append(args, "--config", "data_dir="+dataDir)
-	}
-	if _, err := claudeCommand(command, 2*time.Minute, args...); err != nil {
+	if _, err := claudeCommand(command, 2*time.Minute, "plugin", "install", agentiscalePluginID, "--scope", "user"); err != nil {
 		return err
 	}
 	if _, ok := claudeAgentiscalePlugin(command); !ok {
 		return fmt.Errorf("claude plugin list does not show it after the install")
 	}
-	if other && claudePluginDataDir(command) != dataDir {
-		_, _ = claudeCommand(command, 2*time.Minute, "plugin", "uninstall", agentiscalePluginID, "--scope", "user")
-		return fmt.Errorf("this version of the plugin cannot reach a node outside the default data directory")
-	}
 	return nil
-}
-
-// claudePluginDataDir is the data_dir setting of the agentiscale plugin
-// installed from the whiteredhouse marketplace, or "" when it has none.
-func claudePluginDataDir(command string) string {
-	b, err := claudeCommand(command, 15*time.Second, "plugin", "configure", agentiscalePluginID, "--json")
-	if err != nil {
-		return ""
-	}
-	var config struct {
-		Inputs map[string]any `json:"inputs"`
-	}
-	if json.Unmarshal(b, &config) != nil {
-		return ""
-	}
-	dir, _ := config.Inputs["data_dir"].(string)
-	return dir
 }
 
 // updateClaudePlugin brings t's agentiscale plugin up to this agentiscaled's
@@ -213,27 +185,22 @@ type skillStep struct {
 	install bool
 	// leave is -skill=false: install nothing and update nothing.
 	leave bool
-	// dataDir is the node's data directory, whose node the plugin's MCP
-	// server is to reach. Without one Claude Code gets a copy of the
-	// skill, as the other runtimes do.
-	dataDir string
+	// plugin is whether Claude Code gets the agentiscale plugin, with the
+	// skill and the MCP server, in place of a copy of the skill.
+	plugin bool
 }
 
-// newSkillStep is up's skill step for the -clients choice and the node's
-// data directory. The plugin adds an MCP server, which -clients none keeps
-// out: then Claude Code gets a copy of the skill alone.
-func newSkillStep(clients, dataDir string) *skillStep {
-	s := &skillStep{targets: skillTargets()}
-	if clients != "none" {
-		s.dataDir = dataDir
-	}
-	return s
+// newSkillStep is up's skill step for the -clients choice. The plugin adds
+// an MCP server, which -clients none keeps out: then Claude Code gets a
+// copy of the skill alone, as the other runtimes do.
+func newSkillStep(clients string) *skillStep {
+	return &skillStep{targets: skillTargets(), plugin: clients != "none"}
 }
 
 // pluginFor tells whether t gets the agentiscale plugin in place of a
 // copy of the skill.
 func (s *skillStep) pluginFor(t skillTarget) bool {
-	return s.dataDir != "" && t.runtime == "claude" && t.cli && !t.plugin
+	return s.plugin && t.runtime == "claude" && t.cli && !t.plugin
 }
 
 // missing are the runtimes of the targets without the skill.
@@ -304,7 +271,7 @@ func (s *skillStep) run(out io.Writer) {
 		}
 		name, shown := skillRuntimeNames[t.runtime], cli.HomeRelative(t.dir)
 		if !installed && s.pluginFor(t) {
-			err := installClaudePlugin(t.command, s.dataDir)
+			err := installClaudePlugin(t.command)
 			if err == nil {
 				have = true
 				say("  %s: installed the agentiscale plugin, with the skill and the agentiscale MCP server; new Claude Code sessions load it.\n", name)
