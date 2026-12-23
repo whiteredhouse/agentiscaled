@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -45,9 +46,9 @@ import (
 //     change. Only the owner's own sign-in, run in their terminal, is
 //     outside.
 //   - I2, the node keeps the sign-in: nothing a sandboxed process wrote
-//     reaches the agent's profile or its token. A Codex run signs in to
-//     the node's relay with a placeholder of its own, and never holds the
-//     agent's sign-in (provider_relay.go); a check gets none. A sign-in
+//     reaches the agent's profile or its token. A run signs in to
+//     the node's relay with a placeholder of its own, and neither it nor a
+//     check ever holds the agent's sign-in (provider_relay.go). A sign-in
 //     that renews is renewed by the node, outside the sandbox, from the
 //     provider. Only the node
 //     writes the profile's sign-in, under the profile's lock
@@ -150,6 +151,7 @@ type isolationManifest struct {
 	platforms []string
 	// providerHosts are the model provider's endpoints, which every run
 	// reaches through the proxy (RT-LVL-5), for a runtime without relay.
+	// Every runtime here has one.
 	providerHosts []string
 	// stateFiles are the files of the agent's profile a task's state
 	// starts from: its configuration and sign-in (RT-LVL-8). Everything
@@ -172,11 +174,9 @@ type isolationManifest struct {
 	// install is what the CLI at exe reads besides itself, such as the
 	// files of its install, or nil.
 	install func(exe string) []string
-	// token, for a runtime that signs in at os with a long-lived token,
-	// is the file in the agent's state directory the node keeps it in,
-	// apart from the profile a task copies, and the variable each run and
-	// check gets it in. A token is never refreshed, so no task's run can
-	// spend the sign-in of the agent's next task.
+	// token, for a runtime that signs in at os with one line, a long-lived
+	// token or an API key, is where the node keeps it, apart from the
+	// profile a task copies.
 	token *tokenSignIn
 	// relay, for a runtime whose runs reach its provider only through the
 	// node's relay, which keeps the agent's sign-in out of them (rule I2):
@@ -234,10 +234,14 @@ func agentLayerNote(a agentConfig) string {
 	return oneLayerNote(a, isolationManifests[a.Runtime].nested())
 }
 
-// tokenSignIn is where an os agent's sign-in token is kept and passed
-// (isolationManifest.token).
+// tokenSignIn is where an os agent's sign-in token is kept, and how its CLI
+// signs in without it (isolationManifest.token).
 type tokenSignIn struct {
-	file, env string
+	// file is its name in the agent's state directory.
+	file string
+	// standIn is a credential like token, made from secret, and the
+	// variable the CLI takes it from.
+	standIn func(token, secret string) (name, credential string)
 	// command is the CLI's own command that makes a token, which the
 	// owner runs to sign the agent in.
 	command []string
@@ -247,12 +251,14 @@ type tokenSignIn struct {
 // without one is refused os everywhere.
 var isolationManifests = map[string]isolationManifest{
 	"claude": {
-		platforms:     []string{"linux", "darwin"},
-		providerHosts: []string{"api.anthropic.com", "claude.ai", "platform.claude.com"},
+		platforms: []string{"linux", "darwin"},
+		// Anthropic's API, only through the relay: a run's egress allows no
+		// provider.
+		relay: claudeRelay,
 		// No .credentials.json, and on macOS no Keychain item, which a
 		// run would refresh: the agent's sign-in is its token.
 		stateFiles: []string{".claude.json", "settings.json"},
-		token:      &tokenSignIn{file: "claude-token", env: "CLAUDE_CODE_OAUTH_TOKEN", command: []string{"setup-token"}},
+		token:      claudeToken,
 		env:        []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"},
 		// No telemetry or update checks: they would only be refused.
 		fixedEnv: []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"},
@@ -564,7 +570,7 @@ func (iso *agentIsolation) removeStates(d string) {
 	var left []string
 	for _, d := range dirs {
 		if err := removeRunFiles(d); err != nil {
-			log.Printf("agent %s: the state of an ended task is still in %s, which may hold a sign-in: %v; the node tries again as the agent's next task ends and when it starts", caller.ShownAgentName(iso.agent.effectiveName()), d, err)
+			log.Printf("agent %s: the state of an ended task is still in %s: %v; the node tries again as the agent's next task ends and when it starts", caller.ShownAgentName(iso.agent.effectiveName()), d, err)
 			left = append(left, d)
 		}
 	}
@@ -607,7 +613,7 @@ func removeWritten(dir string) error {
 // dropRunFolder removes a run's or a check's temporary folder.
 func dropRunFolder(tmp string) {
 	if err := removeRunFiles(tmp); err != nil {
-		log.Printf("a run's temporary folder %s could not be removed, and may hold a sign-in: %v; remove it by hand", tmp, err)
+		log.Printf("a run's temporary folder %s could not be removed: %v; remove it by hand", tmp, err)
 	}
 }
 
@@ -669,7 +675,8 @@ type runSandbox struct {
 	proxySession *meshnet.EgressSession
 	stopEgress   func() bool
 	// relay is the run's way to its model provider, and relayArgs the CLI's
-	// arguments that point it there, for a runtime with one.
+	// arguments that point it there, for a runtime with one; the variables
+	// that do are in extraEnv.
 	relay     *providerRelay
 	relayArgs []string
 	// tmp is the run's temporary folder, state the task's state.
@@ -701,14 +708,17 @@ type nodeEgress struct {
 	// relayProxyName the variable it was in.
 	relayProxy     func(*url.URL) (*url.URL, error)
 	relayProxyName string
-	err            error
+	// relayTLS is what the relays check the provider's certificate with
+	// (relayTLS), read once too.
+	relayTLS *tls.Config
+	err      error
 }
 
 // errEgressStopped refuses a run once its node has stopped its agents.
 var errEgressStopped = errors.New("sandbox egress: the node is stopping")
 
 func newNodeEgress() *nodeEgress {
-	return &nodeEgress{start: startSandboxEgress}
+	return &nodeEgress{start: func() (*meshnet.EgressProxy, error) { return startSandboxEgress(sandboxEgressCeiling()) }}
 }
 
 // proxy is the node's egress proxy, started on the first call. A start
@@ -726,6 +736,9 @@ func (e *nodeEgress) proxy() (*meshnet.EgressProxy, error) {
 	if !e.started {
 		e.started = true
 		if e.relayProxy, e.relayProxyName, e.err = nodeProxy(); e.err == nil {
+			e.relayTLS, e.err = relayTLS()
+		}
+		if e.err == nil {
 			e.p, e.err = e.start()
 		}
 	}
@@ -739,7 +752,7 @@ func (e *nodeEgress) relayTransport() (*http.Transport, error) {
 	if _, err := e.proxy(); err != nil {
 		return nil, err
 	}
-	return newRelayTransport(e.relayProxy, e.relayProxyName), nil
+	return newRelayTransport(e.relayProxy, e.relayProxyName, e.relayTLS), nil
 }
 
 // close revokes every run's egress session and waits, up to ctx, until each
@@ -759,9 +772,9 @@ func (e *nodeEgress) close(ctx context.Context) {
 }
 
 // startSandboxEgress starts the node's egress proxy, through the proxy the
-// node's environment names for its runs' destinations, if any.
-func startSandboxEgress() (*meshnet.EgressProxy, error) {
-	upstream, name, err := sandboxEgressUpstream(sandboxEgressCeiling())
+// node's environment names for its runs' destinations, hosts, if any.
+func startSandboxEgress(hosts []string) (*meshnet.EgressProxy, error) {
+	upstream, name, err := sandboxEgressUpstream(hosts)
 	if err != nil {
 		return nil, err
 	}
@@ -823,7 +836,7 @@ func nodeProxy() (proxyFor func(*url.URL) (*url.URL, error), name string, err er
 			v = "http://" + v // host:port alone, as curl and Go take it
 		}
 		u, err := url.Parse(v)
-		if err != nil || u.Host == "" {
+		if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
 			return nil, name, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", name)
 		}
 	}
@@ -897,7 +910,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		if rs.relay, err = openRelay(ctx, spec, iso.profile, relayLabel(s.name, req.Task), iso.relayTransport, end); err != nil {
 			return nil, err
 		}
-		signIn = rs.relay.files
+		signIn = rs.relay.placeholder.files
 		forward = append(forward, rs.relay.addrs...)
 	}
 	if rs.state, err = iso.taskState(a2a.TaskID(req.Task), signIn); err != nil {
@@ -980,14 +993,9 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 		for _, a := range rs.relay.addrs {
 			origins = append(origins, rs.url("http://"+a))
 		}
-		rs.relayArgs = rs.relay.args(origins)
-	}
-	if t := iso.manifest.token; t != nil {
-		token, err := readToken(iso.profile, t)
-		if err != nil {
-			return nil, err
-		}
-		rs.extraEnv = append(rs.extraEnv, t.env+"="+token)
+		var env []string
+		rs.relayArgs, env = rs.relay.point(origins)
+		rs.extraEnv = append(append(rs.extraEnv, rs.relay.placeholder.env...), env...)
 	}
 	ok = true
 	return rs, nil
@@ -1309,11 +1317,13 @@ func sandboxedCheck(ctx context.Context, ps *agentChecks, cmd *exec.Cmd) (output
 		dropRunFolder(tmp)
 	}
 	rs := &runSandbox{run: run, tmp: tmp, state: state, exe: exe, manifest: ps.manifest}
-	// A check of an agent not signed in yet goes without its token, and
-	// finds it signed out.
+	// A check, which has no network, gets a credential like the agent's
+	// that is worth nothing anywhere; of an agent not signed in yet, none,
+	// and finds it signed out.
 	if t := ps.manifest.token; t != nil {
 		if token, err := readToken(ps.profile, t); err == nil {
-			rs.extraEnv = append(rs.extraEnv, t.env+"="+token)
+			name, credential := t.standIn(token, "agentiscale-check")
+			rs.extraEnv = append(rs.extraEnv, name+"="+credential)
 		}
 	}
 	want := cmd.Env

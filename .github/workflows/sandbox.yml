@@ -12,6 +12,7 @@ on:
       - internal/node/isolation*.go
       - internal/node/runtime_claude.go
       - internal/node/runtime_codex.go
+      - internal/node/claude_*.go
       - internal/node/codex_*.go
       - internal/node/provider_relay*.go
       - .github/claude/**
@@ -27,6 +28,7 @@ on:
       - internal/node/isolation*.go
       - internal/node/runtime_claude.go
       - internal/node/runtime_codex.go
+      - internal/node/claude_*.go
       - internal/node/codex_*.go
       - internal/node/provider_relay*.go
       - .github/claude/**
@@ -192,7 +194,7 @@ jobs:
         run: go test -count=1 -v -exec "$RUNNER_TEMP/as-node" -run 'InTheSandbox|TurnRefusedBeforeThePrompt|NativeSandboxEgress|Relay' ./internal/node
       - name: Format and vet
         run: |
-          test -z "$(gofmt -l internal/sandbox internal/node/isolation*.go internal/node/codex_*.go internal/node/provider_relay*.go)"
+          test -z "$(gofmt -l internal/sandbox internal/node/isolation*.go internal/node/claude_*.go internal/node/codex_*.go internal/node/provider_relay*.go)"
           go vet ./internal/sandbox ./internal/node
 
   macos:

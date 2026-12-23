@@ -2,9 +2,7 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,12 +87,10 @@ func codexProviderSignIn(ctx context.Context, profile string) (*providerSignIn, 
 // account names whose sign-in f is (providerSignIn.account), or gives why it
 // is nobody's. A ChatGPT sign-in is a user's to a workspace, by the ID token
 // a renewal must match (checkCodexRenewal): several users share a workspace.
-// Nothing tells whose an API key is, so another key counts as another's.
 func (f *codexAuthFile) account() (string, error) {
 	switch mode := f.mode(); {
 	case mode == codexAPIKey && f.APIKey != "":
-		sum := sha256.Sum256([]byte(f.APIKey))
-		return codexAPIKey + " " + hex.EncodeToString(sum[:]), nil
+		return keyAccount(codexAPIKey, f.APIKey), nil
 	case mode == codexChatGPT && f.Tokens != nil && f.Tokens.AccessToken != "":
 		id, err := unverifiedClaims(f.Tokens.IDToken)
 		if err != nil {
@@ -159,13 +155,13 @@ func codexKeySignIn(key string) *providerSignIn {
 		header:  http.Header{"Authorization": {"Bearer " + key}},
 		routes:  codexRoutes(openAIOrigin, "/v1"),
 		origins: 1,
-		placeholder: func(secret string, _ time.Time) (string, map[string][]byte, error) {
-			bearer := "agentiscale-run-" + secret
-			b, err := json.Marshal(map[string]any{"auth_mode": codexAPIKey, "OPENAI_API_KEY": bearer})
-			return bearer, map[string][]byte{"auth.json": b}, err
+		placeholder: func(secret string, _ time.Time) (*relayPlaceholder, error) {
+			key := "agentiscale-run-" + secret
+			b, err := json.Marshal(map[string]any{"auth_mode": codexAPIKey, "OPENAI_API_KEY": key})
+			return &relayPlaceholder{credential: key, files: map[string][]byte{"auth.json": b}}, err
 		},
-		args: func(at []string) []string {
-			return []string{"-c", "openai_base_url=" + tomlString(at[0]+"/v1")}
+		point: func(at []string) (args, env []string) {
+			return []string{"-c", "openai_base_url=" + tomlString(at[0]+"/v1")}, nil
 		},
 	}
 }
@@ -205,7 +201,7 @@ func codexChatGPTSignIn(t *codexTokens) (*providerSignIn, error) {
 		// workspace, over https alone, when its two addresses have one
 		// origin, and to openai_base_url when they don't.
 		origins: 2,
-		placeholder: func(secret string, until time.Time) (string, map[string][]byte, error) {
+		placeholder: func(secret string, until time.Time) (*relayPlaceholder, error) {
 			auth := map[string]any{"chatgpt_account_id": account}
 			for k, v := range map[string]string{"chatgpt_plan_type": id.Auth.PlanType, "chatgpt_account_user_id": access.Auth.AccountUserID} {
 				if v != "" {
@@ -218,18 +214,18 @@ func codexChatGPTSignIn(t *codexTokens) (*providerSignIn, error) {
 			// Good well past the turn, else Codex would try to renew it.
 			token, err := unsignedJWT(map[string]any{"exp": until.Add(24 * time.Hour).Unix(), "https://api.openai.com/auth": auth}, secret)
 			if err != nil {
-				return "", nil, err
+				return nil, err
 			}
 			b, err := json.Marshal(map[string]any{
 				"auth_mode": codexChatGPT, "OPENAI_API_KEY": nil,
 				"last_refresh": time.Now().UTC().Format(time.RFC3339),
 				"tokens":       map[string]any{"id_token": token, "access_token": token, "refresh_token": "", "account_id": account},
 			})
-			return token, map[string][]byte{"auth.json": b}, err
+			return &relayPlaceholder{credential: token, files: map[string][]byte{"auth.json": b}}, err
 		},
-		args: func(at []string) []string {
+		point: func(at []string) (args, env []string) {
 			return []string{"-c", "openai_base_url=" + tomlString(at[0]+"/backend-api/codex"),
-				"-c", "chatgpt_base_url=" + tomlString(at[1]+"/backend-api")}
+				"-c", "chatgpt_base_url=" + tomlString(at[1]+"/backend-api")}, nil
 		},
 	}, nil
 }
