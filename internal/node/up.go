@@ -1096,10 +1096,11 @@ func RunDown(args []string, out io.Writer) error {
 	if svc == nil {
 		return errors.New("no background service on this system")
 	}
+	name := svc.name()
 	if err := svc.remove(); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", svc.name(), quoteCommand(upCommand(dir)))
+	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", name, quoteCommand(upCommand(dir)))
 	return nil
 }
 

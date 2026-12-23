@@ -70,9 +70,11 @@ func newService(dataDir string) service {
 	}
 	switch goruntime.GOOS {
 	case "darwin":
-		return &launchdService{label: serviceLabel(dataDir), home: home, uid: os.Getuid()}
+		s := &launchdService{label: serviceLabel(dataDir), home: home, uid: os.Getuid()}
+		return replacing(s, olderLaunchdServices(s, dataDir))
 	case "linux":
-		return &systemdService{unit: unitName(dataDir), home: home}
+		s := &systemdService{unit: unitName(dataDir), home: home, dir: managerUnitDir(home)}
+		return replacing(s, olderSystemdServices(s, dataDir))
 	}
 	return nil
 }
@@ -235,18 +237,48 @@ func launchdPlist(label string, spec serviceSpec) string {
 `
 }
 
-// systemdService is a systemd user unit in ~/.config/systemd/user, where
-// the user's service manager looks without an XDG_CONFIG_HOME of its own.
-// It does not follow this process's XDG_CONFIG_HOME, which the manager
-// does not have, so that every command finds the same unit.
+// systemdService is a systemd user unit in the directory where the user's
+// service manager looks for its owner's units (managerUnitDir).
 type systemdService struct {
 	unit string
 	home string
+	dir  string // empty is ~/.config/systemd/user
+}
+
+// managerUnitDir is the directory where the user's service manager looks
+// for the units its owner installs: ~/.config/systemd/user, unless the
+// manager itself runs with another XDG_CONFIG_HOME, and then only there. It
+// is the manager's that counts, not this process's, so that systemd loads
+// the unit, and every command finds the same one. A manager that does not
+// answer is taken to have none.
+func managerUnitDir(home string) string {
+	dir := filepath.Join(home, ".config", "systemd", "user")
+	ctx, cancel := context.WithTimeout(context.Background(), serviceStateWait)
+	defer cancel()
+	out, err := commandRunner(ctx, "systemctl", "--user", "show", "--property=UnitPath", "--value")
+	if err != nil {
+		return dir
+	}
+	// The first is the directory for what systemctl itself changes, next to
+	// the one for the owner's units.
+	managers, _, ok := strings.Cut(strings.TrimSpace(string(out)), "/systemd/user.control")
+	if !ok || !filepath.IsAbs(managers) {
+		return dir
+	}
+	// A process with a HOME of its own still means its own ~/.config, when
+	// the manager only has the default one.
+	if u, err := user.Current(); err == nil && realAbs(managers) == realAbs(filepath.Join(u.HomeDir, ".config")) {
+		return dir
+	}
+	return filepath.Join(managers, "systemd", "user")
 }
 
 func (s *systemdService) name() string { return "systemd user unit " + s.unit }
 
 func (s *systemdService) unitPath() string {
+	if s.dir != "" {
+		return filepath.Join(s.dir, s.unit)
+	}
 	return filepath.Join(s.home, ".config", "systemd", "user", s.unit)
 }
 
