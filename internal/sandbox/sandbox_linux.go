@@ -171,8 +171,7 @@ func Available() error {
 	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
 		return &Unavailable{Reason: "no seccomp filter for " + runtime.GOARCH}
 	}
-	bwrap, err := bwrapPath()
-	if err != nil {
+	if _, err := bwrapPath(); err != nil {
 		return err
 	}
 	if landlockABI() < 1 {
@@ -194,9 +193,10 @@ func Available() error {
 		return err
 	}
 	if out, err := r.CombinedOutput(cmd); err != nil {
+		program, _ := os.Executable()
 		return &Unavailable{
 			Reason: fmt.Sprintf("a test run failed (%v: %s)", err, strings.TrimSpace(string(out))),
-			Fix:    usernsFix(systemSetting, bwrap, inContainer()),
+			Fix:    usernsFix(systemSetting, program, inContainer()),
 		}
 	}
 	return nil
@@ -262,8 +262,11 @@ var bwrapDenied = regexp.MustCompile(`(?m)^bwrap: (No permissions to |.*: (Opera
 const usernsRestricted = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
 
 // containerFix is what lets bubblewrap make its sandbox in a container, whose
-// default limits refuse it user namespaces, mounts and a /proc of its own.
-const containerFix = "a container's default limits stop bubblewrap; start this one with --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined (see \"In a container\" in the node's Get started guide)"
+// default limits refuse it user namespaces, mounts and a /proc of its own,
+// with the AppArmor profile the container is to have.
+func containerFix(profile string) string {
+	return "a container's default limits stop bubblewrap; start this one with --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=" + profile + " (see \"In a container\" in the node's Get started guide)"
+}
 
 // inContainer says whether this process runs in a container, as Docker,
 // Podman and Kubernetes mark them.
@@ -276,39 +279,34 @@ func inContainer() bool {
 	return os.Getenv("KUBERNETES_SERVICE_HOST") != ""
 }
 
-// nodeProfile is the node's AppArmor profile for bubblewrap, where the Linux
-// packages install it, and ubuntuProfile the one Ubuntu 26.04 ships.
+// nodeProgram is the node as the Linux packages install it, and nodeProfile
+// the AppArmor profile for it that they install with it.
 const (
-	nodeProfile   = "/etc/apparmor.d/agentiscale-bwrap"
-	ubuntuProfile = "/etc/apparmor.d/bwrap-userns-restrict"
+	nodeProgram = "/usr/bin/agentiscaled"
+	nodeProfile = "/etc/apparmor.d/agentiscaled"
 )
 
 // usernsFix names what most likely stops bubblewrap making its sandbox. read
-// gives a system setting's file, bwrap is the bubblewrap the node uses, and
-// container says that this is one (inContainer).
-func usernsFix(read func(path string) string, bwrap string, container bool) string {
+// gives a system setting's file, program is the node's, and container says
+// that this is one (inContainer).
+func usernsFix(read func(path string) string, program string, container bool) string {
+	const refused = "AppArmor refuses user namespaces to programs without a profile; "
 	apparmor := read(usernsRestricted) == "1"
-	ours := read(nodeProfile) != ""
-	ubuntus := read(ubuntuProfile) != "" && read("/etc/apparmor.d/disable/bwrap-userns-restrict") == ""
-	load := func(profile string) string {
-		return "AppArmor refuses user namespaces to programs without a profile, and " + profile + " is there for bubblewrap; load it with 'sudo apparmor_parser -r " + profile + "'. If it is loaded, 'sudo journalctl -k --grep apparmor' shows what is refused, as where the system has another profile for bubblewrap: with two, AppArmor may apply neither"
-	}
 	switch {
-	case !container && apparmor && ours && ubuntus:
-		// As after an upgrade of Ubuntu.
-		return "the system has its own AppArmor profile for bubblewrap (" + ubuntuProfile + "), and the node's clashes with it; remove the node's with 'sudo apparmor_parser -R " + nodeProfile + " && sudo rm " + nodeProfile + "'"
-	case !container && apparmor && bwrap == packagedBwrap && ubuntus:
-		return load(ubuntuProfile)
-	case !container && apparmor && bwrap == packagedBwrap && ours:
-		return load(nodeProfile)
 	case container && apparmor:
-		return containerFix + ", and make sure the container's host has one AppArmor profile for /usr/bin/bwrap, its own or the node's"
+		// Unconfined, the container's first program has no profile, not
+		// even the one for its path.
+		return containerFix("agentiscaled") + ". That is the node's AppArmor profile: install the agentiscaled package on the container's host, which restricts user namespaces to programs with one"
 	case container:
-		return containerFix
-	case apparmor && bwrap != packagedBwrap:
-		return "AppArmor refuses user namespaces to programs without a profile, and has none for " + bwrap + "; install the bubblewrap package, whose " + packagedBwrap + " the node uses first, and the node's AppArmor profile for it (the Linux packages ship it)"
+		return containerFix("unconfined")
+	case apparmor && strings.HasPrefix(read("/proc/self/attr/current"), "agentiscaled "):
+		return "the node has its AppArmor profile; 'sudo journalctl -k --grep apparmor' shows what AppArmor refuses all the same"
+	case apparmor && program == nodeProgram && read(nodeProfile) != "":
+		return refused + "load the node's with 'sudo apparmor_parser -r " + nodeProfile + "' and start the node again"
+	case apparmor && program == nodeProgram:
+		return refused + "install the agentiscaled package again, which adds the node's, and start the node again"
 	case apparmor:
-		return "AppArmor refuses user namespaces to programs without a profile; install the node's AppArmor profile for /usr/bin/bwrap (the Linux packages ship it), unless the system has one for it: with two, AppArmor may apply neither"
+		return refused + "install the agentiscaled package, which has one for " + nodeProgram + ", or give bubblewrap Ubuntu's own profile (see \"Isolation levels\" in the node's guide to connecting agents)"
 	case read("/proc/sys/user/max_user_namespaces") == "0":
 		return "user namespaces are off; set the user.max_user_namespaces sysctl above 0"
 	case read("/proc/sys/kernel/unprivileged_userns_clone") == "0":
@@ -323,13 +321,9 @@ func systemSetting(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-// packagedBwrap is the bubblewrap of the system's package, which the node's
-// AppArmor profile is for.
-const packagedBwrap = "/usr/bin/bwrap"
-
 func bwrapPath() (string, error) {
 	// A fixed path, as Codex does: a bwrap earlier in PATH is not trusted.
-	for _, p := range []string{packagedBwrap, "/usr/local/bin/bwrap"} {
+	for _, p := range []string{"/usr/bin/bwrap", "/usr/local/bin/bwrap"} {
 		if _, err := os.Stat(p); err == nil {
 			return p, nil
 		}

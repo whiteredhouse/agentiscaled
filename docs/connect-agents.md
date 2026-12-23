@@ -804,16 +804,21 @@ flag is `-agent-isolation`.
 
 On Linux the sandbox is bubblewrap with Landlock and seccomp, so install the
 `bubblewrap` package (the agentiscaled packages recommend it). Where AppArmor
-refuses user namespaces to programs without a profile, as on Ubuntu 24.04, the
-agentiscaled packages install a profile that lets `/usr/bin/bwrap` make them;
-with the binary install, add the same profile from
-[packaging/linux/agentiscale-bwrap](../packaging/linux/agentiscale-bwrap) to
-`/etc/apparmor.d/` and load it with `sudo apparmor_parser -r`. Leave it out
-where the system has a profile for `/usr/bin/bwrap`, as Ubuntu 26.04 does in
-`/etc/apparmor.d/bwrap-userns-restrict`: with two, AppArmor applies neither.
+refuses user namespaces to programs without a profile, as on Ubuntu 23.10 and
+later, the agentiscaled packages install [one for the
+node](../packaging/linux/apparmor-profile), which lets it make them. Installed
+another way, the node needs bubblewrap itself to have a profile. Ubuntu 26.04
+has one; on Ubuntu 24.04 add the same from the `apparmor-profiles` package:
+
+```
+sudo apt install apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
 Codex on Linux holds the commands it runs in a second sandbox of its own,
-inside the node's; where the system refuses that one, as Ubuntu 26.04's
-profile does, the node's holds them alone, as on macOS, and `agent add`,
+inside the node's; where the system refuses that one, as Ubuntu's profile for
+bubblewrap does, the node's holds them alone, as on macOS, and `agent add`,
 `agent set` and the node's log say so. The node tries this once and keeps to
 the answer until it restarts; while it can't tell, Codex keeps its own.
 Bubblewrap in a container needs
