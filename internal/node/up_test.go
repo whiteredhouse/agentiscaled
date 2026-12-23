@@ -19,6 +19,7 @@ import (
 
 	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 func TestStatusWithoutSavedSettings(t *testing.T) {
@@ -392,6 +393,37 @@ func TestShellQuote(t *testing.T) {
 
 // status tells a node that is starting from one that is down by whether its
 // service runs, in each service manager's own words.
+// Every command finds the same service for a node, whatever
+// XDG_CONFIG_HOME its process has: a context names the node by its saved
+// directory, so the service's name and file must depend on that alone.
+func TestServiceIgnoresXDGConfigHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	def := nodestate.HomeConfigDir()
+	other := filepath.Join(home, "agentiscale-second")
+	var units, labels, paths []string
+	for _, xdg := range []string{"", filepath.Join(home, ".config"), filepath.Join(home, "elsewhere")} {
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		if got := unitName(def); got != "agentiscaled.service" {
+			t.Errorf("XDG_CONFIG_HOME=%q: the default node's unit is %s", xdg, got)
+		}
+		if got := serviceLabel(def); got != "net.agentiscale.agentiscaled" {
+			t.Errorf("XDG_CONFIG_HOME=%q: the default node's label is %s", xdg, got)
+		}
+		units = append(units, unitName(other))
+		labels = append(labels, serviceLabel(other))
+		paths = append(paths, (&systemdService{unit: unitName(other), home: home}).unitPath())
+	}
+	for _, l := range [][]string{units, labels, paths} {
+		if l[0] != l[1] || l[1] != l[2] {
+			t.Errorf("another node's service changes with XDG_CONFIG_HOME: %q", l)
+		}
+	}
+	if paths[0] != filepath.Join(home, ".config", "systemd", "user", units[0]) {
+		t.Errorf("unit file at %s", paths[0])
+	}
+}
+
 func TestServiceStateSaysWhetherItRuns(t *testing.T) {
 	old := commandRunner
 	defer func() { commandRunner = old }()

@@ -28,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 	"github.com/whiteredhouse/agentiscaled/internal/runproc"
@@ -105,6 +106,9 @@ func RunForeground(ctx context.Context) error {
 	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
 	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
 	flag.Parse()
+	if err := cli.ResolveFlags(fs); err != nil {
+		return err
+	}
 	if a, err := agent(); err != nil {
 		return err
 	} else if a != nil {
@@ -125,7 +129,7 @@ func nodeFlags(fs *flag.FlagSet, c *config) {
 	fs.StringVar(&c.joinCodePath, "join-code-path", "", "File holding a join code from your network; used only when the node has no identity yet")
 	fs.StringVar(&c.oidcTokenPath, "oidc-token-path", "", "File holding an OIDC token whose audience is the control service URL followed by /networks/ and the --network ID, from a GitHub Actions workflow or AWS IAM role your network trusts; used only when the node has no identity yet")
 	fs.StringVar(&c.networkID, "network", "", "ID of the network to join: the one an --oidc-token-path token is for, or, when you sign in, one of your networks other than your first")
-	fs.StringVar(&c.dataDir, "data-dir", flagDataDir(), "Directory for the node's key, identity and socket")
+	nodestate.DataDirFlagsVar(fs, &c.dataDir, "Directory for the node's key, identity and socket")
 	fs.StringVar(&c.configFile, "config", "", "Optional agentmesh-node.yaml (static services, labels)")
 	fs.StringVar(&c.bindAddr, "bind-addr", "", "Local TCP address, such as "+legacyBindAddr+", on which the node also serves its API and MCP over Streamable HTTP (default: only its Unix socket)")
 	fs.StringVar(&c.apiTokenPath, "api-token-path", "", "File holding the bearer token for the TCP node API (default <data-dir>/api-token, generated if missing)")
@@ -443,23 +447,8 @@ func agentDirApart(agentDir, dataDir string) error {
 	return nil
 }
 
-// realAbs is path made absolute with symlinks resolved, as far as it exists.
-func realAbs(path string) string {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return filepath.Clean(path)
-	}
-	missing := ""
-	for p := abs; ; p = filepath.Dir(p) {
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			return filepath.Join(real, missing)
-		}
-		if filepath.Dir(p) == p {
-			return abs
-		}
-		missing = filepath.Join(filepath.Base(p), missing)
-	}
-}
+// realAbs is nodestate.RealAbs.
+func realAbs(path string) string { return nodestate.RealAbs(path) }
 
 // within says whether path is dir or inside it.
 func within(path, dir string) bool {
@@ -690,10 +679,12 @@ func defaultDataDir() string {
 	return nodestate.DefaultDataDir()
 }
 
-// flagDataDir is the default of a command's -data-dir, which
-// AGENTISCALE_DATA_DIR can set.
-func flagDataDir() string {
-	return nodestate.SelectedDataDir()
+// currentDataDir is the data directory of the client's current node
+// (nodestate.CurrentDataDir), which a client entry without -data-dir
+// reaches: the default node's when the client's settings cannot be read.
+func currentDataDir() string {
+	dir, _ := nodestate.CurrentDataDir()
+	return dir
 }
 
 // loggingSetup serializes meshnode.SetupLogging: it reads and writes
