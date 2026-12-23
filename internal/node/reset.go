@@ -62,10 +62,11 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	if svc != nil && svc.installed() {
 		// Removed, not only stopped: a service left installed would start
 		// a node with no identity at the next login.
+		name := svc.name()
 		if err := svc.remove(); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Stopped and removed %s.\n", svc.name())
+		fmt.Fprintf(out, "Stopped and removed %s.\n", name)
 	}
 	aside, err := moveIdentityAside(dir)
 	if err != nil {

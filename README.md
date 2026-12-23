@@ -118,11 +118,10 @@ connected at `agentiscale mcp` and updates the skill copies it installed.
 
 ### Upgrading a node with a custom `XDG_CONFIG_HOME` or a linked data directory
 
-A node's background service is now named after its data directory with links resolved,
-and on Linux its unit is always in `~/.config/systemd/user`. If you set the node up with
-`XDG_CONFIG_HOME` naming another directory, or with a `-data-dir` that goes through a
-symbolic link, run `agentiscaled down` before you upgrade and `agentiscaled up` after,
-with the same `-data-dir`, so that the old service does not stay beside the new one.
+The name of a node's background service has changed where the node was set up with a custom
+`XDG_CONFIG_HOME`, or with a `-data-dir` that goes through a symbolic link. `status`,
+`down` and `reset` find the older service, and `agentiscaled up` replaces it, so there is
+nothing else to do.
 
 ## Build from source
 

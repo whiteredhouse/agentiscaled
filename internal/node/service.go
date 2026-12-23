@@ -36,6 +36,8 @@ type service interface {
 	// start installs the service, or replaces it, and starts it now and at
 	// every login.
 	start(serviceSpec) error
+	// resume starts the installed service again as it was installed.
+	resume() error
 	// stop stops a running service and keeps it installed.
 	stop() error
 	// remove stops the service and uninstalls it.
@@ -70,9 +72,9 @@ func newService(dataDir string) service {
 	}
 	switch goruntime.GOOS {
 	case "darwin":
-		return &launchdService{label: serviceLabel(dataDir), home: home, uid: os.Getuid()}
+		return findLaunchdService(dataDir, home)
 	case "linux":
-		return &systemdService{unit: unitName(dataDir), home: home}
+		return findSystemdService(dataDir, home)
 	}
 	return nil
 }
@@ -87,17 +89,35 @@ func serviceSuffix(dataDir string) string {
 	if dir == realAbs(nodestate.HomeConfigDir()) {
 		return ""
 	}
+	return hashSuffix(dir)
+}
+
+func hashSuffix(dir string) string {
 	sum := sha256.Sum256([]byte(dir))
 	return "-" + hex.EncodeToString(sum[:4])
 }
 
-func serviceLabel(dataDir string) string {
-	return "net.agentiscale.agentiscaled" + strings.Replace(serviceSuffix(dataDir), "-", ".", 1)
+// freeSuffix is serviceSuffix, unless a service of that name runs another
+// node: then it is the next suffix that no other node's service has. An
+// older version gave the plain name to the default node of a shell with an
+// XDG_CONFIG_HOME of its own.
+func freeSuffix(dataDir string, others func(suffix string) bool) string {
+	suffix, dir := serviceSuffix(dataDir), realAbs(dataDir)
+	for n := 0; others(suffix); n++ {
+		suffix = hashSuffix(dir + strings.Repeat("/", n))
+	}
+	return suffix
 }
 
-func unitName(dataDir string) string {
-	return "agentiscaled" + serviceSuffix(dataDir) + ".service"
+func serviceLabel(dataDir string) string { return labelOf(serviceSuffix(dataDir)) }
+
+func labelOf(suffix string) string {
+	return "net.agentiscale.agentiscaled" + strings.Replace(suffix, "-", ".", 1)
 }
+
+func unitName(dataDir string) string { return unitOf(serviceSuffix(dataDir)) }
+
+func unitOf(suffix string) string { return "agentiscaled" + suffix + ".service" }
 
 // launchdService is a LaunchAgent in ~/Library/LaunchAgents, run in the
 // user's GUI session.
@@ -122,6 +142,10 @@ func (s *launchdService) start(spec serviceSpec) error {
 	if err := os.WriteFile(s.plistPath(), []byte(launchdPlist(s.label, spec)), 0o644); err != nil {
 		return err
 	}
+	return s.resume()
+}
+
+func (s *launchdService) resume() error {
 	if err := s.stop(); err != nil {
 		return err
 	}
@@ -235,18 +259,48 @@ func launchdPlist(label string, spec serviceSpec) string {
 `
 }
 
-// systemdService is a systemd user unit in ~/.config/systemd/user, where
-// the user's service manager looks without an XDG_CONFIG_HOME of its own.
-// It does not follow this process's XDG_CONFIG_HOME, which the manager
-// does not have, so that every command finds the same unit.
+// systemdService is a systemd user unit in the directory where the user's
+// service manager looks for its owner's units (managerUnitDir).
 type systemdService struct {
 	unit string
 	home string
+	dir  string // empty is ~/.config/systemd/user
+}
+
+// managerUnitDir is the directory where the user's service manager looks
+// for the units its owner installs: ~/.config/systemd/user, unless the
+// manager itself runs with another XDG_CONFIG_HOME, and then only there. It
+// is the manager's that counts, not this process's, so that systemd loads
+// the unit, and every command finds the same one. A manager that does not
+// answer is taken to have none.
+func managerUnitDir(home string) string {
+	dir := filepath.Join(home, ".config", "systemd", "user")
+	ctx, cancel := context.WithTimeout(context.Background(), serviceStateWait)
+	defer cancel()
+	out, err := commandRunner(ctx, "systemctl", "--user", "show", "--property=UnitPath", "--value")
+	if err != nil {
+		return dir
+	}
+	// The first is the directory for what systemctl itself changes, next to
+	// the one for the owner's units.
+	managers, _, ok := strings.Cut(strings.TrimSpace(string(out)), "/systemd/user.control")
+	if !ok || !filepath.IsAbs(managers) {
+		return dir
+	}
+	// A process with a HOME of its own still means its own ~/.config, when
+	// the manager only has the default one.
+	if u, err := user.Current(); err == nil && realAbs(managers) == realAbs(filepath.Join(u.HomeDir, ".config")) {
+		return dir
+	}
+	return filepath.Join(managers, "systemd", "user")
 }
 
 func (s *systemdService) name() string { return "systemd user unit " + s.unit }
 
 func (s *systemdService) unitPath() string {
+	if s.dir != "" {
+		return filepath.Join(s.dir, s.unit)
+	}
 	return filepath.Join(s.home, ".config", "systemd", "user", s.unit)
 }
 
@@ -272,6 +326,25 @@ func (s *systemdService) start(spec serviceSpec) error {
 		return err
 	}
 	return s.systemctl("restart", s.unit)
+}
+
+func (s *systemdService) resume() error { return s.systemctl("restart", s.unit) }
+
+// loadedFile is the file that the service manager has for the unit's name,
+// or "" when it has none. The name alone does not say which node a unit
+// runs: the manager may have another file by it than the one at hand.
+func (s *systemdService) loadedFile() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), serviceStateWait)
+	defer cancel()
+	out, err := commandRunner(ctx, "systemctl", "--user", "show", "--property=FragmentPath", "--value", s.unit)
+	if err != nil {
+		return "", fmt.Errorf("systemctl --user show %s: %v: %s", s.unit, err, strings.TrimSpace(string(out)))
+	}
+	path := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(path) {
+		return "", nil
+	}
+	return path, nil
 }
 
 func (s *systemdService) stop() error {
