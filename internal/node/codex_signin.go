@@ -21,12 +21,11 @@ import (
 // lock (lockProfile). The owner's `codex login` for the agent writes the
 // folder next to it (codexSignInDir), which the node takes into the
 // profile whenever it reads the sign-in, so the owner's latest sign-in
-// always wins over a renewal. Each run, and each check of the CLI, gets a
-// copy without the refresh token (codexRunSignIn), so nothing in the
-// sandbox can renew the sign-in, spend it, or hand anything back: the
-// run's copy goes with its task. The node renews the profile's sign-in
-// itself, before a turn whose access token would expire during it, by
-// asking OpenAI over its own TLS connection, outside any sandbox. A renewal
+// always wins over a renewal. No run and no check of the CLI gets any of it
+// (codex_relay.go). The node renews the profile's sign-in itself, as it
+// reads it for a turn, or for a request of one, with its access token about
+// to expire (readCodexSignIn), by asking
+// OpenAI over its own TLS connection, outside any sandbox. A renewal
 // once asked for is seen through, whatever becomes of the turn
 // (requestCodexRenewal).
 
@@ -48,16 +47,49 @@ var (
 const codexRenewalTimeout = 45 * time.Second
 
 // codexExpiryMargin is how long before its expiry an access token is
-// renewed: Codex renews one itself within 5 minutes of it, which a run,
-// without a refresh token, can't.
-const codexExpiryMargin = 10 * time.Minute
+// renewed; codexLastUse is how long before it the node still uses one it
+// can't renew.
+const (
+	codexExpiryMargin = 10 * time.Minute
+	codexLastUse      = time.Minute
+)
 
 // codexAuthFile is what the node reads of a Codex auth.json.
 type codexAuthFile struct {
+	Mode   string       `json:"auth_mode"`
+	APIKey string       `json:"OPENAI_API_KEY"`
 	Tokens *codexTokens `json:"tokens"`
+	// Other ways to sign in, which Codex takes before a key or tokens in
+	// a file without auth_mode, and the node doesn't.
+	AccessToken json.RawMessage `json:"personal_access_token"`
+	BedrockKey  json.RawMessage `json:"bedrock_api_key"`
+	BedrockKeys json.RawMessage `json:"bedrock_access_keys"`
+}
+
+// The ways to sign in (auth_mode) the node takes.
+const (
+	codexAPIKey  = "apikey"
+	codexChatGPT = "chatgpt"
+)
+
+// mode is how the file signs in, as Codex reads it.
+func (f *codexAuthFile) mode() string {
+	has := func(b json.RawMessage) bool { return len(b) > 0 && string(b) != "null" }
+	switch {
+	case f.Mode != "":
+		return f.Mode
+	case has(f.AccessToken):
+		return "personalAccessToken"
+	case has(f.BedrockKey), has(f.BedrockKeys):
+		return "bedrock"
+	case f.APIKey != "":
+		return codexAPIKey
+	}
+	return codexChatGPT
 }
 
 type codexTokens struct {
+	AccountID    string `json:"account_id"`
 	IDToken      string `json:"id_token"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -72,22 +104,23 @@ type codexAccount struct {
 	Subject   string `json:"sub"`
 	ExpiresAt int64  `json:"exp"`
 	Auth      struct {
-		AccountID string `json:"chatgpt_account_id"`
+		AccountID     string `json:"chatgpt_account_id"`
+		AccountUserID string `json:"chatgpt_account_user_id"`
+		PlanType      string `json:"chatgpt_plan_type"`
+		FedRAMP       bool   `json:"chatgpt_account_is_fedramp"`
 	} `json:"https://api.openai.com/auth"`
 }
 
-// codexRunSignIn gives the auth.json a run or a check of the Codex agent
-// whose profile is profile gets, by name, or none when the agent isn't
-// signed in. With until set, the node first renews the profile's ChatGPT
-// sign-in where its access token would expire before until. The copy is
-// the profile's file without its refresh token; an API key's goes as it
-// is, since it never renews.
+// readCodexSignIn gives the auth.json of the Codex agent whose profile is
+// profile as it now is, or nil when the agent isn't signed in. With until
+// set, the node first renews a ChatGPT sign-in whose access token would
+// expire before until; an API key never renews.
 //
 // The owner's sign-in always wins (rule I2): it is taken in before the
 // sign-in is read, and again after each renewal, whether the renewal
 // succeeded or failed; one taken in after a renewal replaces the renewal
 // and its error, and is itself renewed if it needs to be.
-func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[string][]byte, error) {
+func readCodexSignIn(ctx context.Context, profile string, until time.Time) ([]byte, error) {
 	const name = "auth.json"
 	path := filepath.Join(profile, name)
 	unlock := lockProfile(profile)
@@ -104,11 +137,8 @@ func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[s
 		if err := json.Unmarshal(kept, &auth); err != nil {
 			return nil, fmt.Errorf("the agent's Codex sign-in %s: %w", path, err)
 		}
-		if auth.Tokens == nil {
-			return map[string][]byte{name: kept}, nil
-		}
-		if until.IsZero() {
-			break
+		if auth.Tokens == nil || auth.mode() != codexChatGPT || until.IsZero() {
+			return kept, nil
 		}
 		renewed, renewErr := renewCodexSignIn(ctx, path, kept, until)
 		took, err := takeOwnerSignIn(profile, name)
@@ -116,11 +146,7 @@ func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[s
 			return nil, err
 		}
 		if !took {
-			if renewErr != nil {
-				return nil, renewErr
-			}
-			kept = renewed
-			break
+			return renewed, renewErr
 		}
 		// The owner signed the agent in during the renewal: theirs stands,
 		// whatever the renewal did. An owner who keeps signing in gets
@@ -130,27 +156,12 @@ func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[s
 			until = time.Time{}
 		}
 	}
-	var out map[string]any
-	if err := json.Unmarshal(kept, &out); err != nil {
-		return nil, err
-	}
-	tokens, _ := out["tokens"].(map[string]any)
-	if tokens == nil {
-		return nil, fmt.Errorf("the agent's Codex sign-in %s has no tokens", path)
-	}
-	tokens["refresh_token"] = ""
-	b, err := json.MarshalIndent(out, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return map[string][]byte{name: b}, nil
 }
 
 // renewCodexSignIn renews the ChatGPT sign-in kept, the profile's file at
 // path, with the profile's lock held, when its access token expires before
-// until with some margin, and
-// gives the file as it then is. A sign-in it can't renew but whose access
-// token still works goes as it is: the run may outlast it.
+// until with some margin, and gives the file as it then is. A sign-in it
+// can't renew but whose access token still works goes as it is.
 func renewCodexSignIn(ctx context.Context, path string, kept []byte, until time.Time) ([]byte, error) {
 	var auth codexAuthFile
 	if err := json.Unmarshal(kept, &auth); err != nil || auth.Tokens == nil {
@@ -167,7 +178,7 @@ func renewCodexSignIn(ctx context.Context, path string, kept []byte, until time.
 		err = checkCodexRenewal(t, renewed)
 	}
 	if err != nil {
-		if access.ExpiresAt != 0 && expires.After(time.Now().Add(codexExpiryMargin)) {
+		if access.ExpiresAt != 0 && expires.After(time.Now().Add(codexLastUse)) {
 			log.Printf("the agent's Codex sign-in: %v; it works until %s", err, expires.Format(time.RFC3339))
 			return kept, nil
 		}

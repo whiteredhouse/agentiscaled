@@ -62,7 +62,7 @@ func stateWrites() []stateWrite {
 			profile := profileIn(root)
 			write(t, filepath.Join(profile, "auth.json"), string(codexAuthJSON(id, codexAccess(time.Now().Add(time.Minute)), "old", "acct-1", nil)))
 			return func() error {
-				_, err := codexRunSignIn(context.Background(), profile, time.Now().Add(15*time.Minute))
+				_, err := readCodexSignIn(context.Background(), profile, time.Now().Add(15*time.Minute))
 				return err
 			}
 		}},

@@ -827,27 +827,34 @@ the sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
 start a sandbox of its own inside it, so the node runs Codex with its own
 sandbox off and holds Codex's commands in the run's.
 
-The CLI's sign-in is in the sandbox at `os`, so the agent can read it: give
-the agent a sign-in of its own that you can revoke apart from yours. Each task
-starts from the agent's sign-in, so a sign-in that one task's run refreshes
-must not leave the next with a spent one:
+Give the agent a sign-in of its own that you can revoke apart from yours. What
+of it is in the sandbox depends on the CLI:
 
 - Claude Code signs in at `os` with a long-lived token of its own, never with
   `claude auth login`: `agent add` runs `claude setup-token` and asks you to
   paste the token it prints. The node keeps the token next to the agent's
   profile, readable only by you, and gives it to each run, which never
-  refreshes it. To sign the agent in again, run `claude setup-token` and save
-  the token as the file the node's error names.
-- Codex keeps its sign-in in the agent's `auth.json`, which only the node
-  writes. When you sign the agent in, `codex login` writes to the agent's
-  `sign-in` folder next to its profile, and the node takes that sign-in in at
-  the agent's next check or turn; a sign-in of yours always replaces the one
-  the node holds, even one it is renewing at that moment, and a turn whose
-  renewal failed meanwhile runs with yours. Each run gets a copy
-  without the refresh token, so it can use the sign-in but never renew it;
-  before a run whose access token would expire, the node renews the sign-in
-  itself from OpenAI, outside the sandbox, and keeps it only for the same
-  account. Nothing a run writes goes back. An API key's sign-in never renews.
+  refreshes it, so the agent can read it. To sign the agent in again, run
+  `claude setup-token` and save the token as the file the node's error names.
+- Codex's sign-in, a ChatGPT one or an API key, never enters the sandbox, so
+  the agent can't read it. The node keeps it in the agent's `auth.json` and
+  runs a relay to OpenAI for each run, outside the sandbox. Codex signs in to
+  the relay with a placeholder that works only there and only until the run
+  ends, and the relay puts the agent's sign-in in its place. It sends on only
+  what a turn needs (the model's answers, the list of models, the search of
+  OpenAI's index and, for ChatGPT, the workspace), through the proxy in
+  `HTTPS_PROXY` if the node has one, and the run reaches OpenAI no other way.
+  This needs Codex 0.115.0 or later. An agent signed in with an access token
+  or through Amazon Bedrock can't run at `os`.
+
+  Only the node writes that `auth.json`. When you sign the agent in, `codex
+  login` writes to the agent's `sign-in` folder next to its profile, and the
+  node takes that sign-in in at the agent's next turn, or its next request
+  during one; a sign-in of yours always replaces the one the node holds, even
+  one it is renewing at that moment. One to another account ends the turn under
+  way, and the next turn uses it. The node renews a ChatGPT sign-in itself when
+  it is about to expire, and keeps the renewal only for the same account. An API
+  key never renews.
 
 An agent the node can't start, such as one it can't hold at its level here
 or whose CLI is gone, runs nothing of its CLI. It stays on the network as
