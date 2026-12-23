@@ -88,9 +88,8 @@ func (p *codexProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case strings.HasSuffix(r.URL.Path, "/accounts/check"):
-		// As ChatGPT answers for a workspace bound to no region.
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"accounts":[{"id":%q,"workspace_backend_origin":"NO_CONSTRAINT","account_routing_override":"NO_CONSTRAINT"}]}`, p.account)
+		io.WriteString(w, unboundWorkspace(p.account))
 	case r.Header.Get("Upgrade") == "":
 		p.model.ServeHTTP(w, r)
 	case !p.webSocket:
@@ -143,6 +142,9 @@ type relayTest struct {
 	profile string
 	to      func() (*http.Transport, error)
 	logged  *lockedBuffer
+	// lookup answers what ChatGPT is asked of the account's workspaces;
+	// nil for a workspace bound to nothing.
+	lookup http.HandlerFunc
 }
 
 type lockedBuffer struct {
@@ -167,7 +169,17 @@ func (l *lockedBuffer) String() string {
 const relaySecret = "s3cr3t"
 
 func newRelayTest(t *testing.T, provider http.HandlerFunc) *relayTest {
-	rt := &relayTest{t: t, profile: filepath.Join(t.TempDir(), "profile"), to: relayTo(t, provider), logged: &lockedBuffer{}}
+	rt := &relayTest{t: t, profile: filepath.Join(t.TempDir(), "profile"), logged: &lockedBuffer{}}
+	rt.to = relayTo(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path != "/backend-api/wham/accounts/check":
+			provider(w, r)
+		case rt.lookup != nil:
+			rt.lookup(w, r)
+		default:
+			io.WriteString(w, unboundWorkspace(r.Header.Get("Chatgpt-Account-Id")))
+		}
+	}))
 	prev := log.Writer()
 	log.SetOutput(rt.logged)
 	t.Cleanup(func() {
@@ -177,6 +189,11 @@ func newRelayTest(t *testing.T, provider http.HandlerFunc) *relayTest {
 		}
 	})
 	return rt
+}
+
+// unboundWorkspace is ChatGPT's answer for a workspace bound to no region.
+func unboundWorkspace(id string) string {
+	return fmt.Sprintf(`{"accounts":[{"id":%q,"workspace_backend_origin":"NO_CONSTRAINT","account_routing_override":"NO_CONSTRAINT"}]}`, id)
 }
 
 func (rt *relayTest) signIn(auth string) {
@@ -199,11 +216,14 @@ type relayRun struct {
 	t      *testing.T
 	relay  *providerRelay
 	bearer string
+	// turn is what the relay ends when the account changes.
+	turn context.Context
 }
 
 func (rt *relayTest) run(ctx context.Context) *relayRun {
 	rt.t.Helper()
-	r, err := openRelay(ctx, codexRelay, rt.profile, "run", rt.to)
+	turn, end := context.WithCancelCause(ctx)
+	r, err := openRelay(ctx, codexRelay, rt.profile, "run", rt.to, end)
 	if err != nil {
 		rt.t.Fatal(err)
 	}
@@ -215,7 +235,7 @@ func (rt *relayTest) run(ctx context.Context) *relayRun {
 	if err := json.Unmarshal(r.files["auth.json"], &auth); err != nil {
 		rt.t.Fatal(err)
 	}
-	run := &relayRun{t: rt.t, relay: r, bearer: auth.APIKey}
+	run := &relayRun{t: rt.t, relay: r, bearer: auth.APIKey, turn: turn}
 	if auth.Tokens != nil {
 		run.bearer = auth.Tokens.AccessToken
 	}
@@ -478,23 +498,25 @@ func TestRelayStreams(t *testing.T) {
 }
 
 // TestRelayUsesTheCurrentSignIn (rules I2, I6): a request goes with the
-// sign-in as it is when it is made, so an owner's new one and a renewal hold
-// at once, for every run; one with another account, or none, ends the run's
-// requests rather than mix two.
+// sign-in as it is when it is made, so a renewal, and the same user signing in
+// again, hold at once, for every run.
 func TestRelayUsesTheCurrentSignIn(t *testing.T) {
 	rt := newRelayTest(t, func(w http.ResponseWriter, r *http.Request) {
 		// What tells the sign-ins apart, without the secret.
 		io.WriteString(w, strings.ReplaceAll(r.Header.Get("Authorization"), relaySecret, ""))
 	})
-	rt.signIn(relayKey("-old"))
+	valid := func(left time.Duration) (string, string) { return relayChatGPT("acct-1", time.Now().Add(left)) }
+	first, access := valid(24 * time.Hour)
+	rt.signIn(first)
 	runs := []*relayRun{rt.run(t.Context()), rt.run(t.Context())}
-	all := func(path string, want int, says string) {
+	all := func(want int, says string) {
 		t.Helper()
+		says = strings.ReplaceAll(says, relaySecret, "")
 		var wg sync.WaitGroup
 		for _, run := range runs {
 			for range 4 {
 				wg.Go(func() {
-					if status, body := run.do(http.MethodPost, path, "{}"); status != want || !strings.HasSuffix(body, says) {
+					if status, body := run.do(http.MethodPost, "/backend-api/codex/responses", "{}"); status != want || !strings.HasSuffix(body, says) {
 						t.Errorf("%d %s, want %d %s", status, body, want, says)
 					}
 				})
@@ -502,90 +524,246 @@ func TestRelayUsesTheCurrentSignIn(t *testing.T) {
 		}
 		wg.Wait()
 	}
-	const refused = `"}}`
-	all("/v1/responses", http.StatusOK, "-old")
-	write(t, filepath.Join(codexSignInDir(rt.profile), "auth.json"), relayKey("-new"))
-	all("/v1/responses", http.StatusOK, "-new")
-	first, access := relayChatGPT("acct-1", time.Now().Add(5*time.Minute))
-	rt.signIn(first)
-	all("/v1/responses", http.StatusForbidden, refused)
+	all(http.StatusOK, access)
+	again, access := valid(25 * time.Hour)
+	write(t, filepath.Join(codexSignInDir(rt.profile), "auth.json"), again)
+	all(http.StatusOK, access)
 
-	// About to expire: renewed once, before the run and not again.
-	_, later := relayChatGPT("acct-1", time.Now().Add(24*time.Hour))
+	// About to expire: used until it is renewed, once.
+	_, later := valid(26 * time.Hour)
 	o := newOpenAITokens(t, renewed("", later, relaySecret+"-next"))
-	runs = []*relayRun{rt.run(t.Context()), rt.run(t.Context())}
-	all("/backend-api/codex/responses", http.StatusOK, strings.ReplaceAll(later, relaySecret, ""))
+	soon, access := valid(5 * time.Minute)
+	rt.signIn(soon)
+	runs[0].do(http.MethodPost, "/backend-api/codex/responses", "{}")
+	settleCodexRenewals(rt.profile)
+	all(http.StatusOK, later)
 	if n := o.calls.Load(); n != 1 {
 		t.Errorf("renewed %d times", n)
 	}
-	// It comes to expire while the runs go on: renewed for their next
-	// request. A renewal OpenAI refuses leaves one that still works in use.
-	rt.signIn(first)
-	all("/backend-api/codex/responses", http.StatusOK, strings.ReplaceAll(later, relaySecret, ""))
-	if n := o.calls.Load(); n != 2 {
-		t.Errorf("renewed %d times", n)
-	}
+	// A renewal OpenAI refuses leaves one that still works in use, and only
+	// that one.
 	newOpenAITokens(t, func(w http.ResponseWriter, _ map[string]string) { w.WriteHeader(http.StatusBadRequest) })
-	rt.signIn(first)
-	all("/backend-api/codex/responses", http.StatusOK, strings.ReplaceAll(access, relaySecret, ""))
-	gone, _ := relayChatGPT("acct-1", time.Now().Add(-time.Minute))
+	rt.signIn(soon)
+	all(http.StatusOK, access)
+	settleCodexRenewals(rt.profile)
+	all(http.StatusOK, access)
+	gone, _ := valid(-time.Minute)
 	rt.signIn(gone)
-	all("/backend-api/codex/responses", http.StatusForbidden, refused)
+	all(http.StatusForbidden, `"}}`)
+	for _, run := range runs {
+		if cause := context.Cause(run.turn); cause != nil {
+			t.Errorf("a turn of the same account ended: %v", cause)
+		}
+	}
+}
 
-	other, _ := relayChatGPT("acct-2", time.Now().Add(24*time.Hour))
-	rt.signIn(other)
-	all("/backend-api/codex/responses", http.StatusForbidden, refused)
-	os.Remove(filepath.Join(rt.profile, "auth.json"))
-	all("/backend-api/codex/responses", http.StatusForbidden, refused)
+// TestRelayEndsWithTheAccount: once the agent has another account, or none,
+// its turns end with all they have under way, also when they ask for nothing
+// more, and stay ended. Another sign-in of the same user ends nothing.
+func TestRelayEndsWithTheAccount(t *testing.T) {
+	until := time.Now().Add(24 * time.Hour)
+	mine, _ := relayChatGPT("acct-1", until)
+	renewedLater, _ := relayChatGPT("acct-1", until.Add(time.Hour))
+	workspace, _ := relayChatGPT("acct-2", until)
+	colleague := string(codexAuthJSON(codexIDToken("user-2", "acct-1"), testJWT(map[string]any{"exp": until.Unix()})+relaySecret, relaySecret, "acct-1", nil))
+	nobody := string(codexAuthJSON(testJWT(map[string]any{"email": "a@example.com"}), testJWT(map[string]any{"exp": until.Unix()})+relaySecret, relaySecret, "acct-1", nil))
+	for _, c := range []struct {
+		name, was, then string
+		// inFolder: the owner's codex login, which nobody has taken in yet.
+		inFolder, asks, ends bool
+	}{
+		{name: "a colleague in the same workspace", was: mine, then: colleague, inFolder: true, ends: true},
+		{name: "a colleague, at the next request", was: mine, then: colleague, inFolder: true, asks: true, ends: true},
+		{name: "another workspace of the user's", was: mine, then: workspace, inFolder: true, ends: true},
+		{name: "an API key", was: mine, then: relayKey(""), inFolder: true, ends: true},
+		{name: "another API key", was: relayKey("-1"), then: relayKey("-2"), inFolder: true, ends: true},
+		{name: "a sign-in of nobody's", was: mine, then: nobody, ends: true},
+		{name: "signed out", was: mine, ends: true},
+		{name: "not a sign-in", was: mine, then: "{", ends: true},
+		{name: "renewed", was: mine, then: renewedLater},
+		{name: "the same user again", was: mine, then: renewedLater, inFolder: true},
+		{name: "the same key again", was: relayKey("-1"), then: `{"OPENAI_API_KEY":"sk-` + relaySecret + `-1"}`, inFolder: true},
+		{name: "still being written", was: mine, then: `{"tokens":`, inFolder: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ended := make(chan string, 2)
+			rt := newRelayTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Upgrade") != "" {
+					websocket.Server{Handler: func(c *websocket.Conn) {
+						io.Copy(c, c)
+						ended <- "WebSocket"
+					}}.ServeHTTP(w, r)
+					return
+				}
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				ended <- "stream"
+			})
+			rt.signIn(c.was)
+			run := rt.run(t.Context())
+			path := "/v1/responses"
+			if c.was == mine {
+				path = "/backend-api/codex/responses"
+			}
+			req, _ := http.NewRequest(http.MethodPost, "http://"+run.relay.addrs[0]+path, strings.NewReader("{}"))
+			req.Header.Set("Authorization", "Bearer "+run.bearer)
+			resp, err := http.DefaultTransport.RoundTrip(req)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatal(resp, err)
+			}
+			defer resp.Body.Close()
+			conf, _ := websocket.NewConfig("ws://"+run.relay.addrs[0]+path, "http://127.0.0.1")
+			conf.Header.Set("Authorization", "Bearer "+run.bearer)
+			ws, err := conf.DialContext(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ws.Close()
+
+			to := rt.profile
+			if c.inFolder {
+				to = codexSignInDir(rt.profile)
+			}
+			if c.then == "" {
+				os.Remove(filepath.Join(to, "auth.json"))
+			} else {
+				write(t, filepath.Join(to, "auth.json"), c.then)
+			}
+			if c.asks {
+				if status, body := run.do(http.MethodPost, path, "{}"); status == http.StatusOK {
+					t.Errorf("the request went out: %s", body)
+				}
+			}
+			if !c.ends {
+				select {
+				case what := <-ended:
+					t.Errorf("the %s ended", what)
+				case <-run.turn.Done():
+					t.Error(context.Cause(run.turn))
+				case <-time.After(relayWatch + relayWatch/2):
+				}
+				return
+			}
+			for range 2 {
+				select {
+				case <-ended:
+				case <-time.After(10 * relayWatch):
+					t.Fatal("a request went on at the provider")
+				}
+			}
+			if cause := context.Cause(run.turn); cause != errAccountChanged {
+				t.Errorf("the turn: %v", cause)
+			}
+			// For good, though the account comes back.
+			rt.signIn(c.was)
+			os.RemoveAll(codexSignInDir(rt.profile))
+			if status, _ := run.do(http.MethodPost, path, "{}"); status != 0 {
+				t.Errorf("the relay still answers: %d", status)
+			}
+		})
+	}
 }
 
 // TestRelayFollowsTheWorkspace: the requests of a ChatGPT workspace go to
 // the backend and region ChatGPT names for it, only ever one of ChatGPT's,
-// and Codex is told of that workspace alone, with an address it takes.
+// and Codex is told of that workspace alone, with an address it takes. A turn
+// for which ChatGPT names none doesn't start.
 func TestRelayFollowsTheWorkspace(t *testing.T) {
-	accounts := ""
+	was := relayLookupPauses
+	relayLookupPauses = []time.Duration{0, 0}
+	t.Cleanup(func() { relayLookupPauses = was })
 	var host, region string
-	rt := newRelayTest(t, func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/accounts/check") {
-			io.WriteString(w, accounts)
-			return
-		}
+	rt := newRelayTest(t, func(_ http.ResponseWriter, r *http.Request) {
 		host, region = r.Host, r.Header.Get(accountRoutingHeader)
 	})
-	auth, _ := relayChatGPT("acct-1", time.Now().Add(24*time.Hour))
+	auth, access := relayChatGPT("acct-1", time.Now().Add(24*time.Hour))
 	rt.signIn(auth)
+	answer := func(accounts string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if r.Host != "chatgpt.com" || r.Header.Get("Authorization") != "Bearer "+access || r.Header.Get("Chatgpt-Account-Id") != "acct-1" {
+				t.Errorf("asked %s with %v", r.Host, r.Header)
+			}
+			io.WriteString(w, `{"accounts":`+accounts+`,"default_account_id":"acct-2"}`)
+		}
+	}
+	mine := func(origin, region string) string {
+		return fmt.Sprintf(`{"id":"acct-1","name":"Work","workspace_backend_origin":%s,"account_routing_override":%s}`, origin, region)
+	}
+	const any, own = `"NO_CONSTRAINT"`, `"https://chatgpt.com"`
 	const told = `{"accounts":[{"id":"acct-1","workspace_backend_origin":"https://chatgpt.com","account_routing_override":"NO_CONSTRAINT"}]}`
-	const mine = `{"id":"acct-1","name":"Work","workspace_backend_origin":%q,"account_routing_override":%q}`
-	for _, c := range []struct {
-		name, accounts, told, host, region string
-	}{
-		{"anywhere", `[` + fmt.Sprintf(mine, "NO_CONSTRAINT", "NO_CONSTRAINT") + `]`, told, "chatgpt.com", ""},
-		{"ChatGPT's own", `[` + fmt.Sprintf(mine, "https://chatgpt.com", "us") + `]`, told, "chatgpt.com", "us"},
-		{"another backend", `[{"id":"acct-2"},` + fmt.Sprintf(mine, "https://eu.chatgpt.com", "us_cr") + `]`, told, "eu.chatgpt.com", "us_cr"},
-		{"an older answer", `{"acct-1":{"account":{"account_id":"acct-1"}}}`, told, "chatgpt.com", ""},
-		{"not among them", `[{"id":"acct-2","name":"Private"}]`, `{"accounts":[]}`, "chatgpt.com", ""},
-		{"someone else's", `[` + fmt.Sprintf(mine, "https://chatgpt.com.example", "us") + `]`, "", "chatgpt.com", ""},
-		{"in the clear", `[` + fmt.Sprintf(mine, "http://chatgpt.com", "us") + `]`, "", "chatgpt.com", ""},
-		{"with a port", `[` + fmt.Sprintf(mine, "https://chatgpt.com:8443", "us") + `]`, "", "chatgpt.com", ""},
-		{"an unknown region", `[` + fmt.Sprintf(mine, "https://chatgpt.com", "moon") + `]`, "", "chatgpt.com", ""},
+	for _, c := range []struct{ name, accounts, host, region string }{
+		{"anywhere", `[` + mine(any, any) + `]`, "chatgpt.com", ""},
+		{"ChatGPT's own", `[` + mine(own, `"us"`) + `]`, "chatgpt.com", "us"},
+		{"another backend", `[{"id":"acct-2"},` + mine(`"https://eu.chatgpt.com"`, `"us_cr"`) + `]`, "eu.chatgpt.com", "us_cr"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			accounts = `{"accounts":` + c.accounts + `,"default_account_id":"acct-2"}`
+			rt.lookup = answer(c.accounts)
 			run := rt.run(t.Context())
-			status, body := run.do(http.MethodGet, "/backend-api/wham/accounts/check", "", "Accept-Encoding", "gzip")
-			if c.told == "" {
-				if status != http.StatusBadGateway {
-					t.Errorf("%d %s", status, body)
-				}
-			} else if status != http.StatusOK || body != c.told {
-				t.Errorf("%d %s", status, body)
-			}
-			// What the run sends as its region doesn't count.
+			// No request need have asked for the workspace first, and what
+			// the run sends as its region doesn't count.
 			if status, body := run.do(http.MethodPost, "/backend-api/codex/responses", "{}", accountRoutingHeader, "mars"); status != http.StatusOK {
 				t.Fatalf("%d %s", status, body)
 			}
 			if host != c.host || region != c.region {
 				t.Errorf("the request went to %s, region %q", host, region)
+			}
+			rt.lookup = func(http.ResponseWriter, *http.Request) { t.Error("the run's own question went out") }
+			if status, body := run.do(http.MethodGet, "/backend-api/wham/accounts/check", ""); status != http.StatusOK || body != told {
+				t.Errorf("Codex was told %d %s", status, body)
+			}
+		})
+	}
+
+	asked := 0
+	fails := func(status int, times int) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if asked++; asked <= times {
+				w.WriteHeader(status)
+				io.WriteString(w, relaySecret)
+				return
+			}
+			answer(`[`+mine(any, any)+`]`)(w, r)
+		}
+	}
+	const unknown = "which backend and region"
+	for _, c := range []struct {
+		name   string
+		lookup http.HandlerFunc
+		says   string // the error, "" for none
+		asked  int
+	}{
+		{"an older answer", answer(`{"acct-1":{"account":{"account_id":"acct-1"}}}`), unknown, 0},
+		{"no answer", answer(`null`), unknown, 0},
+		{"not among them", answer(`[{"id":"acct-2","name":"Private"}]`), unknown, 0},
+		{"there twice", answer(`[` + mine(any, any) + `,` + mine(own, `"us"`) + `]`), unknown, 0},
+		{"no backend", answer(`[` + mine(`null`, `"us"`) + `]`), unknown, 0},
+		{"an empty backend", answer(`[` + mine(`""`, `"us"`) + `]`), unknown, 0},
+		{"no region", answer(`[` + mine(any, `null`) + `]`), unknown, 0},
+		{"an empty region", answer(`[` + mine(any, `""`) + `]`), unknown, 0},
+		{"an unknown region", answer(`[` + mine(own, `"moon"`) + `]`), unknown, 0},
+		{"someone else's", answer(`[` + mine(`"https://chatgpt.com.example"`, any) + `]`), unknown, 0},
+		{"in the clear", answer(`[` + mine(`"http://chatgpt.com"`, any) + `]`), unknown, 0},
+		{"with a port", answer(`[` + mine(`"https://chatgpt.com:8443"`, any) + `]`), unknown, 0},
+		{"not JSON", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "<html>") }, unknown, 0},
+		{"a redirect", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://elsewhere.example", http.StatusFound)
+		}, unknown, 0},
+		{"refused", fails(http.StatusUnauthorized, 9), "sign it in again", 1},
+		{"forbidden", fails(http.StatusForbidden, 9), unknown, 1},
+		{"down", fails(http.StatusServiceUnavailable, 9), unknown, 3},
+		{"down for a moment", fails(http.StatusServiceUnavailable, 2), "", 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			asked, rt.lookup = 0, c.lookup
+			r, err := openRelay(t.Context(), codexRelay, rt.profile, "run", rt.to, func(error) {})
+			if err == nil {
+				r.close()
+			}
+			if c.says == "" && err != nil || c.says != "" && (err == nil || !strings.Contains(err.Error(), c.says) || strings.Contains(err.Error(), relaySecret)) {
+				t.Errorf("the turn: %v", err)
+			}
+			if asked != c.asked {
+				t.Errorf("asked %d times", asked)
 			}
 		})
 	}
@@ -598,21 +776,22 @@ func TestRelayNeedsASignIn(t *testing.T) {
 	newOpenAITokens(t, func(w http.ResponseWriter, _ map[string]string) { w.WriteHeader(http.StatusBadRequest) })
 	expired, _ := relayChatGPT("acct-1", time.Now().Add(-time.Minute))
 	for name, auth := range map[string]string{
-		"none":             "",
-		"not JSON":         "{",
-		"empty":            "{}",
-		"an empty key":     `{"auth_mode":"apikey","OPENAI_API_KEY":""}`,
-		"an access token":  `{"personal_access_token":"` + relaySecret + `"}`,
-		"Bedrock":          `{"auth_mode":"bedrockApiKey","OPENAI_API_KEY":"` + relaySecret + `"}`,
-		"tokens of no one": `{"auth_mode":"chatgpt","tokens":{"id_token":"` + testJWT(nil) + `","access_token":"` + codexAccess(time.Now().Add(time.Hour)) + `"}}`,
-		"expired":          expired,
+		"none":                  "",
+		"not JSON":              "{",
+		"empty":                 "{}",
+		"an empty key":          `{"auth_mode":"apikey","OPENAI_API_KEY":""}`,
+		"an access token":       `{"personal_access_token":"` + relaySecret + `"}`,
+		"Bedrock":               `{"auth_mode":"bedrockApiKey","OPENAI_API_KEY":"` + relaySecret + `"}`,
+		"tokens of no one":      `{"auth_mode":"chatgpt","tokens":{"id_token":"` + testJWT(nil) + `","access_token":"` + codexAccess(time.Now().Add(time.Hour)) + `"}}`,
+		"expired":               expired,
+		"tokens of a workspace": `{"auth_mode":"chatgpt","tokens":{"id_token":"` + testJWT(nil) + `","access_token":"` + codexAccess(time.Now().Add(time.Hour)) + `","account_id":"acct-1"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			os.RemoveAll(rt.profile)
 			if auth != "" {
 				rt.signIn(auth)
 			}
-			r, err := openRelay(t.Context(), codexRelay, rt.profile, "run", rt.to)
+			r, err := openRelay(t.Context(), codexRelay, rt.profile, "run", rt.to, func(error) {})
 			if err == nil {
 				r.close()
 				t.Fatal("the run started")

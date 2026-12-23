@@ -851,10 +851,17 @@ of it is in the sandbox depends on the CLI:
   login` writes to the agent's `sign-in` folder next to its profile, and the
   node takes that sign-in in at the agent's next turn, or its next request
   during one; a sign-in of yours always replaces the one the node holds, even
-  one it is renewing at that moment. One to another account ends the turn under
-  way, and the next turn uses it. The node renews a ChatGPT sign-in itself when
-  it is about to expire, and keeps the renewal only for the same account. An API
-  key never renews.
+  one it is renewing at that moment. A sign-in of another ChatGPT user, to
+  another workspace or with another API key, or signing the agent out, ends the
+  turn under way at once; the next turn uses the new sign-in. The node renews a
+  ChatGPT sign-in itself when it is about to expire, and keeps the renewal only
+  for the same user and workspace. While a renewal fails, the agent goes on with
+  the sign-in it has until that expires, and the node tries again every minute.
+  An API key never renews.
+
+  Before each turn with a ChatGPT sign-in, the node asks ChatGPT which backend
+  and region the workspace is bound to, and sends the turn's requests there. A
+  turn for which ChatGPT doesn't say doesn't start.
 
 An agent the node can't start, such as one it can't hold at its level here
 or whose CLI is gone, runs nothing of its CLI. It stays on the network as

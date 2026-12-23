@@ -1,7 +1,7 @@
 package node
 
 import (
-	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -61,9 +61,22 @@ func stateWrites() []stateWrite {
 			newOpenAITokens(t, renewed("", later, "new-refresh"))
 			profile := profileIn(root)
 			write(t, filepath.Join(profile, "auth.json"), string(codexAuthJSON(id, codexAccess(time.Now().Add(time.Minute)), "old", "acct-1", nil)))
+			// As startCodexRenewal's own goroutine does.
 			return func() error {
-				_, err := readCodexSignIn(context.Background(), profile, time.Now().Add(15*time.Minute))
-				return err
+				path := filepath.Join(profile, "auth.json")
+				kept, err := readStateFile(path)
+				if err != nil {
+					return err
+				}
+				var auth codexAuthFile
+				if err := json.Unmarshal(kept, &auth); err != nil {
+					return err
+				}
+				b, err := renewCodexSignIn(kept, auth.Tokens)
+				if err != nil {
+					return err
+				}
+				return keepCodexRenewal(path, kept, b)
 			}
 		}},
 		{name: "keep a token", whole: true, prepare: func(t *testing.T, root string) func() error {
