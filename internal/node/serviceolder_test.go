@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
+	"net"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -12,36 +14,48 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // userManager models the user's systemd: it knows the units in dir alone,
-// as systemd does with the XDG_CONFIG_HOME it was started with.
+// as systemd does with the XDG_CONFIG_HOME it was started with, and answers
+// for the start of a unit's process, not for what becomes of it.
 type userManager struct {
-	dir      string
-	running  map[string]bool
-	onStop   func()
-	onStart  func()
-	failStop bool
+	dir              string
+	running, enabled map[string]bool
+	onStop, onStart  func()
+	failStop         bool
+	failRestart      bool
+	// crashes are units whose process ends right after its start.
+	crashes func(unit string) bool
 }
 
 func (m *userManager) install(t *testing.T) {
 	t.Helper()
-	old := commandRunner
-	t.Cleanup(func() { commandRunner = old })
+	old, oldTrial := commandRunner, serviceTrial
+	serviceTrial.steady, serviceTrial.limit, serviceTrial.poll = 20*time.Millisecond, 200*time.Millisecond, time.Millisecond
+	t.Cleanup(func() { commandRunner, serviceTrial = old, oldTrial })
 	commandRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if name != "systemctl" {
 			return []byte("yes\n"), nil
 		}
 		args = args[1:] // --user
 		unit := args[len(args)-1]
-		_, err := os.Stat(filepath.Join(m.dir, unit))
-		known := err == nil
+		path := filepath.Join(m.dir, unit)
+		known := exists(path)
 		switch args[0] {
 		case "show":
-			return []byte(m.dir + ".control " + m.dir + " /etc/systemd/user\n"), nil
+			switch {
+			case args[1] == "--property=UnitPath":
+				return []byte(m.dir + ".control " + m.dir + " /etc/systemd/user\n"), nil
+			case known:
+				return []byte(path + "\n"), nil
+			}
+			return []byte("\n"), nil
 		case "daemon-reload":
 		case "is-active":
 			if m.running[unit] {
@@ -59,21 +73,61 @@ func (m *userManager) install(t *testing.T) {
 				m.onStop()
 			}
 			delete(m.running, unit)
+			if args[0] == "disable" {
+				delete(m.enabled, unit)
+			}
 		case "enable", "restart":
 			if !known {
 				return []byte("Unit file " + unit + " does not exist."), errors.New("exit status 1")
 			}
-			if args[0] == "restart" {
+			if args[0] == "enable" {
+				m.enabled[unit] = true
+				break
+			}
+			if m.failRestart && unit != "agentiscaled.service" {
+				return nil, errors.New("test restart failed")
+			}
+			if m.crashes == nil || !m.crashes(unit) {
 				m.running[unit] = true
-				if m.onStart != nil {
-					m.onStart()
-				}
+			}
+			if m.onStart != nil {
+				m.onStart()
 			}
 		default:
 			t.Errorf("unexpected systemctl %q", args)
 		}
 		return nil, nil
 	}
+}
+
+// add installs a unit for the node in dataDir, as an older version did, and
+// starts it.
+func (m *userManager) add(t *testing.T, unit, dataDir string) {
+	t.Helper()
+	write(t, filepath.Join(m.dir, unit), systemdUnit(serviceSpec{exe: "/old/agentiscaled", dataDir: dataDir}))
+	m.running[unit], m.enabled[unit] = true, true
+}
+
+// want checks which units there are, all of them enabled and running.
+func (m *userManager) want(t *testing.T, want ...string) {
+	t.Helper()
+	slices.Sort(want)
+	for what, got := range map[string][]string{
+		"installed": units(t, m.dir),
+		"enabled":   slices.Sorted(maps.Keys(m.enabled)),
+		"running":   slices.Sorted(maps.Keys(m.running)),
+	} {
+		if !slices.Equal(got, want) {
+			t.Errorf("units %s: %q, want %q", what, got, want)
+		}
+	}
+}
+
+func newUserManager(t *testing.T, dir string) *userManager {
+	t.Helper()
+	m := &userManager{dir: dir, running: map[string]bool{}, enabled: map[string]bool{}}
+	m.install(t)
+	return m
 }
 
 // nodeWithOlderUnit is a node whose running service an older version
@@ -95,9 +149,8 @@ func nodeWithOlderUnit(t *testing.T) (dir string, m *userManager, unit string) {
 	pid := seedNode(t, dir, mesh.srv.URL, mesh.key)
 	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", PeerID: pid, NetworkID: "saved-network", MeshURL: mesh.srv.URL, Path: "/old/path"})
 	unit = "agentiscaled.service"
-	m = &userManager{dir: filepath.Join(xdg, "systemd", "user"), running: map[string]bool{unit: true}}
-	write(t, filepath.Join(m.dir, unit), systemdUnit(serviceSpec{exe: "/old/agentiscaled", dataDir: dir}))
-	m.install(t)
+	m = newUserManager(t, filepath.Join(xdg, "systemd", "user"))
+	m.add(t, unit, dir)
 	return dir, m, unit
 }
 
@@ -132,31 +185,178 @@ func TestUpReplacesAnOlderService(t *testing.T) {
 	if err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("up: %v\n%s", err, &out)
 	}
-	unit := unitName(dir)
-	if got := units(t, m.dir); unit == old || !slices.Equal(got, []string{unit}) {
-		t.Errorf("units %q, want only %s", got, unit)
+	if unitName(dir) == old {
+		t.Fatalf("the service is still to be named %s", old)
 	}
-	if len(m.running) != 1 || !m.running[unit] {
-		t.Errorf("running %v, want only %s", m.running, unit)
+	m.want(t, unitName(dir))
+}
+
+// An older service goes only once the one in its place works. Until then a
+// failure leaves the node as it was: the older service alone, running, with
+// the settings it had.
+func TestOlderServiceStaysUntilReplaced(t *testing.T) {
+	for name, fail := range map[string]func(m *userManager, old string){
+		"restart fails after enable": func(m *userManager, old string) { m.failRestart = true },
+		"node exits once started": func(m *userManager, old string) {
+			m.crashes = func(unit string) bool { return unit != old }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, m, old := nodeWithOlderUnit(t)
+			fail(m, old)
+			var out bytes.Buffer
+			err := RunUp(context.Background(), []string{"-y", "-clients", "none", "-log-level", "debug", "-data-dir", dir}, &out)
+			if err == nil || !strings.Contains(err.Error(), "The settings are as they were") {
+				t.Fatalf("up = %v, want the failure taken back\n%s", err, &out)
+			}
+			m.want(t, old)
+			if s, err := loadSettings(dir); err != nil || s.LogLevel != "info" {
+				t.Errorf("settings %+v, %v; want them as they were", s, err)
+			}
+			// What failed can be tried again.
+			m.failRestart, m.crashes = false, nil
+			if err := newService(dir).start(serviceSpec{exe: "/new/agentiscaled", dataDir: dir}); err != nil {
+				t.Fatal(err)
+			}
+			m.want(t, unitName(dir))
+		})
 	}
 }
 
-// An older service goes only once the one in its place runs.
-func TestOlderServiceStaysUntilReplaced(t *testing.T) {
+// A node without a network answers on no socket: that its process keeps
+// running is enough, and one that answers need not wait for that.
+func TestServiceTrial(t *testing.T) {
+	dir, _, _ := nodeWithOlderUnit(t)
+	s := newService(dir).(*replacingService)
+	s.service = s.older[0] // it runs
+	begin := time.Now()
+	if err := s.works(); err != nil || time.Since(begin) < serviceTrial.steady {
+		t.Errorf("a silent node: %v after %s, want a steady run of %s", err, time.Since(begin), serviceTrial.steady)
+	}
+	serviceTrial.steady, serviceTrial.limit = time.Hour, 5*time.Second
+	short := t.TempDir()
+	ln, err := net.Listen("unix", filepath.Join(short, nodeclient.MeshSocketName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	s.dataDir = short
+	if err := s.works(); err != nil {
+		t.Errorf("a node that answers: %v", err)
+	}
+}
+
+// A unit file the manager does not read may have the name of another
+// node's service, which is not to be stopped for it.
+func TestStaleUnitWithAnotherNodesName(t *testing.T) {
+	for name, run := range map[string]func(dir string) error{
+		"up": func(dir string) error {
+			return newService(dir).start(serviceSpec{exe: "/new/agentiscaled", dataDir: dir})
+		},
+		"down": func(dir string) error { return RunDown([]string{"-data-dir", dir}, io.Discard) },
+		"stop": func(dir string) error { return newService(dir).stop() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, old, unit := nodeWithOlderUnit(t)
+			stale := filepath.Join(old.dir, unit)
+			link := filepath.Join(old.dir, "default.target.wants", unit)
+			if err := os.Mkdir(filepath.Dir(link), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(stale, link); err != nil {
+				t.Fatal(err)
+			}
+			// The manager runs without the XDG_CONFIG_HOME of that shell, and
+			// has the home's default node under the name.
+			m := newUserManager(t, filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user"))
+			m.add(t, unit, nodestate.HomeConfigDir())
+			m.onStop = func() { t.Error("another node's service was stopped") }
+			if err := run(dir); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{unit}
+			if name == "up" {
+				want = append(want, unitName(dir))
+			}
+			m.want(t, want...)
+			if _, err := os.Lstat(link); name != "stop" && (exists(stale) || err == nil) {
+				t.Error("the file nothing reads is still there")
+			}
+		})
+	}
+}
+
+// The name of a node's service may be taken by another node's, which an
+// older version gave it.
+func TestServiceNameOfAnotherNode(t *testing.T) {
+	custom, m, taken := nodeWithOlderUnit(t)
+	m.onStop = func() { t.Error("the other node's service was stopped") }
+	def := nodestate.HomeConfigDir()
+	if unitName(def) != taken {
+		t.Fatalf("the default node's service is to be %s, not %s", unitName(def), taken)
+	}
+	if svc := newService(def); svc.installed() {
+		t.Errorf("%s is taken for the default node's", svc.name())
+	}
+	if err := RunDown([]string{"-data-dir", def}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	m.want(t, taken)
+	spec := serviceSpec{exe: "/new/agentiscaled", dataDir: def}
+	if err := newService(def).start(spec); err != nil {
+		t.Fatal(err)
+	}
+	own := unitOf(hashSuffix(realAbs(def)))
+	m.want(t, taken, own)
+	if b, _ := os.ReadFile(filepath.Join(m.dir, taken)); unitNode(string(b)) != custom {
+		t.Errorf("the other node's unit was overwritten:\n%s", b)
+	}
+	if svc := newService(def); !svc.installed() || !strings.HasSuffix(svc.name(), own) {
+		t.Errorf("the default node's service is not found again: %s", svc.name())
+	}
+	// Once the other node's service has its own name, the plain one is the
+	// default node's.
+	m.onStop = nil
+	if err := newService(custom).start(serviceSpec{exe: "/new/agentiscaled", dataDir: custom}); err != nil {
+		t.Fatal(err)
+	}
+	if err := newService(def).start(spec); err != nil {
+		t.Fatal(err)
+	}
+	m.want(t, unitName(custom), taken)
+}
+
+// Where only the directory changed, the file left in the other one goes,
+// and its name is the service's own.
+func TestStaleUnitWithTheServicesName(t *testing.T) {
+	dir, old, _ := nodeWithOlderUnit(t)
+	unit := unitName(dir)
+	old.add(t, unit, dir)
+	m := newUserManager(t, filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user"))
+	if svc := newService(dir); svc.installed() {
+		t.Errorf("%s is taken for installed where the manager does not know it", svc.name())
+	}
+	if err := newService(dir).start(serviceSpec{exe: "/new/agentiscaled", dataDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	m.want(t, unit)
+	if left := units(t, old.dir); len(left) != 0 {
+		t.Errorf("left in %s: %q", old.dir, left)
+	}
+}
+
+// A manager that does not answer may still run the older service, so no
+// command says that it stopped it.
+func TestOlderServiceOfASilentManager(t *testing.T) {
 	dir, m, old := nodeWithOlderUnit(t)
-	run := commandRunner
-	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if slices.Contains(args, "restart") {
-			return nil, errors.New("test start failed")
-		}
-		return run(ctx, name, args...)
+	commandRunner = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("Failed to connect to bus"), errors.New("exit status 1")
 	}
-	svc := newService(dir)
-	if err := svc.start(serviceSpec{exe: "/new/agentiscaled", dataDir: dir}); err == nil {
-		t.Fatal("the start did not fail")
+	if err := RunDown([]string{"-data-dir", dir}, io.Discard); err == nil || !strings.Contains(err.Error(), "Failed to connect to bus") {
+		t.Errorf("down = %v, want the manager's failure", err)
 	}
-	if !slices.Contains(units(t, m.dir), old) || m.running[old] {
-		t.Errorf("units %q, running %v; want the older one stopped and installed", units(t, m.dir), m.running)
+	if !exists(filepath.Join(m.dir, old)) {
+		t.Error("the unit file is gone")
 	}
 }
 
@@ -168,9 +368,7 @@ func TestUpKeepsAnOlderServiceItCantStop(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "test stop failed") {
 		t.Fatalf("up = %v, want the failed stop", err)
 	}
-	if got := units(t, m.dir); !slices.Equal(got, []string{old}) || !m.running[old] {
-		t.Errorf("units %q, running %v; want the older one as it was", got, m.running)
-	}
+	m.want(t, old)
 	if s, err := loadSettings(dir); err != nil || s.LogLevel != "info" {
 		t.Errorf("settings changed: %+v, %v", s, err)
 	}
@@ -187,8 +385,7 @@ func TestCommandsFindAnOlderService(t *testing.T) {
 			dir, m, old := nodeWithOlderUnit(t)
 			// The node of another directory has its own.
 			other := "agentiscaled-0123abcd.service"
-			write(t, filepath.Join(m.dir, other), systemdUnit(serviceSpec{exe: "/old/agentiscaled", dataDir: dir + "-2"}))
-			m.running[other] = true
+			m.add(t, other, dir+"-2")
 
 			var out bytes.Buffer
 			if err := RunStatus(context.Background(), []string{"-data-dir", dir}, &out); err != nil {
@@ -204,26 +401,8 @@ func TestCommandsFindAnOlderService(t *testing.T) {
 			if !strings.Contains(out.String(), "systemd user unit "+old) {
 				t.Errorf("does not name the service it stopped:\n%s", &out)
 			}
-			if got := units(t, m.dir); !slices.Equal(got, []string{other}) || m.running[old] || !m.running[other] {
-				t.Errorf("units %q, running %v; want only the other node's", got, m.running)
-			}
+			m.want(t, other)
 		})
-	}
-}
-
-// A unit left where the manager does not look runs nothing: only its file
-// goes.
-func TestOlderUnitTheManagerDoesNotKnow(t *testing.T) {
-	dir, m, old := nodeWithOlderUnit(t)
-	left := filepath.Join(filepath.Dir(dir), "systemd", "user", old)
-	m.dir = filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")
-	m.running = map[string]bool{}
-	svc := newService(dir)
-	if err := svc.start(serviceSpec{exe: "/new/agentiscaled", dataDir: dir}); err != nil {
-		t.Fatal(err)
-	}
-	if exists(left) || !m.running[unitName(dir)] {
-		t.Errorf("old unit there: %v; running %v", exists(left), m.running)
 	}
 }
 
@@ -266,6 +445,7 @@ func TestOlderLaunchdServices(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("HOME", home)
 	s := &launchdService{label: serviceLabel(dir), home: home}
 	agents := filepath.Dir(s.plistPath())
 	older := "net.agentiscale.agentiscaled.0123abcd"
@@ -277,9 +457,15 @@ func TestOlderLaunchdServices(t *testing.T) {
 	} {
 		write(t, filepath.Join(agents, label+".plist"), launchdPlist(label, serviceSpec{exe: "/bin/agentiscaled", dataDir: node, path: "/bin"}))
 	}
-	got := olderLaunchdServices(s, dir)
-	if len(got) != 1 || got[0].name() != "launchd agent "+older {
-		t.Errorf("older services %v, want %s", got, older)
+	got := findLaunchdService(dir, home).(*replacingService)
+	if got.service.name() != s.name() || len(got.older) != 1 || got.older[0].name() != "launchd agent "+older {
+		t.Errorf("found %s and older %v, want %s and %s", got.service.name(), got.older, s.name(), older)
+	}
+	// Another node's agent under this one's name is not this node's.
+	write(t, s.plistPath(), launchdPlist(s.label, serviceSpec{exe: "/bin/agentiscaled", dataDir: dir + "2"}))
+	got = findLaunchdService(dir, home).(*replacingService)
+	if got.service.name() == s.name() || got.service.installed() {
+		t.Errorf("another node's %s is taken for this one's", s.name())
 	}
 }
 

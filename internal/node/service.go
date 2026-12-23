@@ -36,6 +36,8 @@ type service interface {
 	// start installs the service, or replaces it, and starts it now and at
 	// every login.
 	start(serviceSpec) error
+	// resume starts the installed service again as it was installed.
+	resume() error
 	// stop stops a running service and keeps it installed.
 	stop() error
 	// remove stops the service and uninstalls it.
@@ -70,11 +72,9 @@ func newService(dataDir string) service {
 	}
 	switch goruntime.GOOS {
 	case "darwin":
-		s := &launchdService{label: serviceLabel(dataDir), home: home, uid: os.Getuid()}
-		return replacing(s, olderLaunchdServices(s, dataDir))
+		return findLaunchdService(dataDir, home)
 	case "linux":
-		s := &systemdService{unit: unitName(dataDir), home: home, dir: managerUnitDir(home)}
-		return replacing(s, olderSystemdServices(s, dataDir))
+		return findSystemdService(dataDir, home)
 	}
 	return nil
 }
@@ -89,17 +89,35 @@ func serviceSuffix(dataDir string) string {
 	if dir == realAbs(nodestate.HomeConfigDir()) {
 		return ""
 	}
+	return hashSuffix(dir)
+}
+
+func hashSuffix(dir string) string {
 	sum := sha256.Sum256([]byte(dir))
 	return "-" + hex.EncodeToString(sum[:4])
 }
 
-func serviceLabel(dataDir string) string {
-	return "net.agentiscale.agentiscaled" + strings.Replace(serviceSuffix(dataDir), "-", ".", 1)
+// freeSuffix is serviceSuffix, unless a service of that name runs another
+// node: then it is the next suffix that no other node's service has. An
+// older version gave the plain name to the default node of a shell with an
+// XDG_CONFIG_HOME of its own.
+func freeSuffix(dataDir string, others func(suffix string) bool) string {
+	suffix, dir := serviceSuffix(dataDir), realAbs(dataDir)
+	for n := 0; others(suffix); n++ {
+		suffix = hashSuffix(dir + strings.Repeat("/", n))
+	}
+	return suffix
 }
 
-func unitName(dataDir string) string {
-	return "agentiscaled" + serviceSuffix(dataDir) + ".service"
+func serviceLabel(dataDir string) string { return labelOf(serviceSuffix(dataDir)) }
+
+func labelOf(suffix string) string {
+	return "net.agentiscale.agentiscaled" + strings.Replace(suffix, "-", ".", 1)
 }
+
+func unitName(dataDir string) string { return unitOf(serviceSuffix(dataDir)) }
+
+func unitOf(suffix string) string { return "agentiscaled" + suffix + ".service" }
 
 // launchdService is a LaunchAgent in ~/Library/LaunchAgents, run in the
 // user's GUI session.
@@ -124,6 +142,10 @@ func (s *launchdService) start(spec serviceSpec) error {
 	if err := os.WriteFile(s.plistPath(), []byte(launchdPlist(s.label, spec)), 0o644); err != nil {
 		return err
 	}
+	return s.resume()
+}
+
+func (s *launchdService) resume() error {
 	if err := s.stop(); err != nil {
 		return err
 	}
@@ -304,6 +326,25 @@ func (s *systemdService) start(spec serviceSpec) error {
 		return err
 	}
 	return s.systemctl("restart", s.unit)
+}
+
+func (s *systemdService) resume() error { return s.systemctl("restart", s.unit) }
+
+// loadedFile is the file that the service manager has for the unit's name,
+// or "" when it has none. The name alone does not say which node a unit
+// runs: the manager may have another file by it than the one at hand.
+func (s *systemdService) loadedFile() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), serviceStateWait)
+	defer cancel()
+	out, err := commandRunner(ctx, "systemctl", "--user", "show", "--property=FragmentPath", "--value", s.unit)
+	if err != nil {
+		return "", fmt.Errorf("systemctl --user show %s: %v: %s", s.unit, err, strings.TrimSpace(string(out)))
+	}
+	path := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(path) {
+		return "", nil
+	}
+	return path, nil
 }
 
 func (s *systemdService) stop() error {
