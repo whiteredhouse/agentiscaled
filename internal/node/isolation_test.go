@@ -277,7 +277,7 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 	rt := &claudeRuntime{command: command, config: profile, policy: a.policy(), noPermissionPrompts: true}
 	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data, testEgress(t))}
 	req := taskRequest{Task: "task-1", Text: "go"}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
+	sb, err := s.sandboxFor(context.Background(), work, &req, func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +552,7 @@ printf done > "$last"
 	rt := &codexRuntime{command: command, home: profile, policy: a.policy()}
 	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data, testEgress(t))}
 	req := taskRequest{Task: "task-1", Text: "go"}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
+	sb, err := s.sandboxFor(context.Background(), work, &req, func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +647,7 @@ func testRealCodexInTheSandbox(t *testing.T, chatgpt, webSocket bool) {
 	codex.extra = []string{"-c", "features.enable_request_compression=false"}
 	s := &agentService{rt: codex, name: "helper", isolation: iso}
 	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
+	sb, err := s.sandboxFor(context.Background(), work, &req, func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -692,7 +692,7 @@ func testRealCodexInTheSandbox(t *testing.T, chatgpt, webSocket bool) {
 		provider.setBearer("sk-new-" + secret)
 	}
 	again := taskRequest{Task: "task-1", Sender: testSender, Text: "And now?", Network: access, Session: out.Session}
-	if again.Sandbox, err = s.sandboxFor(context.Background(), work, &again); err != nil {
+	if again.Sandbox, err = s.sandboxFor(context.Background(), work, &again, func(error) {}); err != nil {
 		t.Fatal(err)
 	}
 	defer again.Sandbox.close()
@@ -709,6 +709,56 @@ func testRealCodexInTheSandbox(t *testing.T, chatgpt, webSocket bool) {
 			}
 			return nil
 		})
+	}
+}
+
+// startingRuntime is a Codex whose runs call started first.
+type startingRuntime struct {
+	*codexRuntime
+	started func()
+}
+
+func (r startingRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
+	r.started()
+	return r.codexRuntime.Run(ctx, dir, req)
+}
+
+// TestRelayEndsTheTurnInTheSandbox: a turn whose agent is signed in to
+// another account meanwhile ends at once, its CLI with it, and fails with
+// why; the next one goes with the new account.
+func TestRelayEndsTheTurnInTheSandbox(t *testing.T) {
+	useMachineSandbox(t, "codex")
+	data, work := codexTempDir(t), codexTempDir(t)
+	ownSandbox(t, data)
+	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
+	profile := agentProfileDir(data, a.stateKey())
+	write(t, filepath.Join(profile, "auth.json"), relayKey("-1"))
+	command := filepath.Join(work, "codex")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nsleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	iso := newAgentIsolation(a, data, testEgress(t))
+	var began time.Time
+	rt := startingRuntime{&codexRuntime{command: command, home: profile, policy: a.policy()}, func() {
+		began = time.Now()
+		time.AfterFunc(time.Second, func() {
+			write(t, filepath.Join(codexSignInDir(profile), "auth.json"), relayKey("-2"))
+		})
+	}}
+	s := &agentService{rt: rt, name: "helper", isolation: iso}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	defer cancel()
+	if _, err := s.runTurn(ctx, work, taskRequest{Task: "task-1", Sender: testSender, Text: "go"}); !errors.Is(err, errAccountChanged) {
+		t.Errorf("the turn: %v", err)
+	}
+	if took := time.Since(began); took < time.Second || took > 20*time.Second {
+		t.Errorf("the turn took %s", took)
+	}
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.runTurn(ctx, work, taskRequest{Task: "task-2", Sender: testSender, Text: "go"}); err == nil || errors.Is(err, errAccountChanged) || !strings.Contains(err.Error(), "7") {
+		t.Errorf("the next turn: %v", err)
 	}
 }
 
@@ -762,7 +812,7 @@ func testRealClaudeInTheSandbox(t *testing.T, signIn string) {
 	session := ""
 	for _, text := range []string{"Ask the helper", "And now?"} {
 		req := taskRequest{Task: "task-1", Sender: testSender, Text: text, Network: access, Session: session}
-		if sb, err = s.sandboxFor(context.Background(), work, &req); err != nil {
+		if sb, err = s.sandboxFor(context.Background(), work, &req, func(error) {}); err != nil {
 			t.Fatal(err)
 		}
 		defer sb.close()
@@ -1011,7 +1061,7 @@ func TestEachTurnGetsItsOwnPlaceholder(t *testing.T) {
 	iso := newAgentIsolation(a, data, testEgress(t))
 	turn := func() string {
 		t.Helper()
-		relay, err := openRelay(t.Context(), iso.manifest.relay, iso.profile, "test", iso.relayTransport)
+		relay, err := openRelay(t.Context(), iso.manifest.relay, iso.profile, "test", iso.relayTransport, func(error) {})
 		if err != nil {
 			t.Fatal(err)
 		}

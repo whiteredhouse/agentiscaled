@@ -829,17 +829,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			req.GitHub, dir = run.github, run.github.Dir
 		}
 		go func() {
-			// An agent at os runs in a sandbox made for this run, or not
-			// at all.
-			sb, err := s.sandboxFor(runCtx, dir, &req)
-			if err != nil {
-				release()
-				done <- runOutcome{turnResult{}, err}
-				return
-			}
-			req.Sandbox = sb
-			out, err := s.rt.Run(runCtx, dir, req)
-			sb.close()
+			out, err := s.runTurn(runCtx, dir, req)
 			release()
 			done <- runOutcome{out, err}
 		}()
@@ -959,6 +949,25 @@ type sessionKeeper interface {
 	releaseAll()
 }
 
+// runTurn runs one turn in dir. An agent at os runs in a sandbox made for this
+// run, or not at all. A turn whose agent gets another account meanwhile fails,
+// whatever its CLI made of it.
+func (s *agentService) runTurn(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
+	ctx, end := context.WithCancelCause(ctx)
+	defer end(nil)
+	sb, err := s.sandboxFor(ctx, dir, &req, end)
+	if err != nil {
+		return turnResult{}, err
+	}
+	req.Sandbox = sb
+	out, err := s.rt.Run(ctx, dir, req)
+	sb.close()
+	if context.Cause(ctx) == errAccountChanged {
+		return turnResult{Usage: out.Usage}, errAccountChanged
+	}
+	return out, err
+}
+
 // release lets the runtime go of what it keeps for task.
 func (s *agentService) release(task a2a.TaskID) {
 	if k, ok := s.rt.(sessionKeeper); ok && task != "" {
@@ -1015,6 +1024,9 @@ func (s *agentService) shutdown() {
 	}
 	if k, ok := s.rt.(sessionKeeper); ok {
 		k.releaseAll()
+	}
+	if s.isolation != nil {
+		s.isolation.settleSignIn()
 	}
 }
 

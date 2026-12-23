@@ -368,6 +368,14 @@ type agentIsolation struct {
 	undeleted []string
 }
 
+// settleSignIn waits, as the agent stops, for a change of its sign-in under
+// way (relaySpec.settle).
+func (i *agentIsolation) settleSignIn() {
+	if spec := i.manifest.relay; spec != nil && spec.settle != nil {
+		spec.settle(i.profile)
+	}
+}
+
 // profileLocks hold each agent profile's sign-in while the node reads,
 // installs or renews it (lockProfile).
 var profileLocks sync.Map // profile directory -> *sync.Mutex
@@ -869,8 +877,8 @@ func newSandboxEgressGateway(ctx context.Context, upstream *url.URL) (*meshnet.E
 // sandboxFor makes the sandbox of one run of a turn in dir, or nothing for
 // an agent at none. A runtime that can't run in it, a machine that can't
 // make it, or anything missing fails the turn before its prompt
-// (RT-LVL-1).
-func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequest) (*runSandbox, error) {
+// (RT-LVL-1). end ends the turn, for the relay (openRelay).
+func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequest, end context.CancelCauseFunc) (*runSandbox, error) {
 	if s.unavailable != nil {
 		return nil, unavailableError(s.unavailable)
 	}
@@ -899,7 +907,7 @@ func (s *agentService) sandboxFor(ctx context.Context, dir string, req *taskRequ
 	forward := slices.Clone(iso.forwards)
 	var signIn map[string][]byte
 	if spec := iso.manifest.relay; spec != nil {
-		if rs.relay, err = openRelay(ctx, spec, iso.profile, relayLabel(s.name, req.Task), iso.relayTransport); err != nil {
+		if rs.relay, err = openRelay(ctx, spec, iso.profile, relayLabel(s.name, req.Task), iso.relayTransport, end); err != nil {
 			return nil, err
 		}
 		signIn = rs.relay.placeholder.files

@@ -26,6 +26,7 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // settings is what `agentiscaled up` keeps in <data-dir>/agentiscaled.json for
@@ -168,11 +169,11 @@ func networkFromMeshURL(meshURL string) string {
 // the network halts the node.
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	idleExit := fs.Duration("idle-exit", 0, "Stop once no agent has run a task, and no trigger event has been held, for this long; 0 never stops for that")
 	relayOnly := fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
 	exitOnHalt := fs.Bool("exit-on-halt", false, "Exit with an error when the network removes the node or refuses its credential, instead of waiting for a reset")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if *idleExit < 0 {
@@ -303,8 +304,9 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	noService := fs.Bool("foreground", false, "Do not install a background service; join and exit, then run 'agentiscaled run' yourself")
 	assumeYes := fs.Bool("y", false, "Ask nothing; take every default, as when 'up' runs without a terminal")
 	clients := fs.String("clients", clientsAuto, "Agent clients to connect to this node: auto (every installed one, including when it hosts an agent), none, or a list of "+strings.Join(clientNames, ","))
+	useNode := fs.Bool("use", false, "Make this node the one agentiscale and your agent apps reach; -use=false keeps the current one (default: when nothing usable is current, or when you say so in a terminal)")
 	installSkill := fs.Bool("skill", false, "Install the agentiscale skill for Claude Code and Codex; -skill=false leaves it as it is (default: ask in a terminal, and update it where it is installed)")
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
@@ -321,6 +323,14 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		return err
 	}
 	c.dataDir = dataDir
+	if !set["data-dir"] && !set["context"] {
+		// A current node whose directory has no node any more, such as a
+		// test node since deleted, is not one to set up again unasked.
+		if err := checkCurrentNodeThere(c.dataDir); err != nil {
+			return err
+		}
+		noteCurrentNode(out, c.dataDir)
+	}
 	unlock, err := lockSettings(ctx, c.dataDir, out, true)
 	if err != nil {
 		return err
@@ -440,6 +450,13 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		}
 	}
 
+	// Whether this node becomes the current one: asked with the rest, and
+	// done once the node is up.
+	use, err := chooseCurrent(ask, c.dataDir, set["use"], *useNode, joined != nil)
+	if err != nil {
+		return err
+	}
+
 	// Ctrl-C during the wizard ends here, before its answers are saved or
 	// the service starts: a node that joined first stays joined, and the
 	// next `up` asks again without signing in.
@@ -490,6 +507,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 			fmt.Fprintln(out, "Run the node with:")
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(by.exe), shellQuote(c.dataDir))
+		applyCurrent(out, c.dataDir, use)
 		if opts.askClients || *clients != "none" {
 			return nextSteps(ctx, out, ask, *clients, c, skill)
 		}
@@ -504,10 +522,128 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	} else {
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
+	applyCurrent(out, c.dataDir, use)
 	if opts.askClients || *clients != "none" {
 		return nextSteps(ctx, out, ask, *clients, c, skill)
 	}
 	return nil
+}
+
+// checkCurrentNodeThere refuses dataDir when a command took it from the
+// current context, other than the default one, and it holds no node: no
+// saved settings, identity or background service.
+func checkCurrentNodeThere(dataDir string) error {
+	name := nodestate.NamedCurrent(dataDir)
+	if name == "" || nodeThere(dataDir) {
+		return nil
+	}
+	return fmt.Errorf("the current node, context %q, has no node in %s any more. Run 'agentiscale context use %s' to go back to the default node, or %s to set up a new node there", name, dataDir, nodestate.DefaultContext, quoteCommand(upCommand(dataDir)))
+}
+
+// nodeThere tells whether dataDir holds a node: saved settings, an
+// identity or a background service.
+func nodeThere(dataDir string) bool {
+	if exists(filepath.Join(dataDir, settingsFile)) || hasIdentity(dataDir) {
+		return true
+	}
+	svc := newService(dataDir)
+	return svc != nil && svc.installed()
+}
+
+// currentChoice is whether `up` makes its node the current one, decided
+// with the rest of its questions and done once the node is up, and the
+// current context it decided from, if it could be read.
+type currentChoice struct {
+	use  bool
+	from *string
+}
+
+// chooseCurrent tells whether `up` makes the node in dataDir the current
+// one, which every agentiscale command and agent app without -data-dir
+// reaches. It does when the node is current already, as -use says when
+// given, and when the current node is not usable (no node in its
+// directory, as before the first `up`). Otherwise it would take the agent
+// apps away from a working node, so it asks in a terminal, yes by default
+// for a node that has just joined, and with nobody to ask (-y, no
+// terminal, as in CI) it does not. An unreadable setting answers yes, so
+// that makeCurrent says why it cannot.
+func chooseCurrent(ask *wizard, dataDir string, given, use, newNode bool) (currentChoice, error) {
+	cs, err := nodestate.LoadClientSettings()
+	if err != nil {
+		return currentChoice{use: true}, nil
+	}
+	name := cs.CurrentName()
+	choice := func(use bool) currentChoice { return currentChoice{use: use, from: &name} }
+	current, _ := cs.Context(name)
+	switch {
+	case realAbs(current.DataDir) == realAbs(dataDir):
+		return choice(true), nil
+	case given:
+		return choice(use), nil
+	case !nodeThere(current.DataDir):
+		return choice(true), nil
+	case ask == nil:
+		return choice(false), nil
+	}
+	yes, err := ask.yesNo(fmt.Sprintf("\nagentiscale and your agent apps reach the node %q (%s). Make this node the one they reach instead?", name, cli.HomeRelative(current.DataDir)), newNode)
+	return choice(yes), ignoreEOF(err)
+}
+
+// applyCurrent makes the node current when the choice says so, and
+// otherwise adds it as a context to switch to later, and says how.
+func applyCurrent(out io.Writer, dataDir string, c currentChoice) {
+	if c.use {
+		makeCurrent(out, dataDir, c.from)
+		return
+	}
+	name, err := nodestate.AddNode(dataDir)
+	if err != nil {
+		fmt.Fprintf(out, "Could not add this node to agentiscale's nodes (%v); agentiscale reaches it with -data-dir %s.\n", err, shellQuote(dataDir))
+		return
+	}
+	fmt.Fprintf(out, "agentiscale and your agent apps still reach the current node; to reach this one, %q, instead, run 'agentiscale context use %s'.\n", name, name)
+}
+
+// noteCurrentNode says which node a command acts on when it took the
+// current context's rather than the default node, and no -data-dir named it.
+func noteCurrentNode(out io.Writer, dataDir string) {
+	if name := nodestate.NamedCurrent(dataDir); name != "" {
+		fmt.Fprintf(out, "Node: %s (the current node, context %q).\n", dataDir, name)
+	}
+}
+
+// dataDirGiven tells whether fs was given -data-dir.
+func dataDirGiven(fs *flag.FlagSet) bool {
+	given := false
+	fs.Visit(func(f *flag.Flag) { given = given || f.Name == "data-dir" || f.Name == "context" })
+	return given
+}
+
+// makeCurrent makes the node that `up` brought up the client's current one
+// (nodestate.UseNode), so that agentiscale, in a shell or as an agent
+// client's MCP server, reaches it without -data-dir, and says so when that
+// changed which node the client reaches. With from, the current context
+// `up` decided from, it switches only while that is still current: a
+// switch made meanwhile, as with 'agentiscale context use' while the node
+// started, is kept. A failure leaves the current node as it was, and says
+// so.
+func makeCurrent(out io.Writer, dataDir string, from *string) {
+	var name, other string
+	var changed bool
+	var err error
+	if from != nil {
+		name, changed, other, err = nodestate.UseNodeIf(dataDir, *from)
+	} else {
+		name, changed, err = nodestate.UseNode(dataDir)
+	}
+	switch {
+	case err != nil:
+		fmt.Fprintf(out, "Could not make this node agentiscale's current node (%v); agentiscale reaches it with -data-dir %s.\n", err, shellQuote(dataDir))
+	case other != "":
+		fmt.Fprintf(out, "The current node changed to %q while this node started, so it stays current; to reach this one, %q, instead, run 'agentiscale context use %s'.\n", other, name, name)
+	case changed:
+		fmt.Fprintf(out, "agentiscale now reaches this node: it is the current node, %q. Switch with 'agentiscale context use NAME'.\n", name)
+	}
 }
 
 // withUp serves the settings that `up` saves with the node's background
@@ -945,13 +1081,16 @@ var (
 // and `up` starts it again without signing in.
 func RunDown(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
-	if err := fs.Parse(args); err != nil {
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	dir, err := filepath.Abs(*dataDir)
 	if err != nil {
 		return err
+	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, dir)
 	}
 	svc := newService(dir)
 	if svc == nil {
@@ -967,8 +1106,8 @@ func RunDown(args []string, out io.Writer) error {
 // RunStatus is `agentiscaled status`.
 func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
-	if err := fs.Parse(args); err != nil {
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	dir, err := filepath.Abs(*dataDir)
@@ -988,10 +1127,11 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	// run, a socket) but no saved settings. With neither there is no node here.
 	if !saved && h == nil && !exists(filepath.Join(dir, meshnode.StoreFile)) &&
 		!exists(filepath.Join(dir, nodeclient.MeshSocketName)) {
-		fmt.Fprintf(out, "No node set up in %s. Run %s.\n", dir, quoteCommand(upCommand(dir)))
+		fmt.Fprintf(out, "No node set up in %s.%s Run %s to set one up there.\n", dir, nodestate.CurrentNote(dir), quoteCommand(upCommand(dir)))
 		return nil
 	}
 	fmt.Fprintf(out, "Data:     %s\n", dir)
+	fmt.Fprintf(out, "Context:  %s\n", contextStatus(dir))
 	serviceRuns := false
 	if saved {
 		serviceRuns = printSavedNodeStatus(out, dir, s)
@@ -1010,6 +1150,24 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "Mesh connection: %v\n", err)
 	}
 	return nil
+}
+
+// contextStatus says whether the node in dir is agentiscale's current
+// node, and how to make it so when it is not.
+func contextStatus(dir string) string {
+	cs, err := nodestate.LoadClientSettings()
+	if err != nil {
+		return fmt.Sprintf("unknown (%v)", err)
+	}
+	name, current := cs.NameOf(dir), cs.CurrentName()
+	switch {
+	case name == current:
+		return name + ", the current node"
+	case name == "":
+		return fmt.Sprintf("none; the current node is %s, and %s makes this one current", current, quoteCommand(upCommand(dir)))
+	default:
+		return fmt.Sprintf("%s; the current node is %s, and 'agentiscale context use %s' switches", name, current, name)
+	}
 }
 
 func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {

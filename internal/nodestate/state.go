@@ -26,17 +26,6 @@ func DefaultDataDir() string {
 	return filepath.Join(dir, "agentiscale")
 }
 
-// SelectedDataDir is the default of a command's -data-dir: a nonempty
-// DataDirEnv, else DefaultDataDir. Only the flag's default changes: a node
-// in another directory than DefaultDataDir is still told apart from the
-// default one (its service, client entry and printed commands name it).
-func SelectedDataDir() string {
-	if dir := os.Getenv(DataDirEnv); dir != "" {
-		return dir
-	}
-	return DefaultDataDir()
-}
-
 // RuntimeConfigDir resolves the configured or default owner runtime directory.
 func RuntimeConfigDir(variable, defaultDir string) (string, error) {
 	return RuntimeConfigDirOf(os.Getenv(variable), defaultDir)

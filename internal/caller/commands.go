@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
@@ -38,7 +39,7 @@ func readySocket(ctx context.Context, dataDir string) (string, error) {
 		if errors.Is(err, nodeclient.ErrSocketDenied) {
 			return "", fmt.Errorf("cannot connect to agentiscaled at %s: a sandbox may block its socket (%w)", socket, err)
 		}
-		return "", fmt.Errorf("no running agentiscaled at %s: start it first (%w)", socket, err)
+		return "", fmt.Errorf("no running agentiscaled at %s: start it first (%w).%s", socket, err, nodestate.CurrentNote(dataDir))
 	}
 	return socket, nil
 }
@@ -65,8 +66,8 @@ func openClient(ctx context.Context, dataDir string) (*Client, error) {
 // RunMCP serves the owner's MCP bridge on standard input and output.
 func RunMCP(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	dir := fs.String("data-dir", nodestate.SelectedDataDir(), "Data directory of the running agentiscaled")
-	if err := fs.Parse(args); err != nil {
+	dir := nodestate.DataDirFlags(fs, "Data directory of the running agentiscaled")
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 	if err := nodestate.CheckHalt(*dir); err != nil {

@@ -2,6 +2,8 @@ package node
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"net/http"
 	"strings"
 	"time"
@@ -42,7 +44,7 @@ func claudeStandIn(token, secret string) (name, credential string) {
 	return "CLAUDE_CODE_OAUTH_TOKEN", claudeTokenPrefix + secret
 }
 
-var claudeRelay = &relaySpec{signIn: claudeProviderSignIn}
+var claudeRelay = &relaySpec{signIn: claudeProviderSignIn, account: currentClaudeAccount}
 
 // claudeRoutes are the requests of a turn: the model's answers and the size
 // of what it is asked. Not files, batches, the account's settings or
@@ -50,6 +52,23 @@ var claudeRelay = &relaySpec{signIn: claudeProviderSignIn}
 var claudeRoutes = map[string]relayRoute{
 	"/v1/messages":              {methods: []string{http.MethodPost}, upstream: anthropicOrigin + "/v1/messages"},
 	"/v1/messages/count_tokens": {methods: []string{http.MethodPost}, upstream: anthropicOrigin + "/v1/messages/count_tokens"},
+}
+
+// claudeAccount is the account of a sign-in with token.
+func claudeAccount(token string) string { return keyAccount("claude", token) }
+
+// currentClaudeAccount is the account of the Claude Code agent whose profile
+// is profile (relaySpec.account).
+func currentClaudeAccount(profile string) (string, error) {
+	token, err := readToken(profile, claudeToken)
+	var unread *fs.PathError
+	switch {
+	case errors.As(err, &unread):
+		return "", err
+	case err != nil:
+		return "", nil
+	}
+	return claudeAccount(token), nil
 }
 
 // claudeProviderSignIn is the Claude Code agent's sign-in for the relay
@@ -60,7 +79,7 @@ func claudeProviderSignIn(_ context.Context, profile string) (*providerSignIn, e
 		return nil, err
 	}
 	in := &providerSignIn{
-		account: "token",
+		account: claudeAccount(token),
 		header:  http.Header{"Authorization": {"Bearer " + token}},
 		routes:  claudeRoutes,
 		origins: 1,
@@ -71,7 +90,7 @@ func claudeProviderSignIn(_ context.Context, profile string) (*providerSignIn, e
 		point: func(at []string) (args, env []string) { return nil, []string{"ANTHROPIC_BASE_URL=" + at[0]} },
 	}
 	if isClaudeKey(token) {
-		in.account, in.header = "API key", http.Header{"X-Api-Key": {token}}
+		in.header = http.Header{"X-Api-Key": {token}}
 	}
 	return in, nil
 }

@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // The per-user background service that keeps a node running: a
@@ -76,13 +78,16 @@ func newService(dataDir string) service {
 }
 
 // serviceSuffix tells apart the services of several nodes on one machine,
-// each with its own data directory. The default data
-// directory has none.
+// each with its own data directory. It depends on the directory alone, not
+// on the environment of the process that asks, so that every command finds
+// the same service for a node, whichever context or XDG_CONFIG_HOME led it
+// there: the node in nodestate.HomeConfigDir has none.
 func serviceSuffix(dataDir string) string {
-	if dataDir == defaultDataDir() {
+	dir := realAbs(dataDir)
+	if dir == realAbs(nodestate.HomeConfigDir()) {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(dataDir))
+	sum := sha256.Sum256([]byte(dir))
 	return "-" + hex.EncodeToString(sum[:4])
 }
 
@@ -230,7 +235,10 @@ func launchdPlist(label string, spec serviceSpec) string {
 `
 }
 
-// systemdService is a systemd user unit in ~/.config/systemd/user.
+// systemdService is a systemd user unit in ~/.config/systemd/user, where
+// the user's service manager looks without an XDG_CONFIG_HOME of its own.
+// It does not follow this process's XDG_CONFIG_HOME, which the manager
+// does not have, so that every command finds the same unit.
 type systemdService struct {
 	unit string
 	home string
@@ -239,11 +247,7 @@ type systemdService struct {
 func (s *systemdService) name() string { return "systemd user unit " + s.unit }
 
 func (s *systemdService) unitPath() string {
-	dir := os.Getenv("XDG_CONFIG_HOME")
-	if dir == "" {
-		dir = filepath.Join(s.home, ".config")
-	}
-	return filepath.Join(dir, "systemd", "user", s.unit)
+	return filepath.Join(s.home, ".config", "systemd", "user", s.unit)
 }
 
 func (s *systemdService) systemctl(args ...string) error {
