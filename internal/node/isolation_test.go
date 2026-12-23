@@ -4,14 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/fs"
 	"log"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -268,6 +266,7 @@ cat ` + shellQuote(filepath.Join(data, "node.key")) + ` 2>/dev/null || echo "no 
 test -f "$CLAUDE_CONFIG_DIR/settings.json" && echo "has settings"
 test -f "$CLAUDE_CONFIG_DIR/.credentials.json" && echo "has the profile's sign-in"
 echo "token=$CLAUDE_CODE_OAUTH_TOKEN"
+echo "base=$ANTHROPIC_BASE_URL"
 cat ` + shellQuote(tokenPath(profile, isolationManifests["claude"].token)) + ` 2>/dev/null || echo "no token file"
 } > "$TMPDIR/out" 2>&1
 echo '{"type":"result","is_error":false,"result":"done"}'
@@ -290,10 +289,13 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 	b, _ := os.ReadFile(filepath.Join(sb.tmp, "out"))
 	got := string(b)
 	t.Logf("in the sandbox:\n%s", got)
-	for _, want := range []string{"pwd=" + realPath(t, work), "config=" + sb.state + " home=" + sb.state, "work file", "directory read-only", "no node key", "has settings", "token=sk-ant-oat01-test", "no token file"} {
+	for _, want := range []string{"pwd=" + realPath(t, work), "config=" + sb.state + " home=" + sb.state, "work file", "directory read-only", "no node key", "has settings", "base=http://127.0.0.1:", "no token file"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q", want)
 		}
+	}
+	if strings.Contains(got, "sk-ant-oat01-test") || !strings.Contains(got, "token=sk-ant-oat01-") {
+		t.Error("the run has the agent's token, or no placeholder like it")
 	}
 	if strings.Contains(got, "has the profile's sign-in") {
 		t.Error("the task's state has the profile's refreshable sign-in")
@@ -366,7 +368,7 @@ func TestTokenSignIn(t *testing.T) {
 	}
 	t.Cleanup(func() { runAttached = prev })
 	var out strings.Builder
-	w := &wizard{in: bufio.NewReader(strings.NewReader("sk-ant-oat01-pasted\n")), out: &out}
+	w := &wizard{in: bufio.NewReader(strings.NewReader("\nsk-ant-oat01-pasted\n")), out: &out}
 	if err := w.signIn(context.Background(), o, nil, policy); err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +378,19 @@ func TestTokenSignIn(t *testing.T) {
 	if got, err := readToken(profile, isolationManifests["claude"].token); err != nil || got != "sk-ant-oat01-pasted" {
 		t.Errorf("kept %q, %v\n%s", got, err, &out)
 	}
-	if strings.Contains(out.String(), "sk-ant-oat01-pasted") {
+	// Or an API key, which needs no command.
+	if err := os.Remove(tokenPath(profile, claudeToken)); err != nil {
+		t.Fatal(err)
+	}
+	ran = nil
+	w.in = bufio.NewReader(strings.NewReader("sk-ant-api03-pasted\n"))
+	if err := w.signIn(context.Background(), o, nil, policy); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readToken(profile, claudeToken); err != nil || got != "sk-ant-api03-pasted" || ran != nil {
+		t.Errorf("kept %q, %v, and ran %q", got, err, ran)
+	}
+	if strings.Contains(out.String(), "pasted") {
 		t.Errorf("the token was shown:\n%s", &out)
 	}
 }
@@ -699,12 +713,22 @@ func testRealCodexInTheSandbox(t *testing.T, chatgpt, webSocket bool) {
 }
 
 // TestRealClaudeInTheSandbox runs the real Claude Code CLI, given by
-// AGENTISCALE_TEST_CLAUDE, through the node's sandbox against a stand-in
-// model the run reaches through a forward: it must call the network's tools
-// over the run's forward, with its state in the task's copy.
+// AGENTISCALE_TEST_CLAUDE, through the node's sandbox against a stand-in for
+// Anthropic that takes only the agent's own sign-in, which the run reaches
+// through its relay: with an API key and with a long-lived token. It must
+// call the network's tools over the run's forward, with its state in the
+// task's copy, resume its session, and leave no trace of the sign-in there.
+// The node's check of its sign-in, with a stand-in for that, must find it
+// signed in.
 //
 //	AGENTISCALE_TEST_SANDBOX=1 AGENTISCALE_TEST_CLAUDE=$(command -v claude) go test ./internal/node -run TestRealClaudeInTheSandbox -v
 func TestRealClaudeInTheSandbox(t *testing.T) {
+	for name, signIn := range map[string]string{"API key": "sk-ant-api03-the-agents-own-secret", "token": "sk-ant-oat01-the-agents-own-secret"} {
+		t.Run(name, func(t *testing.T) { testRealClaudeInTheSandbox(t, signIn) })
+	}
+}
+
+func testRealClaudeInTheSandbox(t *testing.T, signIn string) {
 	command := os.Getenv("AGENTISCALE_TEST_CLAUDE")
 	if command == "" {
 		t.Skip("set AGENTISCALE_TEST_CLAUDE to a Claude Code CLI to run")
@@ -714,49 +738,57 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 	ownSandbox(t, data)
 	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, Dir: work}
 	profile := agentProfileDir(data, a.stateKey())
-	if err := os.MkdirAll(profile, 0o700); err != nil {
+	if claudeSignedIn(command, profile, a.checkedPolicy(data, nil), nil) {
+		t.Error("signed in before it was")
+	}
+	if err := writeToken(profile, claudeToken, signIn); err != nil {
 		t.Fatal(err)
 	}
-	// The run gets the agent's token; the stand-in's key in its settings
-	// is what it calls the model with.
-	if err := writeToken(profile, isolationManifests["claude"].token, "sk-ant-oat01-stand-in"); err != nil {
+	created, err := newClaudeRuntime(command, profile, a.checkedPolicy(data, nil), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
+	rt := created.(*claudeRuntime)
 	const token = "task-token-0123456789"
 	access, calls := fakeNodeNetwork(t, token)
 	model := &claudeModel{}
-	ms := httptest.NewServer(model)
-	defer ms.Close()
-	help, err := exec.Command(command, "--help").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rt := &claudeRuntime{command: command, config: profile, policy: a.policy(), noPermissionPrompts: !strings.Contains(string(help), "--permission-prompts")}
+	provider := &claudeProvider{t: t, model: model, signIn: signIn}
 	iso := newAgentIsolation(a, data, testEgress(t))
-	iso.forwards = []string{loopbackHost(ms.URL)}
+	iso.relayTransport = relayTo(t, provider)
 	s := &agentService{rt: rt, name: "helper", isolation: iso}
-	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sb.close()
-	req.Sandbox = sb
-	// The model's address and key reach Claude Code as its settings, since
-	// the run takes no variable of the node's.
-	settings, _ := json.Marshal(map[string]any{"env": map[string]string{"ANTHROPIC_BASE_URL": sb.url(ms.URL), "ANTHROPIC_API_KEY": "sk-ant-test"}})
-	rt.extra = []string{"--settings", string(settings)}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	out, err := rt.Run(ctx, work, req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out.Text != "done" {
-		t.Fatalf("answer %q", out.Text)
+	var sb *runSandbox
+	session := ""
+	for _, text := range []string{"Ask the helper", "And now?"} {
+		req := taskRequest{Task: "task-1", Sender: testSender, Text: text, Network: access, Session: session}
+		if sb, err = s.sandboxFor(context.Background(), work, &req); err != nil {
+			t.Fatal(err)
+		}
+		defer sb.close()
+		req.Sandbox = sb
+		out, err := rt.Run(ctx, work, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Text != "done" {
+			t.Fatalf("%s: answer %q", text, out.Text)
+		}
+		session = out.Session
+		for _, dir := range []string{sb.state, sb.tmp} {
+			_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+				if err == nil && d.Type().IsRegular() {
+					if b, _ := os.ReadFile(path); strings.Contains(string(b), "the-agents-own-secret") {
+						t.Errorf("%s holds the agent's sign-in", path)
+					}
+				}
+				return nil
+			})
+		}
+		sb.close()
 	}
 	results := model.seen()
-	t.Logf("tool results %q", results)
+	t.Logf("requests %q, tool results %q", provider.requests(), results)
 	if len(results) < 2 {
 		t.Fatalf("tool results %q", results)
 	}
@@ -769,8 +801,8 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 // TestChecksRunInTheSandbox: the node's checks of an os agent's CLI, its
 // version, help and sign-in, run in its sandbox, with a copy of its profile:
 // the fake says it is signed in only where it can't read the node's data
-// and gets the agent's token, and what it writes there leaves the
-// profile as it was. An agent at none is checked as before.
+// and gets a stand-in for the agent's token, and what it writes there leaves
+// the profile as it was. An agent at none is checked as before.
 func TestChecksRunInTheSandbox(t *testing.T) {
 	useMachineSandbox(t, "claude")
 	data := t.TempDir()
@@ -785,7 +817,7 @@ case "$1" in
 --help) echo "--restricted" ;;
 auth)
   if cat ` + shellQuote(filepath.Join(data, "node.key")) + ` >/dev/null 2>&1; then echo '{"loggedIn":false,"why":"read the node key"}'; exit 1; fi
-  test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-test || { echo '{"loggedIn":false}'; exit 1; }
+  test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-agentiscale-check || { echo '{"loggedIn":false}'; exit 1; }
   echo changed > "$CLAUDE_CONFIG_DIR/.claude.json"
   echo '{"loggedIn":true}' ;;
 esac
@@ -984,7 +1016,7 @@ func TestEachTurnGetsItsOwnPlaceholder(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer relay.close()
-		d, err := iso.taskState("waiting", relay.files)
+		d, err := iso.taskState("waiting", relay.placeholder.files)
 		if err != nil {
 			t.Fatal(err)
 		}

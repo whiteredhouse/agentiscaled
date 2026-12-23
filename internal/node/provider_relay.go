@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,12 +74,22 @@ type providerSignIn struct {
 	routes map[string]relayRoute
 	// origins is how many addresses the CLI is given for the relay.
 	origins int
-	// placeholder makes what the run signs in with, good until until: the
-	// bearer its CLI sends, with secret in it, and the files the CLI
-	// reads it from.
-	placeholder func(secret string, until time.Time) (bearer string, files map[string][]byte, err error)
-	// args are the CLI's arguments that point it at the relay's addresses.
-	args func(origins []string) []string
+	// placeholder makes what the run signs in with, good until until, with
+	// secret in it.
+	placeholder func(secret string, until time.Time) (*relayPlaceholder, error)
+	// point gives the CLI's arguments and variables that point it at the
+	// relay's addresses.
+	point func(origins []string) (args, env []string)
+}
+
+// relayPlaceholder is what one run signs in to its relay with.
+type relayPlaceholder struct {
+	// credential is what the CLI sends, as a bearer token or an API key.
+	credential string
+	// files, by name among relaySpec.files, and env are where the CLI
+	// reads it.
+	files map[string][]byte
+	env   []string
 }
 
 // relayRoute is one request the relay sends on.
@@ -112,12 +125,12 @@ type providerRelay struct {
 	profile string
 	// label names the run in the node's log.
 	label string
-	// account is the account the run was made for, bearer the hash of the
-	// placeholder, files the placeholder as the CLI reads it.
-	account string
-	bearer  [sha256.Size]byte
-	files   map[string][]byte
-	args    func([]string) []string
+	// account is the account the run was made for, placeholder what it
+	// signs in with, and credential the hash of what its CLI sends.
+	account     string
+	placeholder *relayPlaceholder
+	credential  [sha256.Size]byte
+	point       func([]string) (args, env []string)
 	// addrs are the relay's addresses on the node's loopback.
 	addrs []string
 
@@ -147,12 +160,12 @@ func openRelay(ctx context.Context, spec *relaySpec, profile, label string, tran
 	if _, err := rand.Read(secret); err != nil {
 		return nil, err
 	}
-	bearer, files, err := in.placeholder(hex.EncodeToString(secret), until)
+	placeholder, err := in.placeholder(hex.EncodeToString(secret), until)
 	if err != nil {
 		return nil, err
 	}
 	r := &providerRelay{spec: spec, profile: profile, label: label, account: in.account,
-		bearer: sha256.Sum256([]byte(bearer)), files: files, args: in.args, noted: map[string]bool{}}
+		placeholder: placeholder, credential: sha256.Sum256([]byte(placeholder.credential)), point: in.point, noted: map[string]bool{}}
 	if r.transport, err = transport(); err != nil {
 		return nil, err
 	}
@@ -199,12 +212,12 @@ func (r *providerRelay) close() {
 
 // signedIn says whether a request with header h is the run's.
 func (r *providerRelay) signedIn(h http.Header) bool {
-	bearer, ok := strings.CutPrefix(h.Get("Authorization"), "Bearer ")
+	credential, ok := strings.CutPrefix(h.Get("Authorization"), "Bearer ")
 	if !ok {
-		return false
+		credential = h.Get("X-Api-Key")
 	}
-	sum := sha256.Sum256([]byte(bearer))
-	return subtle.ConstantTimeCompare(sum[:], r.bearer[:]) == 1
+	sum := sha256.Sum256([]byte(credential))
+	return subtle.ConstantTimeCompare(sum[:], r.credential[:]) == 1
 }
 
 func (r *providerRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -375,10 +388,12 @@ func relayLabel(agent caller.AgentName, task string) string {
 }
 
 // newRelayTransport is the node's own way to a model provider: over TLS it
-// checks, through the proxy proxyFor gives for the provider, if any, which
-// the node's environment names in name (nodeProxy).
-func newRelayTransport(proxyFor func(*url.URL) (*url.URL, error), name string) *http.Transport {
+// checks with config, or the system's certificates for nil (relayTLS), and
+// through the proxy proxyFor gives for the provider, if any, which the node's
+// environment names in name (nodeProxy).
+func newRelayTransport(proxyFor func(*url.URL) (*url.URL, error), name string, config *tls.Config) *http.Transport {
 	return &http.Transport{
+		TLSClientConfig: config.Clone(),
 		Proxy: func(req *http.Request) (*url.URL, error) {
 			u, err := proxyFor(req.URL)
 			if err != nil {
@@ -395,4 +410,26 @@ func newRelayTransport(proxyFor func(*url.URL) (*url.URL, error), name string) *
 		// than hold it until the turn's deadline.
 		HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second},
 	}
+}
+
+// relayTLS trusts the system's certificates, or those SSL_CERT_FILE names,
+// and the ones in NODE_EXTRA_CA_CERTS.
+func relayTLS() (*tls.Config, error) {
+	const name = "NODE_EXTRA_CA_CERTS"
+	path := os.Getenv(name)
+	if path == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, err
+	}
+	if !pool.AppendCertsFromPEM(b) {
+		return nil, fmt.Errorf("%s: %s has no certificate", name, path)
+	}
+	return &tls.Config{RootCAs: pool}, nil
 }

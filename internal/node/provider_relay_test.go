@@ -6,6 +6,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -34,7 +36,7 @@ func relayTo(t testing.TB, h http.Handler) func() (*http.Transport, error) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return func() (*http.Transport, error) {
-		tr := newRelayTransport(func(*url.URL) (*url.URL, error) { return nil, nil }, "")
+		tr := newRelayTransport(func(*url.URL) (*url.URL, error) { return nil, nil }, "", nil)
 		tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
 		}
@@ -203,23 +205,20 @@ type relayRun struct {
 
 func (rt *relayTest) run(ctx context.Context) *relayRun {
 	rt.t.Helper()
-	r, err := openRelay(ctx, codexRelay, rt.profile, "run", rt.to)
+	return rt.runWith(ctx, codexRelay)
+}
+
+func (rt *relayTest) runWith(ctx context.Context, spec *relaySpec) *relayRun {
+	rt.t.Helper()
+	r, err := openRelay(ctx, spec, rt.profile, "run", rt.to)
 	if err != nil {
 		rt.t.Fatal(err)
 	}
 	rt.t.Cleanup(r.close)
-	if strings.Contains(string(r.files["auth.json"]), relaySecret) {
-		rt.t.Errorf("the run's sign-in holds the agent's: %s", r.files["auth.json"])
+	if all := fmt.Sprintf("%s %q", r.placeholder.files["auth.json"], r.placeholder.env); strings.Contains(all, relaySecret) {
+		rt.t.Errorf("the run's sign-in holds the agent's: %s", all)
 	}
-	var auth codexAuthFile
-	if err := json.Unmarshal(r.files["auth.json"], &auth); err != nil {
-		rt.t.Fatal(err)
-	}
-	run := &relayRun{t: rt.t, relay: r, bearer: auth.APIKey}
-	if auth.Tokens != nil {
-		run.bearer = auth.Tokens.AccessToken
-	}
-	return run
+	return &relayRun{t: rt.t, relay: r, bearer: r.placeholder.credential}
 }
 
 // do sends a request as the run's CLI does, following no redirect. An
@@ -693,10 +692,11 @@ func TestCodexPlaceholder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bearer, files, err := in.placeholder("random", until)
+	p, err := in.placeholder("random", until)
 	if err != nil {
 		t.Fatal(err)
 	}
+	bearer, files := p.credential, p.files
 	m, tokens := readAuth(t, files["auth.json"])
 	if m["auth_mode"] != "chatgpt" || tokens["access_token"] != bearer || tokens["id_token"] != bearer || tokens["refresh_token"] != "" || tokens["account_id"] != "acct-1" {
 		t.Errorf("auth.json %s", files["auth.json"])
@@ -704,6 +704,145 @@ func TestCodexPlaceholder(t *testing.T) {
 	got, err := unverifiedClaims(bearer)
 	if err != nil || got.Auth.AccountID != "acct-1" || got.Auth.PlanType != "pro" || !got.Auth.FedRAMP || time.Unix(got.ExpiresAt, 0).Before(until.Add(time.Hour)) {
 		t.Errorf("claims %+v, %v", got, err)
+	}
+}
+
+// claudeProvider is Anthropic's API for one sign-in, answering with model.
+type claudeProvider struct {
+	t      *testing.T
+	model  http.Handler
+	signIn string
+
+	mu  sync.Mutex
+	got []string
+}
+
+func (p *claudeProvider) requests() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.got)
+}
+
+func (p *claudeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	p.got = append(p.got, r.Method+" "+r.Host+r.URL.String())
+	p.mu.Unlock()
+	key, bearer := p.signIn, ""
+	if !isClaudeKey(p.signIn) {
+		key, bearer = "", "Bearer "+p.signIn
+	}
+	if r.Header.Get("X-Api-Key") != key || r.Header.Get("Authorization") != bearer {
+		p.t.Errorf("%s %s came without the agent's sign-in", r.Method, r.URL)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	// Anthropic takes a long-lived token only with this one.
+	if bearer != "" && !strings.Contains(r.Header.Get("Anthropic-Beta"), "oauth-") {
+		p.t.Errorf("%s %s came with a token and no beta for it: %v", r.Method, r.URL, r.Header)
+	}
+	p.model.ServeHTTP(w, r)
+}
+
+// TestClaudeRelay: a Claude Code run's requests go out with the agent's API
+// key or token, whichever it has, in the header of its kind and no other;
+// only a turn's do; and one signed in the other way meanwhile sends none.
+func TestClaudeRelay(t *testing.T) {
+	var got http.Header
+	rt := newRelayTest(t, func(_ http.ResponseWriter, r *http.Request) {
+		if r.Host != "api.anthropic.com" {
+			t.Errorf("a request to %s", r.Host)
+		}
+		got = r.Header
+	})
+	signIn := func(s string) {
+		t.Helper()
+		if err := writeToken(rt.profile, claudeToken, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, token := "sk-ant-api03-"+relaySecret, "sk-ant-oat01-"+relaySecret
+	for _, c := range []struct{ signIn, other, variable, keyHeader, bearer string }{
+		{key, token, "ANTHROPIC_API_KEY=sk-ant-api03-", key, ""},
+		{token, key, "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-", "", "Bearer " + token},
+	} {
+		signIn(c.signIn)
+		run := rt.runWith(t.Context(), claudeRelay)
+		if env := run.relay.placeholder.env; len(env) != 1 || env[0] != strings.TrimSuffix(c.variable, "-")+"-"+strings.TrimPrefix(run.bearer, c.variable[strings.Index(c.variable, "=")+1:]) {
+			t.Errorf("the run's variables %q", env)
+		}
+		asKey := []string{"Authorization", "", "X-Api-Key", run.bearer}
+		for _, path := range []string{"/v1/messages?beta=true", "/v1/messages/count_tokens"} {
+			for _, header := range [][]string{nil, asKey} {
+				got = nil
+				status, body := run.do(http.MethodPost, path, "{}", append([]string{"Anthropic-Beta", "oauth-2025-04-20,x"}, header...)...)
+				if status != http.StatusOK || got.Get("X-Api-Key") != c.keyHeader || got.Get("Authorization") != c.bearer || got.Get("Anthropic-Beta") != "oauth-2025-04-20,x" {
+					t.Errorf("%s: %d %s, sent %v", path, status, body, got)
+				}
+			}
+		}
+		if status, _ := run.do(http.MethodPost, "/v1/messages", "{}", "Authorization", "", "X-Api-Key", c.signIn[:13]+"guess"); status != http.StatusUnauthorized {
+			t.Errorf("a guessed key: %d", status)
+		}
+		for _, path := range []string{"/v1/files", "/v1/messages/batches", "/api/oauth/claude_cli/create_api_key", "/v1/organizations/me", "/v1/oauth/token"} {
+			if status, _ := run.do(http.MethodPost, path, "{}"); status != http.StatusForbidden {
+				t.Errorf("%s: %d", path, status)
+			}
+		}
+		// A new one of the kind holds at once; one of the other kind is for
+		// the next turn.
+		signIn(c.signIn + "-new")
+		if status, _ := run.do(http.MethodPost, "/v1/messages", "{}"); status != http.StatusOK || !strings.HasSuffix(got.Get("X-Api-Key")+got.Get("Authorization"), "-new") {
+			t.Errorf("signed in again: %d, sent %v", status, got)
+		}
+		signIn(c.other)
+		if status, _ := run.do(http.MethodPost, "/v1/messages", "{}"); status != http.StatusForbidden {
+			t.Errorf("signed in another way: %d", status)
+		}
+	}
+	os.Remove(tokenPath(rt.profile, claudeToken))
+	if _, err := openRelay(t.Context(), claudeRelay, rt.profile, "run", rt.to); !errors.Is(err, errNoToken) {
+		t.Errorf("a run without a sign-in: %v", err)
+	}
+}
+
+// TestRelayTrustsExtraCertificates: a certificate NODE_EXTRA_CA_CERTS adds,
+// as for a proxy that reads TLS, is trusted beside the system's; a file the
+// node can't use stops the agent as it starts, naming the variable.
+func TestRelayTrustsExtraCertificates(t *testing.T) {
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy"} {
+		t.Setenv(k, "")
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	file := filepath.Join(t.TempDir(), "extra.pem")
+	write(t, file, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})))
+	get := func(egress *nodeEgress) error {
+		t.Helper()
+		tr, err := egress.relayTransport()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.CloseIdleConnections()
+		resp, err := (&http.Client{Transport: tr}).Get(srv.URL)
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	t.Setenv("NODE_EXTRA_CA_CERTS", "")
+	if get(testEgress(t)) == nil {
+		t.Error("trusted a certificate nobody named")
+	}
+	t.Setenv("NODE_EXTRA_CA_CERTS", file)
+	if err := get(testEgress(t)); err != nil {
+		t.Error(err)
+	}
+	write(t, file, "no certificate")
+	for _, bad := range []string{file, file + ".gone"} {
+		t.Setenv("NODE_EXTRA_CA_CERTS", bad)
+		if _, err := testEgress(t).proxy(); err == nil || !strings.Contains(err.Error(), "NODE_EXTRA_CA_CERTS") {
+			t.Errorf("%s: %v", bad, err)
+		}
 	}
 }
 

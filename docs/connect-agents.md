@@ -827,27 +827,32 @@ the sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
 start a sandbox of its own inside it, so the node runs Codex with its own
 sandbox off and holds Codex's commands in the run's.
 
-Give the agent a sign-in of its own that you can revoke apart from yours. What
-of it is in the sandbox depends on the CLI:
+The CLI's sign-in never enters the sandbox at `os`, so the agent can't read
+it. The node keeps it, and runs a relay to the model provider for each run,
+outside the sandbox. The CLI signs in to the relay with a placeholder that
+works only there and only until the run ends, and the relay puts the agent's
+sign-in in its place. It sends on only what a turn needs, through the proxy in
+`HTTPS_PROXY` if the node has one, and the run reaches the provider no other
+way. A sign-in you replace holds from the agent's next request on; one of
+another kind, or to another account, ends the turn under way, and the next turn
+uses it. Give the agent a sign-in of its own that you can revoke apart from
+yours:
 
-- Claude Code signs in at `os` with a long-lived token of its own, never with
-  `claude auth login`: `agent add` runs `claude setup-token` and asks you to
-  paste the token it prints. The node keeps the token next to the agent's
-  profile, readable only by you, and gives it to each run, which never
-  refreshes it, so the agent can read it. To sign the agent in again, run
-  `claude setup-token` and save the token as the file the node's error names.
-- Codex's sign-in, a ChatGPT one or an API key, never enters the sandbox, so
-  the agent can't read it. The node keeps it in the agent's `auth.json` and
-  runs a relay to OpenAI for each run, outside the sandbox. Codex signs in to
-  the relay with a placeholder that works only there and only until the run
-  ends, and the relay puts the agent's sign-in in its place. It sends on only
-  what a turn needs (the model's answers, the list of models, the search of
-  OpenAI's index and, for ChatGPT, the workspace), through the proxy in
-  `HTTPS_PROXY` if the node has one, and the run reaches OpenAI no other way.
-  This needs Codex 0.115.0 or later. An agent signed in with an access token
-  or through Amazon Bedrock can't run at `os`.
+- Claude Code signs in at `os` with an API key or a long-lived token of its
+  own, never with `claude auth login`. `agent add` takes an API key you paste,
+  or runs `claude setup-token`, which makes a token from your subscription, and
+  asks you to paste what it prints. The node keeps it next to the agent's
+  profile, readable only by you. To sign the agent in again, save the new key or
+  token as the file the node's error names. Anthropic's
+  [terms](https://code.claude.com/docs/en/legal-and-compliance) restrict what
+  other software may do with a subscription's sign-in, storing it included, and
+  tell those who build such software to use API keys: read them before you
+  choose the token.
+- Codex signs in at `os` with ChatGPT or an API key, and needs version 0.115.0
+  or later. An agent signed in with an access token or through Amazon Bedrock
+  can't run at `os`.
 
-  Only the node writes that `auth.json`. When you sign the agent in, `codex
+  Only the node writes the agent's `auth.json`. When you sign the agent in, `codex
   login` writes to the agent's `sign-in` folder next to its profile, and the
   node takes that sign-in in at the agent's next turn, or its next request
   during one; a sign-in of yours always replaces the one the node holds, even

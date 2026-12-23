@@ -24,7 +24,8 @@ import (
 // directory, one non-interactive run (`claude -p`) per task, under the
 // selected local runtime configuration. It runs the unmodified Claude Code
 // binary, signed in through Claude Code's own login; the node never reads
-// or stores that sign-in.
+// or stores that sign-in, except an os agent's, which it keeps out of the
+// agent's runs (claude_relay.go).
 type claudeRuntime struct {
 	command string
 	// config is the run's CLAUDE_CONFIG_DIR: empty with
@@ -103,7 +104,7 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 			return nil, err
 		}
 		if t := osToken(policy); t != nil && !claudeSignedIn(path, profileDir, policy, env) {
-			return nil, fmt.Errorf("the agent's Claude Code is not signed in. At -isolation os it signs in with a long-lived token of its own, which the node keeps and gives each run: run\n  %s %s\nand save the token it prints, readable only by you, as\n  %s", shellQuote(path), strings.Join(t.command, " "), shellQuote(tokenPath(profileDir, t)))
+			return nil, fmt.Errorf("the agent's Claude Code is not signed in. At -isolation os it signs in with an API key or a long-lived token of its own, which the node keeps outside the sandbox: save the key, or the token this prints\n  %s %s\nreadable only by you, as\n  %s", shellQuote(path), strings.Join(t.command, " "), shellQuote(tokenPath(profileDir, t)))
 		}
 		if !claudeSignedIn(path, profileDir, policy, env) {
 			return nil, fmt.Errorf("the agent's Claude Code is not signed in. With -agent-owner-config=false it signs in apart from your own Claude Code, so that a remote request cannot reach your Claude Code skills, plugins or settings: run\n  CLAUDE_CONFIG_DIR=%s %s auth login", shellQuote(config), shellQuote(path))
@@ -327,7 +328,8 @@ func (r *claudeRuntime) Describe(card *a2a.AgentCard) {
 //   - Otherwise CLAUDE_CONFIG_DIR is the agent's own and the run is
 //     restricted (--restricted): no user, project or local settings, no MCP
 //     servers, and only the read-only file tools, confined to the agent's
-//     directory. Its environment excludes Claude's sign-in variables (claudeEnv).
+//     directory. Its environment excludes Claude's sign-in variables (claudeEnv);
+//     in the node's sandbox it has the run's placeholder in one of them.
 //   - With a definition (-definition), its instructions are added to the
 //     system prompt; a Claude Code agent file's tools only narrow the run's
 //     built-in tools, and its model and disallowed tools apply.
