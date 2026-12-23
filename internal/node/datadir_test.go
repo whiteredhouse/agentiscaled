@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
@@ -253,4 +254,209 @@ func TestRuntimeCheckDataDirFromEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	ownerCheck()
+}
+
+// up makes the node it brings up agentiscale's current node, and a later
+// command without -data-dir acts on it.
+func TestUpMakesItsNodeCurrent(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	dir := filepath.Join(filepath.Dir(def), "agentiscale-second")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mesh := newStandInMesh(t, "fine")
+	pid := seedNode(t, dir, mesh.srv.URL, mesh.key)
+	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", PeerID: pid, MeshURL: mesh.srv.URL})
+	var out bytes.Buffer
+	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none", "-data-dir", dir}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if !strings.Contains(out.String(), `it is the current node, "second"`) {
+		t.Fatalf("up does not say it switched the current node:\n%s", &out)
+	}
+	if got, _ := nodestate.CurrentDataDir(); got != dir {
+		t.Fatalf("current node after up: %s, want %s", got, dir)
+	}
+	if got, err := nodestate.SelectedDataDir(); err != nil || got != dir {
+		t.Fatalf("node commands without -data-dir act on %s, %v; want %s", got, err, dir)
+	}
+	out.Reset()
+	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if strings.Contains(out.String(), "agentiscale now reaches") || !strings.Contains(out.String(), "Node: "+dir+` (the current node, context "second")`) {
+		t.Fatalf("plain up did not say it brought the current node up again, or switched again:\n%s", &out)
+	}
+}
+
+// A current node whose directory no longer holds a node is not set up again
+// by a plain up, and the commands that find no node there say how to switch
+// back.
+func TestGoneCurrentNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	gone := filepath.Join(filepath.Dir(def), "agentiscale-gone")
+	if _, _, err := nodestate.UseNode(gone); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, &out)
+	if err == nil || !strings.Contains(err.Error(), `context "gone", has no node in`) || !strings.Contains(err.Error(), "agentiscale context use default") {
+		t.Fatalf("up on a gone current node: %v\n%s", err, &out)
+	}
+	if _, err := os.Stat(gone); !os.IsNotExist(err) {
+		t.Fatalf("up made the gone node's directory again: %v", err)
+	}
+	if err := RunReset(context.Background(), nil, io.Discard); err == nil || !strings.Contains(err.Error(), "agentiscale context use default") {
+		t.Fatalf("reset on a gone current node: %v", err)
+	}
+	out.Reset()
+	if err := RunStatus(context.Background(), nil, &out); err != nil || !strings.Contains(out.String(), "agentiscale context use default") {
+		t.Fatalf("status on a gone current node: %v\n%s", err, &out)
+	}
+	// Named explicitly, the directory is set up as asked.
+	if err := checkCurrentNodeThere(def); err != nil {
+		t.Fatalf("the default node: %v", err)
+	}
+}
+
+// up says when it cannot make its node current, and leaves the current
+// node as it was.
+func TestMakeCurrentFailure(t *testing.T) {
+	withDefaultDataDir(t)
+	if err := os.MkdirAll(filepath.Dir(nodestate.ClientFilePath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nodestate.ClientFilePath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	makeCurrent(&out, "/srv/agentiscale-second", nil)
+	if !strings.Contains(out.String(), "Could not make this node agentiscale's current node") || !strings.Contains(out.String(), "-data-dir /srv/agentiscale-second") {
+		t.Fatalf("makeCurrent on an unreadable file:\n%s", &out)
+	}
+	if b, _ := os.ReadFile(nodestate.ClientFilePath()); string(b) != "{" {
+		t.Fatalf("makeCurrent wrote over the file: %q", b)
+	}
+}
+
+// up switches from the current node it decided from, and keeps a switch
+// made while its node started.
+func TestMakeCurrentKeepsASwitchMadeMeanwhile(t *testing.T) {
+	withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	t.Setenv(nodestate.ContextEnv, "")
+	if _, err := nodestate.AddNode("/srv/agentiscale-third"); err != nil {
+		t.Fatal(err)
+	}
+	c, err := chooseCurrent(nil, "/srv/agentiscale-second", true, true, false)
+	if err != nil || !c.use || c.from == nil || *c.from != nodestate.DefaultContext {
+		t.Fatalf("choice: %+v, %v", c, err)
+	}
+	// Meanwhile: agentiscale context use third.
+	if _, err := nodestate.UseContext("third"); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	applyCurrent(&out, "/srv/agentiscale-second", c)
+	if !strings.Contains(out.String(), `The current node changed to "third"`) || !strings.Contains(out.String(), "agentiscale context use second") {
+		t.Fatalf("up did not say it kept the switch:\n%s", &out)
+	}
+	if cs, err := nodestate.LoadClientSettings(); err != nil || cs.CurrentName() != "third" {
+		t.Fatalf("current after up: %q, %v", cs.CurrentName(), err)
+	} else if _, ok := cs.Context("second"); !ok {
+		t.Fatal("up did not add its node's context")
+	}
+
+	// Unchanged meanwhile, it switches.
+	c, _ = chooseCurrent(nil, "/srv/agentiscale-second", true, true, false)
+	out.Reset()
+	applyCurrent(&out, "/srv/agentiscale-second", c)
+	if cs, _ := nodestate.LoadClientSettings(); cs.CurrentName() != "second" || !strings.Contains(out.String(), "agentiscale now reaches this node") {
+		t.Fatalf("current %q after up:\n%s", cs.CurrentName(), &out)
+	}
+}
+
+// up takes the agent apps away from a working current node only when told
+// to: by -use, or by a yes in a terminal.
+func TestChooseCurrent(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	second := filepath.Join(filepath.Dir(def), "agentiscale-second")
+	if c, err := chooseCurrent(nil, second, false, false, false); err != nil || !c.use {
+		t.Fatalf("with no usable current node: %t, %v", c.use, err)
+	}
+	working := filepath.Join(filepath.Dir(def), "agentiscale-working")
+	if err := os.MkdirAll(working, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSettings(t, working, settings{})
+	if _, _, err := nodestate.UseNode(working); err != nil {
+		t.Fatal(err)
+	}
+	answer := func(line string) *wizard {
+		return &wizard{in: bufio.NewReader(strings.NewReader(line)), out: io.Discard}
+	}
+	for _, tc := range []struct {
+		name    string
+		ask     *wizard
+		dir     string
+		given   bool
+		use     bool
+		newNode bool
+		want    bool
+	}{
+		{"already current", nil, working, true, false, false, true},
+		{"-use", nil, second, true, true, false, true},
+		{"-use=false", answer("y\n"), second, true, false, true, false},
+		{"nobody to ask", nil, second, false, false, true, false},
+		{"yes", answer("y\n"), second, false, false, false, true},
+		{"no", answer("n\n"), second, false, false, true, false},
+		{"default for a new node", answer("\n"), second, false, false, true, true},
+		{"default for a node set up before", answer("\n"), second, false, false, false, false},
+	} {
+		if c, err := chooseCurrent(tc.ask, tc.dir, tc.given, tc.use, tc.newNode); err != nil || c.use != tc.want {
+			t.Errorf("%s: %t, %v; want %t", tc.name, c.use, err, tc.want)
+		}
+	}
+}
+
+// With a working current node, up -y on another node leaves it current and
+// says how to switch; -use switches.
+func TestUpKeepsAWorkingCurrentNode(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	working := filepath.Join(filepath.Dir(def), "agentiscale-working")
+	if err := os.MkdirAll(working, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSettings(t, working, settings{})
+	if _, _, err := nodestate.UseNode(working); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(filepath.Dir(def), "agentiscale-bot")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mesh := newStandInMesh(t, "fine")
+	pid := seedNode(t, dir, mesh.srv.URL, mesh.key)
+	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", PeerID: pid, MeshURL: mesh.srv.URL})
+	var out bytes.Buffer
+	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none", "-data-dir", dir}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if got, _ := nodestate.CurrentDataDir(); got != working {
+		t.Fatalf("up -y switched the current node to %s", got)
+	}
+	if !strings.Contains(out.String(), "run 'agentiscale context use bot'") {
+		t.Fatalf("up -y does not say how to switch:\n%s", &out)
+	}
+	out.Reset()
+	if err := RunUp(context.Background(), []string{"-y", "-use", "-foreground", "-clients", "none", "-data-dir", dir}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if got, _ := nodestate.CurrentDataDir(); got != dir {
+		t.Fatalf("up -use left the current node at %s\n%s", got, &out)
+	}
 }

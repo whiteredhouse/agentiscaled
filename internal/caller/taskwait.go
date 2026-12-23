@@ -106,7 +106,7 @@ func RunTaskWait(ctx context.Context, args []string, out, errOut io.Writer) erro
 		fmt.Fprint(errOut, taskWaitUsage)
 		fs.PrintDefaults()
 	}
-	fs.StringVar(&o.dataDir, "data-dir", nodestate.SelectedDataDir(), "Data directory of the running node that sent the task")
+	nodestate.DataDirFlagsVar(fs, &o.dataDir, "Data directory of the running node that sent the task")
 	fs.DurationVar(&o.timeout, "timeout", DefaultTaskDeadline, "Stop waiting after this long; the task goes on")
 	fs.BoolVar(&o.json, "json", false, "Print the task's reference, ID, state and result as JSON instead of the answer alone")
 	pos, err := cli.ParseInterleaved(fs, args)

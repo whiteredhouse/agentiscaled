@@ -17,6 +17,9 @@ func ParseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 	for len(args) > 0 {
 		arg := args[0]
 		if arg == "--" {
+			if err := ResolveFlags(fs); err != nil {
+				return nil, err
+			}
 			return append(pos, args[1:]...), nil
 		}
 		if len(arg) < 2 || arg[0] != '-' {
@@ -39,7 +42,38 @@ func ParseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
 		}
 		args = args[n:]
 	}
+	if err := ResolveFlags(fs); err != nil {
+		return nil, err
+	}
 	return pos, nil
+}
+
+// Parse is fs.Parse followed by ResolveFlags.
+func Parse(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return ResolveFlags(fs)
+}
+
+// Resolver is a flag value whose default is worked out only once the
+// command line is parsed, so that a flag given in its place can stand in
+// for a default that cannot be worked out.
+type Resolver interface {
+	Resolve() error
+}
+
+// ResolveFlags resolves each flag of fs whose value is a Resolver. Parse
+// and ParseInterleaved call it; a command that parses fs otherwise calls it
+// after parsing.
+func ResolveFlags(fs *flag.FlagSet) error {
+	var err error
+	fs.VisitAll(func(f *flag.Flag) {
+		if r, ok := f.Value.(Resolver); ok && err == nil {
+			err = r.Resolve()
+		}
+	})
+	return err
 }
 
 // IsTerminal reports whether f is a character device.

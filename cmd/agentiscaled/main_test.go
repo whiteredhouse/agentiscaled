@@ -72,3 +72,35 @@ func TestTurnRefusesNodeCommands(t *testing.T) {
 		t.Errorf("version in a turn: %v\n%s", err, out)
 	}
 }
+
+// A command given no -data-dir or -context stops when the node it would
+// take cannot be told, here from an unknown AGENTISCALE_CONTEXT, rather
+// than act on another node; either flag names the node in its place.
+func TestCommandsStopWithoutAKnownNode(t *testing.T) {
+	t.Setenv("AGENTISCALED_TEST_MAIN", "1")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("AGENTISCALE_DATA_DIR", "")
+	t.Setenv("AGENTISCALE_NETWORK_URL", "")
+	t.Setenv("AGENTISCALE_NETWORK_TOKEN", "")
+	t.Setenv("AGENTISCALE_CONTEXT", "nope")
+	for _, args := range [][]string{
+		{"up", "-y"}, {"run"}, {"down"}, {"reset"}, {"status"},
+		{"client", "list"}, {"client", "connect"}, {"client", "disconnect"},
+		{"agent", "list"}, {"agent", "add", "codex", "-y"}, {"agent", "set", "x"}, {"agent", "rename", "x", "y"},
+		{"agent", "remove", "x"}, {"agent", "drain", "x"}, {"agent", "undrain", "x"},
+	} {
+		out, err := exec.Command(os.Args[0], args...).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "AGENTISCALE_CONTEXT=nope") {
+			t.Errorf("%q: %v\n%s", args, err, out)
+		}
+	}
+	dataDir := t.TempDir()
+	if out, err := exec.Command(os.Args[0], "status", "-data-dir", dataDir).CombinedOutput(); strings.Contains(string(out), "AGENTISCALE_CONTEXT") {
+		t.Errorf("status -data-dir: %v\n%s", err, out)
+	}
+	if out, err := exec.Command(os.Args[0], "status", "-context", "default").CombinedOutput(); strings.Contains(string(out), "AGENTISCALE_CONTEXT") {
+		t.Errorf("status -context default: %v\n%s", err, out)
+	}
+}
