@@ -134,7 +134,9 @@ jobs:
           PATTERNS
       - name: Start in the container image
         # With the host as the package leaves it, and the options of
-        # docs/getting-started.md ("In a container").
+        # docs/getting-started.md ("In a container"): with the node's
+        # profile everywhere, and with none where the host has one for
+        # bubblewrap.
         run: |
           context="$RUNNER_TEMP/image" platform="linux/$(dpkg --print-architecture)"
           mkdir -p "$context/$platform"
@@ -142,14 +144,24 @@ jobs:
           cp "$RUNNER_TEMP/sandbox.test" "$context/$platform/agentiscaled"
           CGO_ENABLED=0 go build -o "$context/$platform/agentiscale" ./cmd/agentiscale
           docker buildx build --load --platform "$platform" -t node-image -f Dockerfile "$context"
-          docker run --rm --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
-            --security-opt apparmor=agentiscaled --security-opt no-new-privileges --cap-drop ALL \
-            -e AGENTISCALE_TEST_SANDBOX=1 node-image -test.run '^TestAvailable$' -test.v
+          profiles=agentiscaled
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then profiles="$profiles unconfined"; fi
+          for profile in $profiles; do
+            docker run --rm --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+              --security-opt "apparmor=$profile" --security-opt no-new-privileges --cap-drop ALL \
+              -e AGENTISCALE_TEST_SANDBOX=1 node-image -test.run '^TestAvailable$' -test.v
+          done
       - name: Remove the profile with the package
         run: |
           sudo sh packaging/linux/postremove.sh upgrade
           "$RUNNER_TEMP/available"
-          sudo sh packaging/linux/postremove.sh remove
+          # Where the kernel keeps it, the script says so.
+          mkdir "$RUNNER_TEMP/failing"
+          printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/failing/apparmor_parser"
+          chmod +x "$RUNNER_TEMP/failing/apparmor_parser"
+          sudo env PATH="$RUNNER_TEMP/failing:$PATH" sh packaging/linux/postremove.sh remove 2>&1 | grep 'could not unload'
+          sudo sh packaging/linux/postinstall.sh configure
+          [ -z "$(sudo sh packaging/linux/postremove.sh remove 2>&1 | tee /dev/stderr)" ]
           [ ! -e /etc/apparmor.d/agentiscaled ]
           if sudo grep '^agentiscaled (' /sys/kernel/security/apparmor/profiles; then exit 1; fi
           sudo sh packaging/linux/postinstall.sh configure

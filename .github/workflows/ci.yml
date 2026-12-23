@@ -263,8 +263,9 @@ jobs:
           if loaded; then exit 1; fi
           sudo dpkg --install "$deb"
       - name: Start the node's sandbox in the container image
-        # With the options of docs/getting-started.md ("In a container") it
-        # starts; without them it is refused, and the message names them.
+        # With the options of docs/getting-started.md ("In a container") and
+        # the profile of the package installed above it starts; without them
+        # it is refused, and the message names them.
         run: |
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
           available() {
@@ -276,5 +277,6 @@ jobs:
           fi
           cat "$RUNNER_TEMP/refused.txt"
           grep -q -- '--security-opt seccomp=unconfined' "$RUNNER_TEMP/refused.txt"
-          available --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=unconfined \
+          grep -q -- '--security-opt apparmor=agentiscaled' "$RUNNER_TEMP/refused.txt"
+          available --security-opt seccomp=unconfined --security-opt systempaths=unconfined --security-opt apparmor=agentiscaled \
             --security-opt no-new-privileges --cap-drop ALL

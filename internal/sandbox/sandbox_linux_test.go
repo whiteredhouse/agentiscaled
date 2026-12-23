@@ -1077,7 +1077,8 @@ func TestPackageProfile(t *testing.T) {
 				// Relative paths: root may have a space, which the script's
 				// own paths don't.
 				here := strings.NewReplacer("/usr/share/agentiscaled/apparmor/agentiscaled", "profile",
-					usernsRestricted, "restricted", "/etc/apparmor.d", "apparmor.d").Replace(string(text))
+					usernsRestricted, "restricted", "/etc/apparmor.d", "apparmor.d",
+					"/sys/kernel/security/apparmor/profiles", "loaded").Replace(string(text))
 				cmd := exec.Command("/bin/sh", append([]string{"-c", here, script}, args...)...)
 				cmd.Dir = root
 				cmd.Env = []string{"PATH=bin:/usr/bin:/bin"}
@@ -1117,13 +1118,23 @@ func TestPackageProfile(t *testing.T) {
 					t.Errorf("%s, before %v: after %s the file is %q, want %q", tc.name, before, keep, got, want)
 				}
 			}
-			for _, remove := range []string{"remove", "purge", "0"} {
-				if want != "" {
-					write("apparmor.d/agentiscaled", want)
+			// The kernel's list after apparmor_parser had its try.
+			for _, loaded := range []string{"", "other (enforce)\n", "other (enforce)\nagentiscaled (unconfined)\n"} {
+				if loaded != "" {
+					write("loaded", loaded)
 				}
-				run("postremove.sh", remove)
-				if _, err := os.Lstat(target); err == nil {
-					t.Errorf("%s, before %v: %s leaves the file", tc.name, before, remove)
+				for _, remove := range []string{"remove", "purge", "0"} {
+					if want != "" {
+						write("apparmor.d/agentiscaled", want)
+					}
+					out := run("postremove.sh", remove)
+					if _, err := os.Lstat(target); err == nil {
+						t.Errorf("%s, before %v: %s leaves the file", tc.name, before, remove)
+					}
+					stays := want != "" && strings.Contains(loaded, "agentiscaled")
+					if said := strings.Contains(out, "could not unload"); said != stays || !stays && out != "" {
+						t.Errorf("%s, before %v, loaded %q: %s says %q", tc.name, before, loaded, remove, out)
+					}
 				}
 			}
 			if tc.folder && read(filepath.Join(root, "apparmor.d", "other")) != "theirs\n" {

@@ -7,9 +7,12 @@ case "$1" in
 esac
 target=/etc/apparmor.d/agentiscaled
 if [ -f "$target" ]; then
-  # Where it can't be unloaded, it is for a program that is gone, until the
-  # system restarts.
+  # The kernel's list has the last word: a profile that was never loaded
+  # can't be unloaded either.
   apparmor_parser -R "$target" 2>/dev/null
+  if grep -q '^agentiscaled (' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+    echo "agentiscaled: could not unload the AppArmor profile agentiscaled; run 'printf %s agentiscaled | sudo tee /sys/kernel/security/apparmor/.remove', or restart the system" >&2
+  fi
   rm -f "$target"
 fi
 exit 0
