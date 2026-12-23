@@ -223,6 +223,17 @@ func TestOlderServiceStaysUntilReplaced(t *testing.T) {
 	}
 }
 
+// An up that was killed before it removed the older service leaves both, and
+// the next one finishes.
+func TestUpFinishesAReplacement(t *testing.T) {
+	dir, m, _ := nodeWithOlderUnit(t)
+	m.add(t, unitName(dir), dir)
+	if err := newService(dir).start(serviceSpec{exe: "/new/agentiscaled", dataDir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	m.want(t, unitName(dir))
+}
+
 // A node without a network answers on no socket: that its process keeps
 // running is enough, and one that answers need not wait for that.
 func TestServiceTrial(t *testing.T) {
