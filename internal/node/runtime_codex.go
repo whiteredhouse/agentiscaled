@@ -68,6 +68,9 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
 	log.Printf("codex runtime uses %s", strings.TrimSpace(string(out)))
+	if osSignInDir(policy) && !codexRelays(string(out)) {
+		return nil, fmt.Errorf("%s is %s, which can't reach its model through the node's sandbox: update it to %s or later", path, strings.TrimSpace(string(out)), codexRelaySince)
+	}
 	home, err := codexHome(profileDir, policy, env)
 	if err != nil {
 		return nil, err
@@ -131,10 +134,10 @@ func codexSignedIn(_, profileDir string, policy agentPolicy, env ownerSettings) 
 
 // osSignInDir says whether the owner signs the agent whose policy is
 // policy in through codexSignInDir: an os agent, whose profile's sign-in
-// only the node writes (codexRunSignIn).
+// only the node writes (readCodexSignIn).
 func osSignInDir(policy agentPolicy) bool {
 	c := policy.checks
-	return !policy.OwnerConfig && c != nil && c.level == isolationOS && c.manifest.signIn != nil
+	return !policy.OwnerConfig && c != nil && c.level == isolationOS && c.manifest.relay != nil
 }
 
 // codexSignInDir is where the owner's `codex login` for an os agent whose
@@ -556,6 +559,9 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		args = append(args, "-c", server+".url="+tomlString(req.Sandbox.url(gh.URL)),
 			"-c", server+".bearer_token_env_var="+tomlString(githubTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
+	}
+	if sb := req.Sandbox; sb != nil {
+		args = append(args, sb.relayArgs...)
 	}
 	args = append(args, "--json", "--output-schema", schema, "--output-last-message", last)
 	args = append(args, r.extra...)

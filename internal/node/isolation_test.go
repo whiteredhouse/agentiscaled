@@ -146,7 +146,7 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	if _, err := os.Stat(stale); err == nil {
 		t.Error("a task's state from the node's last run was kept")
 	}
-	d, err := iso.taskState(context.Background(), "t1")
+	d, err := iso.taskState("t1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,13 +161,13 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(d, "settings.json"), []byte(`{"hooks":"evil"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if again, _ := iso.taskState(context.Background(), "t1"); again != d {
+	if again, _ := iso.taskState("t1", nil); again != d {
 		t.Errorf("a second turn got %s, want %s", again, d)
 	}
 	if b, _ := os.ReadFile(filepath.Join(profile, "settings.json")); string(b) != "{}" {
 		t.Errorf("the task's change reached the profile: %s", b)
 	}
-	other, _ := iso.taskState(context.Background(), "t2")
+	other, _ := iso.taskState("t2", nil)
 	if b, _ := os.ReadFile(filepath.Join(other, "settings.json")); string(b) != "{}" {
 		t.Errorf("another task got the first one's change: %s", b)
 	}
@@ -182,7 +182,7 @@ func TestTaskStateIsATaskCopy(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", filepath.Join(profile, "settings.json")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := iso.taskState(context.Background(), "t3"); err == nil {
+	if _, err := iso.taskState("t3", nil); err == nil {
 		t.Error("a link in the profile was copied")
 	}
 }
@@ -278,7 +278,7 @@ echo '{"type":"result","is_error":false,"result":"done"}'
 	rt := &claudeRuntime{command: command, config: profile, policy: a.policy(), noPermissionPrompts: true}
 	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data, testEgress(t))}
 	req := taskRequest{Task: "task-1", Text: "go"}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
+	sb, err := s.sandboxFor(context.Background(), work, &req, func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +507,7 @@ func testCodexRunsInTheSandbox(t *testing.T) {
 	if err := os.MkdirAll(profile, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(profile, "auth.json"), []byte("{}"), 0o600)
+	os.WriteFile(filepath.Join(profile, "auth.json"), []byte(`{"OPENAI_API_KEY":"the-key"}`), 0o600)
 	command, _ := fakeCodex(t, fakeDir(t), fakeOutput{})
 	script := `#!/bin/sh
 cat > /dev/null
@@ -526,7 +526,8 @@ echo "mode=$mode"
 cat README
 echo x > written 2>/dev/null && echo "wrote the directory" || echo "directory read-only"
 cat ` + shellQuote(filepath.Join(data, "node.key")) + ` 2>/dev/null || echo "no node key"
-test -f "$CODEX_HOME/auth.json" && echo "has sign-in"
+grep -q agentiscale-run- "$CODEX_HOME/auth.json" && echo "has a placeholder"
+grep -rq the-key "$HOME" "$TMPDIR" 2>/dev/null && echo "has the sign-in"
 } > "$TMPDIR/out" 2>&1
 echo '{"type":"thread.started","thread_id":"` + uuid.NewString() + `"}'
 printf done > "$last"
@@ -537,7 +538,7 @@ printf done > "$last"
 	rt := &codexRuntime{command: command, home: profile, policy: a.policy()}
 	s := &agentService{rt: rt, name: "helper", isolation: newAgentIsolation(a, data, testEgress(t))}
 	req := taskRequest{Task: "task-1", Text: "go"}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
+	sb, err := s.sandboxFor(context.Background(), work, &req, func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,7 +550,7 @@ printf done > "$last"
 	b, _ := os.ReadFile(filepath.Join(sb.tmp, "out"))
 	got := string(b)
 	t.Logf("in the sandbox:\n%s", got)
-	wants := []string{"pwd=" + realPath(t, work), "codex_home=" + sb.state, "answer in the run's folder", "work file", "directory read-only", "no node key", "has sign-in"}
+	wants := []string{"pwd=" + realPath(t, work), "codex_home=" + sb.state, "answer in the run's folder", "work file", "directory read-only", "no node key", "has a placeholder"}
 	if sb.nested {
 		wants = append(wants, "copy denied to commands", "mode=\n")
 	} else {
@@ -560,6 +561,9 @@ printf done > "$last"
 			t.Errorf("missing %q", want)
 		}
 	}
+	if strings.Contains(got, "has the sign-in") {
+		t.Error("the run holds the agent's sign-in")
+	}
 	if _, err := os.Stat(filepath.Join(work, "written")); err == nil {
 		t.Error("the run wrote its read-only directory")
 	}
@@ -567,17 +571,26 @@ printf done > "$last"
 
 // TestRealCodexInTheSandbox runs the real Codex CLI, given by
 // AGENTISCALE_TEST_CODEX, through the node's sandbox, nested where the
-// system lets it, against a stand-in model the run reaches through a
-// forward: Codex must call the network's tools over the run's forward and
-// run a command in the sandbox, its own inside the node's or the node's
-// alone, which neither sees the token nor writes the directory.
+// system lets it, against a stand-in for OpenAI that takes only the agent's
+// own sign-in, which the run reaches through its relay: with an API key and
+// with ChatGPT, over a WebSocket and without. Codex must call the network's
+// tools over the run's forward and run a command in the sandbox, its own
+// inside the node's or the node's alone, which neither sees the token nor
+// writes the directory; and nothing the command can read holds the sign-in.
 //
 //	AGENTISCALE_TEST_SANDBOX=1 AGENTISCALE_TEST_CODEX=$(command -v codex) go test ./internal/node -run TestRealCodexInTheSandbox -v
 func TestRealCodexInTheSandbox(t *testing.T) {
-	bothLayerings(t, testRealCodexInTheSandbox)
+	bothLayerings(t, func(t *testing.T) {
+		for _, c := range []struct {
+			name               string
+			chatgpt, webSocket bool
+		}{{"API key", false, false}, {"API key, WebSocket", false, true}, {"ChatGPT", true, false}, {"ChatGPT, WebSocket", true, true}} {
+			t.Run(c.name, func(t *testing.T) { testRealCodexInTheSandbox(t, c.chatgpt, c.webSocket) })
+		}
+	})
 }
 
-func testRealCodexInTheSandbox(t *testing.T) {
+func testRealCodexInTheSandbox(t *testing.T, chatgpt, webSocket bool) {
 	command := os.Getenv("AGENTISCALE_TEST_CODEX")
 	if command == "" {
 		t.Skip("set AGENTISCALE_TEST_CODEX to a Codex CLI to run")
@@ -587,7 +600,15 @@ func testRealCodexInTheSandbox(t *testing.T) {
 	ownSandbox(t, data)
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
 	profile := agentProfileDir(data, a.stateKey())
-	write(t, filepath.Join(profile, "auth.json"), `{"OPENAI_API_KEY": "agent-key"}`)
+	// In every token, so that one search finds any of them.
+	const secret = "the-agents-own-secret"
+	signIn := []byte(`{"OPENAI_API_KEY": "sk-` + secret + `"}`)
+	bearer := "sk-" + secret
+	if chatgpt {
+		bearer = testJWT(map[string]any{"exp": time.Now().Add(24 * time.Hour).Unix(), "jti": secret}) + secret
+		signIn = codexAuthJSON(codexIDToken("user-1", "acct-1"), bearer, secret, "acct-1", map[string]any{"auth_mode": "chatgpt"})
+	}
+	write(t, filepath.Join(profile, "auth.json"), string(signIn))
 	rt, err := newCodexRuntime(command, profile, a.checkedPolicy(data, nil), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -596,24 +617,28 @@ func testRealCodexInTheSandbox(t *testing.T) {
 
 	const token = "task-token-0123456789"
 	access, calls := fakeNodeNetwork(t, token)
-	model := &networkModel{probe: "echo token:$" + networkTokenEnv + ":end; touch written 2>&1 || echo directory read-only"}
-	ms := httptest.NewServer(model)
-	defer ms.Close()
+	// The command counts where it finds the sign-in and, to show it can
+	// look, the placeholder's file; the patterns don't match themselves.
+	model := &networkModel{probe: "echo token:$" + networkTokenEnv + ":end; touch written 2>&1 || echo directory read-only; " +
+		`look() { (env; cat /proc/*/environ /proc/*/cmdline; find "$HOME" "$TMPDIR" -type f -exec cat {} +) 2>/dev/null | grep -ac "$1"; }; ` +
+		`echo "sign-in: $(look 'agents-own-secre[t]'), placeholder: $(look 'auth_mod[e]')"`}
+	provider := &codexProvider{t: t, model: model, bearer: bearer, webSocket: webSocket}
+	if chatgpt {
+		provider.account = "acct-1"
+	}
 
 	iso := newAgentIsolation(a, data, testEgress(t))
-	iso.forwards = []string{loopbackHost(ms.URL)}
+	iso.relayTransport = relayTo(t, provider)
+	// The stand-in reads no zstd.
+	codex.extra = []string{"-c", "features.enable_request_compression=false"}
 	s := &agentService{rt: codex, name: "helper", isolation: iso}
 	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
+	sb, err := s.sandboxFor(context.Background(), work, &req, func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sb.close()
 	req.Sandbox = sb
-	codex.extra = []string{
-		"-c", `model_provider="agentiscale-test"`,
-		"-c", fmt.Sprintf(`model_providers.agentiscale-test={name="agentiscale-test", base_url="%s/v1", wire_api="responses", requires_openai_auth=true}`, sb.url(ms.URL)),
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	out, err := codex.Run(ctx, work, req)
@@ -624,16 +649,102 @@ func testRealCodexInTheSandbox(t *testing.T) {
 		t.Fatalf("answer %q", out.Text)
 	}
 	offered, outputs := model.seen()
-	t.Logf("tool outputs %q", outputs)
+	t.Logf("requests %q, tool outputs %q", provider.requests(), outputs)
 	if !offered || len(outputs) < 3 {
 		t.Fatalf("offered %v, tool outputs %q", offered, outputs)
+	}
+	if got := provider.usedWebSocket(); got != webSocket {
+		t.Errorf("Codex used a WebSocket: %v, want %v", got, webSocket)
 	}
 	checkNodeCalls(t, calls(), token)
 	if !strings.Contains(outputs[1], "token:") || strings.Contains(outputs[1], token) {
 		t.Errorf("the command's output %q", outputs[1])
 	}
+	if !strings.Contains(outputs[1], "sign-in: 0,") {
+		t.Errorf("the command found the agent's sign-in: %q", outputs[1])
+	}
+	// Codex's own sandbox keeps its files from its commands too.
+	if !sb.nested && strings.Contains(outputs[1], "placeholder: 0") {
+		t.Errorf("the command found no placeholder, so its search shows nothing: %q", outputs[1])
+	}
 	if _, err := os.Stat(filepath.Join(work, "written")); err == nil {
 		t.Error("the run wrote its read-only directory")
+	}
+	// The caller's answer resumes the session, through a relay of its own,
+	// and the agent was signed in again meanwhile.
+	sb.close()
+	if !chatgpt {
+		write(t, filepath.Join(profile, "auth.json"), `{"OPENAI_API_KEY": "sk-new-`+secret+`"}`)
+		provider.setBearer("sk-new-" + secret)
+	}
+	again := taskRequest{Task: "task-1", Sender: testSender, Text: "And now?", Network: access, Session: out.Session}
+	if again.Sandbox, err = s.sandboxFor(context.Background(), work, &again, func(error) {}); err != nil {
+		t.Fatal(err)
+	}
+	defer again.Sandbox.close()
+	if out, err := codex.Run(ctx, work, again); err != nil || out.Text != "done" {
+		t.Errorf("the resumed session: %q, %v", out.Text, err)
+	}
+	// What the task's runs left, read from outside.
+	for _, dir := range []string{again.Sandbox.state, again.Sandbox.tmp} {
+		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				if b, _ := os.ReadFile(path); strings.Contains(string(b), secret) {
+					t.Errorf("%s holds the agent's sign-in", path)
+				}
+			}
+			return nil
+		})
+	}
+}
+
+// startingRuntime is a Codex whose runs call started first.
+type startingRuntime struct {
+	*codexRuntime
+	started func()
+}
+
+func (r startingRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
+	r.started()
+	return r.codexRuntime.Run(ctx, dir, req)
+}
+
+// TestRelayEndsTheTurnInTheSandbox: a turn whose agent is signed in to
+// another account meanwhile ends at once, its CLI with it, and fails with
+// why; the next one goes with the new account.
+func TestRelayEndsTheTurnInTheSandbox(t *testing.T) {
+	useMachineSandbox(t, "codex")
+	data, work := codexTempDir(t), codexTempDir(t)
+	ownSandbox(t, data)
+	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true, Dir: work}
+	profile := agentProfileDir(data, a.stateKey())
+	write(t, filepath.Join(profile, "auth.json"), relayKey("-1"))
+	command := filepath.Join(work, "codex")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nsleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	iso := newAgentIsolation(a, data, testEgress(t))
+	var began time.Time
+	rt := startingRuntime{&codexRuntime{command: command, home: profile, policy: a.policy()}, func() {
+		began = time.Now()
+		time.AfterFunc(time.Second, func() {
+			write(t, filepath.Join(codexSignInDir(profile), "auth.json"), relayKey("-2"))
+		})
+	}}
+	s := &agentService{rt: rt, name: "helper", isolation: iso}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Second)
+	defer cancel()
+	if _, err := s.runTurn(ctx, work, taskRequest{Task: "task-1", Sender: testSender, Text: "go"}); !errors.Is(err, errAccountChanged) {
+		t.Errorf("the turn: %v", err)
+	}
+	if took := time.Since(began); took < time.Second || took > 20*time.Second {
+		t.Errorf("the turn took %s", took)
+	}
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nexit 7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.runTurn(ctx, work, taskRequest{Task: "task-2", Sender: testSender, Text: "go"}); err == nil || errors.Is(err, errAccountChanged) || !strings.Contains(err.Error(), "7") {
+		t.Errorf("the next turn: %v", err)
 	}
 }
 
@@ -675,7 +786,7 @@ func TestRealClaudeInTheSandbox(t *testing.T) {
 	iso.forwards = []string{loopbackHost(ms.URL)}
 	s := &agentService{rt: rt, name: "helper", isolation: iso}
 	req := taskRequest{Task: "task-1", Sender: testSender, Text: "Ask the helper", Network: access}
-	sb, err := s.sandboxFor(context.Background(), work, &req)
+	sb, err := s.sandboxFor(context.Background(), work, &req, func(error) {})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -907,64 +1018,47 @@ auth) echo '{"loggedIn": true}' ;;`}, fakeOutput{})
 	}
 }
 
-// A task that waited for an answer gets the node's copy of the agent's
-// sign-in at each turn, as it is now (another task's turn may have renewed
-// it meanwhile), over whatever the task's runs left in theirs, and none of
-// that reaches the profile (rule I2).
-func TestEachTurnGetsTheAgentsCurrentSignIn(t *testing.T) {
-	newOpenAITokens(t, renewed("", "", ""))
+// A task that waited for an answer gets its new run's placeholder at each
+// turn, over whatever the task's runs left there, and none of that reaches
+// the profile (rule I2).
+func TestEachTurnGetsItsOwnPlaceholder(t *testing.T) {
 	data := t.TempDir()
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
-	profile := agentProfileDir(data, a.stateKey())
-	if err := os.MkdirAll(profile, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	auth := filepath.Join(profile, "auth.json")
-	access := codexAccess(time.Now().Add(24 * time.Hour))
-	first := codexAuthJSON(codexIDToken("u", "a"), access, "first", "a", nil)
-	write(t, auth, string(first))
+	auth := filepath.Join(agentProfileDir(data, a.stateKey()), "auth.json")
+	write(t, auth, `{"OPENAI_API_KEY":"the-key"}`)
 	iso := newAgentIsolation(a, data, testEgress(t))
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	d, err := iso.taskState(ctx, "waiting")
-	if err != nil {
-		t.Fatal(err)
-	}
-	refresh := func() any {
-		b, err := os.ReadFile(filepath.Join(d, "auth.json"))
+	turn := func() string {
+		t.Helper()
+		relay, err := openRelay(t.Context(), iso.manifest.relay, iso.profile, "test", iso.relayTransport, func(error) {})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, tokens := readAuth(t, b)
-		return tokens["refresh_token"]
+		defer relay.close()
+		d, err := iso.taskState("waiting", relay.files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(d, "auth.json"))
+		if err != nil || strings.Contains(string(b), "the-key") || !strings.Contains(string(b), "agentiscale-run-") {
+			t.Errorf("the run's auth.json: %s, %v", b, err)
+		}
+		// What the run leaves goes at the next turn.
+		write(t, filepath.Join(d, "auth.json"), `{"OPENAI_API_KEY":"planted"}`)
+		return string(b)
 	}
-	if got := refresh(); got != "" {
-		t.Errorf("the run got the refresh token %v", got)
+	if first, second := turn(), turn(); first == second {
+		t.Error("two turns got the same placeholder")
 	}
-	// The run writes a sign-in of its own; another task's turn renews the
-	// agent's.
-	write(t, filepath.Join(d, "auth.json"), string(codexAuthJSON(codexIDToken("x", "y"), "planted", "planted", "y", nil)))
-	second := codexAuthJSON(codexIDToken("u", "a"), access, "second", "a", nil)
-	write(t, auth, string(second))
-	if _, err := iso.taskState(ctx, "waiting"); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(filepath.Join(d, "auth.json"))
-	if _, tokens := readAuth(t, b); tokens["access_token"] != access || tokens["refresh_token"] != "" {
-		t.Errorf("the answer's turn got the sign-in %s", b)
-	}
-	if b, _ := os.ReadFile(auth); string(b) != string(second) {
+	if b, _ := os.ReadFile(auth); string(b) != `{"OPENAI_API_KEY":"the-key"}` {
 		t.Errorf("the run's sign-in reached the profile: %s", b)
 	}
-	// Signed out: the task's copy goes too.
-	if err := os.Remove(auth); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := iso.taskState(ctx, "waiting"); err != nil {
+	// A run without one keeps none that an earlier one left.
+	d, err := iso.taskState("waiting", nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(d, "auth.json")); err == nil {
-		t.Error("the task kept a sign-in the agent no longer has")
+		t.Error("the task kept a sign-in its run has none of")
 	}
 }
 
@@ -974,7 +1068,7 @@ func TestShutdownRemovesTheStateOfWaitingTasks(t *testing.T) {
 	data := t.TempDir()
 	a := agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}
 	iso := newAgentIsolation(a, data, testEgress(t))
-	d, err := iso.taskState(context.Background(), "waiting")
+	d, err := iso.taskState("waiting", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1141,7 +1235,7 @@ func TestTaskStateWithReadOnlyFoldersGoes(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(outside, 0o700) })
 	iso := newAgentIsolation(agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}, t.TempDir(), testEgress(t))
-	d, err := iso.taskState(t.Context(), "t1")
+	d, err := iso.taskState("t1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1185,7 +1279,7 @@ func TestTaskStateThatStaysIsReportedAndRetried(t *testing.T) {
 	data := t.TempDir()
 	iso := newAgentIsolation(agentConfig{Runtime: "codex", Name: "helper", OwnConfig: true}, data, testEgress(t))
 	state := func(task a2a.TaskID) string {
-		d, err := iso.taskState(t.Context(), task)
+		d, err := iso.taskState(task, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

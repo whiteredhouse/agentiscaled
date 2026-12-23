@@ -31,10 +31,10 @@ func TestNativeSandboxEgressCeilingCoversEveryManifest(t *testing.T) {
 			}
 		}
 	}
-	for _, host := range []string{"api.anthropic.com", "claude.ai", "platform.claude.com", "api.openai.com", "chatgpt.com"} {
-		if !slices.Contains(ceiling, host) {
-			t.Errorf("egress ceiling is missing %q", host)
-		}
+	// Codex reaches OpenAI only through its run's relay: an address in the
+	// egress would be a way around it.
+	if want := []string{"api.anthropic.com", "claude.ai", "platform.claude.com"}; !slices.Equal(ceiling, want) {
+		t.Errorf("egress ceiling %q, want %q", ceiling, want)
 	}
 }
 

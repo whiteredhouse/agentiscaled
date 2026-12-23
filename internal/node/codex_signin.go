@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,7 +13,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,14 +24,12 @@ import (
 // lock (lockProfile). The owner's `codex login` for the agent writes the
 // folder next to it (codexSignInDir), which the node takes into the
 // profile whenever it reads the sign-in, so the owner's latest sign-in
-// always wins over a renewal. Each run, and each check of the CLI, gets a
-// copy without the refresh token (codexRunSignIn), so nothing in the
-// sandbox can renew the sign-in, spend it, or hand anything back: the
-// run's copy goes with its task. The node renews the profile's sign-in
-// itself, before a turn whose access token would expire during it, by
-// asking OpenAI over its own TLS connection, outside any sandbox. A renewal
-// once asked for is seen through, whatever becomes of the turn
-// (requestCodexRenewal).
+// always wins over a renewal. No run and no check of the CLI gets any of it
+// (codex_relay.go). The node renews the profile's sign-in itself, as it
+// reads it for a turn, or for a request of one, with its access token about
+// to expire (readCodexSignIn), by asking OpenAI over its own TLS connection,
+// outside any sandbox. A renewal once asked for is seen through, whatever
+// becomes of the turn (startCodexRenewal).
 
 // codexIssuer and codexClientID are OpenAI's sign-in issuer and Codex's
 // OAuth client there, which renew a ChatGPT sign-in.
@@ -48,16 +49,51 @@ var (
 const codexRenewalTimeout = 45 * time.Second
 
 // codexExpiryMargin is how long before its expiry an access token is
-// renewed: Codex renews one itself within 5 minutes of it, which a run,
-// without a refresh token, can't.
-const codexExpiryMargin = 10 * time.Minute
+// renewed; codexLastUse is how long before it the node still uses one that
+// isn't renewed yet; codexRetry is how long after a renewal that failed it
+// tries again while it does.
+const (
+	codexExpiryMargin = 10 * time.Minute
+	codexLastUse      = time.Minute
+	codexRetry        = time.Minute
+)
 
 // codexAuthFile is what the node reads of a Codex auth.json.
 type codexAuthFile struct {
+	Mode   string       `json:"auth_mode"`
+	APIKey string       `json:"OPENAI_API_KEY"`
 	Tokens *codexTokens `json:"tokens"`
+	// Other ways to sign in, which Codex takes before a key or tokens in
+	// a file without auth_mode, and the node doesn't.
+	AccessToken json.RawMessage `json:"personal_access_token"`
+	BedrockKey  json.RawMessage `json:"bedrock_api_key"`
+	BedrockKeys json.RawMessage `json:"bedrock_access_keys"`
+}
+
+// The ways to sign in (auth_mode) the node takes.
+const (
+	codexAPIKey  = "apikey"
+	codexChatGPT = "chatgpt"
+)
+
+// mode is how the file signs in, as Codex reads it.
+func (f *codexAuthFile) mode() string {
+	has := func(b json.RawMessage) bool { return len(b) > 0 && string(b) != "null" }
+	switch {
+	case f.Mode != "":
+		return f.Mode
+	case has(f.AccessToken):
+		return "personalAccessToken"
+	case has(f.BedrockKey), has(f.BedrockKeys):
+		return "bedrock"
+	case f.APIKey != "":
+		return codexAPIKey
+	}
+	return codexChatGPT
 }
 
 type codexTokens struct {
+	AccountID    string `json:"account_id"`
 	IDToken      string `json:"id_token"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
@@ -72,109 +108,204 @@ type codexAccount struct {
 	Subject   string `json:"sub"`
 	ExpiresAt int64  `json:"exp"`
 	Auth      struct {
-		AccountID string `json:"chatgpt_account_id"`
+		AccountID     string `json:"chatgpt_account_id"`
+		AccountUserID string `json:"chatgpt_account_user_id"`
+		PlanType      string `json:"chatgpt_plan_type"`
+		FedRAMP       bool   `json:"chatgpt_account_is_fedramp"`
 	} `json:"https://api.openai.com/auth"`
 }
 
-// codexRunSignIn gives the auth.json a run or a check of the Codex agent
-// whose profile is profile gets, by name, or none when the agent isn't
-// signed in. With until set, the node first renews the profile's ChatGPT
-// sign-in where its access token would expire before until. The copy is
-// the profile's file without its refresh token; an API key's goes as it
-// is, since it never renews.
+// readCodexSignIn gives the auth.json of the Codex agent whose profile is
+// profile as it now is, or nil when the agent isn't signed in. With until
+// set, a ChatGPT sign-in whose access token would expire before until, with
+// some margin, is renewed (startCodexRenewal). Only a caller whose access
+// token no longer works waits for that; every other goes on with the one
+// there is, and a later read gives the new one. An API key never renews.
 //
 // The owner's sign-in always wins (rule I2): it is taken in before the
-// sign-in is read, and again after each renewal, whether the renewal
-// succeeded or failed; one taken in after a renewal replaces the renewal
-// and its error, and is itself renewed if it needs to be.
-func codexRunSignIn(ctx context.Context, profile string, until time.Time) (map[string][]byte, error) {
+// sign-in is read, and again after a renewal this call waited for, whether
+// that succeeded or failed; one taken in meanwhile replaces the renewal and
+// its error, and is itself renewed if it needs to be.
+func readCodexSignIn(ctx context.Context, profile string, until time.Time) ([]byte, error) {
+	var waited *codexRenewing
+	for tries := 0; ; tries++ {
+		kept, renewing, err := codexSignInAndRenewal(ctx, profile, until, waited)
+		// An owner who keeps signing in gets their latest sign-in as it is.
+		if err != nil || renewing == nil || tries == 3 {
+			return kept, err
+		}
+		select {
+		case <-renewing.done:
+			waited = renewing
+		case <-ctx.Done():
+			// The renewal goes on, for the next turn.
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// codexSignInAndRenewal is one step of readCodexSignIn, with the profile's
+// lock held: the sign-in as it now is, and the renewal the caller has to wait
+// for first, if any. waited is the one it has waited for.
+func codexSignInAndRenewal(ctx context.Context, profile string, until time.Time, waited *codexRenewing) ([]byte, *codexRenewing, error) {
 	const name = "auth.json"
 	path := filepath.Join(profile, name)
 	unlock := lockProfile(profile)
 	defer unlock()
 	if _, err := takeOwnerSignIn(profile, name); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	kept, err := readStateFile(path)
-	for tries := 0; ; tries++ {
-		if err != nil || kept == nil {
-			return nil, err
-		}
-		var auth codexAuthFile
-		if err := json.Unmarshal(kept, &auth); err != nil {
-			return nil, fmt.Errorf("the agent's Codex sign-in %s: %w", path, err)
-		}
-		if auth.Tokens == nil {
-			return map[string][]byte{name: kept}, nil
-		}
-		if until.IsZero() {
-			break
-		}
-		renewed, renewErr := renewCodexSignIn(ctx, path, kept, until)
-		took, err := takeOwnerSignIn(profile, name)
-		if err != nil {
-			return nil, err
-		}
-		if !took {
-			if renewErr != nil {
-				return nil, renewErr
-			}
-			kept = renewed
-			break
-		}
-		// The owner signed the agent in during the renewal: theirs stands,
-		// whatever the renewal did. An owner who keeps signing in gets
-		// their latest sign-in as it is.
-		kept, err = readStateFile(path)
-		if tries == 2 {
-			until = time.Time{}
-		}
+	if err != nil || kept == nil {
+		return nil, nil, err
 	}
-	var out map[string]any
-	if err := json.Unmarshal(kept, &out); err != nil {
-		return nil, err
-	}
-	tokens, _ := out["tokens"].(map[string]any)
-	if tokens == nil {
-		return nil, fmt.Errorf("the agent's Codex sign-in %s has no tokens", path)
-	}
-	tokens["refresh_token"] = ""
-	b, err := json.MarshalIndent(out, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return map[string][]byte{name: b}, nil
-}
-
-// renewCodexSignIn renews the ChatGPT sign-in kept, the profile's file at
-// path, with the profile's lock held, when its access token expires before
-// until with some margin, and
-// gives the file as it then is. A sign-in it can't renew but whose access
-// token still works goes as it is: the run may outlast it.
-func renewCodexSignIn(ctx context.Context, path string, kept []byte, until time.Time) ([]byte, error) {
 	var auth codexAuthFile
-	if err := json.Unmarshal(kept, &auth); err != nil || auth.Tokens == nil {
-		return kept, err
+	if err := json.Unmarshal(kept, &auth); err != nil {
+		return nil, nil, fmt.Errorf("the agent's Codex sign-in %s: %w", path, err)
 	}
-	t := auth.Tokens
-	access, _ := unverifiedClaims(t.AccessToken)
+	if auth.Tokens == nil || auth.mode() != codexChatGPT || until.IsZero() {
+		return kept, nil, nil
+	}
+	access, _ := unverifiedClaims(auth.Tokens.AccessToken)
 	expires := time.Unix(access.ExpiresAt, 0)
 	if access.ExpiresAt != 0 && expires.After(until.Add(codexExpiryMargin)) {
-		return kept, nil
+		return kept, nil, nil
 	}
-	renewed, err := requestCodexRenewal(ctx, t)
-	if err == nil {
-		err = checkCodexRenewal(t, renewed)
-	}
-	if err != nil {
-		if access.ExpiresAt != 0 && expires.After(time.Now().Add(codexExpiryMargin)) {
-			log.Printf("the agent's Codex sign-in: %v; it works until %s", err, expires.Format(time.RFC3339))
-			return kept, nil
+	if waited != nil {
+		switch {
+		case waited.err == nil && bytes.Equal(kept, waited.renewed):
+			return kept, nil, nil
+		case waited.err != nil && waited.of == sha256.Sum256(kept):
+			return nil, nil, fmt.Errorf("the agent's Codex sign-in has expired and the node couldn't renew it: %w; sign the agent in again", waited.err)
 		}
-		return nil, fmt.Errorf("the agent's Codex sign-in has expired and the node couldn't renew it: %w; sign the agent in again", err)
 	}
-	// The profile's lock is held: nothing else wrote it meanwhile, and the
-	// owner's new sign-in, if any, waits in its own folder.
+	works := access.ExpiresAt != 0 && expires.After(time.Now().Add(codexLastUse))
+	renewing, err := startCodexRenewal(ctx, path, kept, auth.Tokens, works)
+	switch {
+	case works:
+		return kept, nil, nil
+	case err != nil:
+		return nil, nil, err
+	}
+	return kept, renewing, nil
+}
+
+// currentCodexSignIn is the sign-in that readCodexSignIn would now start
+// from: what the owner gave last, taken in or not. It changes nothing and
+// waits for no lock, so while the node takes one in it may still give the
+// one before.
+func currentCodexSignIn(profile string) ([]byte, error) {
+	const name = "auth.json"
+	// One that isn't whole yet is still being written.
+	if b, err := readStateFile(filepath.Join(codexSignInDir(profile), name)); err != nil || b != nil && json.Valid(b) {
+		return b, err
+	}
+	return readStateFile(filepath.Join(profile, name))
+}
+
+// codexRenewing is a renewal of one sign-in, under way until done is closed.
+// The rest is set before that.
+type codexRenewing struct {
+	path string
+	// of is the hash of the auth.json it renews.
+	of   [sha256.Size]byte
+	done chan struct{}
+	// renewed is the auth.json with the new tokens.
+	renewed []byte
+	err     error
+	ended   time.Time
+}
+
+// codexRenewals are the renewals under way, and those that failed, by the
+// auth.json they renew. One is added and, once it ended well, removed with
+// the profile's lock held, in the same step as the profile is read or
+// written: no refresh token is spent twice.
+var codexRenewals struct {
+	sync.Mutex
+	all []*codexRenewing
+}
+
+// startCodexRenewal renews kept, the profile's auth.json at path with tokens
+// t, with the profile's lock held, or joins the renewal of it under way.
+// While its access token works, one that failed is tried again only after
+// codexRetry.
+//
+// The renewal runs by itself, without the lock, so nobody waits for OpenAI
+// who doesn't need its answer. OpenAI spends the refresh token as it answers,
+// so once asked for, a renewal is seen through, whatever becomes of ctx,
+// which only starts none when it is done; the agent's stop waits for it
+// (settleCodexRenewals).
+func startCodexRenewal(ctx context.Context, path string, kept []byte, t *codexTokens, works bool) (*codexRenewing, error) {
+	of := sha256.Sum256(kept)
+	codexRenewals.Lock()
+	defer codexRenewals.Unlock()
+	for _, r := range codexRenewals.all {
+		if r.path == path && r.of == of && (!r.isDone() || works && time.Since(r.ended) < codexRetry) {
+			return r, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Those that failed before are of no more use.
+	codexRenewals.all = slices.DeleteFunc(codexRenewals.all, func(r *codexRenewing) bool { return r.path == path && r.isDone() })
+	r := &codexRenewing{path: path, of: of, done: make(chan struct{})}
+	codexRenewals.all = append(codexRenewals.all, r)
+	go func() {
+		renewed, err := renewCodexSignIn(kept, t)
+		unlock := lockProfile(filepath.Dir(path))
+		defer unlock()
+		if err == nil {
+			err = keepCodexRenewal(path, kept, renewed)
+		}
+		if err != nil && works {
+			log.Printf("the agent's Codex sign-in: %v; the access token still works, and the node tries again in %s", err, codexRetry)
+		}
+		codexRenewals.Lock()
+		defer codexRenewals.Unlock()
+		r.renewed, r.err, r.ended = renewed, err, time.Now()
+		if err == nil {
+			codexRenewals.all = slices.DeleteFunc(codexRenewals.all, func(o *codexRenewing) bool { return o == r })
+		}
+		close(r.done)
+	}()
+	return r, nil
+}
+
+func (r *codexRenewing) isDone() bool {
+	select {
+	case <-r.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// settleCodexRenewals waits for the renewals of profile's sign-in under way,
+// each at most codexRenewalTimeout (relaySpec.settle): one the node ended
+// without would lose the agent's sign-in.
+func settleCodexRenewals(profile string) {
+	path := filepath.Join(profile, "auth.json")
+	codexRenewals.Lock()
+	all := slices.Clone(codexRenewals.all)
+	codexRenewals.Unlock()
+	for _, r := range all {
+		if r.path == path {
+			<-r.done
+		}
+	}
+}
+
+// renewCodexSignIn has OpenAI renew kept, an auth.json with tokens t, and
+// gives it with the new tokens.
+func renewCodexSignIn(kept []byte, t *codexTokens) ([]byte, error) {
+	renewed, err := requestCodexRenewal(t)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCodexRenewal(t, renewed); err != nil {
+		return nil, err
+	}
 	var out map[string]any
 	if err := json.Unmarshal(kept, &out); err != nil {
 		return nil, err
@@ -188,14 +319,21 @@ func renewCodexSignIn(ctx context.Context, path string, kept []byte, until time.
 		tokens["refresh_token"] = renewed.RefreshToken
 	}
 	out["last_refresh"] = time.Now().UTC().Format(time.RFC3339Nano)
-	b, err := json.MarshalIndent(out, "", "  ")
+	return json.MarshalIndent(out, "", "  ")
+}
+
+// keepCodexRenewal puts renewed in the place of kept, the profile's file at
+// path, with the profile's lock held. A sign-in of the owner's taken in
+// since, or none, as when the agent was removed, stays.
+func keepCodexRenewal(path string, kept, renewed []byte) error {
+	now, err := readStateFile(path)
+	if err == nil && bytes.Equal(now, kept) {
+		err = replaceFile(path, renewed)
+	}
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("keep the agent's renewed Codex sign-in: %w", err)
 	}
-	if err := replaceFile(path, b); err != nil {
-		return nil, fmt.Errorf("keep the agent's renewed Codex sign-in: %w", err)
-	}
-	return b, nil
+	return nil
 }
 
 // codexRenewal is OpenAI's answer to a renewal.
@@ -210,21 +348,15 @@ const maxCodexRenewal = 1 << 20
 
 // requestCodexRenewal asks OpenAI to renew the sign-in t, as Codex does:
 // the node's own request, over TLS to OpenAI's sign-in, so the answer is
-// OpenAI's. OpenAI spends the refresh token as it answers, so a request that
-// is under way goes on when ctx is cancelled, as when the turn's task is:
-// an answer nobody read would lose the agent's sign-in. A ctx already
-// cancelled asks nothing.
-func requestCodexRenewal(ctx context.Context, t *codexTokens) (codexRenewal, error) {
+// OpenAI's.
+func requestCodexRenewal(t *codexTokens) (codexRenewal, error) {
 	if p := t.Provenance; p != nil && (strings.TrimRight(p.Issuer, "/") != codexIssuer || p.ClientID != codexClientID) {
 		return codexRenewal{}, fmt.Errorf("it is from %s, which the node doesn't renew", p.Issuer)
 	}
 	if t.RefreshToken == "" {
 		return codexRenewal{}, errors.New("it has no refresh token")
 	}
-	if err := ctx.Err(); err != nil {
-		return codexRenewal{}, err
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), codexRenewalTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), codexRenewalTimeout)
 	defer cancel()
 	body, err := json.Marshal(map[string]string{"grant_type": "refresh_token", "client_id": codexClientID, "refresh_token": t.RefreshToken})
 	if err != nil {
@@ -291,6 +423,10 @@ func checkCodexRenewal(t *codexTokens, r codexRenewal) error {
 	if access.ExpiresAt != 0 && !time.Unix(access.ExpiresAt, 0).After(time.Now()) {
 		return errors.New("the renewed access token has expired")
 	}
+	// Access tokens name their user and workspace too, though not always.
+	if old, err := unverifiedClaims(t.AccessToken); err == nil && (differ(old.Subject, access.Subject) || differ(old.Auth.AccountID, access.Auth.AccountID)) {
+		return errRenewedForAnother
+	}
 	if r.IDToken == "" {
 		return nil
 	}
@@ -303,10 +439,15 @@ func checkCodexRenewal(t *codexTokens, r codexRenewal) error {
 		return fmt.Errorf("the renewed ID token: %w", err)
 	}
 	if got.Subject == "" || got.Subject != was.Subject || got.Auth.AccountID != was.Auth.AccountID {
-		return errors.New("OpenAI renewed it for another account")
+		return errRenewedForAnother
 	}
 	return nil
 }
+
+var errRenewedForAnother = errors.New("OpenAI renewed it for another account")
+
+// differ says whether two claims are both there and not the same.
+func differ(a, b string) bool { return a != "" && b != "" && a != b }
 
 // afterOwnerSignInRead lets tests write a newer sign-in between
 // takeOwnerSignIn's read and its claim.

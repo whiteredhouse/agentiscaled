@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,16 @@ import (
 	"time"
 )
 
+// settleAllCodexRenewals waits for every renewal under way.
+func settleAllCodexRenewals() {
+	codexRenewals.Lock()
+	all := slices.Clone(codexRenewals.all)
+	codexRenewals.Unlock()
+	for _, r := range all {
+		<-r.done
+	}
+}
+
 // testJWT is an unsigned JWT with claims: the node reads a Codex token's
 // claims, and trusts it for coming from OpenAI over TLS, not for a
 // signature.
@@ -31,8 +42,13 @@ func codexIDToken(sub, account string) string {
 	return testJWT(map[string]any{"sub": sub, "https://api.openai.com/auth": map[string]any{"chatgpt_account_id": account}})
 }
 
-func codexAccess(expires time.Time) string {
-	return testJWT(map[string]any{"exp": expires.Unix()})
+// codexAccess is an access token good until expires, with more claims.
+func codexAccess(expires time.Time, more ...string) string {
+	claims := map[string]any{"exp": expires.Unix()}
+	for i := 0; i < len(more); i += 2 {
+		claims[more[i]] = more[i+1]
+	}
+	return testJWT(claims)
 }
 
 func codexAuthJSON(idToken, access, refresh, account string, extra map[string]any) []byte {
@@ -57,6 +73,7 @@ type openAITokens struct {
 
 func newOpenAITokens(t *testing.T, answer func(w http.ResponseWriter, req map[string]string)) *openAITokens {
 	t.Helper()
+	settleAllCodexRenewals()
 	o := &openAITokens{bodies: make(chan map[string]string, 16)}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		o.calls.Add(1)
@@ -73,6 +90,8 @@ func newOpenAITokens(t *testing.T, answer func(w http.ResponseWriter, req map[st
 	url, client := codexTokenURL, codexTokenClient
 	codexTokenURL, codexTokenClient = srv.URL+"/oauth/token", srv.Client()
 	t.Cleanup(func() { codexTokenURL, codexTokenClient = url, client })
+	// Before the stand-in goes.
+	t.Cleanup(settleAllCodexRenewals)
 	return o
 }
 
@@ -92,23 +111,20 @@ func readAuth(t *testing.T, b []byte) (map[string]any, map[string]any) {
 	return m, tokens
 }
 
-// TestCodexRunsCantRenewTheSignIn (rule I2): a run, or a check, gets the
-// agent's sign-in without its refresh token, so nothing in the sandbox
-// can renew or spend it; the node renews nothing while the access token
-// outlasts the turn.
-func TestCodexRunsCantRenewTheSignIn(t *testing.T) {
+// TestCodexSignInIsReadAsItIs (rule I2): the node reads the agent's sign-in
+// whole, and renews nothing while the access token lasts.
+func TestCodexSignInIsReadAsItIs(t *testing.T) {
 	o := newOpenAITokens(t, renewed("", "", ""))
 	profile := t.TempDir()
 	kept := codexAuthJSON(codexIDToken("user-1", "acct-1"), codexAccess(time.Now().Add(24*time.Hour)), "the-refresh", "acct-1", map[string]any{"auth_mode": "chatgpt"})
 	write(t, filepath.Join(profile, "auth.json"), string(kept))
 	for _, until := range []time.Time{{}, time.Now().Add(15 * time.Minute)} {
-		files, err := codexRunSignIn(context.Background(), profile, until)
+		got, err := readCodexSignIn(context.Background(), profile, until)
 		if err != nil {
 			t.Fatal(err)
 		}
-		m, tokens := readAuth(t, files["auth.json"])
-		if tokens["refresh_token"] != "" || tokens["access_token"] == "" || m["auth_mode"] != "chatgpt" || m["last_refresh"] != "2026-01-01T00:00:00Z" {
-			t.Errorf("the run's copy: %s", files["auth.json"])
+		if string(got) != string(kept) {
+			t.Errorf("read %s", got)
 		}
 	}
 	if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(kept) {
@@ -119,19 +135,19 @@ func TestCodexRunsCantRenewTheSignIn(t *testing.T) {
 	}
 	// An API key's sign-in goes as it is: it never renews.
 	write(t, filepath.Join(profile, "auth.json"), `{"OPENAI_API_KEY":"sk-x"}`)
-	if files, err := codexRunSignIn(context.Background(), profile, time.Now()); err != nil || string(files["auth.json"]) != `{"OPENAI_API_KEY":"sk-x"}` {
-		t.Errorf("an API key's sign-in: %s, %v", files["auth.json"], err)
+	if got, err := readCodexSignIn(context.Background(), profile, time.Now()); err != nil || string(got) != `{"OPENAI_API_KEY":"sk-x"}` {
+		t.Errorf("an API key's sign-in: %s, %v", got, err)
 	}
 	// Not signed in: nothing.
 	os.Remove(filepath.Join(profile, "auth.json"))
-	if files, err := codexRunSignIn(context.Background(), profile, time.Now()); err != nil || len(files) != 0 {
-		t.Errorf("signed out: %q, %v", files, err)
+	if got, err := readCodexSignIn(context.Background(), profile, time.Now()); err != nil || got != nil {
+		t.Errorf("signed out: %q, %v", got, err)
 	}
 }
 
 // TestNodeRenewsCodexSignIn (rule I2): the node renews a sign-in whose
 // access token would expire during the turn, straight from OpenAI, keeps
-// the renewal in the profile, and still gives the run no refresh token.
+// the renewal in the profile, and gives it to the relay.
 // A renewal it can't trust, or that fails, changes nothing.
 func TestNodeRenewsCodexSignIn(t *testing.T) {
 	id := codexIDToken("user-1", "acct-1")
@@ -148,7 +164,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 	t.Run("renewed", func(t *testing.T) {
 		o := newOpenAITokens(t, renewed(codexIDToken("user-1", "acct-1"), later, "new-refresh"))
 		profile, _ := setup(t, soon)
-		files, err := codexRunSignIn(context.Background(), profile, until)
+		got, err := readCodexSignIn(context.Background(), profile, until)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -156,9 +172,9 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		if req["grant_type"] != "refresh_token" || req["client_id"] != codexClientID || req["refresh_token"] != "old-refresh" {
 			t.Errorf("request %v", req)
 		}
-		_, run := readAuth(t, files["auth.json"])
-		if run["access_token"] != later || run["refresh_token"] != "" {
-			t.Errorf("the run's copy: %v", run)
+		_, run := readAuth(t, got)
+		if run["access_token"] != later {
+			t.Errorf("the sign-in read: %v", run)
 		}
 		b, _ := os.ReadFile(filepath.Join(profile, "auth.json"))
 		m, kept := readAuth(t, b)
@@ -169,7 +185,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 			t.Errorf("mode %v", fi.Mode())
 		}
 		// The next turn needs no renewal.
-		if _, err := codexRunSignIn(context.Background(), profile, until); err != nil || o.calls.Load() != 1 {
+		if _, err := readCodexSignIn(context.Background(), profile, until); err != nil || o.calls.Load() != 1 {
 			t.Errorf("renewed again: %d, %v", o.calls.Load(), err)
 		}
 	})
@@ -182,6 +198,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 	}{
 		{"for another account", codexAccess(time.Now().Add(-time.Minute)), renewed(codexIDToken("user-2", "acct-2"), later, "r"), "another account"},
 		{"for another workspace", codexAccess(time.Now().Add(-time.Minute)), renewed(codexIDToken("user-1", "acct-2"), later, "r"), "another account"},
+		{"for another user, by its access token alone", codexAccess(time.Now().Add(-time.Minute), "sub", "user-1"), renewed("", codexAccess(time.Now().Add(time.Hour), "sub", "user-2"), "r"), "another account"},
 		{"expired at once", codexAccess(time.Now().Add(-time.Minute)), renewed("", codexAccess(time.Now().Add(-time.Second)), "r"), "has expired"},
 		{"not a token", codexAccess(time.Now().Add(-time.Minute)), renewed("", "opaque", "r"), "not a JWT"},
 		{"refused", codexAccess(time.Now().Add(-time.Minute)), func(w http.ResponseWriter, _ map[string]string) {
@@ -196,7 +213,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		t.Run(c.what, func(t *testing.T) {
 			newOpenAITokens(t, c.answer)
 			profile, kept := setup(t, c.access)
-			files, err := codexRunSignIn(context.Background(), profile, until)
+			got, err := readCodexSignIn(context.Background(), profile, until)
 			switch {
 			case c.want == "" && err != nil:
 				t.Errorf("error %v", err)
@@ -205,8 +222,8 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 			case err != nil && strings.Contains(err.Error(), "old-refresh"):
 				t.Errorf("the error shows the refresh token: %v", err)
 			case c.want == "":
-				if _, run := readAuth(t, files["auth.json"]); run["access_token"] != c.access || run["refresh_token"] != "" {
-					t.Errorf("the run's copy: %v", run)
+				if _, run := readAuth(t, got); run["access_token"] != c.access {
+					t.Errorf("the sign-in read: %v", run)
 				}
 			}
 			if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(kept) {
@@ -224,7 +241,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		m["tokens"].(map[string]any)["oauth_provenance"] = map[string]string{"issuer": "https://elsewhere.example", "client_id": codexClientID}
 		kept, _ = json.Marshal(m)
 		write(t, filepath.Join(profile, "auth.json"), string(kept))
-		if _, err := codexRunSignIn(context.Background(), profile, until); err == nil || o.calls.Load() != 0 {
+		if _, err := readCodexSignIn(context.Background(), profile, until); err == nil || o.calls.Load() != 0 {
 			t.Errorf("renewed at another authority: %d, %v", o.calls.Load(), err)
 		}
 	})
@@ -239,7 +256,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 			write(t, filepath.Join(codexSignInDir(profile), "auth.json"), string(again))
 			renewed("", later, "new-refresh")(w, req)
 		})
-		files, err := codexRunSignIn(context.Background(), profile, until)
+		got, err := readCodexSignIn(context.Background(), profile, until)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -249,8 +266,8 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		if _, err := os.Lstat(filepath.Join(codexSignInDir(profile), "auth.json")); err == nil {
 			t.Error("the owner's sign-in stayed in its folder")
 		}
-		if _, run := readAuth(t, files["auth.json"]); run["access_token"] != owners || run["refresh_token"] != "" {
-			t.Errorf("the run's copy: %v", run)
+		if _, run := readAuth(t, got); run["access_token"] != owners {
+			t.Errorf("the sign-in read: %v", run)
 		}
 	})
 
@@ -265,15 +282,15 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			w.Write([]byte(`{"error":{"code":"refresh_token_reused"}}`))
 		})
-		files, err := codexRunSignIn(context.Background(), profile, until)
+		got, err := readCodexSignIn(context.Background(), profile, until)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(again) {
 			t.Errorf("the profile: %s", b)
 		}
-		if _, run := readAuth(t, files["auth.json"]); run["access_token"] != owners || run["refresh_token"] != "" {
-			t.Errorf("the run's copy: %v", run)
+		if _, run := readAuth(t, got); run["access_token"] != owners {
+			t.Errorf("the sign-in read: %v", run)
 		}
 	})
 
@@ -288,7 +305,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 			}
 			renewed("", later, "new-"+req["refresh_token"])(w, req)
 		})
-		files, err := codexRunSignIn(context.Background(), profile, until)
+		got, err := readCodexSignIn(context.Background(), profile, until)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -299,8 +316,8 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		if _, kept := readAuth(t, b); kept["refresh_token"] != "new-owners-refresh" || kept["access_token"] != later {
 			t.Errorf("the profile: %s", b)
 		}
-		if _, run := readAuth(t, files["auth.json"]); run["access_token"] != later {
-			t.Errorf("the run's copy: %v", run)
+		if _, run := readAuth(t, got); run["access_token"] != later {
+			t.Errorf("the sign-in read: %v", run)
 		}
 	})
 
@@ -322,7 +339,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 			}
 		}
 		t.Cleanup(func() { afterOwnerSignInRead = func() {} })
-		if _, err := codexRunSignIn(context.Background(), profile, time.Time{}); err != nil {
+		if _, err := readCodexSignIn(context.Background(), profile, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(kept) {
@@ -331,7 +348,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		if b, _ := os.ReadFile(given); string(b) != string(second) {
 			t.Errorf("the owner's newer sign-in: %s", b)
 		}
-		if _, err := codexRunSignIn(context.Background(), profile, time.Time{}); err != nil {
+		if _, err := readCodexSignIn(context.Background(), profile, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(second) {
@@ -345,7 +362,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		profile, _ := setup(t, later)
 		owners := codexAuthJSON(id, later, "owners-refresh", "acct-1", nil)
 		write(t, filepath.Join(codexSignInDir(profile), "auth.json.taking"), string(owners))
-		if _, err := codexRunSignIn(context.Background(), profile, until); err != nil {
+		if _, err := readCodexSignIn(context.Background(), profile, until); err != nil {
 			t.Fatal(err)
 		}
 		if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(owners) {
@@ -364,7 +381,7 @@ func TestNodeRenewsCodexSignIn(t *testing.T) {
 		if err := os.Symlink(elsewhere, filepath.Join(profile, "auth.json")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := codexRunSignIn(context.Background(), profile, until); err == nil {
+		if _, err := readCodexSignIn(context.Background(), profile, until); err == nil {
 			t.Error("followed a link")
 		}
 	})
@@ -412,13 +429,13 @@ func TestCodexSignInWritesTakeTurns(t *testing.T) {
 			if i == 8 {
 				write(t, filepath.Join(codexSignInDir(profile), "auth.json"), string(owners))
 			}
-			if _, err := codexRunSignIn(context.Background(), profile, until); err != nil {
+			if _, err := readCodexSignIn(context.Background(), profile, until); err != nil {
 				t.Errorf("turn %d: %v", i, err)
 			}
 		}()
 	}
 	wg.Wait()
-	if _, err := codexRunSignIn(context.Background(), profile, time.Time{}); err != nil {
+	if _, err := readCodexSignIn(context.Background(), profile, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(filepath.Join(profile, "auth.json")); string(b) != string(owners) {
@@ -491,12 +508,14 @@ func TestCancelledTurnKeepsTheRenewedSignIn(t *testing.T) {
 	until := time.Now().Add(15 * time.Minute)
 	cancelled, stop := context.WithCancel(t.Context())
 	stop()
-	if _, err := codexRunSignIn(cancelled, profile, until); err == nil || o.calls.Load() != 0 {
+	if _, err := readCodexSignIn(cancelled, profile, until); err == nil || o.calls.Load() != 0 {
 		t.Fatalf("a turn already cancelled: %v after %d renewals", err, o.calls.Load())
 	}
-	if _, err := codexRunSignIn(ctx, profile, until); err != nil {
-		t.Fatalf("the cancelled turn's renewal: %v", err)
+	if _, err := readCodexSignIn(ctx, profile, until); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancelled turn: %v", err)
 	}
+	// As the agent stops, which the node waits for.
+	(&agentIsolation{profile: profile, manifest: isolationManifest{relay: codexRelay}}).settleSignIn()
 	b, err := os.ReadFile(filepath.Join(profile, "auth.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -504,7 +523,129 @@ func TestCancelledTurnKeepsTheRenewedSignIn(t *testing.T) {
 	if _, tokens := readAuth(t, b); tokens["refresh_token"] != "new" {
 		t.Errorf("the profile kept %v", tokens["refresh_token"])
 	}
-	if _, err := codexRunSignIn(t.Context(), profile, until); err != nil || o.calls.Load() != 1 {
+	if _, err := readCodexSignIn(t.Context(), profile, until); err != nil || o.calls.Load() != 1 {
 		t.Errorf("the next turn: %v after %d renewals", err, o.calls.Load())
 	}
+}
+
+// TestCodexRenewalHoldsNobodyUp: while the access token works, every request
+// goes on with it, however long OpenAI takes, and a renewal that failed isn't
+// tried again at once. One that has expired waits for the renewal, which all
+// who need it share.
+func TestCodexRenewalHoldsNobodyUp(t *testing.T) {
+	id := codexIDToken("user-1", "acct-1")
+	later := codexAccess(time.Now().Add(24 * time.Hour))
+	setup := func(t *testing.T, left time.Duration) (string, string) {
+		profile, access := t.TempDir(), codexAccess(time.Now().Add(left))
+		write(t, filepath.Join(profile, "auth.json"), string(codexAuthJSON(id, access, "old", "acct-1", nil)))
+		return profile, access
+	}
+	// read is many requests at once, each of which must get the token want,
+	// or with none an error.
+	read := func(t *testing.T, profile, want string) {
+		t.Helper()
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Go(func() {
+				b, err := readCodexSignIn(t.Context(), profile, time.Now())
+				if want == "" {
+					if err == nil || !strings.Contains(err.Error(), "sign the agent in again") {
+						t.Errorf("an expired sign-in: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Error(err)
+				} else if _, tokens := readAuth(t, b); tokens["access_token"] != want {
+					t.Errorf("read %v", tokens["access_token"])
+				}
+			})
+		}
+		wg.Wait()
+	}
+
+	t.Run("OpenAI takes long", func(t *testing.T) {
+		answer := make(chan struct{})
+		var once sync.Once
+		release := func() { once.Do(func() { close(answer) }) }
+		o := newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
+			<-answer
+			renewed("", later, "new")(w, req)
+		})
+		t.Cleanup(release)
+		profile, access := setup(t, 5*time.Minute)
+		read(t, profile, access)
+		read(t, profile, access)
+		release()
+		settleCodexRenewals(profile)
+		read(t, profile, later)
+		if n := o.calls.Load(); n != 1 {
+			t.Errorf("%d renewals", n)
+		}
+	})
+	t.Run("OpenAI fails", func(t *testing.T) {
+		var broken atomic.Bool
+		broken.Store(true)
+		o := newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
+			if broken.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			renewed("", later, "new")(w, req)
+		})
+		profile, access := setup(t, 5*time.Minute)
+		for range 3 {
+			read(t, profile, access)
+			settleCodexRenewals(profile)
+		}
+		if n := o.calls.Load(); n != 1 {
+			t.Errorf("%d renewals before the pause was over", n)
+		}
+		broken.Store(false)
+		codexRenewals.Lock()
+		for _, r := range codexRenewals.all {
+			r.ended = r.ended.Add(-codexRetry)
+		}
+		codexRenewals.Unlock()
+		if _, err := readCodexSignIn(t.Context(), profile, time.Now()); err != nil {
+			t.Error(err)
+		}
+		settleCodexRenewals(profile)
+		read(t, profile, later)
+		if n := o.calls.Load(); n != 2 {
+			t.Errorf("%d renewals after it", n)
+		}
+	})
+	t.Run("expired", func(t *testing.T) {
+		answer := make(chan struct{})
+		o := newOpenAITokens(t, func(w http.ResponseWriter, _ map[string]string) {
+			<-answer
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		profile, _ := setup(t, -time.Minute)
+		time.AfterFunc(200*time.Millisecond, func() { close(answer) })
+		read(t, profile, "")
+		if n := o.calls.Load(); n != 1 {
+			t.Errorf("%d renewals", n)
+		}
+		// The next turn doesn't have to wait for the pause.
+		if _, err := readCodexSignIn(t.Context(), profile, time.Now()); err == nil || o.calls.Load() != 2 {
+			t.Errorf("the next turn: %v after %d renewals", err, o.calls.Load())
+		}
+	})
+	t.Run("the agent is removed meanwhile", func(t *testing.T) {
+		answer := make(chan struct{})
+		newOpenAITokens(t, func(w http.ResponseWriter, req map[string]string) {
+			<-answer
+			renewed("", later, "new")(w, req)
+		})
+		profile, access := setup(t, 5*time.Minute)
+		read(t, profile, access)
+		os.RemoveAll(profile)
+		close(answer)
+		settleCodexRenewals(profile)
+		if _, err := os.Stat(profile); err == nil {
+			t.Error("the renewal brought the agent's sign-in back")
+		}
+	})
 }
