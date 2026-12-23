@@ -74,7 +74,7 @@ token](docs/getting-started.md#nodes-that-join-with-a-workload-token).
 | `agentiscaled agent add\|remove\|list` | Offer an agent (Codex, Claude Code, Antigravity, OpenCode, Grok Build, or any agent that speaks ACP) from this machine to your network, or stop offering it |
 | `agentiscaled agent set\|rename` | Change an agent's settings, such as its name, runtime or directory, keeping the rest and its state ([Change an agent](docs/getting-started.md#change-an-agent)) |
 | `agentiscaled agent drain\|undrain` | Let an agent finish its tasks but take no new ones, for example before maintenance, and let it take tasks again ([Drain an agent](docs/getting-started.md#drain-an-agent)) |
-| `agentiscaled runtime list` | List supported agent runtimes, their executables on `PATH`, and their config directories for the current shell |
+| `agentiscaled runtime list` | List supported agent runtimes, their executables on `PATH`, their config directories for the current shell, and the channels (GitHub, Slack) an isolated agent on each takes events from |
 | `agentiscaled runtime check` | Check that an agent that speaks ACP keeps the agentiscale runtime contract ([Add agentiscale support to your agent](docs/add-agentiscale-support.md)) |
 | `agentiscaled status` | Show the node, its network and its mesh connection |
 | `agentiscaled down` | Stop and remove the background service; the node keeps its identity |
@@ -105,8 +105,8 @@ tasks with that reason, without stopping anything.
 
 Run `agentiscaled <command> -h` or `agentiscale <command> -h` for its flags.
 Each `agentiscale` command, and `agentiscale mcp` in your agent apps, reaches the
-current node: the one `agentiscaled up` last brought up, or the one
-`agentiscale context use <name>` chose ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
+current node: the first one `agentiscaled up` brought up, until `up` or
+`agentiscale context use <name>` switches to another ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
 `-context` or `-data-dir` names another node for one command, and `AGENTISCALE_CONTEXT`
 or `AGENTISCALE_DATA_DIR` for one shell.
 
@@ -115,6 +115,14 @@ or `AGENTISCALE_DATA_DIR` for one shell.
 Releases before the client split served the network commands, `mcp` and `skill` from
 `agentiscaled`. After upgrading, run `agentiscaled up` once: it points the agent apps it
 connected at `agentiscale mcp` and updates the skill copies it installed.
+
+### Upgrading a node with a custom `XDG_CONFIG_HOME` or a linked data directory
+
+A node's background service is now named after its data directory with links resolved,
+and on Linux its unit is always in `~/.config/systemd/user`. If you set the node up with
+`XDG_CONFIG_HOME` naming another directory, or with a `-data-dir` that goes through a
+symbolic link, run `agentiscaled down` before you upgrade and `agentiscaled up` after,
+with the same `-data-dir`, so that the old service does not stay beside the new one.
 
 ## Build from source
 

@@ -321,13 +321,16 @@ When the node runs, as its background service or in the foreground with
 `agentiscaled run`, and offers agents before and after the change, `agent add`,
 `agent set`, `agent rename` and `agent remove` apply it to the running node
 without a restart: the node stops and starts only the agents that change, and
-its other agents keep their tasks and their questions. The node saves the
-change in its settings once it serves it. A node refuses a change with a setting it
+its other agents keep their tasks and their questions. The change takes effect
+whole or not at all: a node that can't serve it goes back to the agents and
+settings it had. A node refuses a change with a setting it
 does not know before it changes anything, as a node older than the command does
 after an upgrade that has not restarted it; the command then saves the change and
 restarts the node instead, as it does for a node that cannot apply changes in
 place. A node run in the foreground is not restarted: the command says the change
-is saved and applies when the node next starts. Stopping an agent cancels its tasks,
+is saved and applies when the node next starts. Another agent that can't start,
+such as one whose directory is gone, doesn't stop the change: the command says so
+when it restarts the node, which then fails that agent's tasks with why. Stopping an agent cancels its tasks,
 so the command refuses while the agent it stops (the one it changes, removes
 or, with `add -replace`, replaces) has a task running or waiting for an answer,
 and names it. Let it finish, such as with `agent drain <name> -wait`, or pass
@@ -546,8 +549,47 @@ not share a data directory. A node that joins with a workload token takes
 
 The image has no agent runtimes. To offer an agent from the container, build on it
 and install the runtime's CLI, then pass the agent's flags (see `agentiscaled -h`).
+
+An agent at [`-isolation os`](connect-agents.md#isolation-levels), the default without
+your own configuration and the level that takes channel events, runs in a sandbox that
+bubblewrap makes. The image has bubblewrap, but a container's default limits stop it,
+and the node then refuses the level. To allow it, start the container with these options
+too:
+
+```sh
+  --security-opt seccomp=unconfined \
+  --security-opt systempaths=unconfined \
+  --security-opt apparmor=unconfined \
+  --security-opt no-new-privileges --cap-drop ALL \
+```
+
+The first three let bubblewrap make the namespaces and mounts of the sandbox, and a
+`/proc` of its own. They also take limits off everything else in the container, the node
+included, so use them only for a container that offers agents at `os`; the last line
+takes away what the node never needs. On a host where AppArmor restricts user namespaces
+and has no profile for bubblewrap, such as Ubuntu 24.04, install the agentiscaled package
+on the host and start the container with `--security-opt apparmor=agentiscaled` instead:
+that is the AppArmor profile the package brings. The host needs Linux 5.13 or later with
+Landlock.
+
+Some platforms don't let you set these options. AWS Fargate is one: it takes no
+`dockerSecurityOptions`. An agent there can run at `-isolation none`, and takes no
+channel events.
+
 Check the image with
 `gh attestation verify oci://ghcr.io/whiteredhouse/agentiscaled:<version> -R whiteredhouse/agentiscaled`.
+
+## A node that runs only while there is work
+
+On a machine that starts the node only when its agents have work, such as a container
+started on demand, `agentiscaled run` takes options that keep such a node cheap and
+leave no work behind when it stops:
+
+| Option | What it does |
+| --- | --- |
+| `-idle-exit <duration>` | Stop once no agent has run a task, and no trigger event has been held, for this long. Once it decides to stop, the node refuses new tasks and leaves new trigger events to their queue. |
+| `-github-relay-only` | Take a GitHub event only when the control service reads GitHub and posts the answer for the node, which then never holds a GitHub token. Any other GitHub event is dropped with the reason `relay_required`. |
+| `-exit-on-halt` | Exit with an error when the network removes the node or no longer accepts its credential, instead of waiting for `agentiscaled reset`, including at a start that finds such a halt from before. |
 
 ## Nodes that join with a workload token
 

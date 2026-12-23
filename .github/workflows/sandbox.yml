@@ -1,0 +1,233 @@
+name: Sandbox
+
+# The node's sandbox (internal/sandbox) on real Linux and macOS machines:
+# the escape tests need a kernel of their own, which the CI test job's
+# containers don't give. The agents' runs go through it too, with the real
+# Claude Code and Codex CLIs against stand-in models.
+
+on:
+  pull_request:
+    paths:
+      - internal/sandbox/**
+      - internal/node/isolation*.go
+      - internal/node/runtime_claude.go
+      - internal/node/runtime_codex.go
+      - .github/claude/**
+      - packaging/linux/**
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - .github/workflows/sandbox.yml
+  push:
+    branches: [main]
+    paths:
+      - internal/sandbox/**
+      - internal/node/isolation*.go
+      - internal/node/runtime_claude.go
+      - internal/node/runtime_codex.go
+      - .github/claude/**
+      - packaging/linux/**
+      - Dockerfile
+      - go.mod
+      - go.sum
+      - .github/workflows/sandbox.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        # 26.04 has an AppArmor profile of its own for bubblewrap, which lets
+        # no second one start inside the node's.
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, ubuntu-26.04]
+    runs-on: ${{ matrix.runner }}
+    env:
+      AGENTISCALE_TEST_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Kernel and distribution
+        run: |
+          uname -a
+          grep PRETTY /etc/os-release
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+      - name: Run the tests as the node
+        # AppArmor goes by a program's path, so each test binary runs from
+        # where the Linux packages install the node.
+        run: |
+          cat > "$RUNNER_TEMP/as-node" <<'EOF'
+          #!/bin/sh
+          binary=$1; shift
+          sudo install -m 755 "$binary" /usr/bin/agentiscaled && exec /usr/bin/agentiscaled "$@"
+          EOF
+          cat > "$RUNNER_TEMP/available" <<'EOF'
+          #!/bin/sh
+          exec "${1:-/usr/bin/agentiscaled}" -test.run '^TestAvailable$' -test.v < /dev/null 2>&1
+          EOF
+          chmod +x "$RUNNER_TEMP/as-node" "$RUNNER_TEMP/available"
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/sandbox.test" ./internal/sandbox
+          sudo install -m 755 "$RUNNER_TEMP/sandbox.test" /usr/bin/agentiscaled
+      - name: Refuse to start under Ubuntu's user-namespace restriction
+        # Ubuntu 24.04 refuses unprivileged user namespaces to programs
+        # without an AppArmor profile that grants them. The sandbox must
+        # say so, with the fix, rather than run without.
+        run: |
+          if [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" != 1 ]; then
+            echo "no restriction on this runner"; exit 0
+          fi
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then
+            echo "the system has a profile for bubblewrap"; exit 0
+          fi
+          if "$RUNNER_TEMP/available" > "$RUNNER_TEMP/available.txt"; then
+            cat "$RUNNER_TEMP/available.txt"; echo "the sandbox started without the AppArmor profile"; exit 1
+          fi
+          cat "$RUNNER_TEMP/available.txt"
+          grep -q 'install the agentiscaled package again' "$RUNNER_TEMP/available.txt"
+          # Installed another way, the node needs bubblewrap to have a
+          # profile: Ubuntu's own, as docs/connect-agents.md says.
+          if "$RUNNER_TEMP/available" "$RUNNER_TEMP/sandbox.test" > "$RUNNER_TEMP/available.txt"; then exit 1; fi
+          grep -q "give bubblewrap Ubuntu's own profile" "$RUNNER_TEMP/available.txt"
+          sudo apt-get install -y apparmor-profiles
+          sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+          "$RUNNER_TEMP/available" "$RUNNER_TEMP/sandbox.test"
+          sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+          sudo rm /etc/apparmor.d/bwrap-userns-restrict
+      - name: Install the node's AppArmor profile
+        # As the Linux package of the node does when it is installed.
+        run: |
+          sudo install -D -m 644 packaging/linux/apparmor-profile /usr/share/agentiscaled/apparmor/agentiscaled
+          [ -z "$(sudo sh packaging/linux/postinstall.sh configure 2>&1 | tee /dev/stderr)" ]
+          sudo grep '^agentiscaled (' /sys/kernel/security/apparmor/profiles
+          "$RUNNER_TEMP/available"
+      - name: Start next to other profiles for bubblewrap
+        # One more than the system has, if it has any. With two that match
+        # bubblewrap as closely AppArmor applies neither, and the node's is
+        # what lets it start.
+        run: |
+          other=/etc/apparmor.d/zz-other
+          while read -r pattern; do
+            printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile zz-other %s flags=(unconfined) {\n  userns,\n}\n' "$pattern" | sudo tee "$other"
+            sudo apparmor_parser -r "$other"
+            "$RUNNER_TEMP/available"
+            sudo apparmor_parser -R "$other"
+            sudo rm "$other"
+          done <<'PATTERNS'
+          /usr/bin/bwrap
+          /{usr/,}bin/bwrap
+          /usr/**/bwrap
+          PATTERNS
+      - name: Start in the container image
+        # With the host as the package leaves it, and the options of
+        # docs/getting-started.md ("In a container"): with the node's
+        # profile everywhere, and with none where the host has one for
+        # bubblewrap.
+        run: |
+          context="$RUNNER_TEMP/image" platform="linux/$(dpkg --print-architecture)"
+          mkdir -p "$context/$platform"
+          cp LICENSE NOTICE "$context/"
+          cp "$RUNNER_TEMP/sandbox.test" "$context/$platform/agentiscaled"
+          CGO_ENABLED=0 go build -o "$context/$platform/agentiscale" ./cmd/agentiscale
+          docker buildx build --load --platform "$platform" -t node-image -f Dockerfile "$context"
+          profiles=agentiscaled
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then profiles="$profiles unconfined"; fi
+          for profile in $profiles; do
+            docker run --rm --security-opt seccomp=unconfined --security-opt systempaths=unconfined \
+              --security-opt "apparmor=$profile" --security-opt no-new-privileges --cap-drop ALL \
+              -e AGENTISCALE_TEST_SANDBOX=1 node-image -test.run '^TestAvailable$' -test.v
+          done
+      - name: Remove the profile with the package
+        run: |
+          sudo sh packaging/linux/postremove.sh upgrade
+          "$RUNNER_TEMP/available"
+          # Where the kernel keeps it, the script says so.
+          mkdir "$RUNNER_TEMP/failing"
+          printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/failing/apparmor_parser"
+          chmod +x "$RUNNER_TEMP/failing/apparmor_parser"
+          sudo env PATH="$RUNNER_TEMP/failing:$PATH" sh packaging/linux/postremove.sh remove 2>&1 | grep 'could not unload'
+          sudo sh packaging/linux/postinstall.sh configure
+          [ -z "$(sudo sh packaging/linux/postremove.sh remove 2>&1 | tee /dev/stderr)" ]
+          [ ! -e /etc/apparmor.d/agentiscaled ]
+          if sudo grep '^agentiscaled (' /sys/kernel/security/apparmor/profiles; then exit 1; fi
+          sudo sh packaging/linux/postinstall.sh configure
+      - name: Test (unprivileged runner user)
+        run: go test -count=1 -v -exec "$RUNNER_TEMP/as-node" ./internal/sandbox
+      - name: Install the real Codex and Claude Code CLIs
+        run: |
+          case "$(uname -m)" in
+            x86_64) target=x86_64-unknown-linux-musl sum=582646c6bf0561eb0de540f7fc85b9121b0091a826bc6e96830b7f1722122182 ;;
+            aarch64) target=aarch64-unknown-linux-musl sum=9d8ecf2d19d3e184877983902d6c85de48b3888dcb72c382a8a0c975845927fb ;;
+          esac
+          archive="$RUNNER_TEMP/codex.tar.gz"
+          install="$RUNNER_TEMP/codex"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-package-$target.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$sum" "$archive" | sha256sum -c -
+          mkdir -p "$install"
+          tar -xzf "$archive" -C "$install"
+          test "$("$install/bin/codex" --version)" = 'codex-cli 0.163.0'
+          echo "AGENTISCALE_TEST_CODEX=$install/bin/codex" >> "$GITHUB_ENV"
+          claude=$(.github/claude/install.sh "$RUNNER_TEMP/claude")
+          echo "AGENTISCALE_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
+      - name: Agent runs through the sandbox
+        run: go test -count=1 -v -exec "$RUNNER_TEMP/as-node" -run 'InTheSandbox|TurnRefusedBeforeThePrompt|NativeSandboxEgress' ./internal/node
+      - name: Format and vet
+        run: |
+          test -z "$(gofmt -l internal/sandbox internal/node/isolation*.go)"
+          go vet ./internal/sandbox ./internal/node
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    env:
+      AGENTISCALE_TEST_SANDBOX: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: System
+        run: sw_vers; uname -a
+      - name: Test
+        run: go test -count=1 -v ./internal/sandbox
+      - name: Install the real Codex and Claude Code CLIs
+        run: |
+          archive="$RUNNER_TEMP/codex.tar.gz"
+          install="$RUNNER_TEMP/codex"
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-package-aarch64-apple-darwin.tar.gz \
+            -o "$archive"
+          printf '%s  %s\n' b0344fc2e41f15e0071147e5869008047b8ff4bf2c4a8897975d3bae3f103b34 "$archive" | shasum -a 256 -c -
+          mkdir -p "$install"
+          tar -xzf "$archive" -C "$install"
+          test "$("$install/bin/codex" --version)" = 'codex-cli 0.163.0'
+          echo "AGENTISCALE_TEST_CODEX=$install/bin/codex" >> "$GITHUB_ENV"
+          claude=$(.github/claude/install.sh "$RUNNER_TEMP/claude")
+          echo "AGENTISCALE_TEST_CLAUDE=$claude" >> "$GITHUB_ENV"
+      - name: Agent runs through the sandbox
+        run: go test -count=1 -v -run 'InTheSandbox|TurnRefusedBeforeThePrompt|NativeSandboxEgress' ./internal/node
+      - name: The sandbox's denials during the tests
+        if: always()
+        run: |
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox: " AND eventMessage CONTAINS "deny"' | tail -80 || true

@@ -29,6 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -36,6 +37,16 @@ import (
 // TestMain lets a test start the node as its own process, the way the
 // background service does, with its output in a log file.
 func TestMain(m *testing.M) {
+	// A run's sandbox starts as the test binary re-executed.
+	sandbox.Main()
+	// Tests see no sandbox, whatever this machine has, so that an agent
+	// at the default os is refused alike everywhere; the tests of the
+	// sandbox itself take the machine's (useMachineSandbox).
+	sandboxAvailable = func() error { return errNoTestSandbox }
+	// A failed sync stops the test it is in, not the whole test binary.
+	syncFailed = func(err error) { panic(fmt.Sprintf("the disk failed to keep a change: %v", err)) }
+	// and the level rules of Linux, whatever this system is.
+	levelSystem = "linux"
 	// Tests see only Codex installed, whatever this machine has.
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this
@@ -70,6 +81,7 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("AGENTISCALED_TEST_MAIN") == "1" {
 		watchPoll, watchCheckAfter, watchCheckEvery = 50*time.Millisecond, 300*time.Millisecond, 500*time.Millisecond
+		idleCheckEvery = 100 * time.Millisecond
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if err := RunSaved(ctx, os.Args[2:]); err != nil {
@@ -83,8 +95,16 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "set up the fake ACP agent:", err)
 		os.Exit(1)
 	}
+	// The test binary owns the sandbox for its whole run, as one node
+	// does (ownSandbox); a test that runs a node claims it for that node.
+	sandboxState, err := os.MkdirTemp("", "node-sandbox-")
+	if err != nil {
+		panic(err)
+	}
+	sandbox.Recover(sandboxState)
 	code := m.Run()
 	cleanup()
+	os.RemoveAll(sandboxState)
 	os.Exit(code)
 }
 
@@ -304,6 +324,22 @@ type nodeProcess struct {
 	cmd       *exec.Cmd
 	log       string
 	logOffset int64 // position before this process began appending
+	// waiting is the one wait for cmd (exited); err its result once done
+	// is closed.
+	waiting sync.Once
+	done    chan struct{}
+	err     error
+}
+
+// exited is closed once the process exited, err then saying how. It is
+// the only wait for the process, so a test and its cleanup can both use
+// it.
+func (p *nodeProcess) exited() <-chan struct{} {
+	p.waiting.Do(func() {
+		p.done = make(chan struct{})
+		go func() { p.err = p.cmd.Wait(); close(p.done) }()
+	})
+	return p.done
 }
 
 func startNode(t *testing.T, dir string) *nodeProcess {
@@ -315,6 +351,12 @@ func startNode(t *testing.T, dir string) *nodeProcess {
 // or a built agentiscaled), with env added to the test's environment.
 func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodeProcess {
 	t.Helper()
+	return startNodeCommand(t, dir, program, env, nil)
+}
+
+// startNodeCommand is startNodeProgram with more options for `run` (args).
+func startNodeCommand(t *testing.T, dir, program string, env, args []string) *nodeProcess {
+	t.Helper()
 	logPath := filepath.Join(dir, logFile)
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -325,7 +367,7 @@ func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodePro
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(program, "run", "-data-dir", dir)
+	cmd := exec.Command(program, append([]string{"run", "-data-dir", dir}, args...)...)
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout, cmd.Stderr = f, f
 	if err := cmd.Start(); err != nil {
@@ -337,17 +379,17 @@ func startNodeProgram(t *testing.T, dir, program string, env ...string) *nodePro
 }
 
 func (p *nodeProcess) stop() {
-	if p.cmd.ProcessState != nil {
+	select {
+	case <-p.exited():
 		return
+	default:
 	}
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() { _ = p.cmd.Wait(); close(done) }()
 	select {
-	case <-done:
+	case <-p.exited():
 	case <-time.After(10 * time.Second):
 		_ = p.cmd.Process.Kill()
-		<-done
+		<-p.exited()
 	}
 }
 
@@ -585,7 +627,7 @@ func TestResetKeepsEverythingButTheIdentity(t *testing.T) {
 	before := settings{
 		Control: "https://control.test", BindAddr: "", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "debug",
 		Agents: []agentConfig{{Runtime: "codex", Dir: agentDir, Command: codex, Name: "helper", Description: "Answers questions",
-			IgnoreDirInstructions: true, IgnoreDirSkills: true, OwnConfig: true, Env: []string{"SOME_VAR=1"}}},
+			IgnoreDirInstructions: true, IgnoreDirSkills: true, OwnConfig: true, Isolation: isolationNone, Env: []string{"SOME_VAR=1"}}},
 		MachineName: "laptop", Path: "/usr/bin:/bin",
 		PeerID: oldPeer, NetworkID: uuid.NewString(), MeshURL: "https://old.mesh.test",
 	}
@@ -643,7 +685,7 @@ func TestResetKeepsEverythingButTheIdentity(t *testing.T) {
 
 	// The agent, signed in on its own, takes a task with no new sign-in.
 	c := after.config(dir)
-	agent, err := newAgent(t.Context(), &c.agents[0], dir, nil)
+	agent, err := newAgent(t.Context(), &c.agents[0], dir, nil, testEgress(t))
 	if err != nil {
 		t.Fatalf("agent after reset: %v", err)
 	}

@@ -364,15 +364,18 @@ func timedOut(err error, ctx context.Context, timeout time.Duration) error {
 // findAgent picks the agent to call: one this node hosts, unless peer names
 // another node; else the one node of the network that offers it. It says
 // where the agent is, for the caller. For a new task (fresh), an agent that
-// is draining counts only when no other agent of the name takes tasks:
-// the drained one then refuses the task with its owner's reason. A task
-// that exists already stays with its agent, drained or not.
+// is draining, or whose node couldn't start it, counts only when no other
+// agent of the name takes tasks: it then refuses the task with its reason.
+// A task that exists already stays with its agent, drained or not.
 func findAgent(ctx context.Context, tasks agentNetwork, agent AgentName, peer string, wait time.Duration, fresh bool) (Target, string, error) {
 	if peer != "" {
 		return Target{PeerID: peer, Service: agent}, "on node " + peer, nil
 	}
 	info, err := tasks.localAgents(ctx)
 	_, localDrained := info.Draining[agent]
+	if _, unavailable := info.Unavailable[agent]; unavailable {
+		localDrained = true
+	}
 	local := err == nil && slices.Contains(info.Services, agent)
 	// This node's agent is named by this node's peer ID too, so that a
 	// task's reference says where it went.
@@ -434,7 +437,8 @@ func placeOf(ctx context.Context, tasks agentNetwork, target Target) string {
 }
 
 // discoverAgent lists the other nodes that offer A2A agent name, through
-// the node's discovery API, and those of them whose agent is draining.
+// the node's discovery API, and those of them whose agent takes no new
+// task: draining, or unavailable.
 func discoverAgent(ctx context.Context, tasks agentNetwork, name AgentName, self string) (peers, drained []string, err error) {
 	found, err := tasks.remoteAgents(ctx, name, self)
 	if err != nil {
@@ -443,7 +447,9 @@ func discoverAgent(ctx context.Context, tasks agentNetwork, name AgentName, self
 	for _, row := range found {
 		if row.Service == name {
 			peers = append(peers, row.PeerID)
-			if row.Draining != nil {
+			// An agent whose node couldn't start it refuses a task as a
+			// drained one does.
+			if row.Draining != nil || row.Unavailable != "" {
 				drained = append(drained, row.PeerID)
 			}
 		}

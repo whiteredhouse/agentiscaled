@@ -50,7 +50,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		return pid
 	}
 	pid := mint()
-	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "error", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Name: "helper", OwnConfig: true}}, PeerID: pid, NetworkID: uuid.NewString(), MeshURL: mesh.srv.URL})
+	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "error", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Name: "helper", OwnConfig: true, Isolation: isolationNone}}, PeerID: pid, NetworkID: uuid.NewString(), MeshURL: mesh.srv.URL})
 	spec := runtimes["codex"]
 	old := spec
 	fix := newFixture()
@@ -67,7 +67,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		}
 		c := saved.config(dir)
 		a := &c.agents[0]
-		agent, err := newAgent(ctx, a, dir, nil)
+		agent, err := newAgent(ctx, a, dir, nil, testEgress(t))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/node"
+	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 )
 
 const usage = `agentiscaled is the agentiscale node.
@@ -52,6 +53,8 @@ install the skill with agentiscale (see agentiscale help).
 var clientCommands = map[string]bool{"network": true, "task": true, "mcp": true, "skill": true, "context": true}
 
 func main() {
+	// A run's sandbox starts as this binary re-executed (internal/sandbox).
+	sandbox.Main()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	node.ReleaseVersion = version

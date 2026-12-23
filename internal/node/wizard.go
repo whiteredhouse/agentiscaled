@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/term"
 	"io"
 	"os"
 	"os/exec"
@@ -192,6 +193,7 @@ type agentOffer struct {
 	policy      agentPolicy
 	noNetwork   bool   // agentConfig.NoNetwork
 	model       string // agentConfig.Model
+	isolation   string // agentConfig.Isolation
 	// id keys the agent's state (agentConfig.ID), picked before anything
 	// is saved there, such as its sign-in.
 	id string
@@ -199,7 +201,7 @@ type agentOffer struct {
 
 // config is the offered agent as the node keeps it.
 func (o *agentOffer) config() agentConfig {
-	a := agentConfig{Runtime: o.runtime, Name: o.name, ID: o.id, Dir: o.agentDir, Command: o.command, Args: o.args, ACP: o.acp, Description: o.description, Definition: o.definition, NoNetwork: o.noNetwork, Model: o.model}
+	a := agentConfig{Runtime: o.runtime, Name: o.name, ID: o.id, Dir: o.agentDir, Command: o.command, Args: o.args, ACP: o.acp, Description: o.description, Definition: o.definition, NoNetwork: o.noNetwork, Model: o.model, Isolation: o.isolation}
 	a.setPolicy(o.policy)
 	return a
 }
@@ -299,10 +301,14 @@ func (w *wizard) chooseAgent(confirm bool, policy agentPolicy, flagsSet map[stri
 	// The agent runs as the owner's own runtime would, with their
 	// configuration and the directory's own guidance, unless the owner says
 	// no, such as for code from someone else.
-	// A runtime that can run no other way is not asked (ownerPolicyOnly).
+	// What a runtime can run no other way is not asked (ownerPolicyOnly,
+	// dirPolicyOnly).
 	only := runtimes[rt].ownerPolicyOnly
+	dirOnly := only || runtimes[rt].dirPolicyOnly
 	if only {
 		fmt.Fprintf(w.out, "  It runs with your own %s configuration (sign-in, skills, plugins, MCP servers) and the directory's instruction files and skills.\n", rt)
+	} else if dirOnly {
+		fmt.Fprintf(w.out, "  It loads the directory's instruction files and skills.\n")
 	}
 	for _, q := range []struct {
 		flag     string
@@ -316,7 +322,7 @@ func (w *wizard) chooseAgent(confirm bool, policy agentPolicy, flagsSet map[stri
 		if flagsSet[q.flag] {
 			continue
 		}
-		if only {
+		if only || dirOnly && q.flag != "owner-config" {
 			*q.allow = true
 			continue
 		}
@@ -357,24 +363,33 @@ func expandHome(path string) string {
 func (w *wizard) prepareAgent(ctx context.Context, o *agentOffer) error {
 	a := o.config()
 	a.Env = agentOwnerEnv(o.runtime, o.policy)
+	// No check of the CLI of an agent the node can't hold at its level.
+	if err := agentIsolationError(a); err != nil {
+		return err
+	}
 	pinned, err := agentPins(a, o.dataDir)
 	if err != nil {
 		return err
 	}
-	return w.signIn(ctx, o, a.ownerVars(pinned))
+	// An os agent's sign-in is checked in its sandbox (sandboxedProbe);
+	// signing in is the owner's own, outside it.
+	return w.signIn(ctx, o, a.ownerVars(pinned), a.checkedPolicy(o.dataDir, nil))
 }
 
 // signIn is prepareAgent's sign-in, with the agent's configuration of its
 // runtime (env).
-func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) error {
+func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings, policy agentPolicy) error {
 	spec := runtimes[o.runtime]
 	command := o.command
 	if command == "" {
 		command = spec.defaultCommand
 	}
 	profileDir := agentProfileDir(o.dataDir, o.config().stateKey())
-	if spec.login != nil && !spec.signedIn(command, profileDir, o.policy, env) {
-		cmd, shown := spec.login(ctx, command, profileDir, o.policy, env)
+	if spec.login != nil && !w.signedIn(ctx, o, command, profileDir, env, policy) {
+		cmd, shown, err := spec.login(ctx, command, profileDir, policy, env)
+		if err != nil {
+			return fmt.Errorf("the agent's sign-in: %w", err)
+		}
 		if spec.envSignedIn != nil && spec.envSignedIn(o.policy) {
 			fmt.Fprintf(w.out, "\nYour %s credential is only in this shell, which the agent's background service does not get; storing it:\n  %s\n", o.runtime, shown)
 		} else if o.policy.OwnerConfig {
@@ -385,8 +400,72 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings) e
 		if err := runAttached(ctx, cmd); err != nil {
 			return fmt.Errorf("the agent's sign-in: %w", err)
 		}
+		if t := osToken(policy); t != nil {
+			return w.keepToken(profileDir, t)
+		}
 	}
 	return nil
+}
+
+// signedIn says whether the offered agent is signed in, which the node
+// checks for an os agent, in its sandbox (checkedInNode). With no node to
+// ask, the token such an agent keeps is all that tells; an os agent of a
+// runtime whose check runs its CLI and keeps no token is taken as signed
+// out.
+func (w *wizard) signedIn(ctx context.Context, o *agentOffer, command, profileDir string, env ownerSettings, policy agentPolicy) bool {
+	spec := runtimes[o.runtime]
+	a := o.config()
+	if !checkedInNode(a, o.dataDir) {
+		return spec.signedIn(command, profileDir, policy, env)
+	}
+	if path, err := exec.LookPath(command); err == nil {
+		if abs, err := filepath.Abs(path); err == nil {
+			a.Command = abs
+		}
+	}
+	check, err := askNodeCheck(ctx, o.dataDir, a)
+	if err == nil {
+		return check.SignedIn
+	}
+	if !errors.Is(err, errNoNodeToCheck) {
+		fmt.Fprintf(w.out, "\nThe node could not check the agent's sign-in (%v); signing it in.\n", err)
+		return false
+	}
+	if t := osToken(policy); t != nil {
+		_, err := readToken(profileDir, t)
+		return err == nil
+	}
+	return spec.signedIn(command, profileDir, policy, env)
+}
+
+// keepToken asks for the token the agent's sign-in command printed and
+// keeps it for the agent's runs (isolationManifest.token).
+func (w *wizard) keepToken(profileDir string, t *tokenSignIn) error {
+	fmt.Fprintf(w.out, "\nThe agent runs in the node's sandbox, which gives each run this token. Paste the token it printed: ")
+	token, err := readPasted(w)
+	fmt.Fprintln(w.out)
+	if err != nil {
+		return fmt.Errorf("the agent's sign-in token: %w", err)
+	}
+	if err := writeToken(profileDir, t, token); err != nil {
+		return fmt.Errorf("the agent's sign-in token: %w", err)
+	}
+	fmt.Fprintf(w.out, "Kept as %s.\n", tokenPath(profileDir, t))
+	return nil
+}
+
+// readPasted reads one line the owner types or pastes, not shown on a
+// terminal.
+var readPasted = func(w *wizard) (string, error) {
+	if interactive() {
+		b, err := term.ReadPassword(int(os.Stdin.Fd()))
+		return string(b), err
+	}
+	line, err := w.in.ReadString('\n')
+	if errors.Is(err, io.EOF) && line != "" {
+		err = nil
+	}
+	return line, err
 }
 
 // runAttached runs a command on this terminal, for steps that talk to the

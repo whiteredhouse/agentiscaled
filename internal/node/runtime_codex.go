@@ -63,7 +63,7 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 	if path, err = absCommand(path); err != nil {
 		return nil, err
 	}
-	out, err := probe(env, path, "--version")
+	out, err := probe(env, policy, path, "--version")
 	if err != nil {
 		return nil, fmt.Errorf("%s --version: %w", path, err)
 	}
@@ -81,7 +81,11 @@ func newCodexRuntime(command, profileDir string, policy agentPolicy, env ownerSe
 			return nil, err
 		}
 		if !codexSignedIn(path, profileDir, policy, env) {
-			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  CODEX_HOME=%s %s login", shellQuote(home), shellQuote(path))
+			_, shown, err := codexLogin(context.Background(), path, profileDir, policy, env)
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("the agent's Codex is not signed in. With -agent-owner-config=false it signs in apart from your own Codex, so that a remote request cannot reach your Codex skills, plugins or settings: run\n  %s", shown)
 		}
 	}
 	r := &codexRuntime{command: path, installDir: codexInstallDir(path), home: home, policy: policy}
@@ -114,8 +118,30 @@ func codexSignedIn(_, profileDir string, policy agentPolicy, env ownerSettings) 
 	if err != nil {
 		return false
 	}
-	_, err = os.Stat(filepath.Join(home, "auth.json"))
-	return err == nil
+	if _, err = os.Stat(filepath.Join(home, "auth.json")); err == nil {
+		return true
+	}
+	// An os agent's new sign-in waits for the node to take it.
+	if osSignInDir(policy) {
+		_, err = os.Stat(filepath.Join(codexSignInDir(profileDir), "auth.json"))
+		return err == nil
+	}
+	return false
+}
+
+// osSignInDir says whether the owner signs the agent whose policy is
+// policy in through codexSignInDir: an os agent, whose profile's sign-in
+// only the node writes (codexRunSignIn).
+func osSignInDir(policy agentPolicy) bool {
+	c := policy.checks
+	return !policy.OwnerConfig && c != nil && c.level == isolationOS && c.manifest.signIn != nil
+}
+
+// codexSignInDir is where the owner's `codex login` for an os agent whose
+// profile is profileDir writes its sign-in: next to the profile, never in
+// it. The node takes it from there into the profile (takeOwnerSignIn).
+func codexSignInDir(profileDir string) string {
+	return filepath.Join(filepath.Dir(profileDir), "sign-in")
 }
 
 // codexEnvSignedIn says whether the owner's Codex has an API key in the
@@ -128,29 +154,36 @@ func codexEnvSignedIn(policy agentPolicy) bool {
 // codexLogin is `codex login`: the owner's own with policy.OwnerConfig, which
 // stores their CODEX_API_KEY when they have one, so that the background
 // service, which does not get it from their shell, signs in with it too;
-// else for the agent's own CODEX_HOME, which it creates first.
-func codexLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string) {
+// else for the agent's own CODEX_HOME, which it creates first; for an os
+// agent, the folder beside its profile that the node takes the sign-in in
+// from (rule I2). Where that folder can't be made, the error says so and
+// nothing runs: a sign-in never goes anywhere else.
+func codexLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string, error) {
 	if policy.OwnerConfig {
 		if key := os.Getenv("CODEX_API_KEY"); key != "" {
 			cmd := exec.CommandContext(ctx, command, "login", "--with-api-key")
 			cmd.Env = env.environ(os.Environ())
 			cmd.Stdin = strings.NewReader(key + "\n")
-			return cmd, "printenv CODEX_API_KEY | " + env.shown() + shellQuote(command) + " login --with-api-key"
+			return cmd, "printenv CODEX_API_KEY | " + env.shown() + shellQuote(command) + " login --with-api-key", nil
 		}
 		cmd := exec.CommandContext(ctx, command, "login")
 		cmd.Env = env.environ(os.Environ())
-		return cmd, env.shown() + shellQuote(command) + " login"
+		return cmd, env.shown() + shellQuote(command) + " login", nil
 	}
 	home, err := codexHome(profileDir, policy, env)
-	if err == nil {
-		err = os.MkdirAll(home, 0o700)
+	if osSignInDir(policy) {
+		home, err = codexSignInDir(profileDir), nil
 	}
 	if err != nil {
-		home = profileDir
+		return nil, "", err
+	}
+	shown := "CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login"
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return nil, shown, fmt.Errorf("the folder for the agent's Codex sign-in: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, command, "login")
 	cmd.Env = append(os.Environ(), "CODEX_HOME="+home)
-	return cmd, "CODEX_HOME=" + shellQuote(home) + " " + shellQuote(command) + " login"
+	return cmd, shown, nil
 }
 
 // codexInstallDir is the directory that holds the Codex executable at path
@@ -377,7 +410,13 @@ func (r *codexRuntime) skillRules() codexSkillRules {
 //     other. The run ends with an answer in turnSchema (--output-schema),
 //     and the caller's answer to a question resumes the session.
 func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (turnResult, error) {
-	tmp, err := os.MkdirTemp("", "agentiscale-codex-")
+	// In the node's sandbox the run writes only its own temporary folder,
+	// and its CODEX_HOME is the task's copy of the agent's (RT-LVL-8).
+	home, tmpDir := r.home, ""
+	if sb := req.Sandbox; sb != nil {
+		home, tmpDir = sb.state, sb.tmp
+	}
+	tmp, err := os.MkdirTemp(tmpDir, "agentiscale-codex-")
 	if err != nil {
 		return turnResult{}, err
 	}
@@ -457,9 +496,26 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	// descends from where it can see them.
 	args = append(args, "-c", `shell_environment_policy.inherit="core"`,
 		"-c", "shell_environment_policy.set."+caller.AgentRunEnv+`="1"`)
-	if !r.policy.OwnerConfig {
+	switch {
+	case r.policy.OwnerConfig:
+	case req.Sandbox != nil && !req.Sandbox.nested:
+		// The node's sandbox is the only layer (macOS, and Linux where
+		// AppArmor refuses one inside it, where a sandboxed process can
+		// start no other): Codex starts none of its own, and
+		// its commands share the node's, read-only like the run
+		// (RT-LVL-2, RT-CFG-6).
+		args = append(args, "-c", `sandbox_mode="danger-full-access"`)
+	default:
 		args = append(args, "-c", `default_permissions="agentiscale-read-only"`,
-			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir))
+			"-c", "permissions.agentiscale-read-only="+r.permissions(installDir, home))
+	}
+	if !r.policy.OwnerConfig {
+		// Web search serves OpenAI's index of pages only (cached), never a
+		// live fetch a prompt could point at an address of its choosing
+		// (RT-CFG-7): pinned, not left to Codex's default. The sign-in is
+		// the profile's file, never the system keyring, which a run could
+		// not reach and the node could not copy.
+		args = append(args, "-c", `web_search="cached"`, "-c", `cli_auth_credentials_store="file"`)
 	}
 	if d := r.def; d != nil {
 		args = append(args, "-c", "developer_instructions="+tomlString(d.Instructions))
@@ -488,7 +544,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// read-only (send_task, cancel_task) unless approved here: the
 		// token is what bounds them.
 		server := "mcp_servers." + networkServerName
-		args = append(args, "-c", server+".url="+tomlString(n.URL),
+		args = append(args, "-c", server+".url="+tomlString(req.Sandbox.url(n.URL)),
 			"-c", server+".bearer_token_env_var="+tomlString(networkTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
@@ -497,7 +553,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// ends, within what the node allows the task, which checks every
 		// call.
 		server := "mcp_servers." + githubServerName
-		args = append(args, "-c", server+".url="+tomlString(gh.URL),
+		args = append(args, "-c", server+".url="+tomlString(req.Sandbox.url(gh.URL)),
 			"-c", server+".bearer_token_env_var="+tomlString(githubTokenEnv),
 			"-c", server+`.default_tools_approval_mode="approve"`)
 	}
@@ -517,7 +573,7 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 		// variables of theirs, with this agent's CODEX_HOME.
 		cmd.Env = r.env.environ(os.Environ())
 	} else {
-		cmd.Env = codexEnv(os.Environ(), r.home)
+		cmd.Env = codexEnv(os.Environ(), home)
 	}
 	if req.GitHub != nil {
 		cmd.Env = append(withoutEnv(cmd.Env, []string{githubTokenEnv}), githubTokenEnv+"="+req.GitHub.Token)
@@ -548,8 +604,13 @@ func (r *codexRuntime) Run(ctx context.Context, dir string, req taskRequest) (tu
 	}}
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = stdout, &stderr
+	if req.Sandbox != nil {
+		if cmd, err = req.Sandbox.command(ctx, cmd); err != nil {
+			return turnResult{}, err
+		}
+	}
 	// Codex starts helpers; end the whole process group with it.
-	runErr := newAgentRun(cmd, runStopGrace).Run()
+	runErr := runAgent(cmd, runStopGrace, req.Sandbox)
 	stdout.Close()
 	if runErr != nil {
 		if ctx.Err() != nil {
@@ -809,7 +870,7 @@ func isScript(path string) bool {
 // permissions is the run's permission profile, a TOML inline table. It
 // extends Codex's read-only profile, which writes nothing, and takes away
 // reads outside the agent's directory and installDir, Codex's install.
-func (r *codexRuntime) permissions(installDir string) string {
+func (r *codexRuntime) permissions(installDir, home string) string {
 	fs := `":root"="deny", ":minimal"="read", ":workspace_roots"="read"`
 	if installDir != "" {
 		fs += ", " + tomlString(installDir) + `="read"`
@@ -817,8 +878,8 @@ func (r *codexRuntime) permissions(installDir string) string {
 	// The agent's sign-in stays out of reach even if a granted directory
 	// contains it; the node also refuses an agent directory that overlaps
 	// its data directory (agentDirApart).
-	if r.home != "" {
-		fs += ", " + tomlString(r.home) + `="deny"`
+	if home != "" {
+		fs += ", " + tomlString(home) + `="deny"`
 	}
 	return `{extends=":read-only", filesystem={` + fs + `}}`
 }

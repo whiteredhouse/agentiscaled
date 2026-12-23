@@ -490,19 +490,26 @@ func TestAgentDrainWait(t *testing.T) {
 	slow.Store(0)
 
 	// A drain lifted while the command waits: the agent may take new tasks.
+	// Lifted once the command waits on the node, so after its drain is saved,
+	// however long that takes.
 	setBusy(true)
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		removeDrain(dir, "codex")
-	}()
+	onceAsked := func(do func()) {
+		before := waits.Load()
+		go func() {
+			for waits.Load() == before {
+				time.Sleep(5 * time.Millisecond)
+			}
+			do()
+		}()
+	}
+	onceAsked(func() { removeDrain(dir, "codex") })
 	if out, err := run("drain", "codex", "-wait", "-timeout", "5s"); err == nil || !strings.Contains(err.Error(), "codex was undrained while this command waited") {
 		t.Fatalf("lifted drain: %q %v", out, err)
 	}
 	// And one lifted and set again between two checks: not this drain.
-	go func() {
-		time.Sleep(50 * time.Millisecond)
+	onceAsked(func() {
 		saveDrain(dir, "codex", drainMark{Since: time.Now().UTC().Add(time.Second), By: caller.DrainSetOnNode})
-	}()
+	})
 	if out, err := run("drain", "codex", "-wait", "-timeout", "5s"); err == nil || !strings.Contains(err.Error(), "codex was undrained while this command waited") {
 		t.Fatalf("drained again: %q %v", out, err)
 	}

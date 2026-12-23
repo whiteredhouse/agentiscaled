@@ -20,7 +20,7 @@ import (
 
 // agentSetFlags are the flags of `agent set` that change a setting, as
 // opposed to those that say how (-data-dir, -force, -y).
-var agentSetFlags = []string{"name", "runtime", "acp", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network"}
+var agentSetFlags = []string{"name", "runtime", "acp", "dir", "description", "command", "definition", "model", "dir-instructions", "dir-skills", "owner-config", "network", "isolation"}
 
 // runAgentSet is `agent set`: it changes the settings of an agent this
 // machine offers that it is given, and keeps the rest, the agent's state
@@ -42,6 +42,7 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	fs.BoolVar(&policy.DirSkills, "dir-skills", true, "Let the agent load the skills of its directory; =false turns them off")
 	fs.BoolVar(&policy.OwnerConfig, "owner-config", true, "Run the agent with your own configuration of its runtime, as this shell finds it (such as CODEX_HOME); =false uses an isolated configuration in the node's data directory")
 	network := fs.Bool("network", true, networkFlagUsage("-owner-config"))
+	isolation := fs.String("isolation", "", isolationFlagUsage("-owner-config"))
 	force := fs.Bool("force", false, "Change the agent even while it has a task running or waiting for an answer, which the change cancels")
 	assumeYes := fs.Bool("y", false, "Ask nothing, such as to sign a new runtime in")
 	fs.Usage = func() {
@@ -192,6 +193,12 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if set["network"] {
 		a.NoNetwork = !*network
 	}
+	if set["isolation"] {
+		if err := checkIsolationLevel("-isolation", *isolation); err != nil {
+			return err
+		}
+		a.Isolation = *isolation
+	}
 	ownerConfigChanged := p.OwnerConfig != old.policy().OwnerConfig
 	// -owner-config, given at all, takes the owner's configuration as this
 	// shell finds it, as `agent add` does; otherwise the saved one stays.
@@ -234,11 +241,13 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if now, err := loadSettings(dataAbs); err != nil || !reflect.DeepEqual(now.Agents, s.Agents) {
 		return errors.New("this machine's agents changed while this command ran: see 'agentiscaled agent list' and run it again")
 	}
-	// A new runtime, or the agent's own configuration in place of the
-	// owner's, may need a sign-in, which a terminal can take now.
-	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged) {
+	// A new runtime, the agent's own configuration in place of the
+	// owner's, or a new level (an os agent may sign in another way) may
+	// need a sign-in, which a terminal can take now.
+	isolationChanged := a.isolation() != old.isolation()
+	if !*assumeYes && interactive() && (runtimeChanged || ownerConfigChanged || isolationChanged) {
 		ask := &wizard{in: bufio.NewReader(os.Stdin), out: out}
-		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), id: key}
+		offer := &agentOffer{runtime: a.Runtime, acp: a.ACP, name: a.Name, command: a.Command, args: a.Args, agentDir: a.Dir, dataDir: dataAbs, policy: a.policy(), isolation: a.Isolation, id: key}
 		if err := ask.prepareAgent(ctx, offer); err != nil {
 			return err
 		}
@@ -258,7 +267,10 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	if defPath != "" {
-		next.agents[slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == key })].Definition = definitionCopy(dataAbs, key, defPath)
+		i := slices.IndexFunc(next.agents, func(o agentConfig) bool { return o.stateKey() == key })
+		if next.agents[i].Definition, err = definitionCopyOf(dataAbs, key, defPath); err != nil {
+			return err
+		}
 	}
 	if err := agentsTogether(next.agents, dataAbs); err != nil {
 		return err
@@ -266,6 +278,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	live, err := applyAgents(ctx, agentEdit{dataDir: dataAbs, saved: s, agents: next.agents, definitions: definitions, force: *force, unlock: unlock}, out)
 	if err != nil {
 		return err
+	}
+	if note := agentLayerNote(a); note != "" && (a.Runtime != old.Runtime || a.isolation() != old.isolation()) {
+		fmt.Fprintf(out, "\n%s\n", note)
 	}
 	// A node that serves its agents until it is restarted by hand does
 	// not serve the change yet.
@@ -282,7 +297,43 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if loadDrain(drainPath(dataAbs, key)) != nil {
 		fmt.Fprintf(out, "It is still drained; 'agentiscaled agent undrain %s' lets it take new tasks.\n", a.Name)
 	}
+	// The console's channel rules name the agent by its ID, which the
+	// change keeps; they send it nothing for a channel it no longer takes,
+	// from when the node serves the change.
+	if note := lostTriggersNote(a.Name, triggersOf(old), triggersOf(a), live); note != "" {
+		fmt.Fprintln(out, note)
+	}
 	return nil
+}
+
+// triggerSourceNames are the trigger sources as the console names them.
+var triggerSourceNames = map[string]string{
+	triggerGitHub: "GitHub",
+	triggerSlack:  "Slack",
+}
+
+// lostTriggersNote says which trigger sources agent name took before a
+// change (before) and takes no longer (after), as triggersOf gives them,
+// or "" when it lost none. When the node does not serve the change yet
+// (live false), the note says the agent stops taking them when the node
+// next starts. It names no runtime: which runtimes take which channel is the
+// standard's (channelRules, runtimeRules).
+func lostTriggersNote(name string, before, after []string, live bool) string {
+	var lost []string
+	for _, source := range before {
+		if !slices.Contains(after, source) {
+			lost = append(lost, triggerSourceNames[source])
+		}
+	}
+	if len(lost) == 0 {
+		return ""
+	}
+	channels, rules := strings.Join(lost, " or "), strings.Join(lost, " and ")
+	const why = "an agent takes them only with -owner-config=false -network=false, on a runtime that takes them (CHANNELS in 'agentiscaled runtime list')."
+	if !live {
+		return fmt.Sprintf("Agent %q will no longer take %s events when the node next starts: %s From then on its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
+	}
+	return fmt.Sprintf("Agent %q no longer takes %s events: %s Its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
 }
 
 // busyAgentsError says which agents of the node running from dataDir, of

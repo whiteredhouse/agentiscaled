@@ -13,10 +13,36 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/agentmesh/api"
 	"github.com/google/agentmesh/export/standalone"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
+	"google.golang.org/protobuf/proto"
 )
+
+// startMesh starts mesh and waits until its router can take members: the
+// router announces itself a moment after Start returns, and a node that
+// enrolls before that is given no router.
+func startMesh(t *testing.T, ctx context.Context, mesh *standalone.Server) {
+	t.Helper()
+	if err := mesh.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		var info api.ControlPlaneInfoResponse
+		if resp, err := http.Get(mesh.PublicURL() + "/info"); err == nil {
+			b, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if proto.Unmarshal(b, &info) == nil && len(info.GetRouters()) > 0 {
+				return
+			}
+		}
+		if ctx.Err() != nil {
+			t.Fatal("the mesh's router did not come up")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // A task's token works across nodes as on one: two nodes of a mesh, each its
 // own process, A calling B's agent with tokens A mints for its hosted agents'
@@ -33,9 +59,7 @@ func TestTaskTokensAcrossNodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mesh.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
+	startMesh(t, ctx, mesh)
 	defer mesh.Close()
 	joinToken := filepath.Join(t.TempDir(), "join-token")
 	if err := os.WriteFile(joinToken, []byte(mesh.JoinToken()), 0o600); err != nil {

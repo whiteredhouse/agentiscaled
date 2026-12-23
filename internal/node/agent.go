@@ -37,7 +37,7 @@ import (
 // -agent-network (an agent given on the node's command line), whose
 // command calls the owner-config flag ownerConfigFlag.
 func networkFlagUsage(ownerConfigFlag string) string {
-	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude and codex agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and agy, opencode and grok cannot"
+	return "Give the agent's tasks the node's way to your network's other agents: a token of their own and the agentiscale-network MCP server. =false gives them neither; other agents can still call it. It does not stop a runtime that reaches the network another way, such as through an agentiscale MCP server or shell commands your own configuration allows: claude, codex and agy agents leave your configuration out with " + ownerConfigFlag + "=false, an acp agent only if it declares that it enforces that, and opencode and grok cannot"
 }
 
 // The bounds on hosted agents' tasks.
@@ -134,6 +134,11 @@ type taskRequest struct {
 	// is the repository's copy it names: one whose instruction files and
 	// skills came with the pull request, so the run loads none of them.
 	GitHub *githubAccess
+	// Sandbox, if set, is the run's sandbox (an agent at -isolation os):
+	// the runtime starts its CLI only through it, gives the CLI the
+	// node's servers at the addresses it gives, and keeps the CLI's state
+	// in the task's state it names.
+	Sandbox *runSandbox
 }
 
 func (r taskRequest) progress(line string) {
@@ -171,6 +176,10 @@ type agentPolicy struct {
 	// (-agent-owner-config). Without it the agent has its own, in the node's
 	// data directory, and signs in on its own.
 	OwnerConfig bool
+	// checks says how the node checks the agent's CLI, for the start or
+	// command that made it (agentConfig.checkedPolicy); nil checks
+	// nothing.
+	checks *agentChecks
 }
 
 // agentStateDir is the node's state for one hosted service, by its key
@@ -188,6 +197,12 @@ func agentStateDir(dataDir, key string) string {
 // agentProfileDir holds the runtime's private configuration and sign-in.
 func agentProfileDir(dataDir, key string) string {
 	return filepath.Join(agentStateDir(dataDir, key), "profile")
+}
+
+// profileDataDir is the node's data directory of an agent's profile
+// directory (agentProfileDir).
+func profileDataDir(profileDir string) string {
+	return filepath.Dir(filepath.Dir(filepath.Dir(profileDir)))
 }
 
 // agentIDError tells why a saved ID cannot key an agent's state; none
@@ -223,7 +238,7 @@ var runtimes = map[string]struct {
 	// configuration of the runtime (env).
 	signedIn    func(command, profileDir string, policy agentPolicy, env ownerSettings) bool
 	envSignedIn func(policy agentPolicy) bool
-	login       func(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string)
+	login       func(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string, error)
 	// ownerEnv names the variables that locate the owner's configuration
 	// of the runtime. `up` keeps their values for the background service,
 	// which starts without the owner's shell, so that with
@@ -232,20 +247,24 @@ var runtimes = map[string]struct {
 	// ownerPolicyOnly is for a runtime that runs only as the owner's own
 	// would (agentPolicy all true), so that `agent add` does not ask.
 	ownerPolicyOnly bool
+	// dirPolicyOnly is for a runtime that always takes the directory's
+	// instruction files and skills, so that `agent add` asks only about the
+	// owner's configuration.
+	dirPolicyOnly bool
 	// acpCommand is the command line that starts the runtime's CLI as an
 	// ACP agent on stdio, for an agent that runs it so (agentConfig.ACP,
 	// -acp); "" for a runtime whose CLI has none.
 	acpCommand string
 }{
-	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false, ""},
+	"codex": {newCodexRuntime, "codex", "codex", codexOwnerConfigDir, codexSignedIn, codexEnvSignedIn, codexLogin, codexOwnerEnv, false, false, ""},
 	// acp agents are made from their command and arguments
 	// (agentConfig.newRuntime).
 	"acp": {},
-	// agy keeps its sign-in and settings where it alone finds them, and runs
-	// only with the owner's configuration (newAgyRuntime).
-	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, ownerPolicyOnly: true},
-	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false, ""},
-	// opencode, like agy, runs only with the owner's configuration. It is
+	// agy runs with the owner's configuration or the agent's own, always
+	// with the directory's instruction files and skills (newAgyRuntime).
+	"agy":    {new: newAgyRuntime, defaultName: "agy", defaultCommand: "agy", ownerConfigDir: agyOwnerConfigDir, signedIn: agySignedIn, login: agyLogin, dirPolicyOnly: true},
+	"claude": {newClaudeRuntime, "claude", "claude", claudeOwnerConfigDir, claudeSignedIn, claudeEnvSignedIn, claudeLogin, claudeOwnerEnv, false, false, ""},
+	// opencode runs only with the owner's configuration. It is
 	// checked in the agent's directory (agentConfig.newRuntime).
 	"opencode": {defaultName: "opencode", defaultCommand: "opencode", ownerConfigDir: opencodeOwnerConfigDir, ownerPolicyOnly: true},
 	// grok, like opencode, runs only with the owner's configuration and is
@@ -304,11 +323,19 @@ func (s ownerSettings) shown() string {
 
 // probe runs path with args, such as --version, as a runtime checks its
 // CLI, with the agent's configuration env, which a command that wraps the
-// CLI may read, and gives its output.
-func probe(env ownerSettings, path string, args ...string) ([]byte, error) {
+// CLI may read, and gives its output, as the agent's policy says
+// (sandboxedProbe).
+func probe(env ownerSettings, policy agentPolicy, path string, args ...string) ([]byte, error) {
 	cmd := exec.Command(path, args...)
 	cmd.Env = env.environ(os.Environ())
-	return cmd.Output()
+	// An os agent's CLI is checked in its sandbox, with the profile it
+	// runs with (sandboxedProbe).
+	output, done, err := sandboxedProbe(context.Background(), policy, cmd)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return output()
 }
 
 // agentOwnerEnv is what `up` keeps of the runtime's ownerEnv: each variable
@@ -357,7 +384,10 @@ func (a agentConfig) ownerVars(pinned map[string]string) ownerSettings {
 // each task with its runtime in one configured directory.
 type agentService struct {
 	dir string
-	rt  runtime
+	// gate counts the agent's tasks for the node's idle stop; nil counts
+	// none.
+	gate *workGate
+	rt   runtime
 	// description, when set, replaces the runtime's on the card
 	// (-agent-description).
 	description string
@@ -372,6 +402,14 @@ type agentService struct {
 	// github serves trigger tasks' GitHub reads, which a task the node's
 	// trigger inbox sent claims (caller.TriggerGrantMetadataKey).
 	github *githubGrants
+	// isolation, for an agent at -isolation os, makes each run's
+	// sandbox.
+	isolation *agentIsolation
+	// unavailable, when set, is why the node couldn't start the agent
+	// (unavailableAgent): it ran no process of the agent's CLI, every
+	// turn fails with it before its prompt, and every list shows the
+	// agent unavailable with it.
+	unavailable error
 
 	mu      sync.Mutex
 	current *agentRun
@@ -410,10 +448,10 @@ type agentService struct {
 	// id is the agent's ID in the network (agentConfig.UID), which a
 	// rename keeps, for its service metadata; "" for none.
 	id string
-	// takesTriggers says the node lets the agent take trigger events
-	// (takesTriggers): it starts a task that says it comes from a trigger
-	// (caller.TriggerMetadataKey) only then.
-	takesTriggers bool
+	// triggers are the trigger sources whose events the node lets the
+	// agent take (triggersOf): it starts a task that says it comes from a
+	// trigger (caller.TriggerMetadataKey) only of one of them.
+	triggers []string
 }
 
 type agentRun struct {
@@ -511,7 +549,9 @@ func (s *agentService) takesTriggerOf(md map[string]any) bool {
 		return true
 	}
 	id, _ := md[caller.TriggerAgentMetadataKey].(string)
-	return s.takesTriggers && s.id != "" && id == s.id
+	trigger, _ := md[caller.TriggerMetadataKey].(string)
+	source, _, _ := strings.Cut(trigger, ":")
+	return slices.Contains(s.triggers, source) && s.id != "" && id == s.id
 }
 
 // busy reports whether the agent runs a task, so it refuses a new one.
@@ -789,7 +829,17 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			req.GitHub, dir = run.github, run.github.Dir
 		}
 		go func() {
+			// An agent at os runs in a sandbox made for this run, or not
+			// at all.
+			sb, err := s.sandboxFor(runCtx, dir, &req)
+			if err != nil {
+				release()
+				done <- runOutcome{turnResult{}, err}
+				return
+			}
+			req.Sandbox = sb
 			out, err := s.rt.Run(runCtx, dir, req)
+			sb.close()
 			release()
 			done <- runOutcome{out, err}
 		}()
@@ -946,6 +996,12 @@ func (s *agentService) shutdown() {
 		s.queueWaitEndLocked(id, a2a.TaskStateCanceled,
 			"cancelled: the agent was stopped while the task waited for an answer", "cancelled")
 		s.network.forget(id)
+		// Its state goes with it, as at any other end of a wait
+		// (endWaitLocked): the agent may next be removed or change its
+		// level, and nothing would remove it then.
+		if s.isolation != nil {
+			s.isolation.endTask(id)
+		}
 	}
 	ends := slices.Collect(maps.Values(s.ending))
 	updates := s.updates
@@ -976,13 +1032,20 @@ func (s *agentService) endTaskLocked(id a2a.TaskID) {
 	s.removeWaitLocked(id)
 	s.release(id)
 	s.network.forget(id)
+	if s.isolation != nil {
+		s.isolation.endTask(id)
+	}
 }
 
 func (s *agentService) removeWaitLocked(id a2a.TaskID) {
-	if w := s.waiting[id]; w != nil && w.timer != nil {
+	w, ok := s.waiting[id]
+	if w != nil && w.timer != nil {
 		w.timer.Stop()
 	}
 	delete(s.waiting, id)
+	if ok {
+		s.gate.end()
+	}
 }
 
 // expireLocked releases an unanswered task and publishes its timeout once
@@ -998,6 +1061,9 @@ func (s *agentService) endWaitLocked(id a2a.TaskID, state a2a.TaskState, text, t
 	}
 	s.release(id)
 	s.network.forget(id)
+	if s.isolation != nil {
+		s.isolation.endTask(id)
+	}
 	go s.publishEnd(s.life, s.updates, end)
 }
 
@@ -1139,6 +1205,11 @@ func (s *agentService) wait(turn context.Context, id a2a.TaskID, w waitingTask) 
 			s.expireLocked(id)
 		}
 	})
+	// A task waiting for an answer is work: the node does not stop idle
+	// while one can still resume.
+	if _, ok := s.waiting[id]; !ok {
+		s.gate.add()
+	}
 	s.waiting[id] = wp
 	return wp, ""
 }
@@ -1195,6 +1266,17 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	if s.current != nil {
 		return nil, prior, "refused: a task is already running; try again when it ends", nil
 	}
+	// The node counts the task for its idle stop, and takes none once it
+	// has decided to stop.
+	if !s.gate.begin() {
+		return nil, prior, "refused: the node is stopping; try again", nil
+	}
+	counted := true
+	defer func() {
+		if counted {
+			s.gate.end()
+		}
+	}()
 	// A trigger task runs with the GitHub access its node made for it, or
 	// not at all: never in the agent's own directory instead of the
 	// repository's copy.
@@ -1221,6 +1303,7 @@ func (s *agentService) admit(life context.Context, execCtx *a2asrv.ExecutorConte
 	// over its turns (endTask), which cancels what the task sent.
 	now := time.Now()
 	s.current = &agentRun{taskID: execCtx.TaskID, cancel: cancel, begun: prior != nil, started: now, clock: nextTurn(prior, now), release: s.network.holdRun(), github: github}
+	counted = false // finish ends it
 	return s.current, prior, "", nil
 }
 
@@ -1244,8 +1327,12 @@ func (s *agentService) fenceLocked(sender string, execCtx *a2asrv.ExecutorContex
 // list` shows it.
 type agentActivity struct {
 	Name string `json:"name"`
-	// State is busy while a turn of a task runs and idle otherwise.
+	// State is busy while a turn of a task runs, unavailable for an
+	// agent the node couldn't start, and idle otherwise.
 	State string `json:"state"`
+	// Unavailable, for an unavailable agent, is why: one line, at most
+	// caller.MaxUnavailableBytes.
+	Unavailable string `json:"unavailable,omitempty"`
 	// Since is when the running turn began.
 	Since *time.Time `json:"since,omitempty"`
 	// Waiting counts the tasks whose agent asked the caller a question and
@@ -1267,15 +1354,27 @@ type agentActivity struct {
 	// ID is the node's ID for the agent, which a rename keeps. Only the
 	// service metadata carries it.
 	ID string `json:"-"`
-	// Triggers says the agent takes trigger events. Only the service
-	// metadata carries it, for the owner's console to offer the agent.
-	Triggers bool `json:"-"`
+	// Triggers are the trigger sources whose events the agent takes. Only
+	// the service metadata carries them, for the owner's console to offer
+	// the agent.
+	Triggers []string `json:"-"`
 }
 
 const (
-	activityIdle = "idle"
-	activityBusy = "busy"
+	activityIdle        = "idle"
+	activityBusy        = "busy"
+	activityUnavailable = "unavailable"
 )
+
+// unavailableText is why, as lists and the network see it: one line,
+// with the home folder shown as ~ (caller.UnavailableText).
+func unavailableText(why error) string {
+	text := why.Error()
+	if home, err := os.UserHomeDir(); err == nil && len(home) > 1 {
+		text = strings.ReplaceAll(text, home, "~")
+	}
+	return caller.UnavailableText(text)
+}
 
 // activity says what the agent is doing now.
 func (s *agentService) activity() agentActivity {
@@ -1314,7 +1413,12 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.takesTriggers}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.triggers}
+	if s.unavailable != nil {
+		a.State = activityUnavailable
+		a.Unavailable = unavailableText(s.unavailable)
+		a.Triggers = nil
+	}
 	if s.current != nil {
 		a.State = activityBusy
 		started := s.current.started
@@ -1334,7 +1438,7 @@ func (s *agentService) activityLocked(now time.Time) agentActivity {
 	// What callers see of the drain says whether work is left, so that
 	// every list tells draining from drained as agent list does.
 	if a.Drain != nil {
-		a.Drain.Drained = a.State == activityIdle && a.Waiting == 0
+		a.Drain.Drained = a.State != activityBusy && a.Waiting == 0
 	}
 	return a
 }
@@ -1343,8 +1447,12 @@ func (s *agentService) activityLocked(now time.Time) agentActivity {
 // which the owner's console shows. It carries no task content.
 func (a agentActivity) serviceStatus() *api.ServiceStatus {
 	st := &api.ServiceStatus{State: api.ServiceState_SERVICE_STATE_IDLE, InputRequired: uint32(a.Waiting)}
-	if a.State == activityBusy {
+	switch a.State {
+	case activityBusy:
 		st.State = api.ServiceState_SERVICE_STATE_BUSY
+	case activityUnavailable:
+		// Not ready for work: the service metadata says why.
+		st.State = api.ServiceState_SERVICE_STATE_UNSPECIFIED
 	}
 	if a.Since != nil {
 		st.Since = timestamppb.New(*a.Since)
@@ -1373,8 +1481,8 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	if caller.ValidRuntime(a.Runtime) {
 		md[caller.RuntimeMetadataKey] = a.Runtime
 	}
-	if a.Triggers {
-		md[caller.TriggersMetadataKey] = caller.TriggerSourceGitHub + "," + caller.TriggerSourceSlack
+	if len(a.Triggers) > 0 {
+		md[caller.TriggersMetadataKey] = strings.Join(a.Triggers, ",")
 	}
 	// "" says the agent runs its runtime's default model, so the key is
 	// there even then: only a node too old to say leaves it out, and so
@@ -1385,6 +1493,9 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	}
 	if a.Drain != nil {
 		md[caller.DrainMetadataKey] = a.Drain.Metadata()
+	}
+	if a.State == activityUnavailable {
+		md[caller.UnavailableMetadataKey] = caller.UnavailableText(a.Unavailable)
 	}
 	room := api.MaxServiceMetadataBytes - len(caller.SkillsMetadataKey)
 	for k, v := range md {
@@ -1480,6 +1591,7 @@ func (s *agentService) finish(run *agentRun) {
 	defer s.mu.Unlock()
 	if s.current == run {
 		s.current = nil
+		s.gate.end()
 	}
 }
 

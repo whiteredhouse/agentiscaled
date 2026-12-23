@@ -25,6 +25,9 @@ type AgentRow struct {
 	// Draining, when set, says that the agent finishes the tasks it has
 	// but takes no new ones, and why.
 	Draining *Drain `json:"draining,omitempty"`
+	// Unavailable, when set, says that the agent's node couldn't start it,
+	// so that each task sent to it fails, and why (UnavailableText).
+	Unavailable string `json:"unavailable,omitempty"`
 	// Runtime is what runs the agent (codex, claude, acp), as its node
 	// says; empty when the node does not say (one older than it).
 	Runtime string `json:"runtime,omitempty"`
@@ -62,6 +65,9 @@ func ListedAgents(info LocalInfo, self AgentName, providers []*api.DiscoveredPro
 			if d, ok := info.Draining[name]; ok {
 				row.Draining = &d
 			}
+			if why, ok := info.Unavailable[name]; ok {
+				row.Unavailable = UnavailableText(why)
+			}
 			add(row)
 		}
 	}
@@ -84,6 +90,9 @@ func ListedAgents(info LocalInfo, self AgentName, providers []*api.DiscoveredPro
 			Runtime: RuntimeFromMetadata(md)}
 		if m, ok := ModelFromMetadata(md); ok {
 			row.Model = &m
+		}
+		if why, ok := UnavailableFromMetadata(md); ok {
+			row.Unavailable = why
 		}
 		add(row)
 	}

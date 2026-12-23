@@ -335,7 +335,7 @@ func TestTriggerTaskClaimsItsGitHubAccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	h := newAgentHarness(t, testSender)
-	h.svc.id, h.svc.takesTriggers = "uid-1", true
+	h.svc.id, h.svc.triggers = "uid-1", triggerSources
 	grants, err := serveGitHubGrants(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -35,11 +35,11 @@ Commands:
            (show, list, use, remove)
   version  print the version
 
-Each command reaches the current node: the one 'agentiscaled up' last brought
-up, or the one 'agentiscale context use' chose. -data-dir or -context, or
-AGENTISCALE_DATA_DIR or AGENTISCALE_CONTEXT in a shell, names another node
-instead. Set up and run
-the node itself with agentiscaled (see agentiscaled help).
+Each command reaches the current node: the first one 'agentiscaled up' brought
+up, until 'up' or 'agentiscale context use' switches to another. -data-dir or
+-context, or AGENTISCALE_DATA_DIR or AGENTISCALE_CONTEXT in a shell, names
+another node instead. Set up and run the node itself with agentiscaled (see
+agentiscaled help).
 `
 
 func main() {

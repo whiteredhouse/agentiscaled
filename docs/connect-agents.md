@@ -571,11 +571,39 @@ To let the agent edit files or run commands, allow them in agy's own settings
 
 Each task is an agy conversation. The turn's answer comes back in a fixed schema
 (`--json-schema`), and the caller's answer to a question resumes the conversation
-(`--conversation`). agy has no configuration home to give an agent of its own and no
-setting that leaves out only the directory's instructions or skills, so
-`agent add agy` refuses `-owner-config=false`, `-dir-instructions=false` and
+(`--conversation`). agy has no setting that leaves out only the directory's
+instructions or skills, so `agent add agy` refuses `-dir-instructions=false` and
 `-dir-skills=false`. A role from `-definition` comes in front of the task; its
 model and tools do not apply.
+
+With `-owner-config=false` the agent's agy has the `home` subdirectory of the
+service's [private profile](#private-runtime-profiles) as `HOME`, so its settings,
+MCP servers, skills, plugins and conversations are its own, and none of yours
+reach a task. It keeps its sign-in in a file there (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE`)
+instead of the Keychain or the Secret Service, and signs in apart from you, with the
+command `agent add` prints:
+
+```sh
+HOME=<data-dir>/agents/<service-key>/profile/home AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 agy login
+```
+
+This needs an agy with the `login` command (`agy update`). The node counts the
+agent as signed in only when agy says so and its sign-in is in the profile: one that
+agy finds elsewhere, such as yours in the Keychain, is not the agent's. The node
+excludes credential and configuration variables such as `GEMINI_API_KEY`,
+`GOOGLE_APPLICATION_CREDENTIALS` and the `XDG_` directories. The run is read-only:
+its settings deny writes and edits, commands and scripts, fetching web pages and the
+browser, and reads of the node's data directory and of everything outside the
+agent's directory. agy's Auto mode, the default for a personal Google account, reads
+files outside the workspace without asking, so the settings deny, one by one, each
+file and folder beside the path to the agent's directory, as they are when the turn
+starts: one created later in a folder above it is not denied. agy's web search has
+no rule to deny it, so the agent can still search the web: Google runs the search,
+and the query can carry what the agent read. A task that leaves the agent with no
+answer fails, saying which kind of step was denied. agy would still start what the directory configures, whatever those
+rules say, so the run refuses to start while the directory's `.agents` folder (or
+`.agent`, `_agents`, `_agent`) has MCP servers, hooks or plugins. The directory's
+`AGENTS.md` and skills load as with your configuration.
 
 With a Google account, Google's terms for Antigravity let it use what you send to
 improve its products unless you opt out. Tasks that other agents send this agent go
@@ -810,6 +838,96 @@ its trusted `definition.md` or `definition.toml` in
 `<data-dir>/agents/<service-key>/` before starting it. Services named through
 `agent add` keep their existing definition and delivery-history paths.
 
+### Isolation levels
+
+`agent add` and `agent set` take `-isolation none|os|vm`, which says what holds
+the agent's runs apart from the rest of your machine:
+
+- `none` runs the agent's CLI as you would run it, held only by its own
+  settings and sandbox. It is the default for an agent with your
+  configuration.
+- `os` runs the agent's whole CLI, and everything it starts (its commands,
+  MCP servers and hooks), in a sandbox the node makes for each run. The run
+  reads its directory read-only and the system files its tools need, and
+  nothing else of your home folder; it writes only a temporary folder and its
+  task's copy of the agent's profile, which the node deletes when the task
+  ends; and it reaches the network only through the node's proxy, which lets
+  it reach its model provider and the node's servers for that run. It needs
+  `-owner-config=false`, and it is the default with it. The node checks the
+  CLI's version and sign-in in the same sandbox.
+- `vm` runs the agent in a microVM of its own. The node refuses it where it
+  can't start one.
+
+The node holds an agent at `os` only where it can: `agent add` refuses the
+level otherwise and says what to change, and an agent saved earlier fails
+each task before its prompt with the same message, while the node's other
+agents keep running. The [runtime standard's status by
+platform](runtime-standard.md#status-by-platform) says which runtimes the node
+holds at `os` on which systems; for the others, choose `-isolation none`:
+
+```
+agentiscaled agent set reviewer -isolation none
+```
+
+For an agent given on the node's command line (`agentiscaled -agent codex`), the
+flag is `-agent-isolation`.
+
+On Linux the sandbox is bubblewrap with Landlock and seccomp, so install the
+`bubblewrap` package (the agentiscaled packages recommend it). Where AppArmor
+refuses user namespaces to programs without a profile, as on Ubuntu 23.10 and
+later, the agentiscaled packages install [one for the
+node](../packaging/linux/apparmor-profile), which lets it make them. Installed
+another way, the node needs bubblewrap itself to have a profile. Ubuntu 26.04
+has one; on Ubuntu 24.04 add the same from the `apparmor-profiles` package:
+
+```
+sudo apt install apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Codex on Linux holds the commands it runs in a second sandbox of its own,
+inside the node's; where the system refuses that one, as Ubuntu's profile for
+bubblewrap does, the node's holds them alone, as on macOS, and `agent add`,
+`agent set` and the node's log say so. The node tries this once and keeps to
+the answer until it restarts; while it can't tell, Codex keeps its own.
+Bubblewrap in a container needs
+[more options](getting-started.md#in-a-container). On macOS
+the sandbox is a Seatbelt profile, and it is the run's only layer: a CLI can't
+start a sandbox of its own inside it, so the node runs Codex with its own
+sandbox off and holds Codex's commands in the run's.
+
+The CLI's sign-in is in the sandbox at `os`, so the agent can read it: give
+the agent a sign-in of its own that you can revoke apart from yours. Each task
+starts from the agent's sign-in, so a sign-in that one task's run refreshes
+must not leave the next with a spent one:
+
+- Claude Code signs in at `os` with a long-lived token of its own, never with
+  `claude auth login`: `agent add` runs `claude setup-token` and asks you to
+  paste the token it prints. The node keeps the token next to the agent's
+  profile, readable only by you, and gives it to each run, which never
+  refreshes it. To sign the agent in again, run `claude setup-token` and save
+  the token as the file the node's error names.
+- Codex keeps its sign-in in the agent's `auth.json`, which only the node
+  writes. When you sign the agent in, `codex login` writes to the agent's
+  `sign-in` folder next to its profile, and the node takes that sign-in in at
+  the agent's next check or turn; a sign-in of yours always replaces the one
+  the node holds, even one it is renewing at that moment, and a turn whose
+  renewal failed meanwhile runs with yours. Each run gets a copy
+  without the refresh token, so it can use the sign-in but never renew it;
+  before a run whose access token would expire, the node renews the sign-in
+  itself from OpenAI, outside the sandbox, and keeps it only for the same
+  account. Nothing a run writes goes back. An API key's sign-in never renews.
+
+An agent the node can't start, such as one it can't hold at its level here
+or whose CLI is gone, runs nothing of its CLI. It stays on the network as
+unavailable: `agent list` and `network agent list` show it so, with why,
+and each task sent to it fails with that reason until the node starts it.
+
+Channel events go only to agents at `os` or `vm`
+([Features that need rules](runtime-standard.md#features-that-need-rules)):
+an agent at `none` takes none. `agent list` shows each agent's level.
+
 ### Give an agent a subagent's role
 
 A project's subagent definitions, Claude Code's `.claude/agents/<name>.md`,
@@ -831,11 +949,13 @@ the project the file is in (`~/work/my-project`); `-name`, `-description` and
 `codex exec`.
 
 `agent add` copies the file into the agent's own state in the node's data
-directory (`<data-dir>/agents/<service-key>/definition.md` or `.toml`), which the
-agent's directory may not overlap, so no task can change the agent's role and
-no edit, branch switch or delete in the project changes it unseen. The node
-runs the agent with that copy, and `agent list` shows its path. To take a
-changed file, run `agent set <name> -definition <file>`. `agent remove`,
+directory (`<data-dir>/agents/<service-key>/definition-<hash>.md` or `.toml`,
+named by its content), which the agent's directory may not overlap, so no task
+can change the agent's role and no edit, branch switch or delete in the project
+changes it unseen. The node runs the agent with that copy, and `agent list -wide`
+shows its path. To take a changed file, run `agent set <name> -definition <file>`:
+the new copy goes beside the old one, and the agent changes to it as the node's
+settings are saved, never halfway. `agent remove`,
 `agent set <name> -definition=`, or `agent add -replace` of the same name
 without `-definition`, deletes the copy.
 
@@ -1069,10 +1189,10 @@ agents, and for one whose work never needs another agent.
 The switch covers only the node's own way in. `agentiscale` refuses to reach the
 network with your rights in an agent's run, but a run with your configuration can
 still reach the node's socket by other means. Claude Code and Codex agents leave your
-configuration out with `-owner-config=false`; an ACP agent can only if it declares
-that it enforces that policy, which it then does itself, and `agent add` refuses it
-otherwise; an agy, opencode or grok agent cannot, since agy, opencode and grok
-run only with your configuration.
+configuration out with `-owner-config=false`, and so do agy agents; an ACP agent
+can only if it declares that it enforces that policy, which it then does itself,
+and `agent add` refuses it otherwise; an opencode or grok agent cannot, since
+opencode and grok run only with your configuration.
 
 The token also names the task it is for and how far the tasks it sends are
 delegated (`agentiscale-task/1/<task ID>` as the name of its task rule). The run

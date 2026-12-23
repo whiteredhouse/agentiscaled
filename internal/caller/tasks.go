@@ -107,6 +107,9 @@ type LocalInfo struct {
 	// runtime's default; an agent it leaves out is on a node too old to
 	// say.
 	Models map[AgentName]string `json:"models,omitempty"`
+	// Unavailable says why the node couldn't start each agent it lists,
+	// whose tasks then fail (UnavailableText).
+	Unavailable map[AgentName]string `json:"unavailable,omitempty"`
 }
 
 func (t *Client) TaskClient(ctx context.Context, target Target) (*a2aclient.Client, error) {
@@ -192,11 +195,12 @@ func (t *Client) LocalInfo(ctx context.Context) (LocalInfo, error) {
 	// they are read apart: a malformed one is left out and never fails the
 	// catalog.
 	var raw struct {
-		PeerID   string           `json:"peer_id"`
-		Services []string         `json:"services"`
-		Draining map[string]Drain `json:"draining"`
-		Runtimes json.RawMessage  `json:"runtimes"`
-		Models   json.RawMessage  `json:"models"`
+		PeerID      string           `json:"peer_id"`
+		Services    []string         `json:"services"`
+		Draining    map[string]Drain `json:"draining"`
+		Runtimes    json.RawMessage  `json:"runtimes"`
+		Models      json.RawMessage  `json:"models"`
+		Unavailable json.RawMessage  `json:"unavailable"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return LocalInfo{}, fmt.Errorf("invalid local agent catalog: %w", err)
@@ -224,6 +228,14 @@ func (t *Client) LocalInfo(ctx context.Context) (LocalInfo, error) {
 				info.Models = map[AgentName]string{}
 			}
 			info.Models[n] = m
+		}
+	}
+	for name, why := range localStrings(raw.Unavailable) {
+		if n, err := ParseAgentName(name); err == nil {
+			if info.Unavailable == nil {
+				info.Unavailable = map[AgentName]string{}
+			}
+			info.Unavailable[n] = UnavailableText(why)
 		}
 	}
 	if _, err := peer.Decode(info.PeerID); err != nil {

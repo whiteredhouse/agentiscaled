@@ -11,6 +11,7 @@ import (
 	"os"
 
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -147,7 +148,7 @@ func TestAgentAddListRemove(t *testing.T) {
 	}
 	// Another name joins it on the same node, which keeps its identity.
 	second := t.TempDir()
-	secondArgs := []string{"add", "codex", "-y", "-name", "second", "-dir", second, "-command", command, "-owner-config=false"}
+	secondArgs := []string{"add", "codex", "-y", "-name", "second", "-dir", second, "-command", command, "-owner-config=false", "-isolation", "none"}
 	write(t, filepath.Join(def, "codex", "auth.json"), "{}")
 	secondProfile := agentProfileDir(def, "second")
 	if err := RunAgent(ctx, secondArgs, io.Discard); err == nil || !strings.Contains(err.Error(), secondProfile) {
@@ -226,6 +227,7 @@ esac
 		{"prompt for profile", []string{"-dir-instructions=true", "-dir-skills=false"}, []string{owner}, "n", agentPolicy{DirInstructions: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			acceptAnyIsolation(t)
 			dir, ownerProfile := t.TempDir(), t.TempDir()
 			t.Setenv("CODEX_HOME", ownerProfile)
 			key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
@@ -249,12 +251,14 @@ esac
 			if got := saved.Agents[0].policy(); got != tc.want {
 				t.Errorf("saved policy = %+v; want %+v", got, tc.want)
 			}
-			profile := filepath.Join(dir, "agents", "helper", "profile")
+			// The owner signs an os agent in beside its profile; the node
+			// takes the sign-in in at the agent's next turn (rule I2).
+			signIn := codexSignInDir(filepath.Join(dir, "agents", "helper", "profile"))
 			if tc.want.OwnerConfig {
-				profile = ownerProfile
+				signIn = ownerProfile
 			}
-			if _, err := os.Stat(filepath.Join(profile, "auth.json")); err != nil {
-				t.Errorf("expected Codex sign-in in %s: %v", profile, err)
+			if _, err := os.Stat(filepath.Join(signIn, "auth.json")); err != nil {
+				t.Errorf("expected Codex sign-in in %s: %v", signIn, err)
 			}
 		})
 	}
@@ -375,13 +379,47 @@ func TestAgentListColumns(t *testing.T) {
 		return strings.Split(strings.TrimSpace(out.String()), "\n")
 	}
 	lines := list()
-	if got := strings.Fields(lines[0]); !slices.Equal(got, []string{"NAME", "RUNTIME", "DIRECTORY", "MODEL", "STATUS"}) {
+	if got := strings.Fields(lines[0]); !slices.Equal(got, []string{"NAME", "RUNTIME", "DIRECTORY", "MODEL", "ISOLATION", "STATUS"}) {
 		t.Fatalf("header: %q", lines[0])
 	}
-	if got := strings.Fields(lines[1]); !slices.Equal(got, []string{"helper", "codex", "~/…/example-org/a-long-project-name", "(default)", "node", "not", "running"}) {
+	if got := strings.Fields(lines[1]); !slices.Equal(got, []string{"helper", "codex", "~/…/example-org/a-long-project-name", "(default)", "none", "node", "not", "running"}) {
 		t.Fatalf("row: %q", lines[1])
 	}
 	if got := strings.Fields(list("-wide")[1]); len(got) < 3 || got[2] != "~/src/github.com/example-org/a-long-project-name" {
 		t.Fatalf("wide row: %q", got)
+	}
+}
+
+// TestAgentAddSaysItRunsInOneLayer: adding a Codex agent at os where the
+// system refuses Codex a sandbox of its own says so, with why.
+func TestAgentAddSaysItRunsInOneLayer(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("only on Linux does Codex start a sandbox of its own inside the node's")
+	}
+	available, nests := sandboxAvailable, sandboxCanNest
+	t.Cleanup(func() { sandboxAvailable, sandboxCanNest = available, nests })
+	sandboxAvailable = func() error { return nil }
+	for _, canNest := range []bool{true, false} {
+		sandboxCanNest = func() bool { return canNest }
+		def := withDefaultDataDir(t)
+		mesh := newStandInMesh(t, "fine")
+		command := filepath.Join(t.TempDir(), "codex")
+		write(t, command, "#!/bin/sh\necho codex-cli-test\n")
+		if err := os.Chmod(command, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(def, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		pid := seedNode(t, def, mesh.srv.URL, mesh.key)
+		writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Clients: "none", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
+		var out bytes.Buffer
+		err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-owner-config=false"}, &out)
+		if err != nil {
+			t.Fatalf("add: %v\n%s", err, &out)
+		}
+		if said := strings.Contains(out.String(), "AppArmor rules let codex start no second one"); said == canNest {
+			t.Errorf("where Codex can start its own is %v: %s", canNest, &out)
+		}
 	}
 }

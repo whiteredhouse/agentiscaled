@@ -17,6 +17,11 @@ import (
 // conversation with the answer. Each run leaves agy conversations in the
 // owner's agy data and uses their quota.
 //
+// With AGENTISCALE_TEST_AGY_PROFILE, the agent's profile directory
+// (<data-dir>/agents/<key>/profile, signed in with the command agent add
+// prints), it runs without the owner's configuration instead, and its
+// conversations stay in that profile.
+//
 //	AGENTISCALE_TEST_AGY=$(command -v agy) go test ./internal/node -run TestAgyCallsTheNetwork -v
 func TestAgyCallsTheNetwork(t *testing.T) {
 	command := os.Getenv("AGENTISCALE_TEST_AGY")
@@ -31,11 +36,17 @@ func TestAgyCallsTheNetwork(t *testing.T) {
 	bridgeExecutable = func() (string, error) { return self, nil }
 	t.Cleanup(func() { bridgeExecutable = old })
 	t.Setenv("AGENTISCALED_TEST_BRIDGE", "1")
-	rt, err := newAgyRuntime(command, "", agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: true}, nil)
+	profile := os.Getenv("AGENTISCALE_TEST_AGY_PROFILE")
+	rt, err := newAgyRuntime(command, profile, agentPolicy{DirInstructions: true, DirSkills: true, OwnerConfig: profile == ""}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	agy := rt.(*agyRuntime)
+	if profile != "" {
+		// A run without the owner's configuration leaves the test's own
+		// variables out (agyEnv).
+		agy.testEnv = []string{"AGENTISCALED_TEST_BRIDGE=1"}
+	}
 
 	t.Run("network", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)

@@ -119,6 +119,15 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		if agent.Draining != nil {
 			state = terminalSafe(agent.Draining.State(now))
 		}
+		// An agent its node couldn't start fails each task: why comes
+		// first, then any drain.
+		if agent.Unavailable != "" {
+			why := "unavailable: " + terminalSafe(agent.Unavailable)
+			if agent.Draining != nil {
+				why += "; " + state
+			}
+			state = why
+		}
 		// Runtime is a plain word (ValidRuntime); a node too old to say
 		// shows "-".
 		runtime := agent.Runtime

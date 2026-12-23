@@ -259,6 +259,12 @@ func (t *turnNetwork) localAgents(ctx context.Context) (LocalInfo, error) {
 			}
 			info.Draining[row.Service] = *row.Draining
 		}
+		if row.Unavailable != "" {
+			if info.Unavailable == nil {
+				info.Unavailable = map[AgentName]string{}
+			}
+			info.Unavailable[row.Service] = row.Unavailable
+		}
 		if row.Runtime != "" {
 			if info.Runtimes == nil {
 				info.Runtimes = map[AgentName]string{}

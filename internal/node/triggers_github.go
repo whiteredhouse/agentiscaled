@@ -14,6 +14,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,16 +107,21 @@ func (t *triggerInbox) handle(ctx context.Context, ev inboxEvent) {
 		t.ack(ctx, ev)
 		return
 	}
+	if t.relayOnly && !(ev.GitHubReads && ev.GitHubPosts) {
+		// A node that takes GitHub events only through the control
+		// service never asks for a token, which would sit where its
+		// agents run.
+		log.Printf("triggers: %s: the control service does not read and post GitHub for this node, which takes GitHub events only that way; dropping the event", ev.Subject)
+		t.fail(ctx, ev, "relay_required")
+		t.ack(ctx, ev)
+		return
+	}
 	// What the event says is enough to drop it, whatever its agent does.
 	if code, why := data.skipReason(); code != "" {
 		t.skip(ctx, ev, code, why)
 		return
 	}
-	if _, ok := agentFor(ev, t.agents()); !ok {
-		// The control service sends an event only to the node that hosts
-		// its agent; one a reload took away, or drained, is left for later
-		// or to expire.
-		t.retry(ctx, ev, "its agent takes no events here now")
+	if !t.agentTakes(ctx, ev) {
 		return
 	}
 	if t.busyFor(ev) {
@@ -600,11 +606,32 @@ func (t *triggerInbox) fail(ctx context.Context, ev inboxEvent, code string) {
 	t.finish(ctx, ev, inboxOutcome{State: runFailed, Reason: code})
 }
 
+// agentTakes reports whether ev's agent takes it here now, and gives the
+// event back when it doesn't. The control service sends an event only to
+// the node that hosts its agent: one a reload took away, or drained, is
+// taken again later or expires. One whose agent takes other sources' events
+// but not ev's, such as after its runtime changed, waits without spending
+// an attempt, as the pull asks for every source the node reads: it can't
+// run here until the owner changes the agent back or the rule names
+// another, which takes the event back.
+func (t *triggerInbox) agentTakes(ctx context.Context, ev inboxEvent) bool {
+	agents := t.agents()
+	if _, ok := agentFor(ev, agents); ok {
+		return true
+	}
+	if slices.ContainsFunc(agents, func(a triggerAgent) bool { return ev.Agent != "" && a.ID == ev.Agent }) {
+		t.deferFor(ctx, ev, triggerRetryMax, fmt.Sprintf("its agent takes no %s events", ev.Source))
+		return false
+	}
+	t.retry(ctx, ev, "its agent takes no events here now")
+	return false
+}
+
 // agentFor picks the agent ev names, if the node hosts it and it takes
-// events.
+// events of ev's source.
 func agentFor(ev inboxEvent, agents []triggerAgent) (triggerAgent, bool) {
 	for _, a := range agents {
-		if ev.Agent != "" && a.ID == ev.Agent {
+		if ev.Agent != "" && a.ID == ev.Agent && slices.Contains(a.Sources, ev.Source) {
 			return a, true
 		}
 	}

@@ -1,0 +1,14 @@
+# Lets the agentiscale node, and what it starts, make the user namespaces its
+# sandbox runs agents in, where AppArmor refuses them to programs without a
+# profile (Ubuntu 23.10 and later). It limits nothing. It is for the node and
+# not for bubblewrap, so that other programs gain nothing by it and it can't
+# clash with a profile the system has for bubblewrap, as Ubuntu 26.04 does:
+# with two for one program, AppArmor may apply neither. A container takes it by
+# its name (docs/getting-started.md, "In a container").
+abi <abi/4.0>,
+include <tunables/global>
+
+profile agentiscaled /usr/bin/agentiscaled flags=(unconfined) {
+  userns,
+  include if exists <local/agentiscaled>
+}
