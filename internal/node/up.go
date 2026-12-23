@@ -412,7 +412,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	var skill *skillStep
 	noSkill := saved.NoSkill
 	if opts.skill {
-		skill = &skillStep{targets: skillTargets()}
+		skill = newSkillStep(*clients)
 		switch {
 		case set["skill"]:
 			// -skill=false is for this run only; -skill also
@@ -422,7 +422,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 				noSkill = false
 			}
 		case ask != nil && !noSkill && len(skill.missing()) > 0:
-			if skill.install, err = ask.offerSkill(skill.missing()); err != nil {
+			if skill.install, err = skill.offer(ask); err != nil {
 				return err
 			}
 			noSkill = !skill.install
