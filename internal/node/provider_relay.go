@@ -375,13 +375,9 @@ func relayLabel(agent caller.AgentName, task string) string {
 }
 
 // newRelayTransport is the node's own way to a model provider: over TLS it
-// checks, through the proxy the node's environment names for the provider,
-// if any (nodeProxy).
-func newRelayTransport() (*http.Transport, error) {
-	proxyFor, name, err := nodeProxy()
-	if err != nil {
-		return nil, fmt.Errorf("the provider relay: %w", err)
-	}
+// checks, through the proxy proxyFor gives for the provider, if any, which
+// the node's environment names in name (nodeProxy).
+func newRelayTransport(proxyFor func(*url.URL) (*url.URL, error), name string) *http.Transport {
 	return &http.Transport{
 		Proxy: func(req *http.Request) (*url.URL, error) {
 			u, err := proxyFor(req.URL)
@@ -398,5 +394,5 @@ func newRelayTransport() (*http.Transport, error) {
 		// A connection that died without a word fails its request rather
 		// than hold it until the turn's deadline.
 		HTTP2: &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second},
-	}, nil
+	}
 }

@@ -34,11 +34,7 @@ func relayTo(t testing.TB, h http.Handler) func() (*http.Transport, error) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	return func() (*http.Transport, error) {
-		tr, err := newRelayTransport()
-		if err != nil {
-			return nil, err
-		}
-		tr.Proxy = nil
+		tr := newRelayTransport(func(*url.URL) (*url.URL, error) { return nil, nil }, "")
 		tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
 		}
@@ -629,16 +625,16 @@ func TestRelayNeedsASignIn(t *testing.T) {
 }
 
 // TestRelayGoesThroughTheNodesProxy: the relay takes the proxy the node's
-// environment names for the provider, honours its exemptions, checks the
-// provider's certificate, and refuses a proxy setting it can't read without
-// showing it.
+// environment named for the provider as its egress started, honours its
+// exemptions, checks the provider's certificate, and refuses a proxy setting
+// it can't read without showing it.
 func TestRelayGoesThroughTheNodesProxy(t *testing.T) {
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(k, "")
 	}
-	proxyOf := func(host string) string {
+	proxyOf := func(egress *nodeEgress, host string) string {
 		t.Helper()
-		tr, err := newRelayTransport()
+		tr, err := egress.relayTransport()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -654,16 +650,21 @@ func TestRelayGoesThroughTheNodesProxy(t *testing.T) {
 		}
 		return u.Host
 	}
-	if got := proxyOf("api.openai.com"); got != "" {
+	without := testEgress(t)
+	if got := proxyOf(without, "api.openai.com"); got != "" {
 		t.Errorf("a proxy with none set: %s", got)
 	}
 	t.Setenv("https_proxy", "proxy.example:3128")
 	t.Setenv("no_proxy", "chatgpt.com")
-	if a, b := proxyOf("api.openai.com"), proxyOf("chatgpt.com"); a != "proxy.example:3128" || b != "" {
+	with := testEgress(t)
+	if a, b := proxyOf(with, "api.openai.com"), proxyOf(with, "chatgpt.com"); a != "proxy.example:3128" || b != "" {
 		t.Errorf("proxies %q and %q", a, b)
 	}
+	if got := proxyOf(without, "api.openai.com"); got != "" {
+		t.Errorf("the relay took a proxy set after the node started: %s", got)
+	}
 	t.Setenv("https_proxy", "http://user:"+relaySecret+"@[bad")
-	if _, err := newRelayTransport(); err == nil || strings.Contains(err.Error(), relaySecret) || !strings.Contains(err.Error(), "https_proxy") {
+	if _, err := testEgress(t).relayTransport(); err == nil || strings.Contains(err.Error(), relaySecret) || !strings.Contains(err.Error(), "https_proxy") {
 		t.Errorf("a bad proxy: %v", err)
 	}
 
@@ -671,7 +672,6 @@ func TestRelayGoesThroughTheNodesProxy(t *testing.T) {
 	rt := newRelayTest(t, func(http.ResponseWriter, *http.Request) { t.Error("the relay trusted anyone's certificate") })
 	to := rt.to
 	rt.to = func() (*http.Transport, error) {
-		t.Setenv("https_proxy", "")
 		tr, err := to()
 		tr.TLSClientConfig = &tls.Config{ServerName: "example.com"}
 		return tr, err

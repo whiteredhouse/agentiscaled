@@ -350,7 +350,7 @@ type agentIsolation struct {
 	// network through.
 	egress *nodeEgress
 	// relayTransport is the runs' relays' way to the model provider
-	// (newRelayTransport); tests point it at a stand-in.
+	// (nodeEgress.relayTransport); tests point it at a stand-in.
 	relayTransport func() (*http.Transport, error)
 	// oneLayer logs oneLayerNote, before the first run it is true of.
 	oneLayer sync.Once
@@ -427,7 +427,7 @@ func newAgentIsolation(a agentConfig, dataDir string, egress *nodeEgress) *agent
 		egress:   egress,
 		states:   map[a2a.TaskID]string{},
 
-		relayTransport: newRelayTransport,
+		relayTransport: egress.relayTransport,
 	}
 	return iso
 }
@@ -688,7 +688,12 @@ type nodeEgress struct {
 	started bool
 	closed  bool
 	p       *meshnet.EgressProxy
-	err     error
+	// relayProxy is the proxy the environment named for a URL as the
+	// node's egress started, which its runs' relays go through, and
+	// relayProxyName the variable it was in.
+	relayProxy     func(*url.URL) (*url.URL, error)
+	relayProxyName string
+	err            error
 }
 
 // errEgressStopped refuses a run once its node has stopped its agents.
@@ -712,9 +717,21 @@ func (e *nodeEgress) proxy() (*meshnet.EgressProxy, error) {
 	}
 	if !e.started {
 		e.started = true
-		e.p, e.err = e.start()
+		if e.relayProxy, e.relayProxyName, e.err = nodeProxy(); e.err == nil {
+			e.p, e.err = e.start()
+		}
 	}
 	return e.p, e.err
+}
+
+// relayTransport is the way of one run's relay to the model provider
+// (newRelayTransport), through the proxy the environment named when the
+// node's egress started: a later change of it holds for neither.
+func (e *nodeEgress) relayTransport() (*http.Transport, error) {
+	if _, err := e.proxy(); err != nil {
+		return nil, err
+	}
+	return newRelayTransport(e.relayProxy, e.relayProxyName), nil
 }
 
 // close revokes every run's egress session and waits, up to ctx, until each
@@ -763,7 +780,7 @@ func startSandboxEgress() (*meshnet.EgressProxy, error) {
 func sandboxEgressUpstream(hosts []string) (upstream *url.URL, name string, err error) {
 	proxyFor, name, err := nodeProxy()
 	if err != nil {
-		return nil, name, fmt.Errorf("sandbox egress: %w", err)
+		return nil, name, err
 	}
 	var exempt []string
 	for _, h := range hosts {
@@ -799,7 +816,7 @@ func nodeProxy() (proxyFor func(*url.URL) (*url.URL, error), name string, err er
 		}
 		u, err := url.Parse(v)
 		if err != nil || u.Host == "" {
-			return nil, name, fmt.Errorf("%s is not a proxy URL: set it to http://host:port", name)
+			return nil, name, fmt.Errorf("sandbox egress: %s is not a proxy URL: set it to http://host:port", name)
 		}
 	}
 	return httpproxy.FromEnvironment().ProxyFunc(), name, nil
