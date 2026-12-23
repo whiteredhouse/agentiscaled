@@ -496,6 +496,32 @@ func TestRelayStreams(t *testing.T) {
 	}
 }
 
+// TestRelayAnswersBeforeTheRequestEnds: a provider that answers before it has
+// the whole request still gets the rest of it, and the run its whole answer.
+func TestRelayAnswersBeforeTheRequestEnds(t *testing.T) {
+	rt := newRelayTest(t, func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		io.Copy(w, r.Body)
+	})
+	rt.signIn(relayKey(""))
+	run := rt.run(t.Context())
+	body, rest := io.Pipe()
+	req, _ := http.NewRequest(http.MethodPost, "http://"+run.relay.addrs[0]+"/v1/responses", body)
+	req.Header.Set("Authorization", "Bearer "+run.bearer)
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	go func() {
+		io.WriteString(rest, "the rest")
+		rest.Close()
+	}()
+	if b, err := io.ReadAll(resp.Body); err != nil || string(b) != "the rest" {
+		t.Errorf("answered %q, %v", b, err)
+	}
+}
+
 // TestRelayUsesTheCurrentSignIn (rules I2, I6): a request goes with the
 // sign-in as it is when it is made, so a renewal, and the same user signing in
 // again, hold at once, for every run.

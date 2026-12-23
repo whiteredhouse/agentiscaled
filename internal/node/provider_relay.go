@@ -343,6 +343,10 @@ func (r *providerRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		to.Host = r.backend.host
 		sent = append(sent, r.backend.header)
 	}
+	// The provider may start to answer before it has the whole request, whose
+	// rest must still reach it; without this the server drops the rest. An
+	// HTTP/1 connection, the only kind here, can always do it.
+	_ = http.NewResponseController(w).EnableFullDuplex()
 	(&httputil.ReverseProxy{
 		Transport: r.transport,
 		// Each part of a streamed answer as it comes.
