@@ -58,7 +58,11 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	if svc := newService(dir); svc != nil {
+	svc, err := newService(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if svc != nil {
 		// Removed, not only stopped: a service left installed would start
 		// a node with no identity at the next login. So could a service
 		// file that nothing reads now.

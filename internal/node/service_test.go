@@ -32,7 +32,7 @@ func (f *fakeLaunchd) run(_ context.Context, name string, args ...string) ([]byt
 			return []byte("state = not running\n"), nil
 		}
 		if !f.loaded {
-			return nil, errors.New("exit status 113")
+			return []byte("Could not find service"), errors.New("exit status 113")
 		}
 		return []byte("state = running\n"), nil
 	case "bootstrap":

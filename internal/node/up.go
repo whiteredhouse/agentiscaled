@@ -391,7 +391,15 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	// with a background service installed, joins as before, after the
 	// wizard, once its service is stopped.
 	var joined *joinedNode
-	if svc := newService(c.dataDir); (svc == nil || !svc.installed()) && !hasIdentity(c.dataDir) {
+	svc, err := newService(ctx, c.dataDir)
+	if err != nil {
+		if !*noService {
+			return err
+		}
+		// The owner runs the node; it does not start while a service does.
+		fmt.Fprintf(out, "Note: %v\n", err)
+	}
+	if (svc == nil || !svc.installed()) && !hasIdentity(c.dataDir) {
 		j, err := ensureJoined(ctx, &c, auth, out)
 		if err != nil {
 			return err
@@ -480,7 +488,11 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		Foreground:     *noService,
 		NoSkill:        noSkill,
 	}
-	by := &withUp{serviceChange: serviceChange{dataDir: c.dataDir, out: out, svc: newService(c.dataDir)}, ctx: ctx, foreground: *noService, haveSaved: haveSaved}
+	// Asked again, since the questions may have taken a while.
+	if svc, err = newService(ctx, c.dataDir); err != nil && !*noService {
+		return err
+	}
+	by := &withUp{serviceChange: serviceChange{dataDir: c.dataDir, out: out, svc: svc}, ctx: ctx, foreground: *noService, haveSaved: haveSaved}
 	// The node joins once its service, which holds its store, is stopped.
 	by.join = func() (joinedNode, error) {
 		if joined != nil {
@@ -499,9 +511,8 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	}
 	// The change is made: what fails from here on, such as Ctrl-C while
 	// connecting a client, leaves the node as it is.
-	svc := by.svc
 	if *noService || svc == nil {
-		if svc == nil {
+		if !*noService {
 			fmt.Fprintln(out, "No background service on this system; run the node yourself:")
 		} else {
 			fmt.Fprintln(out, "Run the node with:")
@@ -541,13 +552,13 @@ func checkCurrentNodeThere(dataDir string) error {
 }
 
 // nodeThere tells whether dataDir holds a node: saved settings, an
-// identity or a background service.
+// identity or a background service, or one that can't be ruled out.
 func nodeThere(dataDir string) bool {
 	if exists(filepath.Join(dataDir, settingsFile)) || hasIdentity(dataDir) {
 		return true
 	}
-	svc := newService(dataDir)
-	return svc != nil && svc.installed()
+	svc, err := newService(context.Background(), dataDir)
+	return err != nil || svc != nil && svc.installed()
 }
 
 // currentChoice is whether `up` makes its node the current one, decided
@@ -670,7 +681,10 @@ func (u *withUp) prepare(c *settingsChange) error {
 		return err
 	}
 	if u.svc != nil {
-		_, running := u.svc.state(context.Background())
+		_, running, err := u.svc.state(u.ctx)
+		if err != nil {
+			return err
+		}
 		u.running = running && u.haveSaved
 		// An installed service is stopped also between the system's
 		// attempts to start it.
@@ -1092,7 +1106,10 @@ func RunDown(args []string, out io.Writer) error {
 	if !dataDirGiven(fs) {
 		noteCurrentNode(out, dir)
 	}
-	svc := newService(dir)
+	svc, err := newService(context.Background(), dir)
+	if err != nil {
+		return err
+	}
 	if svc == nil {
 		return errors.New("no background service on this system")
 	}
@@ -1193,8 +1210,14 @@ func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
 		fmt.Fprintf(out, "Agent:    %s (%s) in %s\n", name, a.Runtime, a.Dir)
 	}
 	fmt.Fprintf(out, "HTTP API: %s\n", httpAPIStatus(dir, s.BindAddr, nodeListening(dir)))
-	if svc := newService(dir); svc != nil {
-		state, serviceRuns := svc.state(context.Background())
+	svc, err := newService(context.Background(), dir)
+	if err != nil {
+		fmt.Fprintf(out, "Service:  unknown (%v)\n", err)
+	} else if svc != nil {
+		state, serviceRuns, err := svc.state(context.Background())
+		if err != nil {
+			state += fmt.Sprintf(" (%v)", err)
+		}
 		fmt.Fprintf(out, "Service:  %s, %s\n", svc.name(), state)
 		return serviceRuns
 	}

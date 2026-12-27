@@ -43,9 +43,9 @@ type service interface {
 	// installed says whether the service is installed.
 	installed() bool
 	// state says whether the service is installed and running, and
-	// running whether its process runs now. ctx ends the question to the
-	// service manager.
-	state(ctx context.Context) (desc string, running bool)
+	// running whether its process runs now. It fails when the service
+	// manager does not say. ctx ends the question to it.
+	state(ctx context.Context) (desc string, running bool, err error)
 	// hint is advice to print after start, if any.
 	hint() string
 }
@@ -62,25 +62,40 @@ var commandRunner = func(ctx context.Context, name string, args ...string) ([]by
 }
 
 // newService returns the background service for a node's data directory on
-// this system (findService), or nil where agentiscaled has none.
-func newService(dataDir string) service {
+// this system, or nil where agentiscaled has none. It fails when the service
+// manager does not say which services there are: then the node may have one.
+func newService(ctx context.Context, dataDir string) (svc service, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil
+		// Without HOME it is the account's. A container's user may have none.
+		u, uerr := user.Current()
+		switch {
+		case uerr == nil && u.HomeDir != "":
+			home = u.HomeDir
+		case goruntime.GOOS == "linux" && !systemdBooted():
+			return nil, nil
+		default:
+			return nil, err
+		}
 	}
+	ctx, cancel := context.WithTimeout(ctx, serviceFindWait)
+	defer cancel()
 	switch goruntime.GOOS {
 	case "darwin":
-		return findLaunchdService(dataDir, home)
+		svc, err = findLaunchdService(ctx, dataDir, home)
 	case "linux":
-		return findSystemdService(dataDir, home)
+		svc, err = findSystemdService(ctx, dataDir, home)
 	}
-	return nil
+	if err != nil {
+		return nil, fmt.Errorf("cannot tell which background service is this node's: %w", err)
+	}
+	return svc, nil
 }
 
 // serviceSuffix tells apart the services of several nodes on one machine,
 // each with its own data directory, when they are installed: the node in
 // nodestate.HomeConfigDir has none. An installed service keeps its name,
-// which another version may have made otherwise (findService).
+// which another version may have made otherwise (chooseService).
 func serviceSuffix(dataDir string) string {
 	dir := realAbs(dataDir)
 	if dir == realAbs(nodestate.HomeConfigDir()) {
@@ -94,18 +109,15 @@ func hashSuffix(dir string) string {
 	return "-" + hex.EncodeToString(sum[:4])
 }
 
-// freeSuffix is serviceSuffix, unless a service of that name runs another
-// node: then it is the next suffix that no other node's service has. An
-// older version gave the plain name to the default node of a shell with an
-// XDG_CONFIG_HOME of its own.
-func freeSuffix(dataDir string, others func(suffix string) (bool, error)) (string, error) {
+// freeSuffix is serviceSuffix, unless a service has that name: then it is
+// the next suffix that is not taken. An older version gave the plain name to
+// the default node of a shell with an XDG_CONFIG_HOME of its own.
+func freeSuffix(dataDir string, taken func(suffix string) bool) string {
 	suffix, dir := serviceSuffix(dataDir), realAbs(dataDir)
-	for n := 0; ; n++ {
-		if taken, err := others(suffix); err != nil || !taken {
-			return suffix, err
-		}
+	for n := 0; taken(suffix); n++ {
 		suffix = hashSuffix(dir + strings.Repeat("/", n))
 	}
+	return suffix
 }
 
 func serviceLabel(dataDir string) string { return labelOf(serviceSuffix(dataDir)) }
@@ -152,7 +164,7 @@ func (s *launchdService) start(spec serviceSpec) error {
 		if err == nil {
 			return nil
 		}
-		if s.loaded() || time.Now().After(deadline) {
+		if job, _ := s.job(context.Background()); job.loaded || time.Now().After(deadline) {
 			return fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(string(out)))
 		}
 		time.Sleep(launchdWait.poll)
@@ -167,63 +179,80 @@ func (s *launchdService) stop() error {
 	// bootout fails when the agent is not loaded, which is fine.
 	_, _ = commandRunner(context.Background(), "launchctl", "bootout", s.target())
 	deadline := time.Now().Add(launchdWait.unload)
-	for s.loaded() {
+	for {
+		job, err := s.job(context.Background())
+		if err == nil && !job.loaded {
+			return nil
+		}
 		if time.Now().After(deadline) {
+			if err != nil {
+				return err
+			}
 			return fmt.Errorf("%s is still loaded %s after launchctl bootout", s.name(), launchdWait.unload)
 		}
 		time.Sleep(launchdWait.poll)
 	}
-	return nil
 }
 
-// loaded says whether launchd knows the job, running or not.
-func (s *launchdService) loaded() bool {
-	_, err := commandRunner(context.Background(), "launchctl", "print", s.target())
-	return err == nil
+// launchdJob is what launchd says of a label.
+type launchdJob struct {
+	loaded bool   // launchd has the job, running or not
+	file   string // the file it has it from, if it says so
+	state  string
+}
+
+// job asks launchd for the agent's job.
+func (s *launchdService) job(ctx context.Context) (launchdJob, error) {
+	out, err := commandRunner(ctx, "launchctl", "print", s.target())
+	if err != nil {
+		// It has no such job, or no GUI session of this user to have it in.
+		for _, no := range []string{"Could not find service", "Could not find domain", "Domain does not support specified action"} {
+			if strings.Contains(string(out), no) {
+				return launchdJob{}, nil
+			}
+		}
+		return launchdJob{}, fmt.Errorf("launchctl print %s: %v: %s", s.target(), err, strings.TrimSpace(string(out)))
+	}
+	job := launchdJob{loaded: true}
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "path = "); ok && job.file == "" && filepath.IsAbs(v) {
+			job.file = v
+		}
+		if v, ok := strings.CutPrefix(line, "state = "); ok && job.state == "" {
+			job.state = v
+		}
+	}
+	return job, nil
 }
 
 func (s *launchdService) remove() error {
-	_ = s.stop()
+	if err := s.stop(); err != nil {
+		return err
+	}
 	if err := os.Remove(s.plistPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
 }
 
-func (s *launchdService) state(ctx context.Context) (string, bool) {
-	if _, err := os.Stat(s.plistPath()); err != nil {
-		return "not installed", false
+func (s *launchdService) state(ctx context.Context) (string, bool, error) {
+	if !s.installed() {
+		return "not installed", false, nil
 	}
-	out, err := commandRunner(ctx, "launchctl", "print", s.target())
-	if err != nil {
-		return "installed, not loaded", false
+	job, err := s.job(ctx)
+	switch {
+	case err != nil:
+		return "installed, state unknown", false, err
+	case !job.loaded:
+		return "installed, not loaded", false, nil
+	case job.state == "":
+		return "installed", false, nil
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "state = "); ok {
-			return "installed, " + v, v == "running"
-		}
-	}
-	return "installed", false
+	return "installed, " + job.state, job.state == "running", nil
 }
 
-func (s *launchdService) file() string { return s.plistPath() }
-
-// loadedFile is the file that launchd has for the agent's label, or "" when
-// it has none.
-func (s *launchdService) loadedFile() (string, error) {
-	out, _ := commandRunner(context.Background(), "launchctl", "print", s.target())
-	for _, line := range strings.Split(string(out), "\n") {
-		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "path = "); ok && filepath.IsAbs(v) {
-			return v, nil
-		}
-	}
-	return "", nil
-}
-
-func (s *launchdService) installed() bool {
-	_, err := os.Stat(s.plistPath())
-	return err == nil
-}
+func (s *launchdService) installed() bool { return exists(s.plistPath()) }
 
 func (s *launchdService) hint() string { return "" }
 
@@ -274,6 +303,7 @@ type systemdService struct {
 	unit string
 	home string
 	dir  string // empty is ~/.config/systemd/user
+	path string // the unit's file, when systemd has it from elsewhere
 }
 
 // managerUnitDir is the directory where the user's service manager looks
@@ -281,19 +311,20 @@ type systemdService struct {
 // manager itself runs with another XDG_CONFIG_HOME, and then only there. It
 // is the manager's that counts, not this process's, so that systemd loads
 // the unit, and every command finds the same one.
-func managerUnitDir(home string) (string, error) {
+func managerUnitDir(ctx context.Context, home string) (string, error) {
 	dir := filepath.Join(home, ".config", "systemd", "user")
-	ctx, cancel := context.WithTimeout(context.Background(), serviceStateWait)
-	defer cancel()
-	out, err := commandRunner(ctx, "systemctl", "--user", "show", "--property=UnitPath", "--value")
+	out, err := askSystemctl(ctx, "show", "--property=UnitPath", "--value")
 	if err != nil {
-		return dir, fmt.Errorf("systemctl --user show: %v: %s", err, strings.TrimSpace(string(out)))
+		return dir, err
 	}
 	// The first is the directory for what systemctl itself changes, next to
 	// the one for the owner's units.
-	managers, _, ok := strings.Cut(strings.TrimSpace(string(out)), "/systemd/user.control")
-	if !ok || !filepath.IsAbs(managers) {
-		return dir, nil
+	managers, _, ok := strings.Cut(strings.TrimSpace(out), "/systemd/user.control")
+	if !strings.Contains(out, "/systemd/user") || ok && !filepath.IsAbs(managers) {
+		return dir, fmt.Errorf("systemctl --user show: unknown unit path %q", strings.TrimSpace(out))
+	}
+	if !ok {
+		return dir, nil // systemd before 235 does not say
 	}
 	// A process with a HOME of its own still means its own ~/.config, when
 	// the manager only has the default one.
@@ -306,6 +337,9 @@ func managerUnitDir(home string) (string, error) {
 func (s *systemdService) name() string { return "systemd user unit " + s.unit }
 
 func (s *systemdService) unitPath() string {
+	if s.path != "" {
+		return s.path
+	}
 	if s.dir != "" {
 		return filepath.Join(s.dir, s.unit)
 	}
@@ -336,27 +370,8 @@ func (s *systemdService) start(spec serviceSpec) error {
 	return s.systemctl("restart", s.unit)
 }
 
-func (s *systemdService) file() string { return s.unitPath() }
-
-// loadedFile is the file that the service manager has for the unit's name,
-// or "" when it has none. The name alone does not say which node a unit
-// runs: the manager may have another file by it than the one at hand.
-func (s *systemdService) loadedFile() (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), serviceStateWait)
-	defer cancel()
-	out, err := commandRunner(ctx, "systemctl", "--user", "show", "--property=FragmentPath", "--value", s.unit)
-	if err != nil {
-		return "", fmt.Errorf("systemctl --user show %s: %v: %s", s.unit, err, strings.TrimSpace(string(out)))
-	}
-	path := strings.TrimSpace(string(out))
-	if !filepath.IsAbs(path) {
-		return "", nil
-	}
-	return path, nil
-}
-
 func (s *systemdService) stop() error {
-	if _, err := os.Stat(s.unitPath()); err != nil {
+	if !s.installed() {
 		return nil
 	}
 	// Stopping a unit that is not running succeeds.
@@ -364,7 +379,7 @@ func (s *systemdService) stop() error {
 }
 
 func (s *systemdService) remove() error {
-	if _, err := os.Stat(s.unitPath()); err != nil {
+	if !s.installed() {
 		return nil
 	}
 	if err := s.systemctl("disable", "--now", s.unit); err != nil {
@@ -376,19 +391,21 @@ func (s *systemdService) remove() error {
 	return s.systemctl("daemon-reload")
 }
 
-func (s *systemdService) state(ctx context.Context) (string, bool) {
-	if _, err := os.Stat(s.unitPath()); err != nil {
-		return "not installed", false
+func (s *systemdService) state(ctx context.Context) (string, bool, error) {
+	if !s.installed() {
+		return "not installed", false, nil
 	}
-	out, _ := commandRunner(ctx, "systemctl", "--user", "is-active", s.unit)
-	v := strings.TrimSpace(string(out))
-	return "installed, " + v, v == "active"
+	// It fails too for a unit that is not active, and then says so.
+	out, err := commandRunner(ctx, "systemctl", "--user", "is-active", s.unit)
+	switch v := strings.TrimSpace(string(out)); v {
+	case "active", "reloading", "refreshing", "inactive", "failed", "activating", "deactivating", "maintenance", "unknown":
+		return "installed, " + v, v == "active", nil
+	default:
+		return "installed, state unknown", false, fmt.Errorf("systemctl --user is-active %s: %v: %s", s.unit, err, v)
+	}
 }
 
-func (s *systemdService) installed() bool {
-	_, err := os.Stat(s.unitPath())
-	return err == nil
-}
+func (s *systemdService) installed() bool { return exists(s.unitPath()) }
 
 // hint tells the owner of a server how to keep the node running after they
 // log out: systemd stops a user's units then unless lingering is on.
