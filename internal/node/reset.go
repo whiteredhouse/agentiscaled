@@ -64,18 +64,15 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if svc != nil {
 		// Removed, not only stopped: a service left installed would start
-		// a node with no identity at the next login. So could a service
-		// file that nothing reads now.
+		// a node with no identity at the next login.
 		installed := svc.installed()
 		if err := svc.remove(); err != nil {
 			return err
 		}
 		if installed {
 			fmt.Fprintf(out, "Stopped and removed %s.\n", svc.name())
-			if note := serviceNote(svc); note != "" {
-				fmt.Fprintf(out, "Note: %s\n", note)
-			}
 		}
+		printServiceNotes(out, svc)
 	}
 	aside, err := moveIdentityAside(dir)
 	if err != nil {
@@ -116,16 +113,20 @@ func rejoinSteps(dir string, savedSettings bool) string {
 func storeHeld(err error) bool { return err != nil && strings.Contains(err.Error(), "file lock") }
 
 // nodeRuns says whether a node runs from dataDir, however it was started. One
-// that is stopping has the 5 seconds that the store waits for its lock.
-func nodeRuns(dataDir string) bool {
+// that is stopping has the 5 seconds that the store waits for its lock. It
+// fails when the store does not tell.
+func nodeRuns(dataDir string) (bool, error) {
 	if !exists(filepath.Join(dataDir, meshnode.StoreFile)) {
-		return false
+		return false, nil
 	}
 	store, err := meshnode.NewStore(dataDir)
-	if err == nil {
-		store.Close()
+	switch {
+	case storeHeld(err):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("cannot tell whether the node in %s runs: open store: %w", dataDir, err)
 	}
-	return storeHeld(err)
+	return false, store.Close()
 }
 
 // moveIdentityAside renames the node's store, which holds only its key and

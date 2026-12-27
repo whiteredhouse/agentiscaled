@@ -110,9 +110,6 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if !dataDirGiven(fs) {
-		noteCurrentNode(out, nodeDir)
-	}
 	saved, err := loadSettings(nodeDir)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && saved.PeerID == "") {
 		return notJoinedError(nodeDir)
@@ -327,9 +324,6 @@ func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	dir, err := filepath.Abs(*dataDir)
 	if err != nil {
 		return err
-	}
-	if !dataDirGiven(fs) {
-		noteCurrentNode(out, dir)
 	}
 	unlock, err := lockSettings(ctx, dir, out, false)
 	if err != nil {
@@ -662,9 +656,6 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 	dir, err := filepath.Abs(*dataDir)
 	if err != nil {
 		return err
-	}
-	if !dataDirGiven(fs) {
-		noteCurrentNode(out, dir)
 	}
 	// The agent is found, and its drain written, under the settings lock,
 	// so that no change of the agents, such as a reload that lifts the

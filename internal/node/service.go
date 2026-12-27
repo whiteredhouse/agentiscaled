@@ -63,8 +63,9 @@ var commandRunner = func(ctx context.Context, name string, args ...string) ([]by
 }
 
 // newService returns the background service for a node's data directory on
-// this system, or nil where agentiscaled has none. It fails when the service
-// manager does not say which services there are: then the node may have one.
+// this system, installed or still to be, or nil where agentiscaled has none.
+// It fails when services are in conflict, or the service manager does not
+// say which there are: then the node may have one.
 func newService(ctx context.Context, dataDir string) (svc service, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -86,6 +87,9 @@ func newService(ctx context.Context, dataDir string) (svc service, err error) {
 		svc, err = findLaunchdService(ctx, dataDir, home)
 	case "linux":
 		svc, err = findSystemdService(ctx, dataDir, home)
+	}
+	if conflict := (*conflictError)(nil); errors.As(err, &conflict) {
+		return nil, err
 	}
 	if err != nil {
 		return nil, fmt.Errorf("cannot tell which background service is this node's: %w", err)

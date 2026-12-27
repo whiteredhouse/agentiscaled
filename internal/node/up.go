@@ -507,6 +507,8 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	change := settingsChange{dataDir: c.dataDir, before: saved, restore: restore, after: after,
 		warn: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
 	if err := change.apply(by); err != nil {
+		// One that waits for the node's store has it once the service stops.
+		printServiceNotes(out, svc)
 		return err
 	}
 	// The change is made: what fails from here on, such as Ctrl-C while
@@ -528,6 +530,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	if hint := svc.hint(); hint != "" {
 		fmt.Fprintln(out, hint)
 	}
+	printServiceNotes(out, svc)
 	if err := waitReady(ctx, c.dataDir, 30*time.Second); err != nil {
 		fmt.Fprintf(out, "The node has not connected to the mesh yet (%v). See 'agentiscaled status' and %s.\n", err, filepath.Join(c.dataDir, logFile))
 	} else {
@@ -1117,26 +1120,31 @@ func RunDown(args []string, out io.Writer) error {
 	if err := svc.remove(); err != nil {
 		return err
 	}
-	// What was found and stopped may not be all that starts the node.
-	if nodeRuns(dir) {
-		err := fmt.Errorf("the node in %s still runs. Stop its 'agentiscaled run' process, or what starts that", dir)
+	// The service may not have been all that starts the node.
+	runs, err := nodeRuns(dir)
+	if runs {
+		err = fmt.Errorf("the node in %s still runs: stop its 'agentiscaled run' process, or what starts that", dir)
+	}
+	if err != nil {
+		printServiceNotes(out, svc)
 		if installed {
-			err = fmt.Errorf("stopped %s, but %w", svc.name(), err)
+			return fmt.Errorf("stopped %s, but %w", svc.name(), err)
 		}
-		if note := serviceNote(svc); note != "" {
-			err = fmt.Errorf("%w. Note: %s", err, note)
-		}
-		return err
+		return fmt.Errorf("no background service is installed for this node, but %w", err)
 	}
-	if !installed {
+	if installed {
+		fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", svc.name(), quoteCommand(upCommand(dir)))
+	} else {
 		fmt.Fprintf(out, "The node in %s has no background service installed; %s installs it.\n", dir, quoteCommand(upCommand(dir)))
-		return nil
 	}
-	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", svc.name(), quoteCommand(upCommand(dir)))
-	if note := serviceNote(svc); note != "" {
+	printServiceNotes(out, svc)
+	return nil
+}
+
+func printServiceNotes(out io.Writer, svc service) {
+	for _, note := range serviceNotes(svc) {
 		fmt.Fprintf(out, "Note: %s\n", note)
 	}
-	return nil
 }
 
 // RunStatus is `agentiscaled status`.
@@ -1226,13 +1234,14 @@ func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
 	fmt.Fprintf(out, "HTTP API: %s\n", httpAPIStatus(dir, s.BindAddr, nodeListening(dir)))
 	svc, err := newService(context.Background(), dir)
 	if err != nil {
-		fmt.Fprintf(out, "Service:  unknown (%v)\n", err)
+		fmt.Fprintf(out, "Service:  %v\n", err)
 	} else if svc != nil {
 		state, serviceRuns, err := svc.state(context.Background())
 		if err != nil {
 			state += fmt.Sprintf(" (%v)", err)
 		}
 		fmt.Fprintf(out, "Service:  %s, %s\n", svc.name(), state)
+		printServiceNotes(out, svc)
 		return serviceRuns
 	}
 	return false
