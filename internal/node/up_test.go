@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -297,7 +298,8 @@ func TestSystemdService(t *testing.T) {
 		if name == "loginctl" {
 			return []byte("no\n"), nil
 		}
-		return nil, nil
+		out, _ := findingUnits(filepath.Join(home, ".config", "systemd", "user"), args[1:], func(string) string { return "inactive" }, nil, nil, nil)
+		return out, nil
 	}
 	defer func() { commandRunner = old }()
 
@@ -317,6 +319,8 @@ func TestSystemdService(t *testing.T) {
 			t.Errorf("unit lacks %q:\n%s", want, unit)
 		}
 	}
+	// What systemd read is looked at before the unit is started.
+	ran = slices.DeleteFunc(ran, func(c string) bool { return strings.Contains(c, " show ") || strings.Contains(c, " get-property ") })
 	if want := []string{"systemctl --user daemon-reload", "systemctl --user enable " + svc.unit, "systemctl --user restart " + svc.unit}; strings.Join(ran, "\n") != strings.Join(want, "\n") {
 		t.Errorf("ran %q, want %q", ran, want)
 	}

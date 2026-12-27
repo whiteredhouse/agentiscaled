@@ -40,6 +40,9 @@ type service interface {
 	// stop stops a running service and keeps it installed.
 	stop() error
 	// remove stops the service and uninstalls it.
+	// ready checks, before an installed service is stopped, that it would run
+	// the node in dataDir when it is started again.
+	ready(dataDir string) error
 	remove() error
 	// installed says whether the service is installed.
 	installed() bool
@@ -328,6 +331,9 @@ func (s *launchdService) state(ctx context.Context) (string, bool, error) {
 	return "installed, " + job.state, job.state == "running", nil
 }
 
+// ready has nothing to check: start loads the file that it writes.
+func (s *launchdService) ready(string) error { return nil }
+
 func (s *launchdService) installed() bool { return exists(s.plistPath()) }
 
 func (s *launchdService) hint() string { return "" }
@@ -437,13 +443,35 @@ func (s *systemdService) start(spec serviceSpec) error {
 	if err := writeServiceFile(s.unitPath(), systemdUnit(spec)); err != nil {
 		return err
 	}
-	if err := s.systemctl("daemon-reload"); err != nil {
+	if err := s.ready(spec.dataDir); err != nil {
 		return err
 	}
 	if err := s.systemctl("enable", s.unit); err != nil {
 		return err
 	}
 	return s.systemctl("restart", s.unit)
+}
+
+// ready has systemd read the unit, and checks that it then runs the node in
+// dataDir. A drop-in that systemd has not read yet, or that was there before
+// the unit, can have it run something else, and systemd does not always say
+// that there is one (NeedDaemonReload).
+func (s *systemdService) ready(dataDir string) error {
+	if err := s.systemctl("daemon-reload"); err != nil {
+		return err
+	}
+	units, err := showUnits(context.Background(), []string{s.unit})
+	if err != nil {
+		return err
+	}
+	why := "systemd does not find it"
+	if len(units) == 1 {
+		if runsNode(units[0].node, dataDir) {
+			return nil
+		}
+		why = units[0].why
+	}
+	return fmt.Errorf("%s would not run the node in %s: %s. To look at it: systemctl --user cat %s", s.name(), dataDir, why, s.unit)
 }
 
 func (s *systemdService) stop() error {

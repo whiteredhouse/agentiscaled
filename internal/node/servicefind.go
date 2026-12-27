@@ -88,7 +88,7 @@ func (f foundService) mayRun(dataDir string) bool {
 // commandMayRun reads a command as agentiscaled does. What it can't read, or
 // names no directory, may run any node.
 func commandMayRun(command []string, dataDir string) bool {
-	if len(command) < 2 || filepath.Base(command[0]) != "agentiscaled" {
+	if len(command) < 2 || !isAgentiscaled(command[0]) {
 		return true
 	}
 	fs, args := flag.NewFlagSet("", flag.ContinueOnError), command[1:]
@@ -109,6 +109,13 @@ func commandMayRun(command []string, dataDir string) bool {
 		}
 	})
 	return !filepath.IsAbs(dir) || runsNode(dir, dataDir)
+}
+
+// isAgentiscaled says whether a program goes by agentiscaled's name, or by
+// the one that this binary has.
+func isAgentiscaled(program string) bool {
+	self, err := stableExecutable()
+	return filepath.Base(program) == "agentiscaled" || err == nil && filepath.Base(program) == filepath.Base(self)
 }
 
 // conflictError says that services which may run a node have to be settled
@@ -192,7 +199,7 @@ var serviceFindWait = 10 * time.Second
 
 var (
 	unitNames     = regexp.MustCompile(`^agentiscaled(-[0-9a-f]{8})?\.service$`)
-	unitDataDir   = regexp.MustCompile(`(?m)^ExecStart="(?:[^"\\]|\\.)*" run -data-dir "((?:[^"\\]|\\.)*)"$`)
+	unitDataDir   = regexp.MustCompile(`(?m)^ExecStart="((?:[^"\\]|\\.)*)" run -data-dir "((?:[^"\\]|\\.)*)"$`)
 	launchdNames  = regexp.MustCompile(`^net\.agentiscale\.agentiscaled(\.[0-9a-f]{8})?$`)
 	plistCommand  = regexp.MustCompile(`<key>ProgramArguments</key>\s*<array>((?:\s*<string>[^<]*</string>)*)\s*</array>`)
 	plistString   = regexp.MustCompile(`<string>([^<]*)</string>`)
@@ -202,15 +209,15 @@ var (
 // unitNode is the data directory of the node that a unit file written by
 // systemdUnit runs, or "" for any other.
 func unitNode(file string) string {
-	if m := unitDataDir.FindAllStringSubmatch(file, -1); len(m) == 1 {
-		return systemdUnword.Replace(m[0][1])
+	if m := unitDataDir.FindAllStringSubmatch(file, -1); len(m) == 1 && isAgentiscaled(systemdUnword.Replace(m[0][1])) {
+		return systemdUnword.Replace(m[0][2])
 	}
 	return ""
 }
 
 // plistNode is unitNode for a LaunchAgent written by launchdPlist.
 func plistNode(file string) string {
-	if c := plistArgs(file); len(c) == 4 && c[1] == "run" && c[2] == "-data-dir" {
+	if c := plistArgs(file); len(c) == 4 && isAgentiscaled(c[0]) && c[1] == "run" && c[2] == "-data-dir" {
 		return c[3]
 	}
 	return ""
@@ -359,6 +366,11 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 		return nil, nil
 	}
 	slices.Sort(names)
+	return showUnits(ctx, names)
+}
+
+// showUnits are the units that names are of.
+func showUnits(ctx context.Context, names []string) ([]systemdUnitState, error) {
 	out, err := askSystemctl(ctx, append([]string{"show", "--property=Id", "--property=Names", "--property=LoadState",
 		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=NeedDaemonReload", "--property=ExecStart"}, names...)...)
 	if err != nil {
@@ -409,7 +421,7 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 
 // unitRuns is the data directory of the node that a unit runs, when its file
 // is one that agentiscaled wrote and the manager has the same command from
-// it: a file changed since, or a drop-in, can say otherwise. Else it is "",
+// it: a drop-in can say otherwise. Else it is "",
 // with why, and what its command may be.
 func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, changed bool) (node, why string, commands [][]string) {
 	b, err := os.ReadFile(u.file)
@@ -419,12 +431,15 @@ func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, chang
 	node = unitNode(string(b))
 	// A $ stays doubled in what systemd answers.
 	args := []string{"run", "-data-dir", strings.ReplaceAll(node, "$", "$$")}
-	// The program can be another than the file's, after an update.
+	// The program is agentiscaled too, but can be where it was before an
+	// update that wrote the file and got no further.
 	text := ""
 	if len(execStart) == 1 {
 		program, argv, _ := strings.Cut(strings.TrimPrefix(execStart[0], "{ path="), " ; argv[]=")
 		argv, _, _ = strings.Cut(argv, " ; ignore_errors=")
-		text, _ = strings.CutPrefix(argv, program+" ")
+		if isAgentiscaled(program) {
+			text, _ = strings.CutPrefix(argv, program+" ")
+		}
 	}
 	same := node != "" && text == strings.Join(args, " ")
 	if same && !strings.ContainsAny(node, " \t") {
@@ -442,7 +457,7 @@ func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, chang
 			}
 		}
 		return "", fmt.Sprintf("its data directory has spaces, and systemd's own words for its command could not be read: %v", err), commands
-	case same && slices.Equal(has[1:], args):
+	case same && isAgentiscaled(has[0]) && slices.Equal(has[1:], args):
 		return node, "", nil
 	case node != "":
 		why = "systemd has another command than " + u.file
@@ -452,7 +467,8 @@ func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, chang
 	if err != nil {
 		return "", fmt.Sprintf("%s, and it could not be read: %v", why, err), nil
 	}
-	// The command can change with the next daemon-reload, or with a variable.
+	// The command can change once systemd reads the unit again, or with a
+	// variable.
 	if node == "" && changed || strings.Contains(strings.Join(has, ""), "$") {
 		return "", why, nil
 	}
@@ -572,7 +588,7 @@ func findLaunchdService(ctx context.Context, dataDir, home string) (service, err
 			f.why = "agentiscaled did not write the command in " + s.plistPath()
 		case job.loaded && len(job.args) == 0:
 			f.why = "launchd does not say which command it has"
-		case job.loaded && !slices.Equal(job.args[1:], file[1:]):
+		case job.loaded && !(isAgentiscaled(job.args[0]) && slices.Equal(job.args[1:], file[1:])): // as in unitRuns
 			f.why = "launchd has another command than " + s.plistPath()
 		default:
 			f.node = node

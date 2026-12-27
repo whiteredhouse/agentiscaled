@@ -26,6 +26,12 @@ func (s *serviceChange) start(with settings) error {
 
 // stop stops the service before the settings change.
 func (s *serviceChange) stop(c *settingsChange) error {
+	// One that would not run the node again is left as it is.
+	if s.svc.installed() {
+		if err := s.svc.ready(s.dataDir); err != nil {
+			return err
+		}
+	}
 	if err := s.svc.stop(); err != nil {
 		// It may have stopped all the same.
 		return s.startAgain(c, fmt.Errorf("stop the background service: %w", err))

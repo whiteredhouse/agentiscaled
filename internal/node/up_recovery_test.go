@@ -35,7 +35,7 @@ func installTestSupervisor(t *testing.T, dir string, running bool) *testSupervis
 	commandRunner = func(_ context.Context, command string, args ...string) ([]byte, error) {
 		if command == "systemctl" || command == "busctl" {
 			units := filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")
-			if out, ok := findingUnits(units, args[1:], func(string) string { return map[bool]string{true: "active", false: "inactive"}[state.running] }, nil); ok {
+			if out, ok := findingUnits(units, args[1:], func(string) string { return map[bool]string{true: "active", false: "inactive"}[state.running] }, nil, nil, nil); ok {
 				return out, nil
 			}
 		}

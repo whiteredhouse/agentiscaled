@@ -30,9 +30,11 @@ type userManager struct {
 	t                *testing.T
 	dir              string
 	running, enabled map[string]bool
-	retrying         map[string]bool     // failed, and systemd starts it again and again
-	read             map[string][]string // the command it read for a unit
-	noBus            bool                // busctl has no session bus
+	retrying         map[string]bool      // failed, and systemd starts it again and again
+	read             map[string][]string  // the command it read for a unit
+	readAt           map[string]time.Time // when its file was from
+	dropIn           map[string][]string  // the command that a drop-in gives a unit, once read
+	noBus            bool                 // busctl has no session bus
 	onStart          func()
 	// calls counts the calls of systemctl. The one of number fail fails: with
 	// late once it has done its work, and with stays all after it too.
@@ -44,7 +46,7 @@ type userManager struct {
 
 func newUserManager(t *testing.T, dir string) *userManager {
 	t.Helper()
-	m := &userManager{t: t, dir: dir, running: map[string]bool{}, enabled: map[string]bool{}, retrying: map[string]bool{}, read: map[string][]string{}}
+	m := &userManager{t: t, dir: dir, running: map[string]bool{}, enabled: map[string]bool{}, retrying: map[string]bool{}, read: map[string][]string{}, readAt: map[string]time.Time{}, dropIn: map[string][]string{}}
 	old, oldBooted := commandRunner, systemdBooted
 	t.Cleanup(func() { commandRunner, systemdBooted = old, oldBooted })
 	systemdBooted = func() bool { return true }
@@ -60,7 +62,7 @@ func newUserManager(t *testing.T, dir string) *userManager {
 			return m.systemctl(args[1:])
 		}
 		if m.calls == m.fail {
-			_, m.question = findingUnits(m.dir, args[1:], m.active, nil)
+			_, m.question = findingUnits(m.dir, args[1:], m.active, nil, nil, nil)
 			m.question = m.question || args[1] == "is-active"
 			m.wordsFailed = name == "busctl"
 		}
@@ -84,7 +86,7 @@ func (m *userManager) active(unit string) string {
 }
 
 func (m *userManager) systemctl(args []string) ([]byte, error) {
-	if out, ok := findingUnits(m.dir, args, m.active, m.read); ok {
+	if out, ok := findingUnits(m.dir, args, m.active, m.read, m.readAt, m.dropIn); ok {
 		return out, nil
 	}
 	unit := unitID(m.dir, args[len(args)-1])
@@ -93,6 +95,7 @@ func (m *userManager) systemctl(args []string) ([]byte, error) {
 	switch args[0] {
 	case "daemon-reload":
 		clear(m.read)
+		clear(m.readAt)
 	case "is-active":
 		if m.running[unit] {
 			return []byte("active\n"), nil
@@ -149,7 +152,7 @@ func unitID(dir, name string) string {
 // findingUnits answers systemctl's questions which units there are, with
 // those in dir, as systemd 255 does. read has their commands as they were
 // read before.
-func findingUnits(dir string, args []string, active func(unit string) string, read map[string][]string) ([]byte, bool) {
+func findingUnits(dir string, args []string, active func(unit string) string, read map[string][]string, readAt map[string]time.Time, dropIn map[string][]string) ([]byte, bool) {
 	entries, _ := os.ReadDir(dir)
 	out := ""
 	switch {
@@ -192,10 +195,17 @@ func findingUnits(dir string, args []string, active func(unit string) string, re
 			changed := false
 			if b, err := os.ReadFile(path); err == nil {
 				now := unitCommand(string(b))
-				if changed = known && !slices.Equal(command, now); !known {
+				fi, _ := os.Stat(path)
+				drop, dropped := dropIn[id]
+				if dropped {
+					now = drop
+				}
+				if at, ok := readAt[id]; known {
+					changed = ok && !at.Equal(fi.ModTime()) || dropped && !slices.Equal(command, drop)
+				} else {
 					command, known = now, true
 					if read != nil {
-						read[id] = command
+						read[id], readAt[id] = command, fi.ModTime()
 					}
 				}
 			}
@@ -389,6 +399,7 @@ func TestServiceCommandsInEveryState(t *testing.T) {
 		}
 		m.running, m.enabled, m.retrying, m.fail = map[string]bool{}, map[string]bool{}, map[string]bool{}, 0
 		clear(m.read)
+		clear(m.readAt)
 		_ = os.Remove(homeFile)
 		m.add(otherUnit, dir+"-2")
 		for _, u := range s.units {
@@ -902,7 +913,7 @@ func TestUnitThatOnlySeemsToNameAnotherNode(t *testing.T) {
 			m.add(hand, dir)
 			write(t, filepath.Join(m.dir, hand), "[Service]\nExecStart="+c.command+"\n")
 			if m.noBus = c.noBus; c.reread != "" {
-				m.read[hand] = strings.Fields(c.command)
+				m.read[hand], m.readAt[hand] = strings.Fields(c.command), time.Now().Add(-time.Hour)
 				write(t, filepath.Join(m.dir, hand), "[Service]\nExecStart="+c.reread+"\n")
 			}
 			delete(m.running, hand) // it starts at the next login
@@ -918,6 +929,59 @@ func TestUnitThatOnlySeemsToNameAnotherNode(t *testing.T) {
 				t.Errorf("reset: %v, want a conflict that changes nothing\n%s", err, &out)
 			}
 		})
+	}
+}
+
+// systemd would start a unit with what it reads then, not with what it has:
+// up and a change of the agents don't stop one that would run something else,
+// and start none that does.
+func TestUnitWithADropIn(t *testing.T) {
+	elsewhere := []string{"/bin/agentiscaled", "run", "-data-dir", "/srv/b"}
+	var dir string
+	up := func() error {
+		return RunUp(context.Background(), []string{"-y", "-clients", "none", "-log-level", "debug", "-data-dir", dir}, io.Discard)
+	}
+	for name, run := range map[string]func() error{
+		"up": up,
+		"a change of the agents": func() error {
+			s, err := loadSettings(dir)
+			if err != nil {
+				return err
+			}
+			by := &withRestart{serviceChange: serviceChange{dataDir: dir, out: io.Discard}, ctx: context.Background(), force: true}
+			after := s
+			after.LogLevel = "debug"
+			return (&settingsChange{dataDir: dir, before: s, after: after, warn: t.Logf}).apply(by)
+		},
+	} {
+		var m *userManager
+		dir, m = customNode(t)
+		m.add(plainUnit, dir)
+		findNodeService(t, dir) // systemd has read it
+		m.dropIn[plainUnit] = elsewhere
+		before := m.everything(m.dir)
+		stops := 0
+		sysctl := commandRunner
+		commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			if slices.Contains(args, "stop") || slices.Contains(args, "restart") {
+				stops++
+			}
+			return sysctl(ctx, name, args...)
+		}
+		if err := run(); err == nil || !strings.Contains(err.Error(), plainUnit+" would not run the node in "+dir) || stops > 0 || m.everything(m.dir) != before {
+			t.Errorf("%s with a drop-in that systemd has not read: %v, %d stops", name, err, stops)
+		}
+		if s, err := loadSettings(dir); err != nil || s.LogLevel != "info" {
+			t.Errorf("%s: settings %+v, %v", name, s, err)
+		}
+	}
+
+	var m *userManager
+	dir, m = customNode(t)
+	unit := findNodeService(t, dir).(*nodeService).service.(*systemdService).unit
+	m.dropIn[unit] = elsewhere
+	if err := up(); err == nil || !strings.Contains(err.Error(), unit+" would not run the node in "+dir) || len(m.running)+len(m.enabled) > 0 {
+		t.Errorf("up with a drop-in for the new unit: %v; running %v, enabled %v", err, m.running, m.enabled)
 	}
 }
 
@@ -971,9 +1035,11 @@ func TestUnitOfAnUnknownNode(t *testing.T) {
 	path := filepath.Join(m.dir, unitName(dir))
 	written := systemdUnit(serviceSpec{exe: "/old/agentiscaled", dataDir: dir})
 	for name, change := range map[string]func(){
-		"by hand":    func() { write(t, path, strings.Replace(written, " run ", " run -exit-on-halt ", 1)) },
-		"unreadable": func() { _ = os.Remove(path); _ = os.Mkdir(path, 0o755) },
-		"a drop-in":  func() { m.read[unitName(dir)] = []string{"/bin/agentiscaled", "run", "-data-dir", dir + "-2"} },
+		"by hand":                   func() { write(t, path, strings.Replace(written, " run ", " run -exit-on-halt ", 1)) },
+		"unreadable":                func() { _ = os.Remove(path); _ = os.Mkdir(path, 0o755) },
+		"another program":           func() { m.read[unitName(dir)] = []string{"/bin/sh", "run", "-data-dir", dir} },
+		"a file of another program": func() { write(t, path, strings.Replace(written, "/old/agentiscaled", "/bin/sh", 1)) },
+		"a drop-in":                 func() { m.read[unitName(dir)] = []string{"/bin/agentiscaled", "run", "-data-dir", dir + "-2"} },
 		// systemctl shows this one as it shows the file's.
 		"other words": func() {
 			m.read[unitName(dir)] = append([]string{"/old/agentiscaled", "run", "-data-dir"}, strings.Fields(dir)...)
@@ -989,6 +1055,7 @@ func TestUnitOfAnUnknownNode(t *testing.T) {
 	} {
 		_ = os.RemoveAll(path)
 		clear(m.read)
+		clear(m.readAt)
 		m.noBus = false
 		m.add(unitName(dir), dir)
 		change()
@@ -1151,6 +1218,8 @@ func TestFindLaunchdService(t *testing.T) {
 	}
 	handWith("/bin/agentiscaled", "-agent-description", "see -data-dir /srv/b")
 	unclear("another directory in another argument", hand.label, "To look at it: plutil -p ")
+	handWith("/bin/sh", "run", "-data-dir", dir)
+	unclear("another program", hand.label, "To look at it: plutil -p ")
 	handWith("/bin/agentiscaled", "run", "-exit-on-halt", "-data-dir", dir+"2")
 	if got := find(); got.installed() {
 		t.Errorf("%s, written by hand for another node, is taken for the node's", got.name())
@@ -1178,6 +1247,10 @@ func TestFindLaunchdService(t *testing.T) {
 	}
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir+"2")
 	unclear("loaded with another command", linked.label, look)
+	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/sh", "run", "-data-dir", link)
+	unclear("loaded with another program", linked.label, look)
+	jobs[linked.label] = strings.Replace(jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", link), "\targuments", "\tprogram = /bin/sh\n\targuments", 1)
+	unclear("loaded with another program than its words say", linked.label, look)
 	jobs[linked.label] = strings.ReplaceAll(jobOf(linked.plistPath(), "x"), "arguments", "words")
 	unclear("loaded with a command that is not told", linked.label, look)
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir+"2")
