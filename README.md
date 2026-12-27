@@ -116,13 +116,6 @@ Releases before the client split served the network commands, `mcp` and `skill` 
 `agentiscaled`. After upgrading, run `agentiscaled up` once: it points the agent apps it
 connected at `agentiscale mcp` and updates the skill copies it installed.
 
-### Upgrading a node with a custom `XDG_CONFIG_HOME` or a linked data directory
-
-The name of a node's background service has changed where the node was set up with a custom
-`XDG_CONFIG_HOME`, or with a `-data-dir` that goes through a symbolic link. `status`,
-`down` and `reset` find the older service, and `agentiscaled up` replaces it, so there is
-nothing else to do.
-
 ## Build from source
 
 You need Go (see `go.mod` for the version).
