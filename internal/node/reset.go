@@ -111,6 +111,23 @@ func rejoinSteps(dir string, savedSettings bool) string {
 	return fmt.Sprintf("Its settings and agent clients are unchanged. To join your network as a new node, run:\n  %[1]s\nor, on a machine where nobody can sign in:\n  %[1]s -join-code-path <file>\n", up)
 }
 
+// storeHeld says whether opening a node's store failed since a node that
+// runs from its data directory holds it.
+func storeHeld(err error) bool { return err != nil && strings.Contains(err.Error(), "file lock") }
+
+// nodeRuns says whether a node runs from dataDir, however it was started. One
+// that is stopping has the 5 seconds that the store waits for its lock.
+func nodeRuns(dataDir string) bool {
+	if !exists(filepath.Join(dataDir, meshnode.StoreFile)) {
+		return false
+	}
+	store, err := meshnode.NewStore(dataDir)
+	if err == nil {
+		store.Close()
+	}
+	return storeHeld(err)
+}
+
 // moveIdentityAside renames the node's store, which holds only its key and
 // its enrollment (credential, trusted keys, routers, mesh URL), so that the
 // node enrolls anew, and returns where it went. Nothing else in the data
@@ -121,7 +138,7 @@ func moveIdentityAside(dataDir string) (string, error) {
 		return "", nil
 	}
 	store, err := meshnode.NewStore(dataDir)
-	if err != nil && strings.Contains(err.Error(), "file lock") {
+	if storeHeld(err) {
 		return "", fmt.Errorf("another agentiscaled is using %s; stop it first", dataDir)
 	} else if err != nil {
 		return "", fmt.Errorf("open store: %w", err)

@@ -990,7 +990,7 @@ func ensureJoined(ctx context.Context, c *config, auth authConfig, out io.Writer
 		return joinedNode{}, err
 	}
 	store, err := meshnode.NewStore(c.dataDir)
-	if err != nil && strings.Contains(err.Error(), "file lock") {
+	if storeHeld(err) {
 		return joinedNode{}, fmt.Errorf("another agentiscaled is using %s; stop it first", c.dataDir)
 	} else if err != nil {
 		return joinedNode{}, fmt.Errorf("open store: %w", err)
@@ -1115,6 +1115,17 @@ func RunDown(args []string, out io.Writer) error {
 	}
 	installed := svc.installed()
 	if err := svc.remove(); err != nil {
+		return err
+	}
+	// What was found and stopped may not be all that starts the node.
+	if nodeRuns(dir) {
+		err := fmt.Errorf("the node in %s still runs. Stop its 'agentiscaled run' process, or what starts that", dir)
+		if installed {
+			err = fmt.Errorf("stopped %s, but %w", svc.name(), err)
+		}
+		if note := serviceNote(svc); note != "" {
+			err = fmt.Errorf("%w. Note: %s", err, note)
+		}
 		return err
 	}
 	if !installed {

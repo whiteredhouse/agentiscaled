@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -238,7 +239,8 @@ func askSystemctl(ctx context.Context, args ...string) (string, error) {
 // findSystemdService finds the node's unit among those of the manager, and
 // files for the node that the manager does not read: in ~/.config, under
 // this process's XDG_CONFIG_HOME, and next to dataDir, where the default
-// node of a shell with an XDG_CONFIG_HOME has both.
+// node of a shell with an XDG_CONFIG_HOME has both; when dataDir is a link,
+// next to the link too.
 func findSystemdService(ctx context.Context, dataDir, home string) (service, error) {
 	dir, err := managerUnitDir(ctx, home)
 	var units []systemdUnitState
@@ -250,7 +252,7 @@ func findSystemdService(ctx context.Context, dataDir, home string) (service, err
 		return nil, err
 	}
 
-	config := []string{filepath.Join(home, ".config"), filepath.Dir(realAbs(dataDir))}
+	config := []string{filepath.Join(home, ".config"), filepath.Dir(dataDir), filepath.Dir(realAbs(dataDir))}
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(xdg) {
 		config = append(config, xdg)
 	}
@@ -340,7 +342,8 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 	}
 	slices.Sort(names)
 	out, err := askSystemctl(ctx, append([]string{"show", "--property=Id", "--property=Names", "--property=LoadState",
-		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=ExecStart"}, names...)...)
+		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath",
+		"--property=NeedDaemonReload", "--property=DropInPaths", "--property=ExecStart"}, names...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +362,8 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 		one := func(k string) string { return strings.Join(is[k], "\n") }
 		u := systemdUnitState{id: one("Id"), names: strings.Fields(one("Names")), file: one("FragmentPath")}
 		load, active := one("LoadState"), one("ActiveState")
-		if !unitNames.MatchString(u.id) || load == "" || active == "" {
+		// The name asked for can be an alias of a unit named otherwise.
+		if u.id == "" || load == "" || active == "" {
 			return nil, fmt.Errorf("systemctl --user show: unknown answer %q", block)
 		}
 		stopped := active == "inactive" || active == "failed"
@@ -379,7 +383,8 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 		case gone:
 			u.why = "its file is gone; 'systemctl --user stop " + u.id + "' stops it"
 		default:
-			u.node, u.why = unitRuns(u.file, is["ExecStart"])
+			changed := one("NeedDaemonReload") != "no" || one("DropInPaths") != ""
+			u.node, u.why = unitRuns(ctx, u, is["ExecStart"], changed)
 		}
 		units = append(units, u)
 	}
@@ -387,27 +392,91 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 }
 
 // unitRuns is the data directory of the node that a unit runs, when its file
-// is one that agentiscaled wrote and the manager has the same from it: a
-// file changed since, or a drop-in, can say otherwise. Else it is "", and
-// why.
-func unitRuns(file string, execStart []string) (node, why string) {
-	b, err := os.ReadFile(file)
+// is one that agentiscaled wrote and the manager has the same command from
+// it: a file changed since, or a drop-in, can say otherwise. Else it is "",
+// and why. changed says that systemd knows of such a change.
+func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, changed bool) (node, why string) {
+	b, err := os.ReadFile(u.file)
 	if err != nil {
 		return "", err.Error()
 	}
 	if node = unitNode(string(b)); node == "" {
-		return "", "agentiscaled did not write its command in " + file
+		return "", "agentiscaled did not write its command in " + u.file
 	}
-	argv := ""
-	if len(execStart) == 1 {
-		_, argv, _ = strings.Cut(execStart[0], " argv[]=")
-		argv, _, _ = strings.Cut(argv, " ; ignore_errors=")
+	// The program can be another than the file's, after an update. A $ stays
+	// doubled in what systemd answers.
+	args := []string{"run", "-data-dir", strings.ReplaceAll(node, "$", "$$")}
+	other := "systemd has another command than " + u.file
+	if len(execStart) != 1 {
+		return "", other
 	}
-	// The program is another after an update. A $ stays doubled here.
-	if !strings.HasSuffix(argv, " run -data-dir "+strings.ReplaceAll(node, "$", "$$")) {
-		return "", "systemd has another command than " + file
+	program, argv, _ := strings.Cut(strings.TrimPrefix(execStart[0], "{ path="), " ; argv[]=")
+	argv, _, _ = strings.Cut(argv, " ; ignore_errors=")
+	if argv != program+" "+strings.Join(args, " ") {
+		return "", other
 	}
+	// That was joined by spaces: with some in the directory, other arguments
+	// can look the same.
+	if len(strings.Fields(args[2])) == 1 && !strings.ContainsAny(args[2], " \t\n") {
+		return node, ""
+	}
+	has, err := unitArgs(ctx, u.id)
+	switch {
+	case err != nil && changed:
+		return "", fmt.Sprintf("%s may have changed since systemd read it: %v", u.file, err)
+	case err == nil && (len(has) == 0 || !slices.Equal(has[1:], args)):
+		return "", other
+	}
+	// Without a D-Bus session bus, which systemctl does not need, the file is
+	// what systemd says it has.
 	return node, ""
+}
+
+// unitArgs is the command that the manager has for a unit, word by word,
+// which systemctl does not tell.
+func unitArgs(ctx context.Context, unit string) ([]string, error) {
+	path := ""
+	for i, c := range []byte(unit) {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' && i > 0 {
+			path += string(rune(c))
+		} else {
+			path += fmt.Sprintf("_%02x", c)
+		}
+	}
+	out, err := commandRunner(ctx, "busctl", "--user", "get-property", "org.freedesktop.systemd1",
+		"/org/freedesktop/systemd1/unit/"+path, "org.freedesktop.systemd1.Service", "ExecStart")
+	if err != nil {
+		return nil, fmt.Errorf("busctl --user get-property: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	// a(sasbttttuii) 1 "PROGRAM" 4 "PROGRAM" "run" "-data-dir" "DIR" false ...
+	unknown := fmt.Errorf("busctl --user get-property: unknown answer %q", out)
+	rest, ok := strings.CutPrefix(string(out), "a(sasbttttuii) 1 ")
+	word := func() string {
+		quoted, err := strconv.QuotedPrefix(rest)
+		if err != nil {
+			ok = false
+			return ""
+		}
+		rest = strings.TrimPrefix(rest[len(quoted):], " ")
+		w, err := strconv.Unquote(quoted)
+		ok = ok && err == nil
+		return w
+	}
+	word()
+	count, after, _ := strings.Cut(rest, " ")
+	n, err := strconv.Atoi(count)
+	if !ok || err != nil {
+		return nil, unknown
+	}
+	rest = after
+	var args []string
+	for range n {
+		args = append(args, word())
+	}
+	if !ok {
+		return nil, unknown
+	}
+	return args, nil
 }
 
 // findLaunchdService finds the node's LaunchAgent among those that launchd
@@ -452,9 +521,12 @@ func findLaunchdService(ctx context.Context, dataDir, home string) (service, err
 			continue
 		}
 		taken = append(taken, label)
+		s.loaded = job.loaded
 		f := foundService{service: s, runs: job.state == "running"}
 		f.node = plistNode(string(b))
 		switch {
+		case errors.Is(err, os.ErrNotExist) && len(job.args) == 4 && slices.Equal(job.args[1:3], []string{"run", "-data-dir"}):
+			f.node = job.args[3]
 		case errors.Is(err, os.ErrNotExist):
 			f.why = "its file is gone; 'launchctl bootout " + s.target() + "' stops it"
 		case err != nil:

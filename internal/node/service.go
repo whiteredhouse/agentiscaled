@@ -158,6 +158,9 @@ type launchdService struct {
 	home  string
 	uid   int
 	path  string // the agent's file, when launchd has it from elsewhere
+	// loaded says that launchd had the job when it was looked up, which it
+	// can also without the file.
+	loaded bool
 }
 
 func (s *launchdService) name() string { return "launchd agent " + s.label }
@@ -292,6 +295,7 @@ func (s *launchdService) remove() error {
 	if err := s.stop(); err != nil {
 		return err
 	}
+	s.loaded = false
 	if err := os.Remove(s.plistPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -314,7 +318,7 @@ func (s *launchdService) state(ctx context.Context) (string, bool, error) {
 	return "installed, " + job.state, job.state == "running", nil
 }
 
-func (s *launchdService) installed() bool { return exists(s.plistPath()) }
+func (s *launchdService) installed() bool { return s.loaded || exists(s.plistPath()) }
 
 func (s *launchdService) hint() string { return "" }
 
