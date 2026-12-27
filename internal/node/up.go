@@ -169,10 +169,7 @@ func networkFromMeshURL(meshURL string) string {
 // the network halts the node.
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
-	idleExit := fs.Duration("idle-exit", 0, "Stop once no agent has run a task, and no trigger event has been held, for this long; 0 never stops for that")
-	relayOnly := fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
-	exitOnHalt := fs.Bool("exit-on-halt", false, "Exit with an error when the network removes the node or refuses its credential, instead of waiting for a reset")
+	dataDir, idleExit, relayOnly, exitOnHalt := runFlags(fs)
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -191,6 +188,14 @@ func RunSaved(ctx context.Context, args []string) error {
 	c := s.config(*dataDir)
 	c.idleExit, c.relayOnly, c.haltExits = *idleExit, *relayOnly, *exitOnHalt
 	return run(ctx, c)
+}
+
+func runFlags(fs *flag.FlagSet) (dataDir *string, idleExit *time.Duration, relayOnly, exitOnHalt *bool) {
+	dataDir = nodestate.DataDirFlags(fs, "Data directory of the node")
+	idleExit = fs.Duration("idle-exit", 0, "Stop once no agent has run a task, and no trigger event has been held, for this long; 0 never stops for that")
+	relayOnly = fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
+	exitOnHalt = fs.Bool("exit-on-halt", false, "Exit with an error when the network removes the node or refuses its credential, instead of waiting for a reset")
+	return dataDir, idleExit, relayOnly, exitOnHalt
 }
 
 // saveAgentUIDs gives each of the saved agents that has no ID in the

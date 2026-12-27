@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"maps"
 	"os"
@@ -155,11 +156,15 @@ func findingUnits(dir string, args []string, active func(unit string) string, re
 	case args[0] == "get-property": // busctl
 		id := strings.TrimPrefix(args[2], "/org/freedesktop/systemd1/unit/")
 		id = strings.NewReplacer("_2d", "-", "_2e", ".").Replace(id)
-		if len(read[id]) == 0 {
-			return nil, true
+		command := read[id]
+		if len(command) == 0 {
+			b, _ := os.ReadFile(filepath.Join(dir, id))
+			if command = unitCommand(string(b)); len(command) == 0 {
+				return nil, true
+			}
 		}
-		out = fmt.Sprintf(`a(sasbttttuii) 1 %q %d`, read[id][0], len(read[id]))
-		for _, word := range read[id] {
+		out = fmt.Sprintf(`a(sasbttttuii) 1 %q %d`, command[0], len(command))
+		for _, word := range command {
 			out += fmt.Sprintf(" %q", word)
 		}
 		out += " false 0 0 0 0 0 0 0\n"
@@ -338,7 +343,7 @@ const handUnit = "[Service]\nExecStart=/usr/local/bin/agentiscaled run\n[Install
 // it did. Without a failure, and again after one, it leaves one service, or
 // none.
 func TestServiceCommandsInEveryState(t *testing.T) {
-	const unrelatedUnit = "[Service]\nExecStart=/usr/local/bin/agentiscaled run -log-level debug --data-dir=/srv/another node\n"
+	const unrelatedUnit = "[Service]\nExecStart=/usr/local/bin/agentiscaled run -exit-on-halt \"--data-dir=/srv/another node\"\n"
 	const otherUnit, linkUnit, namedUnit = "agentiscaled-0123abcd.service", "agentiscaled-4567abcd.service", "my-node.service"
 	type state struct {
 		units   []string // installed for the node
@@ -511,8 +516,8 @@ func TestServiceCommandsInEveryState(t *testing.T) {
 					if after := m.everything(homeFile); err == nil || after != before || now.LogLevel != "info" {
 						bad("a conflict, and there was\n%s\nand is\n%s", before, after)
 					}
-					if fail == 0 && !strings.Contains(err.Error(), "To remove it: systemctl --user disable --now ") {
-						bad("it does not say what to remove")
+					if fail == 0 && !strings.Contains(err.Error(), map[bool]string{true: "To remove it: systemctl --user disable --now ", false: "To look at it: systemctl --user cat "}[len(s.units) > 1]) {
+						bad("it does not say what to do")
 					}
 					if t.Failed() {
 						return
@@ -752,7 +757,11 @@ func TestServiceWithoutASessionBus(t *testing.T) {
 	if _, err := newService(context.Background(), spaces); err == nil || !strings.Contains(err.Error(), plainUnit) || !strings.Contains(err.Error(), "Failed to connect to bus: No such file") {
 		t.Errorf("a directory with spaces: %v", err)
 	}
-	dir := filepath.Join(nodestate.HomeConfigDir(), "plain")
+	dir, err := os.MkdirTemp("/tmp", "plain") // $TMPDIR may have a space
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
 	seedSettledNode(t, dir)
 	if svc := findNodeService(t, dir); svc.installed() {
 		t.Errorf("%s is taken for the service of %s", svc.name(), dir)
@@ -808,7 +817,7 @@ func TestServiceBesideAnUncertainOne(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !strings.Contains(out.String(), "Note: this may start the node too") || !strings.Contains(out.String(), hand) {
+			if err != nil || !strings.Contains(out.String(), "Note: this may start the node too") || !strings.Contains(out.String(), "To look at it: systemctl --user cat "+hand) || strings.Contains(out.String(), "To remove it") {
 				t.Errorf("down: %v, want it to warn of %s\n%s", err, hand, &out)
 			}
 			m.want(hand)
@@ -837,27 +846,78 @@ func TestUpNamesTheServiceThatTookTheStore(t *testing.T) {
 	m.want(plainUnit, hand)
 }
 
-// Which directories a command may name, when its words are not known.
+// What a command may run, read as agentiscaled reads it.
 func TestCommandMayRun(t *testing.T) {
-	for command, want := range map[string]bool{
-		"/bin/agentiscaled run":                                      true,
-		"/bin/agentiscaled run -data-dir /srv/node":                  true,
-		"/bin/agentiscaled run --data-dir=/srv/node -debug":          true,
-		"/bin/agentiscaled run -data-dir /srv/node/x/.. -debug":      true,
-		"/bin/agentiscaled run -data-dir node":                       true,
-		"/bin/agentiscaled run -data-dir $NODE":                      true,
-		"/bin/agentiscaled run -data-dir":                            true,
-		"/bin/agentiscaled run -data-dir /srv/b -data-dir /srv/node": true,
-		"/bin/agentiscaled run -data-dir /srv/node2":                 false,
-		"/bin/agentiscaled run -debug --data-dir=/srv/another node":  false,
-		"/bin/agentiscaled run -data-dir /srv/a$$b":                  false,
+	const a = "/bin/agentiscaled"
+	for _, c := range []struct {
+		want    bool
+		command []string
+	}{
+		{true, nil},
+		{true, []string{a}},
+		{true, []string{a, "run"}},
+		{true, []string{a, "run", "-data-dir", "/srv/node"}},
+		{true, []string{a, "run", "-exit-on-halt", "--data-dir=/srv/node/x/.."}},
+		{true, []string{a, "run", "-data-dir", "node"}},
+		{true, []string{a, "run", "-data-dir"}},
+		{true, []string{a, "run", "-data-dir", "/srv/b", "-data-dir", "/srv/node"}},
+		{true, []string{a, "-data-dir", "/srv/node", "-log-level", "debug"}},
+		// A directory in the value of another flag, or after the flags.
+		{true, []string{a, "-agent-description", "see -data-dir /srv/b"}},
+		{true, []string{a, "-agent-description", "-data-dir=/srv/b"}},
+		{true, []string{a, "run", "x", "-data-dir", "/srv/b"}},
+		{true, []string{a, "run", "-not-a-flag", "-data-dir", "/srv/b"}},
+		{true, []string{"/bin/sh", "-c", "agentiscaled run", "-data-dir", "/srv/b"}},
+		{true, []string{"/bin/sh", "run", "-data-dir", "/srv/b"}},
+
+		{false, []string{a, "run", "-data-dir", "/srv/node2"}},
+		{false, []string{a, "run", "-exit-on-halt", "--data-dir=/srv/another node"}},
+		{false, []string{a, "run", "-idle-exit", "5m", "-data-dir", "/srv/b"}},
+		{false, []string{a, "-agent", "codex", "-data-dir", "/srv/b"}},
 	} {
-		if got := commandMayRun(command, "/srv/node"); got != want {
-			t.Errorf("%q: %v, want %v", command, got, want)
+		if got := commandMayRun(c.command, "/srv/node"); got != c.want {
+			t.Errorf("%q: %v, want %v", c.command, got, c.want)
 		}
 	}
-	if !commandMayRun("/bin/x run -data-dir /srv/my node -debug", "/srv/my node") {
-		t.Error("a directory with spaces is not found")
+}
+
+// What a unit that agentiscaled did not write may run is known from its words
+// alone: joined with spaces, they can seem to name another directory.
+func TestUnitThatOnlySeemsToNameAnotherNode(t *testing.T) {
+	const hand = "agentiscaled-0123abcd.service"
+	for name, c := range map[string]struct {
+		command         string
+		noBus, conflict bool
+		reread          string
+	}{
+		"in another argument": {command: `/bin/agentiscaled -agent-description "see -data-dir /srv/b"`, conflict: true},
+		"another program":     {command: `/bin/sh -c "agentiscaled run" -data-dir /srv/b`, conflict: true},
+		"a variable":          {command: `/bin/agentiscaled run -data-dir /srv/$NODE`, conflict: true},
+		"no bus":              {command: `/bin/agentiscaled run -data-dir /srv/b`, noBus: true, conflict: true},
+		"changed since":       {command: `/bin/agentiscaled run -data-dir /srv/b`, reread: `/bin/agentiscaled run`, conflict: true},
+		"names it":            {command: `/bin/agentiscaled run -exit-on-halt -data-dir /srv/b`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, m := customNode(t)
+			m.add(hand, dir)
+			write(t, filepath.Join(m.dir, hand), "[Service]\nExecStart="+c.command+"\n")
+			if m.noBus = c.noBus; c.reread != "" {
+				m.read[hand] = strings.Fields(c.command)
+				write(t, filepath.Join(m.dir, hand), "[Service]\nExecStart="+c.reread+"\n")
+			}
+			delete(m.running, hand) // it starts at the next login
+			var out bytes.Buffer
+			err := RunReset(context.Background(), []string{"-data-dir", dir}, &out)
+			if !c.conflict {
+				if err != nil {
+					t.Errorf("reset: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "To look at it: systemctl --user cat "+hand) || strings.Contains(err.Error(), "To remove it") || !exists(filepath.Join(dir, meshnode.StoreFile)) {
+				t.Errorf("reset: %v, want a conflict that changes nothing\n%s", err, &out)
+			}
+		})
 	}
 }
 
@@ -911,7 +971,7 @@ func TestUnitOfAnUnknownNode(t *testing.T) {
 	path := filepath.Join(m.dir, unitName(dir))
 	written := systemdUnit(serviceSpec{exe: "/old/agentiscaled", dataDir: dir})
 	for name, change := range map[string]func(){
-		"unquoted":   func() { write(t, path, strings.ReplaceAll(written, `"`, "")) },
+		"by hand":    func() { write(t, path, strings.Replace(written, " run ", " run -exit-on-halt ", 1)) },
 		"unreadable": func() { _ = os.Remove(path); _ = os.Mkdir(path, 0o755) },
 		"a drop-in":  func() { m.read[unitName(dir)] = []string{"/bin/agentiscaled", "run", "-data-dir", dir + "-2"} },
 		// systemctl shows this one as it shows the file's.
@@ -1057,11 +1117,11 @@ func TestFindLaunchdService(t *testing.T) {
 		write(t, s.plistPath(), launchdPlist(label, serviceSpec{exe: "/bin/agentiscaled", dataDir: node, path: "/bin"}))
 		return s
 	}
-	// unclear checks that a conflict names the label, and how to remove it.
-	unclear := func(what, label, removal string) {
+	// unclear checks that a conflict names the label, and what to do about it.
+	unclear := func(what, label, do string) {
 		t.Helper()
 		_, err := findLaunchdService(context.Background(), dir, home)
-		if conflict := (*conflictError)(nil); !errors.As(err, &conflict) || !strings.Contains(err.Error(), label+": ") || !strings.Contains(err.Error(), "To remove it: "+removal) {
+		if conflict := (*conflictError)(nil); !errors.As(err, &conflict) || !strings.Contains(err.Error(), label+": ") || !strings.Contains(err.Error(), do) {
 			t.Errorf("%s: %v, want a conflict that names %s", what, err, label)
 		}
 	}
@@ -1081,8 +1141,17 @@ func TestFindLaunchdService(t *testing.T) {
 	hand := agent("net.agentiscale.agentiscaled.89abcdef", dir)
 	b, _ := os.ReadFile(hand.plistPath())
 	write(t, hand.plistPath(), strings.Replace(string(b), "\t</array>", "\t\t<string>-debug</string>\n\t</array>", 1))
-	unclear("written by hand", hand.label, "rm "+shellQuote(hand.plistPath()))
-	write(t, hand.plistPath(), strings.ReplaceAll(strings.Replace(string(b), "\t</array>", "\t\t<string>-debug</string>\n\t</array>", 1), "</string>\n\t\t<string>-debug", "-2</string>\n\t\t<string>-debug"))
+	unclear("written by hand", hand.label, "To look at it: plutil -p "+shellQuote(hand.plistPath()))
+	handWith := func(args ...string) {
+		words := ""
+		for _, a := range args {
+			words += "<string>" + html.EscapeString(a) + "</string>"
+		}
+		write(t, hand.plistPath(), "<plist><dict><key>ProgramArguments</key><array>"+words+"</array></dict></plist>")
+	}
+	handWith("/bin/agentiscaled", "-agent-description", "see -data-dir /srv/b")
+	unclear("another directory in another argument", hand.label, "To look at it: plutil -p ")
+	handWith("/bin/agentiscaled", "run", "-exit-on-halt", "-data-dir", dir+"2")
 	if got := find(); got.installed() {
 		t.Errorf("%s, written by hand for another node, is taken for the node's", got.name())
 	}
@@ -1100,37 +1169,41 @@ func TestFindLaunchdService(t *testing.T) {
 	found("not loaded")
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", link)
 	found("loaded")
-	bootout := "launchctl bootout " + linked.target()
+	remove, look := "To remove it: launchctl bootout "+linked.target()+" && rm ", "To look at it: launchctl print "+linked.target()
 	second := agent("net.agentiscale.agentiscaled.00000000", dir)
-	unclear("one of two", linked.label, bootout+" && rm ")
-	unclear("the other of two", second.label, "rm ")
+	unclear("one of two", linked.label, remove)
+	unclear("the other of two", second.label, "To remove it: rm ")
 	if err := os.Remove(second.plistPath()); err != nil {
 		t.Fatal(err)
 	}
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir+"2")
-	unclear("loaded with another command", linked.label, bootout+" && rm ")
+	unclear("loaded with another command", linked.label, look)
+	jobs[linked.label] = strings.ReplaceAll(jobOf(linked.plistPath(), "x"), "arguments", "words")
+	unclear("loaded with a command that is not told", linked.label, look)
+	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir+"2")
 	// launchd has the label from another file, which says whose it is.
 	elsewhere := filepath.Join(home, "elsewhere.plist")
 	write(t, elsewhere, launchdPlist(linked.label, serviceSpec{exe: "/bin/agentiscaled", dataDir: dir + "2"}))
 	jobs[linked.label] = jobOf(elsewhere, "/bin/agentiscaled", "run", "-data-dir", dir+"2")
-	unclear("its file read at the next login alone", linked.label, "rm "+shellQuote(linked.plistPath()))
+	unclear("its file read at the next login alone", linked.label, "To look at it: plutil -p "+shellQuote(linked.plistPath()))
 	if err := os.Remove(linked.plistPath()); err != nil {
 		t.Fatal(err)
 	}
 	if got := find(); got.installed() || got.name() == linked.name() {
 		t.Errorf("another node's %s is taken for the node's", got.name())
 	}
-	// The job outlives its file, and launchd says which node it runs, or not.
+	// The job outlives its file. Its command does not say who wrote it, but can
+	// say that it runs another node.
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run")
-	unclear("loaded without its file", linked.label, bootout)
+	unclear("loaded without its file", linked.label, look)
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir+"2")
 	if got := find(); got.installed() || got.name() == linked.name() {
 		t.Errorf("another node's job without a file, %s, is taken for the node's", got.name())
 	}
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir)
-	found("loaded without its file")
-	if got := find(); got.remove() != nil || len(jobs) > 0 || got.installed() {
-		t.Errorf("a job without its file is not removed: %v", jobs)
+	unclear("loaded without its file, for this directory", linked.label, look)
+	if err := RunDown([]string{"-data-dir", dir}, io.Discard); goruntime.GOOS == "darwin" && err == nil || len(jobs) != 1 {
+		t.Errorf("down unloaded a job without its file: %v", err)
 	}
 }
 
@@ -1195,7 +1268,11 @@ func TestRealLaunchd(t *testing.T) {
 	if err := os.Remove(job.plistPath()); err != nil {
 		t.Fatal(err)
 	}
-	if err := want("without its file", true).remove(); err != nil {
+	var conflict *conflictError
+	if _, err := newService(context.Background(), dir); !errors.As(err, &conflict) || !strings.Contains(err.Error(), "launchctl print "+job.target()) {
+		t.Fatalf("without its file: %v, want a conflict that names it", err)
+	}
+	if err := job.remove(); err != nil {
 		t.Fatal(err)
 	}
 	want("removed without its file", false)

@@ -33,7 +33,7 @@ func installTestSupervisor(t *testing.T, dir string, running bool) *testSupervis
 	launchdWait.unload, launchdWait.load, launchdWait.poll = 200*time.Millisecond, 0, time.Millisecond
 	state := &testSupervisor{}
 	commandRunner = func(_ context.Context, command string, args ...string) ([]byte, error) {
-		if command == "systemctl" {
+		if command == "systemctl" || command == "busctl" {
 			units := filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")
 			if out, ok := findingUnits(units, args[1:], func(string) string { return map[bool]string{true: "active", false: "inactive"}[state.running] }, nil); ok {
 				return out, nil
@@ -51,10 +51,11 @@ func installTestSupervisor(t *testing.T, dir string, running bool) *testSupervis
 			if state.unloaded {
 				return []byte("Could not find service"), errors.New("test job not loaded")
 			}
-			if state.running {
-				return []byte("state = running\n"), nil
+			job := map[bool]string{true: "\tstate = running\n", false: "\tstate = waiting\n"}[state.running]
+			if b, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), "Library", "LaunchAgents", filepath.Base(args[1])+".plist")); err == nil {
+				job += "\targuments = {\n\t\t" + strings.Join(plistArgs(string(b)), "\n\t\t") + "\n\t}\n"
 			}
-			return []byte("state = waiting\n"), nil
+			return []byte(job), nil
 		case "is-active":
 			if state.running {
 				return []byte("active\n"), nil

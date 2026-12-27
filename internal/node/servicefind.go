@@ -3,8 +3,10 @@ package node
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"html"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -69,42 +71,44 @@ func serviceNotes(svc service) []string {
 // service manager has or reads at the next login.
 type foundService struct {
 	service
-	runs     bool     // its process runs now, not only its restarts
-	node     string   // the data directory it is verified to run, or ""
-	why      string   // why that is not known
-	commands []string // what its command may be, by words joined with spaces
-	removal  string   // the shell command that removes it
+	runs     bool       // its process runs now, not only its restarts
+	node     string     // the data directory it is verified to run, or ""
+	why      string     // why that is not known
+	commands [][]string // each command that it may run, word by word; empty when not known
+	look     string     // the shell command that shows it
+	removal  string     // the shell command that removes it
 }
 
 // mayRun says whether a service of which the node is not known may run the
-// one in dataDir: unless each of its commands names other directories.
+// one in dataDir: unless each of its commands names another directory.
 func (f foundService) mayRun(dataDir string) bool {
-	return len(f.commands) == 0 || slices.ContainsFunc(f.commands, func(c string) bool { return commandMayRun(c, dataDir) })
+	return len(f.commands) == 0 || slices.ContainsFunc(f.commands, func(c []string) bool { return commandMayRun(c, dataDir) })
 }
 
-func commandMayRun(command, dataDir string) bool {
-	parts := strings.Split(command, "-data-dir")
-	if len(parts) == 1 {
-		return true // the default node, or whichever its environment names
+// commandMayRun reads a command as agentiscaled does. What it can't read, or
+// names no directory, may run any node.
+func commandMayRun(command []string, dataDir string) bool {
+	if len(command) < 2 || filepath.Base(command[0]) != "agentiscaled" {
+		return true
 	}
-	for i := range parts[1:] {
-		value := strings.Join(parts[i+1:], "-data-dir")
-		if value == "" || value[0] != ' ' && value[0] != '=' {
-			return true
-		}
-		value = value[1:]
-		if !filepath.IsAbs(value) || strings.Contains(strings.ReplaceAll(value, "$$", ""), "$") {
-			return true
-		}
-		value = strings.ReplaceAll(value, "$$", "$")
-		// Where the directory ends is not known when it may have spaces.
-		for end, c := range value + " " {
-			if c == ' ' && runsNode(value[:end], dataDir) {
-				return true
-			}
-		}
+	fs, args := flag.NewFlagSet("", flag.ContinueOnError), command[1:]
+	fs.SetOutput(io.Discard)
+	if args[0] == "run" {
+		runFlags(fs)
+		args = args[1:]
+	} else {
+		foregroundFlags(fs, &config{})
 	}
-	return false
+	if fs.Parse(args) != nil {
+		return true
+	}
+	dir := ""
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "data-dir" {
+			dir = f.Value.String()
+		}
+	})
+	return !filepath.IsAbs(dir) || runsNode(dir, dataDir)
 }
 
 // conflictError says that services which may run a node have to be settled
@@ -115,17 +119,29 @@ type conflictError struct {
 }
 
 func (e *conflictError) Error() string {
-	return fmt.Sprintf("%s:%s\nRemove what is not needed. If one is to stay and runs another node, end its command with: run -data-dir \"DIR\"", e.why, describeServices(e.services))
+	return fmt.Sprintf("%s:%s\nStop and remove those that are not needed. One that is to stay for another node has to name its directory: agentiscaled run -data-dir \"DIR\"", e.why, describeServices(e.services))
 }
 
+// describeServices lists services. Only for one of several that are verified
+// to run the node it gives the command that removes it: any other may be
+// something that its owner needs.
 func describeServices(services []foundService) string {
+	verified := 0
+	for _, f := range services {
+		if f.node != "" {
+			verified++
+		}
+	}
 	var b strings.Builder
 	for _, f := range services {
-		about := f.why
-		if f.node != "" {
-			about = "runs this node"
+		switch {
+		case f.node == "":
+			fmt.Fprintf(&b, "\n  %s: %s. To look at it: %s", f.name(), f.why, f.look)
+		case verified > 1:
+			fmt.Fprintf(&b, "\n  %s: runs this node. To remove it: %s", f.name(), f.removal)
+		default:
+			fmt.Fprintf(&b, "\n  %s: this node's service. To look at it: %s", f.name(), f.look)
 		}
-		fmt.Fprintf(&b, "\n  %s: %s. To remove it: %s", f.name(), about, f.removal)
 	}
 	return b.String()
 }
@@ -178,8 +194,8 @@ var (
 	unitNames     = regexp.MustCompile(`^agentiscaled(-[0-9a-f]{8})?\.service$`)
 	unitDataDir   = regexp.MustCompile(`(?m)^ExecStart="(?:[^"\\]|\\.)*" run -data-dir "((?:[^"\\]|\\.)*)"$`)
 	launchdNames  = regexp.MustCompile(`^net\.agentiscale\.agentiscaled(\.[0-9a-f]{8})?$`)
-	plistDataDir  = regexp.MustCompile(`<string>run</string>\s*<string>-data-dir</string>\s*<string>([^<]*)</string>\s*</array>`)
-	plistStrings  = regexp.MustCompile(`<string>([^<]*)</string>`)
+	plistCommand  = regexp.MustCompile(`<key>ProgramArguments</key>\s*<array>((?:\s*<string>[^<]*</string>)*)\s*</array>`)
+	plistString   = regexp.MustCompile(`<string>([^<]*)</string>`)
 	systemdUnword = strings.NewReplacer(`\\`, `\`, `\"`, `"`, "%%", "%", "$$", "$")
 )
 
@@ -194,10 +210,25 @@ func unitNode(file string) string {
 
 // plistNode is unitNode for a LaunchAgent written by launchdPlist.
 func plistNode(file string) string {
-	if m := plistDataDir.FindStringSubmatch(file); m != nil {
-		return html.UnescapeString(m[1])
+	if c := plistArgs(file); len(c) == 4 && c[1] == "run" && c[2] == "-data-dir" {
+		return c[3]
 	}
 	return ""
+}
+
+// plistArgs is the command in a LaunchAgent's file, word by word, or nil when
+// it can't be told.
+func plistArgs(file string) []string {
+	if strings.Contains(file, "<!--") || strings.Contains(file, "<key>Program</key>") || strings.Count(file, "<key>ProgramArguments</key>") != 1 {
+		return nil
+	}
+	var words []string
+	if m := plistCommand.FindStringSubmatch(file); m != nil {
+		for _, w := range plistString.FindAllStringSubmatch(m[1], -1) {
+			words = append(words, html.UnescapeString(w[1]))
+		}
+	}
+	return words
 }
 
 // errNoManager says that this system does not run systemd at all, as in a
@@ -247,8 +278,9 @@ func findSystemdService(ctx context.Context, dataDir, home string) (service, err
 		}
 		f := foundService{service: &systemdService{unit: u.id, home: home, path: u.file}, runs: u.runs, node: u.node, why: u.why, commands: u.commands}
 		f.removal = "systemctl --user disable --now " + u.id + " && rm " + shellQuote(u.file)
+		f.look = "systemctl --user cat " + u.id
 		if !exists(u.file) {
-			f.removal = "systemctl --user stop " + u.id
+			f.look = "systemctl --user status " + u.id
 		}
 		found = append(found, f)
 	}
@@ -293,14 +325,14 @@ func globQuote(dir string) string {
 
 // systemdUnitState is what the user's service manager says of a unit.
 type systemdUnitState struct {
-	id       string   // the unit's own name, whichever of its names was asked for
-	names    []string // that and its aliases
-	file     string   // where the manager has it from
-	runs     bool     // it has a process, not only restarts
-	inert    bool     // masked: it only has the name
-	node     string   // the data directory it is verified to run, or ""
-	why      string   // why that is not known
-	commands []string // foundService.commands
+	id       string     // the unit's own name, whichever of its names was asked for
+	names    []string   // that and its aliases
+	file     string     // where the manager has it from
+	runs     bool       // it has a process, not only restarts
+	inert    bool       // masked: it only has the name
+	node     string     // the data directory it is verified to run, or ""
+	why      string     // why that is not known
+	commands [][]string // foundService.commands
 }
 
 // systemdUnits are the units by agentiscaled's names, each once however many
@@ -328,7 +360,7 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 	}
 	slices.Sort(names)
 	out, err := askSystemctl(ctx, append([]string{"show", "--property=Id", "--property=Names", "--property=LoadState",
-		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=ExecStart"}, names...)...)
+		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=NeedDaemonReload", "--property=ExecStart"}, names...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +400,7 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 		case gone:
 			u.why = "it runs, but its file is gone"
 		default:
-			u.node, u.why, u.commands = unitRuns(ctx, u, is["ExecStart"])
+			u.node, u.why, u.commands = unitRuns(ctx, u, is["ExecStart"], one("NeedDaemonReload") == "yes")
 		}
 		units = append(units, u)
 	}
@@ -379,44 +411,60 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 // is one that agentiscaled wrote and the manager has the same command from
 // it: a file changed since, or a drop-in, can say otherwise. Else it is "",
 // with why, and what its command may be.
-func unitRuns(ctx context.Context, u systemdUnitState, execStart []string) (node, why string, commands []string) {
-	var programs []string
-	for _, e := range execStart {
-		program, argv, _ := strings.Cut(strings.TrimPrefix(e, "{ path="), " ; argv[]=")
-		argv, _, _ = strings.Cut(argv, " ; ignore_errors=")
-		programs, commands = append(programs, program), append(commands, argv)
-	}
+func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, changed bool) (node, why string, commands [][]string) {
 	b, err := os.ReadFile(u.file)
 	if err != nil {
-		return "", err.Error(), commands
+		return "", err.Error(), nil
 	}
-	if node = unitNode(string(b)); node == "" {
-		return "", "agentiscaled did not write the command in " + u.file, commands
-	}
-	// The program can be another than the file's, after an update. A $ stays
-	// doubled in what systemd answers.
+	node = unitNode(string(b))
+	// A $ stays doubled in what systemd answers.
 	args := []string{"run", "-data-dir", strings.ReplaceAll(node, "$", "$$")}
-	command := strings.Join(args, " ")
-	other := "systemd has another command than " + u.file
-	if len(commands) != 1 || commands[0] != programs[0]+" "+command {
-		return "", other, append(commands, command)
+	// The program can be another than the file's, after an update.
+	text := ""
+	if len(execStart) == 1 {
+		program, argv, _ := strings.Cut(strings.TrimPrefix(execStart[0], "{ path="), " ; argv[]=")
+		argv, _, _ = strings.Cut(argv, " ; ignore_errors=")
+		text, _ = strings.CutPrefix(argv, program+" ")
 	}
-	// systemctl joined that with spaces: with some in the directory, other
-	// words can look the same.
-	if strings.ContainsAny(node, " \t") {
-		has, err := unitArgs(ctx, u.id)
-		if err != nil {
-			return "", fmt.Sprintf("its data directory has spaces, and systemd's own words for its command could not be read: %v", err), commands
-		}
-		if len(has) == 0 || !slices.Equal(has[1:], args) {
-			return "", other, commands
-		}
+	same := node != "" && text == strings.Join(args, " ")
+	if same && !strings.ContainsAny(node, " \t") {
+		return node, "", nil
 	}
-	return node, "", nil
+
+	// systemctl joined the words with spaces, so that others can look the same.
+	has, err := unitArgs(ctx, u.id)
+	switch {
+	case same && err != nil:
+		// It runs that node, or one whose directory the first of these words name.
+		for end, c := range node + " " {
+			if c == ' ' || c == '\t' {
+				commands = append(commands, []string{"agentiscaled", "run", "-data-dir", node[:end]})
+			}
+		}
+		return "", fmt.Sprintf("its data directory has spaces, and systemd's own words for its command could not be read: %v", err), commands
+	case same && slices.Equal(has[1:], args):
+		return node, "", nil
+	case node != "":
+		why = "systemd has another command than " + u.file
+	default:
+		why = "agentiscaled did not write the command in " + u.file
+	}
+	if err != nil {
+		return "", fmt.Sprintf("%s, and it could not be read: %v", why, err), nil
+	}
+	// The command can change with the next daemon-reload, or with a variable.
+	if node == "" && changed || strings.Contains(strings.Join(has, ""), "$") {
+		return "", why, nil
+	}
+	commands = [][]string{has}
+	if node != "" {
+		commands = append(commands, []string{"agentiscaled", "run", "-data-dir", node})
+	}
+	return "", why, commands
 }
 
-// unitArgs is the command that the manager has for a unit, word by word,
-// which systemctl does not tell.
+// unitArgs is the one command that the manager has for a unit, word by word,
+// which systemctl does not tell: the program, and its arguments.
 func unitArgs(ctx context.Context, unit string) ([]string, error) {
 	path := ""
 	for i, c := range []byte(unit) {
@@ -445,10 +493,10 @@ func unitArgs(ctx context.Context, unit string) ([]string, error) {
 		ok = ok && err == nil
 		return w
 	}
-	word()
+	program := word()
 	count, after, _ := strings.Cut(rest, " ")
 	n, err := strconv.Atoi(count)
-	if !ok || err != nil {
+	if !ok || err != nil || n < 1 {
 		return nil, unknown
 	}
 	rest = after
@@ -459,6 +507,7 @@ func unitArgs(ctx context.Context, unit string) ([]string, error) {
 	if !ok {
 		return nil, unknown
 	}
+	args[0] = program // which its first word need not be
 	return args, nil
 }
 
@@ -495,7 +544,7 @@ func findLaunchdService(ctx context.Context, dataDir, home string) (service, err
 			// The file here is the one that launchd reads at the next login.
 			if b, err := os.ReadFile(path); !errors.Is(err, os.ErrNotExist) {
 				found = append(found, foundService{service: agent(label), why: "launchd has this label from " + job.file + " now",
-					commands: plistCommands(string(b)), removal: "rm " + shellQuote(path)})
+					commands: [][]string{plistArgs(string(b))}, look: "plutil -p " + shellQuote(path)})
 			}
 			s.path = job.file
 		}
@@ -504,30 +553,29 @@ func findLaunchdService(ctx context.Context, dataDir, home string) (service, err
 		if gone && !job.loaded {
 			continue
 		}
-		s.loaded = job.loaded
-		f := foundService{service: s, runs: job.state == "running", node: plistNode(string(b)), commands: plistCommands(string(b))}
-		if len(job.args) > 0 {
-			f.commands = append(f.commands, strings.ReplaceAll(strings.Join(job.args, " "), "$", "$$"))
-		}
-		var removal []string
-		if job.loaded {
-			removal = append(removal, "launchctl bootout "+s.target())
-		}
+		file := plistArgs(string(b))
+		f := foundService{service: s, runs: job.state == "running", look: "plutil -p " + shellQuote(s.plistPath()), removal: "rm " + shellQuote(s.plistPath())}
 		if !gone {
-			removal = append(removal, "rm "+shellQuote(s.plistPath()))
+			f.commands = append(f.commands, file)
 		}
-		f.removal = strings.Join(removal, " && ")
-		switch {
-		case gone && len(job.args) == 4 && slices.Equal(job.args[1:3], []string{"run", "-data-dir"}):
-			f.node = job.args[3]
+		if job.loaded {
+			f.commands = append(f.commands, job.args)
+			f.look, f.removal = "launchctl print "+s.target(), "launchctl bootout "+s.target()+" && "+f.removal
+		}
+		switch node := plistNode(string(b)); {
 		case gone:
+			// Its command alone does not say who wrote it.
 			f.why = "it is loaded, but its file is gone"
 		case err != nil:
 			f.why = err.Error()
-		case f.node == "":
+		case node == "":
 			f.why = "agentiscaled did not write the command in " + s.plistPath()
-		case len(job.args) > 0 && !slices.Equal(job.args[1:], []string{"run", "-data-dir", f.node}):
-			f.node, f.why = "", "launchd has another command than "+s.plistPath()
+		case job.loaded && len(job.args) == 0:
+			f.why = "launchd does not say which command it has"
+		case job.loaded && !slices.Equal(job.args[1:], file[1:]):
+			f.why = "launchd has another command than " + s.plistPath()
+		default:
+			f.node = node
 		}
 		found = append(found, f)
 	}
@@ -542,19 +590,6 @@ func findLaunchdService(ctx context.Context, dataDir, home string) (service, err
 		return nil, err
 	}
 	return s, nil
-}
-
-// plistCommands is what the command in a LaunchAgent's file may be: all its
-// strings, or nothing when it has none.
-func plistCommands(file string) []string {
-	var words []string
-	for _, m := range plistStrings.FindAllStringSubmatch(file, -1) {
-		words = append(words, strings.ReplaceAll(html.UnescapeString(m[1]), "$", "$$"))
-	}
-	if len(words) == 0 {
-		return nil
-	}
-	return []string{strings.Join(words, " ")}
 }
 
 // isThere says whether path is taken, also by a link that leads nowhere.

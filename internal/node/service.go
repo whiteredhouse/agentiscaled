@@ -162,9 +162,6 @@ type launchdService struct {
 	home  string
 	uid   int
 	path  string // the agent's file, when launchd has it from elsewhere
-	// loaded says that launchd had the job when it was looked up, which it
-	// can also without the file.
-	loaded bool
 }
 
 func (s *launchdService) name() string { return "launchd agent " + s.label }
@@ -231,7 +228,7 @@ type launchdJob struct {
 	loaded bool   // launchd has the job, running or not
 	file   string // the file it has it from, if it says so
 	state  string
-	args   []string // its command, if it says so
+	args   []string // its command, if it says so: the program, and its arguments
 }
 
 // launchdHasNone says whether launchctl print answered that launchd has no
@@ -275,11 +272,12 @@ func (s *launchdService) job(ctx context.Context) (launchdJob, error) {
 		return launchdJob{}, fmt.Errorf("launchctl print %s: %v: %s", s.target(), err, strings.TrimSpace(string(out)))
 	}
 	job := launchdJob{loaded: true}
-	inArgs := false
+	inArgs, broken, program := false, false, ""
 	for _, line := range strings.Split(string(out), "\n") {
 		if inArgs {
 			if inArgs = line != "\t}"; inArgs {
-				job.args = append(job.args, strings.TrimPrefix(line, "\t\t"))
+				arg, ok := strings.CutPrefix(line, "\t\t")
+				job.args, broken = append(job.args, arg), broken || !ok
 			}
 			continue
 		}
@@ -291,6 +289,15 @@ func (s *launchdService) job(ctx context.Context) (launchdJob, error) {
 		if v, ok := strings.CutPrefix(line, "state = "); ok && job.state == "" {
 			job.state = v
 		}
+		if v, ok := strings.CutPrefix(line, "program = "); ok && program == "" {
+			program = v
+		}
+	}
+	if broken { // an argument of several lines
+		job.args = nil
+	}
+	if program != "" && len(job.args) > 0 {
+		job.args[0] = program // which its first word need not be
 	}
 	return job, nil
 }
@@ -299,7 +306,6 @@ func (s *launchdService) remove() error {
 	if err := s.stop(); err != nil {
 		return err
 	}
-	s.loaded = false
 	if err := os.Remove(s.plistPath()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -322,7 +328,7 @@ func (s *launchdService) state(ctx context.Context) (string, bool, error) {
 	return "installed, " + job.state, job.state == "running", nil
 }
 
-func (s *launchdService) installed() bool { return s.loaded || exists(s.plistPath()) }
+func (s *launchdService) installed() bool { return exists(s.plistPath()) }
 
 func (s *launchdService) hint() string { return "" }
 
