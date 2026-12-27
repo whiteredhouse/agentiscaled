@@ -12,6 +12,7 @@ import (
 	"os/user"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -112,12 +113,14 @@ func hashSuffix(dir string) string {
 // freeSuffix is serviceSuffix, unless a service has that name: then it is
 // the next suffix that is not taken. An older version gave the plain name to
 // the default node of a shell with an XDG_CONFIG_HOME of its own.
-func freeSuffix(dataDir string, taken func(suffix string) bool) string {
+func freeSuffix(dataDir string, taken func(suffix string) (bool, error)) (string, error) {
 	suffix, dir := serviceSuffix(dataDir), realAbs(dataDir)
-	for n := 0; taken(suffix); n++ {
+	for n := 0; ; n++ {
+		if is, err := taken(suffix); err != nil || !is {
+			return suffix, err
+		}
 		suffix = hashSuffix(dir + strings.Repeat("/", n))
 	}
-	return suffix
 }
 
 func serviceLabel(dataDir string) string { return labelOf(serviceSuffix(dataDir)) }
@@ -130,17 +133,39 @@ func unitName(dataDir string) string { return unitOf(serviceSuffix(dataDir)) }
 
 func unitOf(suffix string) string { return "agentiscaled" + suffix + ".service" }
 
+// writeServiceFile writes a service file in one step: half a file would not
+// say whose service it is. A link stays one.
+func writeServiceFile(path, text string) error {
+	if to, err := filepath.EvalSymlinks(path); err == nil {
+		path = to
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+newMark+"*")
+	if err != nil {
+		return err
+	}
+	defer dropTemp(f.Name())
+	_, err = f.WriteString(text)
+	if err := errors.Join(err, f.Chmod(0o644), f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
 // launchdService is a LaunchAgent in ~/Library/LaunchAgents, run in the
 // user's GUI session.
 type launchdService struct {
 	label string
 	home  string
 	uid   int
+	path  string // the agent's file, when launchd has it from elsewhere
 }
 
 func (s *launchdService) name() string { return "launchd agent " + s.label }
 
 func (s *launchdService) plistPath() string {
+	if s.path != "" {
+		return s.path
+	}
 	return filepath.Join(s.home, "Library", "LaunchAgents", s.label+".plist")
 }
 
@@ -150,7 +175,7 @@ func (s *launchdService) start(spec serviceSpec) error {
 	if err := os.MkdirAll(filepath.Dir(s.plistPath()), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(s.plistPath(), []byte(launchdPlist(s.label, spec)), 0o644); err != nil {
+	if err := writeServiceFile(s.plistPath(), launchdPlist(s.label, spec)); err != nil {
 		return err
 	}
 	if err := s.stop(); err != nil {
@@ -199,22 +224,59 @@ type launchdJob struct {
 	loaded bool   // launchd has the job, running or not
 	file   string // the file it has it from, if it says so
 	state  string
+	args   []string // its command, if it says so
+}
+
+// launchdHasNone says whether launchctl print answered that launchd has no
+// such job, or no GUI session of this user to have it in.
+func launchdHasNone(out []byte) bool {
+	for _, no := range []string{"Could not find service", "Could not find domain", "Domain does not support specified action"} {
+		if strings.Contains(string(out), no) {
+			return true
+		}
+	}
+	return false
+}
+
+// launchdLabels are the labels, by agentiscaled's names, that launchd knows
+// in the user's GUI session: of jobs, and of ones only enabled or disabled.
+func launchdLabels(ctx context.Context, uid int) ([]string, error) {
+	domain := "gui/" + strconv.Itoa(uid)
+	out, err := commandRunner(ctx, "launchctl", "print", domain)
+	if err != nil {
+		if launchdHasNone(out) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("launchctl print %s: %v: %s", domain, err, strings.TrimSpace(string(out)))
+	}
+	var labels []string
+	for _, word := range strings.Fields(string(out)) {
+		if word = strings.Trim(word, `"`); launchdNames.MatchString(word) && !slices.Contains(labels, word) {
+			labels = append(labels, word)
+		}
+	}
+	return labels, nil
 }
 
 // job asks launchd for the agent's job.
 func (s *launchdService) job(ctx context.Context) (launchdJob, error) {
 	out, err := commandRunner(ctx, "launchctl", "print", s.target())
 	if err != nil {
-		// It has no such job, or no GUI session of this user to have it in.
-		for _, no := range []string{"Could not find service", "Could not find domain", "Domain does not support specified action"} {
-			if strings.Contains(string(out), no) {
-				return launchdJob{}, nil
-			}
+		if launchdHasNone(out) {
+			return launchdJob{}, nil
 		}
 		return launchdJob{}, fmt.Errorf("launchctl print %s: %v: %s", s.target(), err, strings.TrimSpace(string(out)))
 	}
 	job := launchdJob{loaded: true}
+	inArgs := false
 	for _, line := range strings.Split(string(out), "\n") {
+		if inArgs {
+			if inArgs = line != "\t}"; inArgs {
+				job.args = append(job.args, strings.TrimPrefix(line, "\t\t"))
+			}
+			continue
+		}
+		inArgs = line == "\targuments = {"
 		line = strings.TrimSpace(line)
 		if v, ok := strings.CutPrefix(line, "path = "); ok && job.file == "" && filepath.IsAbs(v) {
 			job.file = v
@@ -358,7 +420,7 @@ func (s *systemdService) start(spec serviceSpec) error {
 	if err := os.MkdirAll(filepath.Dir(s.unitPath()), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(s.unitPath(), []byte(systemdUnit(spec)), 0o644); err != nil {
+	if err := writeServiceFile(s.unitPath(), systemdUnit(spec)); err != nil {
 		return err
 	}
 	if err := s.systemctl("daemon-reload"); err != nil {

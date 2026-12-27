@@ -1122,6 +1122,9 @@ func RunDown(args []string, out io.Writer) error {
 		return nil
 	}
 	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", svc.name(), quoteCommand(upCommand(dir)))
+	if note := serviceNote(svc); note != "" {
+		fmt.Fprintf(out, "Note: %s\n", note)
+	}
 	return nil
 }
 

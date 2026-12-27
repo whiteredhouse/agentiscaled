@@ -72,6 +72,9 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 		}
 		if installed {
 			fmt.Fprintf(out, "Stopped and removed %s.\n", svc.name())
+			if note := serviceNote(svc); note != "" {
+				fmt.Fprintf(out, "Note: %s\n", note)
+			}
 		}
 	}
 	aside, err := moveIdentityAside(dir)

@@ -41,7 +41,7 @@ type nodeService struct {
 	// with the service.
 	sources []string
 	// unclear are services by agentiscaled's names of which it can't be told
-	// which node they run, and why, when none is known to be this node's.
+	// which node they run, and why.
 	unclear []string
 }
 
@@ -57,15 +57,24 @@ func (s *nodeService) state(ctx context.Context) (string, bool, error) {
 
 // note says what else there is besides the service, if anything.
 func (s *nodeService) note() string {
+	var notes []string
 	if len(s.others) > 0 {
 		names := make([]string, len(s.others))
 		for i, o := range s.others {
 			names[i] = o.name()
 		}
-		return "installed for this node too, which 'agentiscaled up' removes: " + strings.Join(names, ", ")
+		notes = append(notes, "installed for this node too, which 'agentiscaled up' removes: "+strings.Join(names, ", "))
 	}
 	if len(s.unclear) > 0 {
-		return "cannot tell which node these run: " + strings.Join(s.unclear, "; ")
+		notes = append(notes, "cannot tell which node these run: "+strings.Join(s.unclear, "; "))
+	}
+	return strings.Join(notes, "; ")
+}
+
+// serviceNote is the note on a node's service.
+func serviceNote(svc service) string {
+	if s, ok := svc.(*nodeService); ok {
+		return s.note()
 	}
 	return ""
 }
@@ -95,7 +104,7 @@ func (s *nodeService) remove() error {
 		}
 	}
 	if errors.Join(errs...) == nil {
-		s.stale = append(s.stale, s.sources...)
+		s.others, s.stale = nil, append(s.stale, s.sources...)
 	}
 	for _, path := range s.stale {
 		errs = append(errs, removeUnitFile(path))
@@ -143,30 +152,30 @@ func (s *nodeService) hint() string {
 // service manager has or reads at the next login.
 type foundService struct {
 	service
-	running bool
-	node    string // the data directory it runs, or "" when that is not known
-	why     string // why it is not
+	runs bool   // its process runs now, not only its restarts
+	node string // the data directory it runs, or "" when that is not known
+	why  string // why it is not
 }
 
 // chooseService is the service for the node in dataDir: the one of found
 // that runs it, whatever its name, or else fresh, one still to be installed.
+// Of several it is the one with a process.
 func chooseService(dataDir string, found []foundService, fresh func() (service, error)) (*nodeService, error) {
 	s := &nodeService{}
 	for _, f := range found {
 		switch {
 		case f.node == "":
 			s.unclear = append(s.unclear, fmt.Sprintf("%s (%s)", f.name(), f.why))
-		case realAbs(f.node) != realAbs(dataDir):
+		case !runsNode(f.node, dataDir):
 		case s.service == nil:
 			s.service = f.service
-		case f.running:
+		case f.runs:
 			s.service, s.others = f.service, append(s.others, s.service)
 		default:
 			s.others = append(s.others, f.service)
 		}
 	}
 	if s.service != nil {
-		s.unclear = nil
 		return s, nil
 	}
 	var err error
@@ -181,7 +190,7 @@ var serviceFindWait = 10 * time.Second
 var (
 	unitNames     = regexp.MustCompile(`^agentiscaled(-[0-9a-f]{8})?\.service$`)
 	unitDataDir   = regexp.MustCompile(`(?m)^ExecStart="(?:[^"\\]|\\.)*" run -data-dir "((?:[^"\\]|\\.)*)"$`)
-	plistNames    = regexp.MustCompile(`^net\.agentiscale\.agentiscaled(\.[0-9a-f]{8})?\.plist$`)
+	launchdNames  = regexp.MustCompile(`^net\.agentiscale\.agentiscaled(\.[0-9a-f]{8})?$`)
 	plistDataDir  = regexp.MustCompile(`<string>run</string>\s*<string>-data-dir</string>\s*<string>([^<]*)</string>\s*</array>`)
 	systemdUnword = strings.NewReplacer(`\\`, `\`, `\"`, `"`, "%%", "%", "$$", "$")
 )
@@ -254,7 +263,7 @@ func findSystemdService(ctx context.Context, dataDir, home string) (service, err
 			if err != nil || !unitNames.MatchString(filepath.Base(path)) || slices.Contains(stale, path) || slices.Contains(sources, path) {
 				continue
 			}
-			if d := unitNode(string(b)); d == "" || realAbs(d) != realAbs(dataDir) {
+			if !runsNode(unitNode(string(b)), dataDir) {
 				continue
 			}
 			i := slices.IndexFunc(units, func(u systemdUnitState) bool { return u.file != "" && realAbs(u.file) == realAbs(path) })
@@ -266,27 +275,26 @@ func findSystemdService(ctx context.Context, dataDir, home string) (service, err
 			}
 		}
 	}
-	if none && len(stale) > 0 {
-		// Another system may share these files, such as a container's host.
-		return nil, fmt.Errorf("%w, and %s is a service for this node", err, strings.Join(stale, ", "))
+	if none {
+		if len(stale) > 0 {
+			// Another system may share these files, such as a container's host.
+			return nil, fmt.Errorf("%w, but there is a unit file for this node: %s. Remove it if no other system uses it, or run the node with -foreground", err, strings.Join(stale, ", "))
+		}
+		return nil, nil
 	}
 
 	var found []foundService
 	for _, u := range units {
 		if !u.inert {
-			found = append(found, foundService{service: &systemdService{unit: u.id, home: home, path: u.file}, running: u.running, node: u.node, why: u.why})
+			found = append(found, foundService{service: &systemdService{unit: u.id, home: home, path: u.file}, runs: u.runs, node: u.node, why: u.why})
 		}
 	}
 	s, err := chooseService(dataDir, found, func() (service, error) {
-		s := &systemdService{home: home, dir: dir}
-		s.unit = unitOf(freeSuffix(dataDir, func(suffix string) bool {
-			s.unit = unitOf(suffix)
-			if _, err := os.Lstat(s.unitPath()); !errors.Is(err, os.ErrNotExist) {
-				return true
-			}
-			return slices.ContainsFunc(units, func(u systemdUnitState) bool { return slices.Contains(u.names, s.unit) })
-		}))
-		return s, nil
+		suffix, err := freeSuffix(dataDir, func(suffix string) (bool, error) {
+			there, err := isThere(filepath.Join(dir, unitOf(suffix)))
+			return there || slices.ContainsFunc(units, func(u systemdUnitState) bool { return slices.Contains(u.names, unitOf(suffix)) }), err
+		})
+		return &systemdService{unit: unitOf(suffix), home: home, dir: dir}, err
 	})
 	s.stale, s.sources = stale, sources
 	return s, err
@@ -298,13 +306,13 @@ func globQuote(dir string) string {
 
 // systemdUnitState is what the user's service manager says of a unit.
 type systemdUnitState struct {
-	id      string   // the unit's own name, whichever of its names was asked for
-	names   []string // that and its aliases
-	file    string   // where the manager has it from
-	running bool
-	inert   bool   // masked: it only has the name
-	node    string // the data directory it runs, or "" when that is not known
-	why     string // why it is not
+	id    string   // the unit's own name, whichever of its names was asked for
+	names []string // that and its aliases
+	file  string   // where the manager has it from
+	runs  bool     // it has a process, not only restarts
+	inert bool     // masked: it only has the name
+	node  string   // the data directory it runs, or "" when that is not known
+	why   string   // why it is not
 }
 
 // systemdUnits are the units by agentiscaled's names, each once however many
@@ -332,7 +340,7 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 	}
 	slices.Sort(names)
 	out, err := askSystemctl(ctx, append([]string{"show", "--property=Id", "--property=Names", "--property=LoadState",
-		"--property=ActiveState", "--property=FragmentPath", "--property=ExecStart"}, names...)...)
+		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=ExecStart"}, names...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -355,7 +363,8 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 			return nil, fmt.Errorf("systemctl --user show: unknown answer %q", block)
 		}
 		stopped := active == "inactive" || active == "failed"
-		u.running = !stopped
+		pid := one("MainPID")
+		u.runs = pid != "" && pid != "0"
 		u.inert = load == "masked" && stopped
 		if slices.ContainsFunc(units, func(o systemdUnitState) bool { return o.id == u.id }) || load == "not-found" && stopped {
 			continue
@@ -363,7 +372,15 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 		if _, err := os.Lstat(u.file); stopped && u.file != "" && errors.Is(err, os.ErrNotExist) {
 			continue // uninstalled, and the manager not told yet
 		}
-		u.node, u.why = unitRuns(u.file, is["ExecStart"])
+		_, ferr := os.Lstat(u.file)
+		switch gone := errors.Is(ferr, os.ErrNotExist); {
+		case gone && stopped:
+			u.why = "systemd can't load it: " + load
+		case gone:
+			u.why = "its file is gone; 'systemctl --user stop " + u.id + "' stops it"
+		default:
+			u.node, u.why = unitRuns(u.file, is["ExecStart"])
+		}
 		units = append(units, u)
 	}
 	return units, nil
@@ -374,9 +391,6 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 // file changed since, or a drop-in, can say otherwise. Else it is "", and
 // why.
 func unitRuns(file string, execStart []string) (node, why string) {
-	if file == "" {
-		return "", "its file is gone"
-	}
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return "", err.Error()
@@ -397,7 +411,8 @@ func unitRuns(file string, execStart []string) (node, why string) {
 }
 
 // findLaunchdService finds the node's LaunchAgent among those that launchd
-// reads at login, unless it now has the label from another file.
+// reads at login and those that it has now, and files for the node that
+// launchd has another job than, by the same label.
 func findLaunchdService(ctx context.Context, dataDir, home string) (service, error) {
 	agent := func(label string) *launchdService {
 		return &launchdService{label: label, home: home, uid: os.Getuid()}
@@ -406,50 +421,74 @@ func findLaunchdService(ctx context.Context, dataDir, home string) (service, err
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	var found []foundService
-	var stale []string
+	// A job stays loaded without its file until the next login.
+	labels, err := launchdLabels(ctx, os.Getuid())
+	if err != nil {
+		return nil, err
+	}
 	for _, e := range entries {
-		if !plistNames.MatchString(e.Name()) {
+		if label, ok := strings.CutSuffix(e.Name(), ".plist"); ok && launchdNames.MatchString(label) && !slices.Contains(labels, label) {
+			labels = append(labels, label)
+		}
+	}
+	slices.Sort(labels)
+
+	var found []foundService
+	var stale, taken []string
+	for _, label := range labels {
+		s := agent(label)
+		job, err := s.job(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if path := s.plistPath(); job.file != "" && realAbs(job.file) != realAbs(path) {
+			if b, err := os.ReadFile(path); err == nil && runsNode(plistNode(string(b)), dataDir) {
+				stale = append(stale, path)
+			}
+			s.path = job.file
+		}
+		b, err := os.ReadFile(s.plistPath())
+		if errors.Is(err, os.ErrNotExist) && !job.loaded {
 			continue
 		}
-		s := agent(strings.TrimSuffix(e.Name(), ".plist"))
-		f := foundService{service: s}
-		b, err := os.ReadFile(s.plistPath())
-		if err != nil {
+		taken = append(taken, label)
+		f := foundService{service: s, runs: job.state == "running"}
+		f.node = plistNode(string(b))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			f.why = "its file is gone; 'launchctl bootout " + s.target() + "' stops it"
+		case err != nil:
 			f.why = err.Error()
-		} else if f.node = plistNode(string(b)); f.node == "" {
+		case f.node == "":
 			f.why = "agentiscaled did not write its command in " + s.plistPath()
-		}
-		if f.node != "" && realAbs(f.node) == realAbs(dataDir) {
-			job, err := s.job(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if job.file != "" && realAbs(job.file) != realAbs(s.plistPath()) {
-				stale = append(stale, s.plistPath())
-				continue
-			}
-			f.running = job.state == "running"
+		case len(job.args) > 0 && !slices.Equal(job.args[1:], []string{"run", "-data-dir", f.node}):
+			f.node, f.why = "", "launchd has another command than "+s.plistPath()
 		}
 		found = append(found, f)
 	}
 	s, err := chooseService(dataDir, found, func() (service, error) {
-		var s *launchdService
-		var asked error
-		freeSuffix(dataDir, func(suffix string) bool {
-			s = agent(labelOf(suffix))
-			if _, err := os.Lstat(s.plistPath()); !errors.Is(err, os.ErrNotExist) {
-				return true
-			}
-			job, err := s.job(ctx)
-			asked = err
-			return err == nil && job.loaded
+		suffix, err := freeSuffix(dataDir, func(suffix string) (bool, error) {
+			there, err := isThere(agent(labelOf(suffix)).plistPath())
+			return there || slices.Contains(taken, labelOf(suffix)), err
 		})
-		return s, asked
+		return agent(labelOf(suffix)), err
 	})
 	s.stale = stale
 	return s, err
 }
+
+// isThere says whether path is taken, also by a link that leads nowhere.
+func isThere(path string) (bool, error) {
+	_, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// runsNode says whether node, the data directory that a service file names
+// or "", is dataDir.
+func runsNode(node, dataDir string) bool { return node != "" && realAbs(node) == realAbs(dataDir) }
 
 // removeUnitFile removes a service file that the manager does not read, and
 // the link that enables a unit.

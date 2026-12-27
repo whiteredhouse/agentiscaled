@@ -13,9 +13,9 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
@@ -28,6 +28,7 @@ type userManager struct {
 	t                *testing.T
 	dir              string
 	running, enabled map[string]bool
+	retrying         map[string]bool   // failed, and systemd starts it again and again
 	read             map[string]string // the command it read for a unit
 	onStart          func()
 	// calls counts the calls of systemctl. The one of number fail fails: with
@@ -38,7 +39,7 @@ type userManager struct {
 
 func newUserManager(t *testing.T, dir string) *userManager {
 	t.Helper()
-	m := &userManager{t: t, dir: dir, running: map[string]bool{}, enabled: map[string]bool{}, read: map[string]string{}}
+	m := &userManager{t: t, dir: dir, running: map[string]bool{}, enabled: map[string]bool{}, retrying: map[string]bool{}, read: map[string]string{}}
 	old, oldBooted := commandRunner, systemdBooted
 	t.Cleanup(func() { commandRunner, systemdBooted = old, oldBooted })
 	systemdBooted = func() bool { return true }
@@ -58,8 +59,19 @@ func newUserManager(t *testing.T, dir string) *userManager {
 	return m
 }
 
+// active is the ActiveState of a unit.
+func (m *userManager) active(unit string) string {
+	switch {
+	case m.running[unit]:
+		return "active"
+	case m.retrying[unit]:
+		return "activating"
+	}
+	return "inactive"
+}
+
 func (m *userManager) systemctl(args []string) ([]byte, error) {
-	if out, ok := findingUnits(m.dir, args, func(unit string) bool { return m.running[unit] }, m.read); ok {
+	if out, ok := findingUnits(m.dir, args, m.active, m.read); ok {
 		return out, nil
 	}
 	unit := unitID(m.dir, args[len(args)-1])
@@ -72,12 +84,13 @@ func (m *userManager) systemctl(args []string) ([]byte, error) {
 		if m.running[unit] {
 			return []byte("active\n"), nil
 		}
-		return []byte("inactive\n"), errors.New("exit status 3")
+		return []byte(m.active(unit) + "\n"), errors.New("exit status 3")
 	case "stop", "disable":
 		if !known {
 			return []byte("Unit " + unit + " not loaded."), errors.New("exit status 5")
 		}
 		delete(m.running, unit)
+		delete(m.retrying, unit)
 		if args[0] == "disable" {
 			delete(m.enabled, unit)
 			// It removes every link to the unit, a linked one's own too.
@@ -102,6 +115,7 @@ func (m *userManager) systemctl(args []string) ([]byte, error) {
 			}
 		}
 		m.running[unit] = true
+		delete(m.retrying, unit)
 		if m.onStart != nil {
 			m.onStart()
 		}
@@ -122,7 +136,7 @@ func unitID(dir, name string) string {
 // findingUnits answers systemctl's questions which units there are, with
 // those in dir, as systemd 255 does. read has their commands as they were
 // read before.
-func findingUnits(dir string, args []string, running func(unit string) bool, read map[string]string) ([]byte, bool) {
+func findingUnits(dir string, args []string, active func(unit string) string, read map[string]string) ([]byte, bool) {
 	entries, _ := os.ReadDir(dir)
 	out := ""
 	switch {
@@ -153,9 +167,10 @@ func findingUnits(dir string, args []string, running func(unit string) bool, rea
 					read[id] = command
 				}
 			}
-			active := map[bool]string{true: "active", false: "inactive"}[running(id)]
+			state := active(id)
+			pid := map[bool]string{true: "824", false: "0"}[state == "active"]
 			if !known {
-				blocks = append(blocks, "Id="+id+"\nNames="+id+"\nLoadState=not-found\nActiveState="+active+"\nFragmentPath=")
+				blocks = append(blocks, "Id="+id+"\nNames="+id+"\nLoadState=not-found\nActiveState="+state+"\nMainPID="+pid+"\nFragmentPath=")
 				continue
 			}
 			names := id
@@ -165,7 +180,7 @@ func findingUnits(dir string, args []string, running func(unit string) bool, rea
 				}
 			}
 			blocks = append(blocks, "ExecStart={ path=/x ; argv[]="+command+" ; ignore_errors=no ; pid=0 }\nId="+id+"\nNames="+names+
-				"\nLoadState=loaded\nActiveState="+active+"\nFragmentPath="+path)
+				"\nLoadState=loaded\nActiveState="+state+"\nMainPID="+pid+"\nFragmentPath="+path)
 		}
 		out = strings.Join(blocks, "\n\n") + "\n"
 	default:
@@ -282,17 +297,18 @@ func TestServiceCommandsInEveryState(t *testing.T) {
 		running string
 		// also is what else there is: a file by the plain name that nothing
 		// reads, or that the plain unit is a link to; a second name for the
-		// first unit; or a plain unit of another node, or not known.
+		// first unit; a plain unit of another node, or not known; or that
+		// those of the node that don't run keep failing.
 		also string
 	}
 	var states []state
 	own := "OWN"
 	for _, units := range [][]string{nil, {own}, {plainUnit}, {linkUnit}, {own, plainUnit}, {linkUnit, own}, {linkUnit, own, plainUnit}} {
 		for _, running := range append([]string{""}, units...) {
-			for _, also := range []string{"", "stale", "linked", "alias", "other", "hand"} {
+			for _, also := range []string{"", "stale", "linked", "alias", "other", "hand", "retrying"} {
 				hasPlain := slices.Contains(units, plainUnit)
 				switch {
-				case also != "" && len(units) == 3, also == "linked" && !hasPlain, also == "alias" && len(units) == 0,
+				case also != "" && also != "retrying" && len(units) == 3, also == "retrying" && len(units) == 0, also == "linked" && !hasPlain, also == "alias" && len(units) == 0,
 					hasPlain && (also == "other" || also == "hand"):
 					continue
 				}
@@ -314,7 +330,7 @@ func TestServiceCommandsInEveryState(t *testing.T) {
 		if err := os.RemoveAll(m.dir); err != nil {
 			t.Fatal(err)
 		}
-		m.running, m.enabled, m.fail = map[string]bool{}, map[string]bool{}, 0
+		m.running, m.enabled, m.retrying, m.fail = map[string]bool{}, map[string]bool{}, map[string]bool{}, 0
 		clear(m.read)
 		_ = os.Remove(homeFile)
 		m.add(otherUnit, dir+"-2")
@@ -322,6 +338,7 @@ func TestServiceCommandsInEveryState(t *testing.T) {
 			m.add(named(u), dir)
 			if u != s.running {
 				delete(m.running, named(u))
+				m.retrying[named(u)] = s.also == "retrying"
 			}
 		}
 		if s.also == "stale" {
@@ -422,6 +439,8 @@ func TestServiceCommandsInEveryState(t *testing.T) {
 					bad("%q still installed after it succeeded", ofNode(units(t, m.dir)))
 				case err == nil && c.left == 0 && exists(homeFile):
 					bad("the file in the home is left after it succeeded")
+				case err == nil && c.name == "up" && s.running != "" && runs[0] != named(s.running):
+					bad("%s took the place of the one that ran", runs[0])
 				case err == nil && c.name == "up" && now.LogLevel != "debug":
 					bad("the settings are not changed")
 				case err != nil && c.name == "up" && s.running != "" && !stays && (len(runs) != 1 || now.LogLevel != "info"):
@@ -594,21 +613,47 @@ func TestServiceOfASilentManager(t *testing.T) {
 }
 
 // A system that does not run systemd, such as a container, has no service,
-// unless a file says that the node has one elsewhere.
+// and up says how to run the node; unless a file says that the node has a
+// service elsewhere.
 func TestServiceWithoutSystemd(t *testing.T) {
-	dir, _ := customNode(t)
+	dir, m := customNode(t)
 	commandRunner = func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("not found") }
 	if svc, err := newService(context.Background(), dir); err == nil {
 		t.Errorf("%s, installed %v, though systemd does not answer", svc.name(), svc.installed())
 	}
 	systemdBooted = func() bool { return false }
-	if svc := findNodeService(t, dir); svc.installed() || svc.remove() != nil {
-		t.Errorf("%s is installed, or can't be removed", svc.name())
+	if svc := findNodeService(t, dir); svc != nil {
+		t.Errorf("%s, though systemd does not run", svc.name())
 	}
-	file := filepath.Join(filepath.Dir(dir), "systemd", "user", plainUnit)
+	var out bytes.Buffer
+	if err := RunUp(context.Background(), []string{"-y", "-clients", "none", "-data-dir", dir}, &out); err != nil || !strings.Contains(out.String(), "No background service on this system; run the node yourself:") {
+		t.Errorf("up: %v\n%s", err, &out)
+	}
+	if files := units(t, filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")); len(files) > 0 {
+		t.Errorf("up wrote %q", files)
+	}
+	file := filepath.Join(m.dir, plainUnit)
 	write(t, file, systemdUnit(serviceSpec{exe: "/old/agentiscaled", dataDir: dir}))
 	if _, err := newService(context.Background(), dir); err == nil || !strings.Contains(err.Error(), file) {
 		t.Errorf("with a unit file for the node: %v", err)
+	}
+}
+
+// A directory for the services that can't be used ends the search for a
+// name, rather than making every name look taken.
+func TestServiceDirectoryThatCantBeUsed(t *testing.T) {
+	dir, m := customNode(t)
+	write(t, m.dir, "not a directory")
+	if _, err := newService(context.Background(), dir); err == nil || !strings.Contains(err.Error(), m.dir) {
+		t.Errorf("units: %v", err)
+	}
+	home := t.TempDir()
+	write(t, filepath.Join(home, "Library", "LaunchAgents"), "not a directory")
+	commandRunner = func(context.Context, string, ...string) ([]byte, error) {
+		return []byte("Could not find service"), errors.New("exit status 113")
+	}
+	if _, err := findLaunchdService(context.Background(), dir, home); err == nil {
+		t.Error("agents: no error")
 	}
 }
 
@@ -719,15 +764,28 @@ func TestFindLaunchdService(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	const none = "Could not find service"
-	loaded := none
+	jobs := map[string]string{} // what launchd has, by label
+	silent := false
 	old := commandRunner
 	defer func() { commandRunner = old }()
-	commandRunner = func(context.Context, string, ...string) ([]byte, error) {
-		if !strings.HasPrefix(loaded, "\t") {
-			return []byte(loaded), errors.New("exit status 113")
+	commandRunner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		_, label, isJob := strings.Cut(strings.TrimPrefix(args[1], "gui/"), "/")
+		switch job, ok := jobs[label]; {
+		case silent:
+			return []byte("launchctl: timed out"), errors.New("signal: killed")
+		case !isJob:
+			out := "gui/501 = {\n\tservices = {\n"
+			for label := range jobs {
+				out += "\t\t     824      - \t" + label + "\n"
+			}
+			return []byte(out + "\t}\n\tdisabled services = {\n\t\t\"net.agentiscale.agentiscaled.76543210\" => disabled\n\t}\n}\n"), nil
+		case ok:
+			return []byte(job), nil
 		}
-		return []byte(loaded), nil
+		return []byte("Bad request.\nCould not find service \"" + label + "\" in domain for user gui: 501"), errors.New("exit status 113")
+	}
+	jobOf := func(path string, args ...string) string {
+		return "gui/501/x = {\n\tactive count = 1\n\tpath = " + path + "\n\tstate = running\n\n\targuments = {\n\t\t" + strings.Join(args, "\n\t\t") + "\n\t}\n\n\tstdout path = /x\n}\n"
 	}
 	find := func() service {
 		t.Helper()
@@ -737,89 +795,145 @@ func TestFindLaunchdService(t *testing.T) {
 		}
 		return svc
 	}
-
 	agent := func(label, node string) *launchdService {
 		s := &launchdService{label: label, home: home, uid: os.Getuid()}
 		write(t, s.plistPath(), launchdPlist(label, serviceSpec{exe: "/bin/agentiscaled", dataDir: node, path: "/bin"}))
 		return s
 	}
+	// unclear checks that nothing is known to be the node's, and that remove
+	// says so of label.
+	unclear := func(what, label string) {
+		t.Helper()
+		if got := find(); got.installed() || strings.HasSuffix(got.name(), label) {
+			t.Errorf("%s: %s, installed %v", what, got.name(), got.installed())
+		} else if err := got.remove(); err == nil || !strings.Contains(err.Error(), label) {
+			t.Errorf("%s: remove = %v, want it to name %s", what, err, label)
+		}
+	}
+
 	// The label it would be given is another node's.
 	taken := agent(serviceLabel(dir), dir+"2")
 	agent("net.agentiscale.agentiscaled.custom", dir)
 	if got := find(); got.installed() || got.name() == taken.name() {
 		t.Errorf("found %s, installed %v, for a node without a service", got.name(), got.installed())
 	}
-	loaded = "launchctl: timed out"
+	silent = true
 	if _, err := findLaunchdService(context.Background(), dir, home); err == nil {
 		t.Error("a launchd that does not answer is taken to have no service")
 	}
-	loaded = none
+	silent = false
 	// An agent that its owner wrote may be this node's.
 	hand := agent("net.agentiscale.agentiscaled.89abcdef", dir)
 	b, _ := os.ReadFile(hand.plistPath())
 	write(t, hand.plistPath(), strings.Replace(string(b), "\t</array>", "\t\t<string>-debug</string>\n\t</array>", 1))
-	if got := find(); got.installed() || got.remove() == nil || !hand.installed() {
-		t.Errorf("%s, installed %v, was removed with an agent that is not known", got.name(), got.installed())
-	}
-	linked := agent("net.agentiscale.agentiscaled.0123abcd", link)
-	if got := find(); !got.installed() || got.name() != linked.name() {
-		t.Errorf("found %s, installed %v, want %s", got.name(), got.installed(), linked.name())
-	}
-	loaded = "launchctl: timed out"
-	if _, err := findLaunchdService(context.Background(), dir, home); err == nil {
-		t.Error("a launchd that does not answer is taken to not run the service")
-	}
-	// launchd has the label from another file: that job is not this node's.
-	loaded = "\tpath = " + filepath.Join(home, "elsewhere.plist") + "\n\tstate = running\n"
-	if got := findLaunchd(t, dir, home, linked.target(), loaded); got.installed() {
-		t.Errorf("%s, which launchd has from another file, is taken for the node's", got.name())
-	}
-	loaded = "\tpath = " + linked.plistPath() + "\n\tstate = running\n"
-	if got := find(); !got.installed() {
-		t.Error("the loaded service is not found")
-	}
-}
-
-// findLaunchd finds the node's service while launchd has one job, target.
-func findLaunchd(t *testing.T, dir, home, target, job string) service {
-	t.Helper()
-	old := commandRunner
-	defer func() { commandRunner = old }()
-	commandRunner = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-		if slices.Contains(args, target) {
-			return []byte(job), nil
-		}
-		return []byte("Could not find service"), errors.New("exit status 113")
-	}
-	svc, err := findLaunchdService(context.Background(), dir, home)
-	if err != nil {
+	unclear("written by hand", hand.label)
+	if err := os.Remove(hand.plistPath()); err != nil {
 		t.Fatal(err)
 	}
-	return svc
+
+	linked := agent("net.agentiscale.agentiscaled.0123abcd", link)
+	found := func(what string) {
+		t.Helper()
+		if got := find(); !got.installed() || got.name() != linked.name() {
+			t.Errorf("%s: found %s, installed %v, want %s", what, got.name(), got.installed(), linked.name())
+		}
+	}
+	found("not loaded")
+	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", link)
+	found("loaded")
+	// Of two, the one that runs is used, whatever their order.
+	for _, label := range []string{"net.agentiscale.agentiscaled.00000000", "net.agentiscale.agentiscaled.ffffffff"} {
+		other := agent(label, dir)
+		jobs[label] = strings.Replace(jobOf(other.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir), "running", "spawn scheduled", 1)
+		found("beside one that is started again and again")
+		delete(jobs, label)
+		if err := os.Remove(other.plistPath()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir+"2")
+	unclear("loaded with another command", linked.label)
+	// launchd has the label from another file, which says whose it is.
+	elsewhere := filepath.Join(home, "elsewhere.plist")
+	write(t, elsewhere, launchdPlist(linked.label, serviceSpec{exe: "/bin/agentiscaled", dataDir: dir + "2"}))
+	jobs[linked.label] = jobOf(elsewhere, "/bin/agentiscaled", "run", "-data-dir", dir+"2")
+	if got := find(); got.installed() || got.name() == linked.name() || got.remove() != nil || linked.installed() {
+		t.Errorf("%s, which is another node's now, is taken for the node's, or its old file is left", got.name())
+	}
+	// The job outlives its file.
+	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir)
+	unclear("loaded without its file", linked.label)
 }
 
-// What launchctl prints is as job expects it, on a real Mac.
-func TestRealLaunchctl(t *testing.T) {
-	if goruntime.GOOS != "darwin" {
-		t.Skip("launchd")
+// The service with the launchd of a real Mac. It adds an agent to the
+// session of whoever runs the test, so only CI does.
+func TestRealLaunchd(t *testing.T) {
+	if goruntime.GOOS != "darwin" || os.Getenv("CI") != "true" {
+		t.Skip("launchd, in CI")
 	}
 	old := commandRunner
 	defer func() { commandRunner = old }()
 	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, name, args...).CombinedOutput()
 	}
-	missing := &launchdService{label: "net.agentiscale.agentiscaled.00000000", uid: os.Getuid()}
-	if job, err := missing.job(context.Background()); err != nil || job.loaded {
-		t.Errorf("a job that is not there: %+v, %v", job, err)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, `a "b" & c`)
+	exe := filepath.Join(home, "agentiscaled")
+	write(t, filepath.Join(dir, "x"), "")
+	write(t, exe, "#!/bin/sh\nexec sleep 600\n")
+	if err := os.Chmod(exe, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	out, err := exec.Command("launchctl", "print", "gui/"+strconv.Itoa(os.Getuid())+"/com.apple.Finder").CombinedOutput()
+	spec := serviceSpec{exe: exe, dataDir: dir, path: "/usr/bin:/bin"}
+	job := &launchdService{label: serviceLabel(dir), home: home, uid: os.Getuid()}
+	defer func() { _ = job.remove() }()
+	want := func(what string, installed bool) service {
+		t.Helper()
+		svc := findNodeService(t, dir)
+		if svc.installed() != installed || svc.name() != job.name() {
+			t.Fatalf("%s: %s, installed %v; want %s, %v", what, svc.name(), svc.installed(), job.name(), installed)
+		}
+		return svc
+	}
+
+	svc := want("at first", false)
+	for range 2 { // up, and up again
+		if err := svc.start(spec); err != nil {
+			t.Fatal(err)
+		}
+		svc = want("started", true)
+		for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+			desc, running, err := svc.state(context.Background())
+			if running {
+				break
+			}
+			if time.Now().After(deadline) {
+				out, _ := exec.Command("launchctl", "print", job.target()).CombinedOutput()
+				t.Fatalf("not running: %s, %v\n%s", desc, err, out)
+			}
+		}
+		got, err := job.job(context.Background())
+		if err != nil || realAbs(got.file) != realAbs(job.plistPath()) || !slices.Equal(got.args, []string{exe, "run", "-data-dir", dir}) {
+			t.Fatalf("launchd's job: %+v, %v", got, err)
+		}
+	}
+	// Its file is removed while it runs.
+	b, err := os.ReadFile(job.plistPath())
 	if err != nil {
-		t.Skipf("no GUI session: %s", out)
+		t.Fatal(err)
 	}
-	finder := &launchdService{label: "com.apple.Finder", uid: os.Getuid()}
-	if job, err := finder.job(context.Background()); err != nil || !job.loaded || job.file == "" || job.state == "" {
-		t.Errorf("the Finder's job: %+v, %v", job, err)
+	if err := os.Remove(job.plistPath()); err != nil {
+		t.Fatal(err)
 	}
+	if svc := findNodeService(t, dir); svc.installed() || svc.remove() == nil || svc.name() == job.name() {
+		t.Errorf("without its file: %s, installed %v", svc.name(), svc.installed())
+	}
+	write(t, job.plistPath(), string(b))
+	if err := want("with its file again", true).remove(); err != nil {
+		t.Fatal(err)
+	}
+	want("removed", false)
 }
 
 func TestUnitNode(t *testing.T) {
