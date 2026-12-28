@@ -611,8 +611,8 @@ func TestUpKeepsTheServicesName(t *testing.T) {
 	}
 }
 
-// The settings keep the name of the service that a command started, whatever
-// gave it that name, until a command starts one of another name.
+// The settings keep the name of the service that a command selected to start,
+// whatever gave it that name, until a command selects one of another name.
 func TestTheServicesNameIsSaved(t *testing.T) {
 	dir, m := customNode(t)
 	saved := func(what, want string) {
