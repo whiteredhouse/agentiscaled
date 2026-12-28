@@ -146,13 +146,13 @@ func TestNetworkAgentListShowsDrains(t *testing.T) {
 	// left, which a node too old to say always is, then drained.
 	ago := `\(\d+h\d+m\)`
 	for _, line := range []string{
-		`(?m)^AGENT +PEER +STATUS +RUNTIME +MODEL +DESCRIPTION$`,
-		`(?m)^helper +local +drained ` + ago + `: re-login +- +- *$`,
-		`(?m)^open +local +available +- +- *$`,
-		`(?m)^reviewer +\S+ +draining ` + ago + `: reboot +- +- +reviews$`,
-		`(?m)^idle +\S+ +drained ` + ago + ` +- +- *$`,
-		`(?m)^broken +\S+ +draining +- +- *$`,
-		`(?m)^other +\S+ +available +- +- *$`,
+		`(?m)^AGENT +PEER +STATUS +RUNTIME +MODEL +ISOLATION +DESCRIPTION$`,
+		`(?m)^helper +local +drained ` + ago + `: re-login +- +- +- *$`,
+		`(?m)^open +local +available +- +- +- *$`,
+		`(?m)^reviewer +\S+ +draining ` + ago + `: reboot +- +- +- +reviews$`,
+		`(?m)^idle +\S+ +drained ` + ago + ` +- +- +- *$`,
+		`(?m)^broken +\S+ +draining +- +- +- *$`,
+		`(?m)^other +\S+ +available +- +- +- *$`,
 	} {
 		if !regexp.MustCompile(line).MatchString(out.String()) {
 			t.Errorf("table lacks %s:\n%s", line, out.String())
@@ -272,6 +272,69 @@ func TestNetworkAgentListShowsModel(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("no row %s with model %s:\n%s", name, model, out.String())
+		}
+	}
+}
+
+// Each agent shows the isolation level its node says it runs at, and "-"
+// when the node does not say or says something that is not a level: never
+// none, which would say that nothing holds the agent.
+func TestNetworkAgentListShowsIsolation(t *testing.T) {
+	t.Parallel()
+	dir := shortTempDir(t)
+	local, remote := randomPeer(t), randomPeer(t)
+	serveDiscoveryFixture(t, dir, localAgentSocketName, func(w http.ResponseWriter, r *http.Request) {
+		// A raw document, as a node of any version could send it.
+		fmt.Fprintf(w, `{"peer_id":%q,"services":["helper","own","old-local","null-local"],"isolations":{"helper":"none","own":"os","old-local":7,"null-local":null,"Bad/Name":"os"}}`, local)
+	})
+	serveDiscoveryFixture(t, dir, nodeclient.MeshSocketName, func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode([]*api.DiscoveredProvider{
+			{SrvName: "reviewer", PeerId: remote, SrvMetadata: map[string]string{caller.IsolationMetadataKey: "os"}},
+			{SrvName: "micro", PeerId: remote, SrvMetadata: map[string]string{caller.IsolationMetadataKey: "vm"}},
+			{SrvName: "open", PeerId: remote, SrvMetadata: map[string]string{caller.IsolationMetadataKey: "none"}},
+			{SrvName: "newer", PeerId: remote, SrvMetadata: map[string]string{caller.IsolationMetadataKey: "enclave"}},
+			{SrvName: "odd", PeerId: remote, SrvMetadata: map[string]string{caller.IsolationMetadataKey: "os\x1b[2J"}},
+			{SrvName: "empty", PeerId: remote, SrvMetadata: map[string]string{caller.IsolationMetadataKey: ""}},
+			{SrvName: "old", PeerId: remote, SrvMetadata: map[string]string{caller.RuntimeMetadataKey: "codex"}},
+		})
+	})
+	var out bytes.Buffer
+	if err := caller.RunNetwork(context.Background(), []string{"agent", "list", "-data-dir", dir, "-json"}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var result caller.AgentList
+	if err := json.Unmarshal(out.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, row := range result.Agents {
+		got[row.Service.String()] = row.Isolation
+	}
+	want := map[string]string{"helper": "none", "own": "os", "old-local": "", "null-local": "", "reviewer": "os", "micro": "vm",
+		"open": "none", "newer": "enclave", "odd": "", "empty": "", "old": ""}
+	if !maps.Equal(got, want) {
+		t.Fatalf("isolation levels = %v, want %v", got, want)
+	}
+	if !strings.Contains(out.String(), `{"service":"helper","isolation":"none"}`) || !strings.Contains(out.String(), `{"service":"old-local"}`) {
+		t.Fatalf("json: %s", out.String())
+	}
+	out.Reset()
+	if err := caller.RunNetwork(context.Background(), []string{"agent", "list", "-data-dir", dir}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(out.String(), "\n")
+	if f := strings.Fields(lines[0]); len(f) < 6 || f[5] != "ISOLATION" {
+		t.Fatalf("header: %q", lines[0])
+	}
+	for name, level := range want {
+		if level == "" {
+			level = "-"
+		}
+		if !slices.ContainsFunc(lines, func(line string) bool {
+			f := strings.Fields(line)
+			return len(f) >= 6 && f[0] == name && f[5] == level
+		}) {
+			t.Errorf("no row %s with isolation %s:\n%s", name, level, out.String())
 		}
 	}
 }

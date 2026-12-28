@@ -84,6 +84,8 @@ func localAgentsFixture(t *testing.T, role *api.PolicyRole, expiry time.Time, cf
 		// The writer's definition sets its model; the others run the
 		// runtime's default.
 		agent.model = map[string]string{"writer": "sonnet"}[name]
+		// The helper says no isolation level, as one that is not valid.
+		agent.isolationLevel = map[string]string{"writer": isolationOS}[name]
 		target, _, err := serveAgent(ctx, agent, name)
 		if err != nil {
 			t.Fatal(err)
@@ -161,6 +163,9 @@ func TestLocalTasksReachEachAgent(t *testing.T) {
 	}
 	if want := map[caller.AgentName]string{"helper": "", "writer": "sonnet"}; !maps.Equal(info.Models, want) {
 		t.Fatalf("local info models %v, want %v", info.Models, want)
+	}
+	if want := map[caller.AgentName]string{"writer": "os"}; !maps.Equal(info.Isolations, want) {
+		t.Fatalf("local info isolation levels %v, want %v", info.Isolations, want)
 	}
 	for _, name := range []string{"writer", "helper"} {
 		fixes[name].release <- "answer from " + name
