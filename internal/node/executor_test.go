@@ -197,7 +197,7 @@ func execFixture(t *testing.T) (dataDir, record string) {
 	dataDir = shortTempDir(t)
 	work := t.TempDir()
 	command, record := fakeCodex(t, t.TempDir(), fakeOutput{Out: codexThreadStarted, Final: "done"})
-	s := settings{Agents: []agentConfig{{Name: "helper", UID: "uid-1", Runtime: "codex", Command: command, Dir: work, OwnConfig: true, NoNetwork: true}}}
+	s := settings{Agents: []agentConfig{{Name: "helper", UID: "uid-1", Runtime: "codex", Command: command, Dir: work, OwnConfig: true, NoNetwork: true, Isolation: isolationNone}}}
 	if err := saveSettings(dataDir, s); err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestExecServesAgentOverLink(t *testing.T) {
 	}
 	task := send("first task")
 	if task.Status.State != a2a.TaskStateCompleted {
-		t.Fatalf("first task %s: %+v", task.Status.State, task.Status.Message)
+		t.Fatalf("first task %s: %s", task.Status.State, caller.MessageText(task.Status.Message))
 	}
 
 	// The turns' node API leads over the link.

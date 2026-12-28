@@ -18,7 +18,9 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/libp2p/go-yamux/v5"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
@@ -107,16 +109,15 @@ type execConfig struct {
 // RunExec runs agentiscaled exec (ExecExitCode says how it ended).
 func RunExec(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("exec", flag.ContinueOnError)
-	dataDir := fs.String("data-dir", flagDataDir(), "Data directory of the node")
+	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	agent := fs.String("agent", "", "The agent to run, by its ID in the network or its name; may be left out when the node has only one")
 	linkURL := fs.String("link", "", "The link to the node's place in the network, https://host:port")
 	tokenPath := fs.String("link-token-path", "", "File holding the link's credential")
 	caPath := fs.String("link-ca-path", "", "File holding the CA certificates (PEM) that the link's server must chain to")
-	agentUserName := fs.String("agent-user", "", "Run the agent as this user, which cannot read the data directory; the executor must run as root")
 	idleExit := fs.Duration("idle-exit", 15*time.Minute, "Stop once the agent has had no task, and the trigger inbox no event, for this long")
 	relayOnly := fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
 	setup := func(err error) error { return &execError{code: ExecExitSetup, err: err} }
-	if err := fs.Parse(args); err != nil {
+	if err := cli.Parse(fs, args); err != nil {
 		return setup(err)
 	}
 	switch {
@@ -144,17 +145,6 @@ func RunExec(ctx context.Context, args []string) error {
 	lc, err := newLinkConfig(*linkURL, token, ca)
 	if err != nil {
 		return setup(err)
-	}
-	if *agentUserName != "" {
-		u, err := lookupAgentUser(*agentUserName)
-		if err != nil {
-			return setup(err)
-		}
-		if err := useAgentUser(u, *dataDir); err != nil {
-			return setup(err)
-		}
-		defer stopAgentUser()
-		log.Printf("the agent runs as %s (uid %d)", u.Name, u.UID)
 	}
 	c := execConfig{dataDir: *dataDir, agent: *agent, idleExit: *idleExit, relayOnly: *relayOnly}
 	return runExec(ctx, c, func(ctx context.Context) (execLink, error) {
@@ -207,7 +197,15 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	}
 	nc := s.config(c.dataDir)
 	nc.agents = []agentConfig{a}
-	agents, err := newAgents(ctx, &nc)
+	// The executor's own egress proxy, for an os agent's runs, closed once
+	// the agent has stopped.
+	egress := newNodeEgress()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		egress.close(ctx)
+	}()
+	agents, err := newAgents(ctx, &nc, egress)
 	if err != nil {
 		return setup(err)
 	}
