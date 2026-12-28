@@ -456,6 +456,7 @@ func TestOpencodeRuntimeFollowsALauncher(t *testing.T) {
 
 // A version check that hangs ends with the turn.
 func TestOpencodeVersionEndsWithTheTurn(t *testing.T) {
+	t.Parallel()
 	command := filepath.Join(t.TempDir(), "opencode")
 	if err := writeExecutable(command, []byte("#!/bin/sh\nsleep 60\n"), 0o755); err != nil {
 		t.Fatal(err)

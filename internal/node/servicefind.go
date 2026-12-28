@@ -242,20 +242,14 @@ func plistArgs(file string) []string {
 // container. No unit runs then.
 var errNoManager = errors.New("systemd does not run on this system")
 
-// systemdBooted says whether systemd runs this system (sd_booted).
-var systemdBooted = func() bool {
-	_, err := os.Stat("/run/systemd/system")
-	return !errors.Is(err, os.ErrNotExist)
-}
-
 // askSystemctl asks the user's service manager a question.
-func askSystemctl(ctx context.Context, args ...string) (string, error) {
-	out, err := commandRunner(ctx, "systemctl", append([]string{"--user"}, args...)...)
+func (m *serviceManager) askSystemctl(ctx context.Context, args ...string) (string, error) {
+	out, err := m.command(ctx, "systemctl", append([]string{"--user"}, args...)...)
 	if err == nil {
 		return string(out), nil
 	}
 	err = fmt.Errorf("systemctl --user %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-	if !systemdBooted() {
+	if !m.booted() {
 		err = fmt.Errorf("%w (%v)", errNoManager, err)
 	}
 	return "", err
@@ -266,11 +260,11 @@ func askSystemctl(ctx context.Context, args ...string) (string, error) {
 // this process's XDG_CONFIG_HOME, and next to dataDir, where the default
 // node of a shell with an XDG_CONFIG_HOME has both; when dataDir is a link,
 // next to the link too. It is nil on a system without systemd.
-func findSystemdService(ctx context.Context, dataDir, home string) (service, error) {
-	dir, err := managerUnitDir(ctx, home)
+func (m *serviceManager) findSystemdService(ctx context.Context, dataDir, home string) (service, error) {
+	dir, err := m.managerUnitDir(ctx, home)
 	var units []systemdUnitState
 	if err == nil {
-		units, err = systemdUnits(ctx)
+		units, err = m.systemdUnits(ctx)
 	}
 	if errors.Is(err, errNoManager) {
 		return nil, nil
@@ -283,7 +277,7 @@ func findSystemdService(ctx context.Context, dataDir, home string) (service, err
 		if u.inert {
 			continue
 		}
-		f := foundService{service: &systemdService{unit: u.id, home: home, path: u.file}, runs: u.runs, node: u.node, why: u.why, commands: u.commands}
+		f := foundService{service: &systemdService{manager: m, unit: u.id, home: home, path: u.file}, runs: u.runs, node: u.node, why: u.why, commands: u.commands}
 		f.removal = "systemctl --user disable --now " + u.id + " && rm " + shellQuote(u.file)
 		f.look = "systemctl --user cat " + u.id
 		if !exists(u.file) {
@@ -296,7 +290,7 @@ func findSystemdService(ctx context.Context, dataDir, home string) (service, err
 			there, err := isThere(filepath.Join(dir, unitOf(suffix)))
 			return there || slices.ContainsFunc(units, func(u systemdUnitState) bool { return slices.Contains(u.names, unitOf(suffix)) }), err
 		})
-		return &systemdService{unit: unitOf(suffix), home: home, dir: dir}, err
+		return &systemdService{manager: m, unit: unitOf(suffix), home: home, dir: dir}, err
 	})
 	if err != nil {
 		return nil, err
@@ -345,7 +339,7 @@ type systemdUnitState struct {
 
 // systemdUnits are the units by agentiscaled's names, each once however many
 // names, links and files it has.
-func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
+func (m *serviceManager) systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 	var names []string
 	for _, list := range [][]string{
 		// All services, since no match for a pattern is a failure too.
@@ -353,7 +347,7 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 		// A unit that runs is known also once its file is gone.
 		{"list-units", "--all", "--type=service", "--full", "--plain", "--no-legend", "--no-pager"},
 	} {
-		out, err := askSystemctl(ctx, list...)
+		out, err := m.askSystemctl(ctx, list...)
 		if err != nil {
 			return nil, err
 		}
@@ -367,12 +361,12 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 		return nil, nil
 	}
 	slices.Sort(names)
-	return showUnits(ctx, names)
+	return m.showUnits(ctx, names)
 }
 
 // showUnits are the units that names are of.
-func showUnits(ctx context.Context, names []string) ([]systemdUnitState, error) {
-	out, err := askSystemctl(ctx, append([]string{"show", "--property=Id", "--property=Names", "--property=LoadState",
+func (m *serviceManager) showUnits(ctx context.Context, names []string) ([]systemdUnitState, error) {
+	out, err := m.askSystemctl(ctx, append([]string{"show", "--property=Id", "--property=Names", "--property=LoadState",
 		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=DropInPaths", "--property=NeedDaemonReload", "--property=ExecStart"}, names...)...)
 	if err != nil {
 		return nil, err
@@ -413,7 +407,7 @@ func showUnits(ctx context.Context, names []string) ([]systemdUnitState, error) 
 		case gone:
 			u.why = "it runs, but its file is gone"
 		default:
-			u.node, u.why, u.commands = unitRuns(ctx, u, is["ExecStart"], one("NeedDaemonReload") == "yes")
+			u.node, u.why, u.commands = m.unitRuns(ctx, u, is["ExecStart"], one("NeedDaemonReload") == "yes")
 		}
 		units = append(units, u)
 	}
@@ -424,7 +418,7 @@ func showUnits(ctx context.Context, names []string) ([]systemdUnitState, error) 
 // is one that agentiscaled wrote and the manager has the same command from
 // it: a drop-in can say otherwise. Else it is "",
 // with why, and what its command may be.
-func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, changed bool) (node, why string, commands [][]string) {
+func (m *serviceManager) unitRuns(ctx context.Context, u systemdUnitState, execStart []string, changed bool) (node, why string, commands [][]string) {
 	b, err := os.ReadFile(u.file)
 	if err != nil {
 		return "", err.Error(), nil
@@ -448,7 +442,7 @@ func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, chang
 	}
 
 	// systemctl joined the words with spaces, so that others can look the same.
-	has, err := unitArgs(ctx, u.id)
+	has, err := m.unitArgs(ctx, u.id)
 	switch {
 	case same && err != nil:
 		// It runs that node, or one whose directory the first of these words name.
@@ -482,7 +476,7 @@ func unitRuns(ctx context.Context, u systemdUnitState, execStart []string, chang
 
 // unitArgs is the one command that the manager has for a unit, word by word,
 // which systemctl does not tell: the program, and its arguments.
-func unitArgs(ctx context.Context, unit string) ([]string, error) {
+func (m *serviceManager) unitArgs(ctx context.Context, unit string) ([]string, error) {
 	path := ""
 	for i, c := range []byte(unit) {
 		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' && i > 0 {
@@ -491,7 +485,7 @@ func unitArgs(ctx context.Context, unit string) ([]string, error) {
 			path += fmt.Sprintf("_%02x", c)
 		}
 	}
-	out, err := commandRunner(ctx, "busctl", "--user", "get-property", "org.freedesktop.systemd1",
+	out, err := m.command(ctx, "busctl", "--user", "get-property", "org.freedesktop.systemd1",
 		"/org/freedesktop/systemd1/unit/"+path, "org.freedesktop.systemd1.Service", "ExecStart")
 	if err != nil {
 		return nil, fmt.Errorf("busctl --user get-property: %v: %s", err, strings.TrimSpace(string(out)))
@@ -530,16 +524,16 @@ func unitArgs(ctx context.Context, unit string) ([]string, error) {
 
 // findLaunchdService finds the node's LaunchAgent among those that launchd
 // reads at login and those that it has now.
-func findLaunchdService(ctx context.Context, dataDir, home string) (service, error) {
+func (m *serviceManager) findLaunchdService(ctx context.Context, dataDir, home string) (service, error) {
 	agent := func(label string) *launchdService {
-		return &launchdService{label: label, home: home, uid: os.Getuid()}
+		return &launchdService{manager: m, label: label, home: home, uid: os.Getuid()}
 	}
 	entries, err := os.ReadDir(filepath.Dir(agent("").plistPath()))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	// A job stays loaded without its file until the next login.
-	labels, err := launchdLabels(ctx, os.Getuid())
+	labels, err := m.launchdLabels(ctx, os.Getuid())
 	if err != nil {
 		return nil, err
 	}

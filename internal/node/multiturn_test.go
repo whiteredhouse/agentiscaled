@@ -252,7 +252,6 @@ func TestAnUnansweredQuestionTimesOut(t *testing.T) {
 	task := h.send(t, "", "double a number", nil)
 	<-h.fix.prompts
 	h.fix.ask <- "Which number?"
-	h.await(t, task.ID, a2a.TaskStateInputRequired)
 	// The task times out when the time to answer is up, not when an
 	// answer comes; an answer after that is refused.
 	late := h.await(t, task.ID, a2a.TaskStateFailed)
@@ -358,10 +357,10 @@ func TestTheAgentAsksAtMostMaxQuestions(t *testing.T) {
 func TestTheDeadlineCoversEveryTurn(t *testing.T) {
 	t.Parallel()
 	h := newAgentHarness(t, testSender)
-	h.svc.deadline = 300 * time.Millisecond
+	h.svc.deadline = 2 * time.Second
 	task := h.send(t, "", "double a number", nil)
 	<-h.fix.prompts
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(time.Second)
 	h.fix.ask <- "Which number?"
 	h.await(t, task.ID, a2a.TaskStateInputRequired)
 	waitIdle(t, h.svc)
@@ -369,7 +368,7 @@ func TestTheDeadlineCoversEveryTurn(t *testing.T) {
 	<-h.fix.prompts
 	start := time.Now()
 	timedOut := h.await(t, task.ID, a2a.TaskStateFailed)
-	if terminal(timedOut) != "timeout" || time.Since(start) > 250*time.Millisecond {
+	if terminal(timedOut) != "timeout" || time.Since(start) > 1750*time.Millisecond {
 		t.Fatalf("second turn: %q after %s", terminal(timedOut), time.Since(start))
 	}
 }

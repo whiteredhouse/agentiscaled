@@ -263,7 +263,7 @@ func giveAgentUIDs(agents []agentConfig) bool {
 // saves the node's settings and (re)starts it as a per-user background
 // service.
 func RunUp(ctx context.Context, args []string, out io.Writer) error {
-	return bringUp(ctx, args, out, upOptions{askClients: true, askAgent: true, skill: true})
+	return bringUp(ctx, machineServices, args, out, upOptions{askClients: true, askAgent: true, skill: true})
 }
 
 // upOptions are what differs between `up` and the tests that bring a node
@@ -306,7 +306,7 @@ func (k agentChange) replaces(a, o agentConfig) bool {
 	return o.Name == a.Name
 }
 
-func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) error {
+func bringUp(ctx context.Context, services *serviceManager, args []string, out io.Writer, opts upOptions) error {
 	var c config
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	nodeFlags(fs, &c)
@@ -340,7 +340,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	if !set["data-dir"] && !set["context"] {
 		// A current node whose directory has no node any more, such as a
 		// test node since deleted, is not one to set up again unasked.
-		if err := checkCurrentNodeThere(c.dataDir); err != nil {
+		if err := checkCurrentNodeThere(services, c.dataDir); err != nil {
 			return err
 		}
 		noteCurrentNode(out, c.dataDir)
@@ -405,7 +405,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	// with a background service installed, joins as before, after the
 	// wizard, once its service is stopped.
 	var joined *joinedNode
-	svc, err := newService(ctx, c.dataDir)
+	svc, err := services.newService(ctx, c.dataDir)
 	if err != nil {
 		if !*noService {
 			return err
@@ -474,7 +474,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 
 	// Whether this node becomes the current one: asked with the rest, and
 	// done once the node is up.
-	use, err := chooseCurrent(ask, c.dataDir, set["use"], *useNode, joined != nil)
+	use, err := chooseCurrent(services, ask, c.dataDir, set["use"], *useNode, joined != nil)
 	if err != nil {
 		return err
 	}
@@ -504,7 +504,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		NoSkill:        noSkill,
 	}
 	// Asked again, since the questions may have taken a while.
-	if svc, err = newService(ctx, c.dataDir); err != nil && !*noService {
+	if svc, err = services.newService(ctx, c.dataDir); err != nil && !*noService {
 		return err
 	}
 	by := &withUp{serviceChange: serviceChange{dataDir: c.dataDir, out: out, svc: svc}, ctx: ctx, foreground: *noService, haveSaved: haveSaved}
@@ -561,9 +561,9 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 // checkCurrentNodeThere refuses dataDir when a command took it from the
 // current context, other than the default one, and it holds no node: no
 // saved settings, identity or background service.
-func checkCurrentNodeThere(dataDir string) error {
+func checkCurrentNodeThere(services *serviceManager, dataDir string) error {
 	name := nodestate.NamedCurrent(dataDir)
-	if name == "" || nodeThere(dataDir) {
+	if name == "" || nodeThere(services, dataDir) {
 		return nil
 	}
 	return fmt.Errorf("the current node, context %q, has no node in %s any more. Run 'agentiscale context use %s' to go back to the default node, or %s to set up a new node there", name, dataDir, nodestate.DefaultContext, quoteCommand(upCommand(dataDir)))
@@ -571,11 +571,11 @@ func checkCurrentNodeThere(dataDir string) error {
 
 // nodeThere tells whether dataDir holds a node: saved settings, an
 // identity or a background service, or one that can't be ruled out.
-func nodeThere(dataDir string) bool {
+func nodeThere(services *serviceManager, dataDir string) bool {
 	if exists(filepath.Join(dataDir, settingsFile)) || hasIdentity(dataDir) {
 		return true
 	}
-	svc, err := newService(context.Background(), dataDir)
+	svc, err := services.newService(context.Background(), dataDir)
 	return err != nil || svc != nil && svc.installed()
 }
 
@@ -596,7 +596,7 @@ type currentChoice struct {
 // for a node that has just joined, and with nobody to ask (-y, no
 // terminal, as in CI) it does not. An unreadable setting answers yes, so
 // that makeCurrent says why it cannot.
-func chooseCurrent(ask *wizard, dataDir string, given, use, newNode bool) (currentChoice, error) {
+func chooseCurrent(services *serviceManager, ask *wizard, dataDir string, given, use, newNode bool) (currentChoice, error) {
 	cs, err := nodestate.LoadClientSettings()
 	if err != nil {
 		return currentChoice{use: true}, nil
@@ -609,7 +609,7 @@ func chooseCurrent(ask *wizard, dataDir string, given, use, newNode bool) (curre
 		return choice(true), nil
 	case given:
 		return choice(use), nil
-	case !nodeThere(current.DataDir):
+	case !nodeThere(services, current.DataDir):
 		return choice(true), nil
 	case ask == nil:
 		return choice(false), nil
@@ -1119,7 +1119,9 @@ var (
 // RunDown is `agentiscaled down`: it stops the background service and removes
 // it, so it does not start at login; the node's identity and settings stay,
 // and `up` starts it again without signing in.
-func RunDown(args []string, out io.Writer) error {
+func RunDown(args []string, out io.Writer) error { return takeDown(machineServices, args, out) }
+
+func takeDown(services *serviceManager, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	if err := cli.Parse(fs, args); err != nil {
@@ -1132,7 +1134,7 @@ func RunDown(args []string, out io.Writer) error {
 	if !dataDirGiven(fs) {
 		noteCurrentNode(out, dir)
 	}
-	svc, err := newService(context.Background(), dir)
+	svc, err := services.newService(context.Background(), dir)
 	if err != nil {
 		return err
 	}
@@ -1172,6 +1174,10 @@ func printServiceNotes(out io.Writer, svc service) {
 
 // RunStatus is `agentiscaled status`.
 func RunStatus(ctx context.Context, args []string, out io.Writer) error {
+	return showStatus(ctx, machineServices, args, out)
+}
+
+func showStatus(ctx context.Context, services *serviceManager, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	if err := cli.Parse(fs, args); err != nil {
@@ -1201,7 +1207,7 @@ func RunStatus(ctx context.Context, args []string, out io.Writer) error {
 	fmt.Fprintf(out, "Context:  %s\n", contextStatus(dir))
 	serviceRuns := false
 	if saved {
-		serviceRuns = printSavedNodeStatus(out, dir, s)
+		serviceRuns = printSavedNodeStatus(services, out, dir, s)
 	}
 	if h != nil {
 		fmt.Fprintf(out, "Mesh connection: %s\n", h.Message)
@@ -1237,7 +1243,7 @@ func contextStatus(dir string) string {
 	}
 }
 
-func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
+func printSavedNodeStatus(services *serviceManager, out io.Writer, dir string, s settings) bool {
 	if s.PeerID == "" {
 		fmt.Fprintf(out, "Node:     not joined (%s)\n", s.MachineName)
 		fmt.Fprint(out, rejoinSteps(dir, true))
@@ -1255,7 +1261,7 @@ func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
 		fmt.Fprintf(out, "Agent:    %s (%s) in %s\n", name, a.Runtime, a.Dir)
 	}
 	fmt.Fprintf(out, "HTTP API: %s\n", httpAPIStatus(dir, s.BindAddr, nodeListening(dir)))
-	svc, err := newService(context.Background(), dir)
+	svc, err := services.newService(context.Background(), dir)
 	if err != nil {
 		fmt.Fprintf(out, "Service:  %v\n", err)
 	} else if svc != nil {

@@ -796,7 +796,7 @@ func target(rest []string) string {
 // errOldNode says that the running node is from before drains: it ignores
 // the drain file until it restarts, so the drain does not hold yet.
 func errOldNode(ctx context.Context, dir string, st settings) error {
-	return fmt.Errorf("the drain is saved, but the running node is older than this command and ignores it until it restarts; %s, which ends the tasks it runs", restartAdvice(ctx, dir, st, newService))
+	return fmt.Errorf("the drain is saved, but the running node is older than this command and ignores it until it restarts; %s, which ends the tasks it runs", restartAdvice(ctx, dir, st, machineServices.newService))
 }
 
 // errDenied says that this user may not ask the node whether the drain
@@ -919,7 +919,7 @@ func waitDrained(ctx context.Context, dir string, st settings, held map[caller.A
 			}
 			return fmt.Errorf("the node answered %q, which this command does not know", answer.State)
 		case nodeNoActivity:
-			return fmt.Errorf("the drain holds, but the running node is older than this command and cannot say when its tasks are done; %s to use -wait, or watch 'agentiscaled agent list'", restartAdvice(ctx, dir, st, newService))
+			return fmt.Errorf("the drain holds, but the running node is older than this command and cannot say when its tasks are done; %s to use -wait, or watch 'agentiscaled agent list'", restartAdvice(ctx, dir, st, machineServices.newService))
 		case nodeDenied:
 			return errDenied(dir)
 		case nodeSilent:

@@ -24,6 +24,10 @@ import (
 // `up` saved, the agent and its own runtime home, the API token and the agent
 // clients' entries, which name the data directory, all stay as they are.
 func RunReset(ctx context.Context, args []string, out io.Writer) error {
+	return resetNode(ctx, machineServices, args, out)
+}
+
+func resetNode(ctx context.Context, services *serviceManager, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("reset", flag.ContinueOnError)
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	if err := cli.Parse(fs, args); err != nil {
@@ -58,7 +62,7 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	svc, err := newService(ctx, dir)
+	svc, err := services.newService(ctx, dir)
 	if err != nil {
 		return err
 	}

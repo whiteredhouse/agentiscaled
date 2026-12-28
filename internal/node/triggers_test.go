@@ -1232,6 +1232,7 @@ func TestTriggerCommentReadsConversation(t *testing.T) {
 // back: the comments right before the mention, however many came before
 // them.
 func TestTriggerCommentReadsLongConversation(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ total, at int }{
 		{1100, 1050}, {2100, 1050}, {2100, 30}, {2100, 2100}, {100000, 50000}, {100000, 21}, {250, 5},
 	} {
@@ -1323,6 +1324,7 @@ func TestTriggerSkipsUntrustedEvents(t *testing.T) {
 // CONTRIBUTOR, and a member who can only read as MEMBER. For a comment,
 // its author is asked for, not the pull request's.
 func TestTriggerAsksGitHubWhoMayStart(t *testing.T) {
+	t.Parallel()
 	comment := func(command string) inboxEvent {
 		d := map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99}
 		if command != "" {
@@ -1412,6 +1414,7 @@ func permissionStatus(next http.Handler, status int) http.Handler {
 // again after a wait (retried), or deferred while the runtime's account is
 // out of its limit, which spends no attempt.
 func TestTriggerFailures(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name  string
 		setup func(h *triggerHarness)

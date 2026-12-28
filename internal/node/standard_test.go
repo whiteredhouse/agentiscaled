@@ -175,6 +175,7 @@ func TestStandardStatusTable(t *testing.T) {
 // TestStandardRulesTestsCite checks that every rule a test names is a rule
 // of the standard.
 func TestStandardRulesTestsCite(t *testing.T) {
+	t.Parallel()
 	rules, _ := readStandard(t)
 	sources, err := filepath.Glob("*_test.go")
 	if err != nil {
