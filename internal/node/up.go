@@ -434,7 +434,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	var skill *skillStep
 	noSkill := saved.NoSkill
 	if opts.skill {
-		skill = &skillStep{targets: skillTargets()}
+		skill = newSkillStep(ctx, *clients)
 		switch {
 		case set["skill"]:
 			// -skill=false is for this run only; -skill also
@@ -444,7 +444,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 				noSkill = false
 			}
 		case ask != nil && !noSkill && len(skill.missing()) > 0:
-			if skill.install, err = ask.offerSkill(skill.missing()); err != nil {
+			if skill.install, err = skill.offer(ask); err != nil {
 				return err
 			}
 			noSkill = !skill.install
@@ -857,7 +857,9 @@ func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, 
 		return err
 	}
 	if skill != nil {
-		skill.run(out)
+		if err := skill.run(ctx, out); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(out, "\nConnect or disconnect agent clients later with 'agentiscaled client connect%s' or 'client disconnect'.\n", dataDirFlag(c.dataDir))
 	if len(c.agents) == 0 {
@@ -1317,7 +1319,12 @@ func waitReady(ctx context.Context, dataDir string, wait time.Duration) error {
 // node (docs/connect-agents.md).
 func printNextSteps(out io.Writer, exe, dataDir string) {
 	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
-	fmt.Fprintf(out, "\nConnect your agents to this node:\n\n  Codex CLI:\n%s\n  Claude Desktop:\n%s", newCodexClient().step(name, e), newClaudeDesktop().step(name, e))
+	fmt.Fprintf(out, "\nConnect your agents to this node:\n\n")
+	if follows(e) {
+		// The plugin reaches the current node only.
+		fmt.Fprintf(out, "  Claude Code:\n%s\n", newClaudeCode().step(name, e))
+	}
+	fmt.Fprintf(out, "  Codex CLI:\n%s\n  Claude Desktop:\n%s", newCodexClient().step(name, e), newClaudeDesktop().step(name, e))
 }
 
 func indent(s, prefix string) string {

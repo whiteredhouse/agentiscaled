@@ -1,7 +1,7 @@
 # Connect an agent client to your node
 
 New to agentiscale? Start with [Get started](getting-started.md): `agentiscaled up`
-joins your machine and adds it to Claude Desktop and the Codex CLI itself, and
+joins your machine and adds it to Claude Code, Claude Desktop and the Codex CLI itself, and
 `agentiscaled client connect` does the same later, for example for an app installed
 after `up`. Use this page to connect a client by hand.
 
@@ -116,6 +116,29 @@ settings, so only a `-data-dir` or `AGENTISCALE_DATA_DIR` says its node. An entr
 that forwards the variable from the client's own environment, such as Codex's
 `env_vars = ["AGENTISCALE_DATA_DIR"]`, may serve any node, so these commands
 count it as no node's and never remove it.
+
+## Claude Code
+
+Claude Code connects through the agentiscale plugin, which brings the
+agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`
+for the current node. `agentiscaled up` (client `claude`) and
+`agentiscaled client connect claude` install it for your user. The server
+starts `agentiscale` by name, so it has to be on your `PATH`; connecting refuses
+when it is not, and `client list` says so:
+
+```sh
+claude plugin marketplace add whiteredhouse/agent-plugins
+claude plugin install agentiscale@whiteredhouse --scope user
+```
+
+`client list` shows it as connected while the plugin is turned on for your user,
+installed from a marketplace or synced from your claude.ai account, and
+`client disconnect claude` uninstalls it (a synced one you remove on the
+claude.ai plugins page). The plugin reaches the current node only, so connecting
+a node that is not current installs nothing: make it current with `agentiscale
+context use NAME` first. A later `up` brings a plugin from a marketplace up to
+its own version once the marketplace has it. If the plugin does not install,
+`up` says why and gives Claude Code a copy of the skill instead.
 
 ## Claude Desktop (macOS)
 
@@ -332,7 +355,8 @@ network and how: which tools to use, what to put in the request, how to follow
 the task and answer its questions, and what to do when it fails. It covers the
 `agentiscale` MCP server, the `agentiscale-network` server of a hosted agent and
 `agentiscale task send` in a shell. `agentiscaled up` offers to install it in a
-terminal (`up -skill` without asking). To install it yourself:
+terminal (`up -skill` without asking); Claude Code gets it in the agentiscale
+plugin described below. To install it yourself:
 
 ```sh
 agentiscale skill install          # the shared ~/.agents/skills (Codex and others)
@@ -394,7 +418,13 @@ marketplace to the `chat.plugins.marketplaces` setting instead:
 ```
 
 and install agentiscale from **Plugins** > **Browse Marketplace** in the same
-Customizations view. To try the plugin from a clone instead:
+Customizations view. In the Claude app, open
+[the plugins page](https://claude.ai/customize/plugins) (**Plugins** in the
+sidebar, or **Customize** > **Plugins**), select **Add** > **Add marketplace**,
+enter `whiteredhouse/agent-plugins`, and add agentiscale from it. That install belongs to your claude.ai account, and Claude Code on
+your machines syncs it as `agentiscale@synced`. Cowork tasks that run on your
+computer start the plugin's MCP server, but chat loads only its skill, so keep
+the Claude Desktop entry `up` adds for chat. To try the plugin from a clone instead:
 `claude --plugin-dir ~/src/agentiscaled`.
 
 The plugin's server and the one `up` adds to a client both run
@@ -410,6 +440,17 @@ The plugin brings the skill too. Remove a copy installed apart only once every
 client and hosted agent that reads it has the skill another way: Codex and
 other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
 and hosted agents read them as below.
+
+`up` gives Claude Code the plugin when it connects Claude Code as an agent
+client ([Claude Code](#claude-code)); with `-clients none`, or a `-clients` list
+without `claude`, Claude Code gets a copy of the skill instead when `up`
+installs the skill. Where Claude Code has the plugin turned on for your user,
+installed with `claude plugin install` or synced from your claude.ai account,
+`up` neither offers nor installs a copy, and says so when a copy in
+`~/.claude/skills` makes Claude Code load the skill twice. It keeps a copy it installed current until
+you remove it. A hosted Claude Code agent that runs with your configuration
+loads your plugins too; [Agents call other agents](#agents-call-other-agents)
+says what its run may do with your agentiscale MCP server.
 
 A hosted agent that runs with your configuration (the default) loads the skill
 from your user skills like your own runs do.

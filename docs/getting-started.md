@@ -94,10 +94,11 @@ default:
 
 ```text
 Agent clients on this machine can use this node.
+  Connect Claude Code? [Y/n]:
   Connect Claude Desktop? [Y/n]:
   Connect Codex CLI? [Y/n]:
 
-Install the agentiscale skill for Claude Code and Codex, so that they know when and how to call your other agents? [Y/n]:
+Install the agentiscale skill for Codex, so that it knows when and how to call your other agents? [Y/n]:
 
 Offer an agent from this machine to your network? Found: codex, claude [y/N]:
 ```
@@ -168,6 +169,10 @@ Agent clients:
 Quit and reopen Claude Desktop, then ask it to "show my agentiscale mesh info" to check
 the connection.
 
+For Claude Code, connecting installs the agentiscale plugin (`claude plugin install
+agentiscale@whiteredhouse --scope user`), which brings the agentiscale skill and the
+`agentiscale` server and reaches the current node; disconnecting uninstalls it
+([Claude Code](connect-agents.md#claude-code)). For the other apps
 `up` only adds an `agentiscale` server, which runs `agentiscale mcp`. It keeps everything
 else in the apps' configuration, saves a copy of a file before changing it, and never
 changes a server that is already there: if an app already has a server named
