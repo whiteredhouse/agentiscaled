@@ -1,0 +1,130 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+)
+
+// claudeCode is Claude Code as an agent client. It connects through the
+// agentiscale plugin, which brings the agentiscale skill and an MCP server
+// that runs `agentiscale mcp` for the current node, rather than through an
+// MCP entry of its own: connecting installs the plugin from the
+// whiteredhouse marketplace, and disconnecting uninstalls it.
+type claudeCode struct {
+	// command is the claude CLI, "" when it is not on PATH.
+	command string
+}
+
+func newClaudeCode() *claudeCode { return &claudeCode{command: claudeCLI()} }
+
+// claudeCLI finds the claude CLI on PATH, or answers ""; tests replace it.
+var claudeCLI = func() string {
+	path, _ := exec.LookPath("claude")
+	return path
+}
+
+func (c *claudeCode) name() string    { return "Claude Code" }
+func (c *claudeCode) installed() bool { return c.command != "" }
+
+// pluginEntry is the MCP server the agentiscale plugin adds, as an entry:
+// `agentiscale mcp` with no -data-dir, for the current node.
+func pluginEntry(p claudePlugin) mcpEntry {
+	return mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !p.Enabled}
+}
+
+// entries are the agentiscale plugins Claude Code has for the user, by id,
+// as the MCP server each adds. A plugin at project or local scope reaches
+// one directory only and is not listed.
+func (c *claudeCode) entries(ctx context.Context) (map[string]mcpEntry, error) {
+	plugins, err := claudePlugins(ctx, c.command)
+	if err != nil {
+		return nil, err
+	}
+	have := map[string]mcpEntry{}
+	for _, p := range plugins {
+		if agentiscalePlugin(p) {
+			have[p.ID] = pluginEntry(p)
+		}
+	}
+	return have, nil
+}
+
+// add installs the agentiscale plugin, whose server reaches the current
+// node. A node that is not current gets no plugin: it would reach another
+// node.
+func (c *claudeCode) add(ctx context.Context, _ string, e mcpEntry) (string, error) {
+	if !follows(e) {
+		return "", errors.New("the agentiscale plugin reaches the current node only, and this node is not current")
+	}
+	if err := installClaudePlugin(ctx, c.command); err != nil {
+		return "", err
+	}
+	return "installed the agentiscale plugin, with the agentiscale skill and MCP server; new Claude Code sessions load it.", nil
+}
+
+// remove uninstalls the agentiscale plugin with the id name. One synced
+// from the owner's claude.ai account is removed there.
+func (c *claudeCode) remove(ctx context.Context, name string) (string, error) {
+	if marketplace := name[strings.IndexByte(name, '@')+1:]; slices.Contains([]string{"synced", "inline", "skills-dir"}, marketplace) {
+		return "", fmt.Errorf("%s is not installed from a marketplace (remove one synced from claude.ai on the claude.ai plugins page)", name)
+	}
+	if _, err := claudeCommand(ctx, c.command, 2*time.Minute, "plugin", "uninstall", name, "--scope", "user"); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("uninstalled the agentiscale plugin %s; new Claude Code sessions no longer load it.", name), nil
+}
+
+// replace is for entries that still start agentiscaled, which a plugin
+// never does.
+func (c *claudeCode) replace(context.Context, string, mcpEntry, mcpEntry) (string, error) {
+	return "", errors.New("the agentiscale plugin has no command to change")
+}
+
+func (c *claudeCode) step(string, mcpEntry) string {
+	return fmt.Sprintf("    claude plugin marketplace add %s\n    claude plugin install %s --scope user\n", pluginMarketplaceRepo, agentiscalePluginID)
+}
+
+// refresh brings the plugin with the id name up to this agentiscaled's
+// version when it is older and came from a marketplace, and says what it
+// did, or "" when there was nothing to do. A plugin synced from claude.ai
+// or loaded from a directory is the owner's to update, and so is any
+// plugin with a dev build.
+func (c *claudeCode) refresh(ctx context.Context, name string) string {
+	marketplace := name[strings.IndexByte(name, '@')+1:]
+	if slices.Contains([]string{"synced", "inline", "skills-dir"}, marketplace) {
+		return ""
+	}
+	plugins, err := claudePlugins(ctx, c.command)
+	if err != nil {
+		return ""
+	}
+	i := slices.IndexFunc(plugins, func(p claudePlugin) bool { return p.ID == name })
+	if i < 0 || !olderVersion(plugins[i].Version, ReleaseVersion) {
+		return ""
+	}
+	version := plugins[i].Version
+	_, err = claudeCommand(ctx, c.command, 2*time.Minute, "plugin", "marketplace", "update", marketplace)
+	if err == nil {
+		_, err = claudeCommand(ctx, c.command, 2*time.Minute, "plugin", "update", name, "--scope", "user")
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	if err != nil {
+		return fmt.Sprintf("the agentiscale plugin is at %s, older than this agentiscaled (%s), and did not update: %v. Run 'claude plugin update %s' later.", version, ReleaseVersion, err, name)
+	}
+	p, ok := claudeAgentiscalePlugin(ctx, c.command)
+	switch {
+	case !ok:
+		return "updated the agentiscale plugin, but claude plugin list no longer shows it turned on. Check it with 'claude plugin list'."
+	case olderVersion(p.Version, ReleaseVersion):
+		// The marketplace may not have this release yet.
+		return fmt.Sprintf("the agentiscale plugin is at %s, older than this agentiscaled (%s); %s does not offer a newer one yet. Run 'claude plugin update %s' later.", p.Version, ReleaseVersion, marketplace, name)
+	}
+	return fmt.Sprintf("updated the agentiscale plugin to %s; new Claude Code sessions load it.", p.Version)
+}

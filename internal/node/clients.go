@@ -56,6 +56,12 @@ type agentClient interface {
 	step(name string, e mcpEntry) string
 }
 
+// refresher is a client whose connection up brings up to date when it is
+// there already, such as the agentiscale plugin's version (claudeCode).
+type refresher interface {
+	refresh(ctx context.Context, name string) string
+}
+
 // clientCommand is the client's executable name, which the packages
 // install next to agentiscaled.
 const clientCommand = "agentiscale"
@@ -92,7 +98,7 @@ func oldClientEntry(e mcpEntry) bool {
 const clientsAuto = "auto"
 
 // clientNames are the -clients values, in the order `up` connects them.
-var clientNames = []string{"claude-desktop", "codex"}
+var clientNames = []string{"claude-code", "claude-desktop", "codex"}
 
 // checkClients checks a -clients value before anything is enrolled.
 func checkClients(value string) error {
@@ -138,6 +144,8 @@ func selectClients(value string) []agentClient {
 	var clients []agentClient
 	for _, n := range names {
 		switch n {
+		case "claude-code":
+			clients = append(clients, newClaudeCode())
 		case "claude-desktop":
 			clients = append(clients, newClaudeDesktop())
 		case "codex":
@@ -316,6 +324,11 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			continue
 		case found != "" && !old:
 			fmt.Fprintf(out, "  %s: already connected to this node as %q.\n", c.name(), found)
+			if r, ok := c.(refresher); ok {
+				if did := r.refresh(ctx, found); did != "" {
+					fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
+				}
+			}
 			continue
 		case found == "":
 			if _, taken := have[name]; taken {

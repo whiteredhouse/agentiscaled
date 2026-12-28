@@ -51,7 +51,10 @@ func TestMain(m *testing.M) {
 	installedRuntimes = func() []string { return []string{"codex"} }
 	// and no agentiscale skill to install or update, whatever this
 	// machine's home has.
-	skillTargets = func() []skillTarget { return nil }
+	skillTargets = func(context.Context) []skillTarget { return nil }
+	// and no Claude Code, so that no test installs the agentiscale
+	// plugin into this machine's Claude Code.
+	claudeCLI = func() string { return "" }
 	// and agentiscale, the client, next to the test binary, as the
 	// packages install it next to agentiscaled.
 	clientExecutable = func() (string, error) {

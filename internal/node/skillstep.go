@@ -32,8 +32,6 @@ type skillTarget struct {
 	// plugin is whether the runtime has the agentiscale plugin, which
 	// brings the skill: up then neither offers nor installs a copy.
 	plugin bool
-	// pluginID and pluginVersion are the plugin's, when plugin.
-	pluginID, pluginVersion string
 }
 
 // skillRuntimeNames name the skill's runtimes as the owner knows them.
@@ -44,7 +42,7 @@ var skillTargets = findSkillTargets
 
 // findSkillTargets are the user skills directories of the skill's runtimes
 // that already hold the skill or whose CLI is installed.
-func findSkillTargets() []skillTarget {
+func findSkillTargets(ctx context.Context) []skillTarget {
 	var targets []skillTarget
 	for _, rt := range caller.SkillRuntimes() {
 		dir, err := caller.UserSkillDir(rt)
@@ -52,11 +50,16 @@ func findSkillTargets() []skillTarget {
 			continue
 		}
 		command, err := exec.LookPath(runtimes[rt].defaultCommand)
+		if rt == "claude" {
+			command = claudeCLI()
+			err = nil
+			if command == "" {
+				err = exec.ErrNotFound
+			}
+		}
 		t := skillTarget{runtime: rt, dir: dir, installed: caller.SkillInstalled(dir), cli: err == nil, command: command}
 		if rt == "claude" && t.cli {
-			if p, ok := claudeAgentiscalePlugin(command); ok {
-				t.plugin, t.pluginID, t.pluginVersion = true, p.ID, p.Version
-			}
+			_, t.plugin = claudeAgentiscalePlugin(ctx, command)
 		}
 		if t.installed || t.cli {
 			targets = append(targets, t)
@@ -83,8 +86,8 @@ const (
 
 // claudeCommand runs Claude Code's command with args and returns what it
 // printed, with what it said on standard error in the error.
-func claudeCommand(command string, timeout time.Duration, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func claudeCommand(ctx context.Context, command string, timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var stderr strings.Builder
 	cmd := exec.CommandContext(ctx, command, args...)
@@ -99,24 +102,37 @@ func claudeCommand(command string, timeout time.Duration, args ...string) ([]byt
 	return b, nil
 }
 
+// claudePlugins are the plugins Claude Code, run as command, lists.
+func claudePlugins(ctx context.Context, command string) ([]claudePlugin, error) {
+	b, err := claudeCommand(ctx, command, 15*time.Second, "plugin", "list", "--json")
+	if err != nil {
+		return nil, err
+	}
+	var plugins []claudePlugin
+	if err := json.Unmarshal(b, &plugins); err != nil {
+		return nil, fmt.Errorf("claude plugin list --json: %w", err)
+	}
+	return plugins, nil
+}
+
+// agentiscalePlugin tells whether p is an agentiscale plugin everywhere the
+// user runs Claude Code: installed from whichever marketplace at user
+// scope, or synced from their claude.ai account (id agentiscale@synced,
+// with no install record). A plugin at project or local scope reaches one
+// directory only.
+func agentiscalePlugin(p claudePlugin) bool {
+	return strings.HasPrefix(p.ID, skills.AgentiscaleName+"@") && p.Scope != "project" && p.Scope != "local"
+}
+
 // claudeAgentiscalePlugin is the agentiscale plugin of Claude Code, run as
-// command, when it is turned on everywhere the user runs Claude Code:
-// installed from whichever marketplace at user scope, or synced from their
-// claude.ai account (id agentiscale@synced, with no install record). A
-// plugin at project or local scope reaches one directory only. A CLI that
-// cannot say counts as no plugin, so up goes on as before.
-func claudeAgentiscalePlugin(command string) (claudePlugin, bool) {
-	b, err := claudeCommand(command, 15*time.Second, "plugin", "list", "--json")
+// command, when one is turned on (agentiscalePlugin). A CLI that cannot
+// say counts as no plugin, so up goes on as before.
+func claudeAgentiscalePlugin(ctx context.Context, command string) (claudePlugin, bool) {
+	plugins, err := claudePlugins(ctx, command)
 	if err != nil {
 		return claudePlugin{}, false
 	}
-	var plugins []claudePlugin
-	if json.Unmarshal(b, &plugins) != nil {
-		return claudePlugin{}, false
-	}
-	i := slices.IndexFunc(plugins, func(p claudePlugin) bool {
-		return strings.HasPrefix(p.ID, skills.AgentiscaleName+"@") && p.Enabled && p.Scope != "project" && p.Scope != "local"
-	})
+	i := slices.IndexFunc(plugins, func(p claudePlugin) bool { return agentiscalePlugin(p) && p.Enabled })
 	if i < 0 {
 		return claudePlugin{}, false
 	}
@@ -127,47 +143,17 @@ func claudeAgentiscalePlugin(command string) (claudePlugin, bool) {
 // Claude Code, run as command, from the whiteredhouse marketplace, which it
 // adds first. Both steps leave what is there already as it is. Its MCP
 // server reaches the current node, as every agentiscale client does.
-func installClaudePlugin(command string) error {
-	if _, err := claudeCommand(command, 2*time.Minute, "plugin", "marketplace", "add", pluginMarketplaceRepo); err != nil {
+func installClaudePlugin(ctx context.Context, command string) error {
+	if _, err := claudeCommand(ctx, command, 2*time.Minute, "plugin", "marketplace", "add", pluginMarketplaceRepo); err != nil {
 		return err
 	}
-	if _, err := claudeCommand(command, 2*time.Minute, "plugin", "install", agentiscalePluginID, "--scope", "user"); err != nil {
+	if _, err := claudeCommand(ctx, command, 2*time.Minute, "plugin", "install", agentiscalePluginID, "--scope", "user"); err != nil {
 		return err
 	}
-	if _, ok := claudeAgentiscalePlugin(command); !ok {
+	if _, ok := claudeAgentiscalePlugin(ctx, command); !ok {
 		return fmt.Errorf("claude plugin list does not show it after the install")
 	}
 	return nil
-}
-
-// updateClaudePlugin brings t's agentiscale plugin up to this agentiscaled's
-// version when it is older and came from a marketplace, and says what it
-// did. A plugin synced from claude.ai or loaded from a directory is the
-// owner's to update.
-func updateClaudePlugin(t skillTarget, say func(format string, args ...any)) {
-	marketplace := t.pluginID[strings.IndexByte(t.pluginID, '@')+1:]
-	if slices.Contains([]string{"synced", "inline", "skills-dir"}, marketplace) || !olderVersion(t.pluginVersion, ReleaseVersion) {
-		return
-	}
-	_, err := claudeCommand(t.command, 2*time.Minute, "plugin", "marketplace", "update", marketplace)
-	if err == nil {
-		_, err = claudeCommand(t.command, 2*time.Minute, "plugin", "update", t.pluginID, "--scope", "user")
-	}
-	if err != nil {
-		say("  Claude Code: the agentiscale plugin is at %s, older than this agentiscaled (%s), and did not update: %v. Run 'claude plugin update %s' later.\n", t.pluginVersion, ReleaseVersion, err, t.pluginID)
-		return
-	}
-	p, ok := claudeAgentiscalePlugin(t.command)
-	if !ok {
-		say("  Claude Code: updated the agentiscale plugin, but claude plugin list no longer shows it enabled. Check it with 'claude plugin list'.\n")
-		return
-	}
-	if olderVersion(p.Version, ReleaseVersion) {
-		// The marketplace may not have this release yet.
-		say("  Claude Code: the agentiscale plugin is at %s, older than this agentiscaled (%s); %s does not offer a newer one yet. Run 'claude plugin update %s' later.\n", p.Version, ReleaseVersion, marketplace, t.pluginID)
-		return
-	}
-	say("  Claude Code: updated the agentiscale plugin to %s; new Claude Code sessions load it.\n", p.Version)
 }
 
 // olderVersion tells whether release version v is older than than.
@@ -185,29 +171,34 @@ type skillStep struct {
 	install bool
 	// leave is -skill=false: install nothing and update nothing.
 	leave bool
-	// plugin is whether Claude Code gets the agentiscale plugin, with the
-	// skill and the MCP server, in place of a copy of the skill.
-	plugin bool
+	// claudeClient is whether up connects Claude Code as an agent client,
+	// which installs the agentiscale plugin, with the skill: Claude Code
+	// then gets no copy, unless it has no plugin when the step runs.
+	claudeClient bool
 }
 
-// newSkillStep is up's skill step for the -clients choice. The plugin adds
-// an MCP server, which -clients none keeps out: then Claude Code gets a
-// copy of the skill alone, as the other runtimes do.
-func newSkillStep(clients string) *skillStep {
-	return &skillStep{targets: skillTargets(), plugin: clients != "none"}
+// newSkillStep is up's skill step for the -clients choice.
+func newSkillStep(ctx context.Context, clients string) *skillStep {
+	s := &skillStep{targets: skillTargets(ctx)}
+	for _, c := range selectClients(clients) {
+		if _, ok := c.(*claudeCode); ok && c.installed() {
+			s.claudeClient = true
+		}
+	}
+	return s
 }
 
-// pluginFor tells whether t gets the agentiscale plugin in place of a
-// copy of the skill.
-func (s *skillStep) pluginFor(t skillTarget) bool {
-	return s.plugin && t.runtime == "claude" && t.cli && !t.plugin
+// covered tells whether t has the skill another way than a copy: the
+// agentiscale plugin, which it has or which connecting Claude Code brings.
+func (s *skillStep) covered(t skillTarget) bool {
+	return t.plugin || s.claudeClient && t.runtime == "claude" && t.cli
 }
 
 // missing are the runtimes of the targets without the skill.
 func (s *skillStep) missing() []string {
 	var names []string
 	for _, t := range s.targets {
-		if !t.installed && !t.plugin {
+		if !t.installed && !s.covered(t) {
 			names = append(names, skillRuntimeNames[t.runtime])
 		}
 	}
@@ -223,20 +214,18 @@ func (s *skillStep) offer(w *wizard) (bool, error) {
 		they = "it knows"
 	}
 	question := "\nInstall the agentiscale skill for " + strings.Join(runtimes, " and ") + ", so that " + they + " when and how to call your other agents?"
-	if slices.ContainsFunc(s.targets, func(t skillTarget) bool { return !t.installed && s.pluginFor(t) }) {
-		fmt.Fprintf(w.out, "\nClaude Code gets the skill in the agentiscale plugin from the %s plugin marketplace, which also adds the agentiscale MCP server.", pluginMarketplaceRepo)
-	}
 	yes, err := w.yesNo(question, true)
 	return yes, ignoreEOF(err)
 }
 
 // run installs or updates the skill and prints what it did. A failure
-// leaves the node as it is and says how to install the skill by hand.
-func (s *skillStep) run(out io.Writer) {
+// leaves the node as it is and says how to install the skill by hand. It
+// answers ctx's error when it was stopped, as with Ctrl-C.
+func (s *skillStep) run(ctx context.Context, out io.Writer) error {
 	if s.leave {
-		return
+		return nil
 	}
-	targets := s.targets
+	targets := slices.Clone(s.targets)
 	if s.install && !slices.ContainsFunc(targets, func(t skillTarget) bool { return t.cli }) {
 		// Asked for with neither CLI found: install for both, as
 		// `skill install` does, whichever already has a copy.
@@ -258,33 +247,34 @@ func (s *skillStep) run(out io.Writer) {
 		fmt.Fprintf(out, format, args...)
 	}
 	var twice []skillTarget
-	for _, t := range targets {
-		if t.plugin {
-			updateClaudePlugin(t, say)
+	for i := range targets {
+		t := &targets[i]
+		if t.runtime == "claude" && t.cli {
+			// Look again: connecting Claude Code installs, updates or
+			// may have failed to install the plugin since.
+			_, t.plugin = claudeAgentiscalePlugin(ctx, t.command)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 		}
 		// Look again now: the sign-in and setup since the targets were
 		// found take time, in which another installer may have written
 		// a copy.
 		installed := caller.SkillInstalled(t.dir)
-		if !installed && (!s.install || t.plugin) {
+		if !installed && (!s.install && !(s.claudeClient && t.runtime == "claude") || t.plugin) {
 			continue
 		}
 		name, shown := skillRuntimeNames[t.runtime], cli.HomeRelative(t.dir)
-		if !installed && s.pluginFor(t) {
-			err := installClaudePlugin(t.command)
-			if err == nil {
-				have = true
-				say("  %s: installed the agentiscale plugin, with the skill and the agentiscale MCP server; new Claude Code sessions load it.\n", name)
-				continue
-			}
-			say("  %s: the agentiscale plugin did not install (%v); installing the skill alone instead.\n", name, err)
+		if !installed && s.claudeClient && t.runtime == "claude" && t.cli {
+			// Connecting Claude Code was to bring the skill in the plugin.
+			say("  %s: has no agentiscale plugin (see above); installing the skill alone instead.\n", name)
 		}
 		if t.plugin {
 			// The plugin brings the skill too. The copy is kept as up
 			// keeps any other, current if it is agentiscaled's, since
 			// something that does not load the owner's plugins may read
 			// it; the owner is told it loads twice.
-			twice = append(twice, t)
+			twice = append(twice, *t)
 		}
 		if link := skillLink(t.dir); link != "" {
 			// Something else manages the skill there, such as a skill
@@ -312,15 +302,16 @@ func (s *skillStep) run(out io.Writer) {
 	for _, t := range twice {
 		say("  %s also has the agentiscale plugin, which brings the skill, so it loads the skill twice. Remove %s unless something that does not load your plugins reads it.\n", skillRuntimeNames[t.runtime], cli.HomeRelative(t.dir))
 	}
-	if !have && len(s.missing()) > 0 {
-		var runtimes []string
-		for _, t := range s.targets {
-			if !t.installed && !t.plugin {
-				runtimes = append(runtimes, t.runtime)
-			}
+	var names, runtimes []string
+	for _, t := range targets {
+		if !t.plugin && !caller.SkillInstalled(t.dir) && (t.installed || t.cli) {
+			names, runtimes = append(names, skillRuntimeNames[t.runtime]), append(runtimes, t.runtime)
 		}
-		fmt.Fprintln(out, "\nTeach "+strings.Join(s.missing(), " and ")+" to call your other agents with 'agentiscale skill install "+strings.Join(runtimes, " ")+"'.")
 	}
+	if !have && len(names) > 0 {
+		fmt.Fprintln(out, "\nTeach "+strings.Join(names, " and ")+" to call your other agents with 'agentiscale skill install "+strings.Join(runtimes, " ")+"'.")
+	}
+	return nil
 }
 
 // skillLink is the first symbolic link among the skill's directory and the

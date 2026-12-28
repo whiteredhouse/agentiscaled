@@ -1,7 +1,7 @@
 # Connect an agent client to your node
 
 New to agentiscale? Start with [Get started](getting-started.md): `agentiscaled up`
-joins your machine and adds it to Claude Desktop and the Codex CLI itself, and
+joins your machine and adds it to Claude Code, Claude Desktop and the Codex CLI itself, and
 `agentiscaled client connect` does the same later, for example for an app installed
 after `up`. Use this page to connect a client by hand.
 
@@ -113,6 +113,27 @@ settings, so only a `-data-dir` or `AGENTISCALE_DATA_DIR` says its node. An entr
 that forwards the variable from the client's own environment, such as Codex's
 `env_vars = ["AGENTISCALE_DATA_DIR"]`, may serve any node, so these commands
 count it as no node's and never remove it.
+
+## Claude Code
+
+Claude Code connects through the agentiscale plugin, which brings the
+agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`
+for the current node. `agentiscaled up` (client `claude-code`) and
+`agentiscaled client connect claude-code` install it for your user:
+
+```sh
+claude plugin marketplace add whiteredhouse/agent-plugins
+claude plugin install agentiscale@whiteredhouse --scope user
+```
+
+`client list` shows it as connected while the plugin is turned on for your user,
+installed from a marketplace or synced from your claude.ai account, and
+`client disconnect claude-code` uninstalls it (a synced one you remove on the
+claude.ai plugins page). The plugin reaches the current node only, so connecting
+a node that is not current installs nothing: make it current with `agentiscale
+context use NAME` first. A later `up` brings a plugin from a marketplace up to
+its own version once the marketplace has it. If the plugin does not install,
+`up` says why and gives Claude Code a copy of the skill instead.
 
 ## Claude Desktop (macOS)
 
@@ -415,17 +436,13 @@ client and hosted agent that reads it has the skill another way: Codex and
 other agents share `~/.agents/skills`, Claude Code reads `~/.claude/skills`,
 and hosted agents read them as below.
 
-`up` installs the plugin for Claude Code when it installs the skill (`up
--skill`, or yes to its question), unless `-clients none` keeps MCP servers out:
-then Claude Code gets a copy of the skill alone. It adds the `whiteredhouse` marketplace and
-runs `claude plugin install agentiscale@whiteredhouse --scope user`; the
-plugin's server reaches the current node. If that fails, Claude Code gets a copy
-of the skill in `~/.claude/skills` as before. Each later `up` brings a plugin from a
-marketplace up to its own version once the marketplace has it. Where Claude
-Code already has the plugin turned on for your user, installed with
-`claude plugin install` or synced from your claude.ai account, `up` neither
-offers nor installs a copy, and says so when a copy in `~/.claude/skills` makes
-Claude Code load the skill twice. It keeps a copy it installed current until
+`up` gives Claude Code the plugin when it connects Claude Code as an agent
+client ([Claude Code](#claude-code)); with `-clients none`, or a `-clients` list
+without `claude-code`, Claude Code gets a copy of the skill instead when `up`
+installs the skill. Where Claude Code has the plugin turned on for your user,
+installed with `claude plugin install` or synced from your claude.ai account,
+`up` neither offers nor installs a copy, and says so when a copy in
+`~/.claude/skills` makes Claude Code load the skill twice. It keeps a copy it installed current until
 you remove it. A hosted Claude Code agent that runs with your configuration
 loads your plugins too; [Agents call other agents](#agents-call-other-agents)
 says what its run may do with your agentiscale MCP server.
