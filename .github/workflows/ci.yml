@@ -28,16 +28,12 @@ jobs:
         run: go vet ./...
 
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [others, 1/3, 2/3, 3/3]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/go
         with:
-          cache: ${{ matrix.part == 'others' && 'test-others' || 'test-node-parts' }}
+          cache: test
       - name: Prepare real Codex sandbox tests
         run: |
           # Match the user-namespace prerequisite used by openai/codex-action.
@@ -110,7 +106,11 @@ jobs:
           echo "AGENTISCALE_TEST_ACP=$acp" >> "$GITHUB_ENV"
           echo "AGENTISCALE_TEST_ACP_STAND_IN=anthropic" >> "$GITHUB_ENV"
       - name: Test
-        run: .github/scripts/test-part.sh ${{ matrix.part }} -race
+        # TestGrokAcrossNodes builds the programs without -race, within a time
+        # limit: built here first, they are in the cache.
+        run: |
+          go build ./cmd/...
+          go test -race -count=1 ./...
 
   test-cgroup:
     # The stopper's tests with a cgroup per run: the test binary runs as a
