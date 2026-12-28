@@ -54,12 +54,14 @@ type settings struct {
 	// foreground, which a later `up` keeps unless given again.
 	Clients    string `json:"clients,omitempty"`
 	Foreground bool   `json:"foreground,omitempty"`
-	// Service is the name of the node's background service, as systemd or
-	// launchd knows it, since the last command that started it. An older
-	// version saves none. Nothing reads it yet: once nodes have it, the
-	// search for a service by its data directory (findSystemdService) can
-	// go. It can be out of date, as after the service was removed or the
-	// directory was copied: the service has to be checked to run this node.
+	// Service is the background service last selected for the node, by the
+	// name that systemd or launchd knows it by. It is saved before the
+	// service is installed and started, which can still fail, and stays when
+	// the service is removed or the directory is copied. So it does not say
+	// that there is such a service: one found by it has to be checked to run
+	// this node. An older version saves none. Nothing reads it yet: once
+	// nodes have it, the search for a service by its data directory
+	// (findSystemdService) can go.
 	Service string `json:"service,omitempty"`
 	// NoSkill is the owner's no to installing the agentiscale skill, so
 	// that a later `up` does not ask again.
