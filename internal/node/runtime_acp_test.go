@@ -958,7 +958,6 @@ func TestWaitingTaskReleasesWhatTheRuntimeKeeps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.answerWait = 300 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	target, stopped, err := serveAgent(ctx, svc, "helper")
@@ -997,10 +996,12 @@ func TestWaitingTaskReleasesWhatTheRuntimeKeeps(t *testing.T) {
 	}
 	released("cancelling a turn that then asked", late.ID)
 	// A question nobody answers in time ends its task by itself.
+	svc.mu.Lock()
+	svc.answerWait = 50 * time.Millisecond
+	svc.mu.Unlock()
 	lapsed := h.send(t, "", "lapse", nil)
 	<-fix.prompts
 	fix.ask <- "Anyone?"
-	h.await(t, lapsed.ID, a2a.TaskStateInputRequired)
 	released("a question nobody answered", lapsed.ID)
 	// The caller sees the timeout, not a question nobody can answer.
 	ended := h.await(t, lapsed.ID, a2a.TaskStateFailed)

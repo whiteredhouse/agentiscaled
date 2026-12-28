@@ -1272,7 +1272,7 @@ func TestFindLaunchdService(t *testing.T) {
 	}
 	jobs := map[string]string{} // what launchd has, by label
 	silent := false
-	services := &serviceManager{}
+	services := &serviceManager{booted: func() bool { return true }, home: func() (string, error) { return home, nil }}
 	services.command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
 		_, label, isJob := strings.Cut(strings.TrimPrefix(args[1], "gui/"), "/")
 		if args[0] == "bootout" {
@@ -1400,7 +1400,7 @@ func TestFindLaunchdService(t *testing.T) {
 	}
 	jobs[linked.label] = jobOf(linked.plistPath(), "/bin/agentiscaled", "run", "-data-dir", dir)
 	unclear("loaded without its file, for this directory", linked.label, look)
-	if err := RunDown([]string{"-data-dir", dir}, io.Discard); goruntime.GOOS == "darwin" && err == nil || len(jobs) != 1 {
+	if err := takeDown(services, []string{"-data-dir", dir}, io.Discard); goruntime.GOOS == "darwin" && err == nil || len(jobs) != 1 {
 		t.Errorf("down unloaded a job without its file: %v", err)
 	}
 }

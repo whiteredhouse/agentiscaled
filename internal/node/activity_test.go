@@ -68,9 +68,9 @@ func TestActivityLeavesOutLapsedQuestions(t *testing.T) {
 	task := h.send(t, "", "double a number", nil)
 	<-h.fix.prompts
 	h.fix.ask <- "Which number?"
-	h.await(t, task.ID, a2a.TaskStateInputRequired)
-	waitIdle(t, h.svc)
-	time.Sleep(100 * time.Millisecond)
+	// The task fails once the question lapsed. Seeing it wait first would
+	// take a look within the 50ms.
+	h.await(t, task.ID, a2a.TaskStateFailed)
 	if a := h.svc.activity(); a.Waiting != 0 || a.WaitingSince != nil {
 		t.Fatalf("a lapsed question still waits: %+v", a)
 	}
