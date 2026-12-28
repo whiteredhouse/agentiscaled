@@ -14,7 +14,12 @@ It requires a fresh kernel PID/start, the verified release image, ready mesh and
 the same peer identity. Published `status`, `down` and `up` then verify connected
 and stopped status, actual service removal and identity-preserving resumption.
 The original key/credential and saved options must survive, with exactly one
-sign-in enrollment across the primary lifecycle. These checks run on all four native targets.
+sign-in enrollment across the primary lifecycle. `up` may add only what an older
+release did not record: the `-clients` choice and the name of its service. On Linux
+the user manager reads the isolated unit through a link that the suite makes, so
+since v0.34.0 `down` removes the link and names the file it was to; the suite
+accepts that file only when `down` names it and systemd no longer has the unit.
+These checks run on all four native targets.
 
 The same case reuses those verified downloads, upgraded installation and companion
 mesh for a second node joined by code. Sign-in is locked before that node starts;

@@ -124,8 +124,16 @@ def verified_image(path, expected_digest):
             "ctime_ns": before.st_ctime_ns, "sha256": actual}
 
 
+def kept_unit_files(output):
+    # What `down` says of unit files that it leaves, as paths.
+    note = "Note: systemd does not use these service files for this node, and they can be deleted: "
+    return [path for line in output.splitlines() if line.startswith(note) for path in line[len(note):].split(", ")]
+
+
 class LinuxSupervisor:
     kind = "systemd user service"
+    # First line of the unit that prepare() writes, and `up` has to replace.
+    bootstrap = "# Release acceptance fixture: replaced by agentiscaled up"
 
     def __init__(self, env, home, data, stable, run):
         self.env, self.data, self.stable, self.run = env, data, stable, run
@@ -148,9 +156,12 @@ class LinuxSupervisor:
         self.ctl("show", "--property=Version", "--value")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Only a discovery link for the existing user manager; `up` overwrites
-        # the bootstrap with its actual generated unit before it can run.
+        # the bootstrap with its actual generated unit before it can run. Its
+        # command is the node's own: since 0.34.0, up finds a node's service by
+        # its data directory, and refuses to start beside one that names none.
         with self.path.open("x") as stream:
-            stream.write("[Service]\nExecStart=/usr/bin/false\n[Install]\nWantedBy=default.target\n")
+            stream.write(f'{self.bootstrap}\n[Service]\nExecStart="{self.stable}" run -data-dir "{self.data}"\n'
+                         "[Install]\nWantedBy=default.target\n")
         # Also clean up if systemctl fails after partially creating the link.
         self.linked = True
         self.ctl("link", "--runtime", self.path)
@@ -160,7 +171,7 @@ class LinuxSupervisor:
         if Path(values.get("FragmentPath", "")).resolve() != self.path.resolve():
             raise ValueError("systemd loaded a different unit file")
         contents = self.path.read_text()
-        if "/usr/bin/false" in contents or "ExecStart=" not in contents:
+        if self.bootstrap in contents or "ExecStart=" not in contents:
             raise ValueError("release up did not generate its real service unit")
 
     def properties(self):
@@ -229,10 +240,16 @@ class LinuxSupervisor:
                 raise RuntimeError("systemd process remains alive after removal")
             time.sleep(0.1)
 
-    def assert_removed(self, previous):
+    def assert_removed(self, previous, output=""):
         self.wait_stopped(previous)
         if os.path.lexists(self.path):
-            raise ValueError("release down left its generated systemd unit installed")
+            # The user manager has this unit only through the fixture's link.
+            # Since 0.34.0, down removes the link, keeps the file that it was
+            # to, and names that file. Anything else left there is a failure;
+            # the native state below still has to show the unit as gone.
+            if self.path.is_symlink() or str(self.path) not in kept_unit_files(output):
+                raise ValueError("release down left its generated systemd unit installed")
+            self.path.unlink()
         runtime_link = self.runtime_link()
         if os.path.lexists(runtime_link):
             # This link only makes the fake HOME discoverable by the real user
@@ -413,7 +430,7 @@ class DarwinSupervisor:
         self.ctl("kill", "SIGKILL", self.target)
         return {"signal": "SIGKILL", "method": "launchctl kill SIGKILL"}
 
-    def assert_removed(self, previous):
+    def assert_removed(self, previous, output=""):
         self.wait_stopped(previous)
         if os.path.lexists(self.path):
             raise ValueError("release down left its generated launchd agent installed")

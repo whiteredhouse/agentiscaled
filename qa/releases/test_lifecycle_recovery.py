@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from lifecycle import check_status, wait_recovered
+from lifecycle import check_status, expected_after_up, wait_recovered
 
 
 class AutomaticRecoveryTests(unittest.TestCase):
@@ -35,6 +35,23 @@ class AutomaticRecoveryTests(unittest.TestCase):
                     wait_recovered(supervisor, previous, timeout=1)
                 self.assertEqual(identity.call_count, 2)
                 sleep.assert_called_once()
+
+
+class SavedOptionsTests(unittest.TestCase):
+    def test_up_may_only_add_what_an_older_release_did_not_record(self):
+        saved, service = {"log_level": "info"}, "agentiscaled-0123abcd.service"
+        for changes, same in (({}, True), ({"clients": "none"}, True), ({"service": service}, True),
+                              ({"clients": "none", "service": service}, True),
+                              ({"service": "agentiscaled.service"}, False), ({"clients": "all"}, False),
+                              ({"log_level": "debug"}, False), ({"other": "value"}, False)):
+            with self.subTest(changes=changes):
+                resumed = dict(saved, **changes)
+                self.assertEqual(expected_after_up(saved, resumed, service) == resumed, same)
+        # What was recorded before has to stay.
+        saved = {"clients": "claude", "service": "agentiscaled.service"}
+        for resumed in (dict(saved, clients="none"), dict(saved, service=service), {}):
+            with self.subTest(resumed=resumed):
+                self.assertNotEqual(expected_after_up(saved, resumed, service), resumed)
 
 
 class ProductStatusTests(unittest.TestCase):
