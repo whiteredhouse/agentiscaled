@@ -316,7 +316,7 @@ func TestGoneCurrentNode(t *testing.T) {
 		t.Fatalf("status on a gone current node: %v\n%s", err, &out)
 	}
 	// Named explicitly, the directory is set up as asked.
-	if err := checkCurrentNodeThere(def); err != nil {
+	if err := checkCurrentNodeThere(machineServices, def); err != nil {
 		t.Fatalf("the default node: %v", err)
 	}
 }
@@ -350,7 +350,7 @@ func TestMakeCurrentKeepsASwitchMadeMeanwhile(t *testing.T) {
 	if _, err := nodestate.AddNode("/srv/agentiscale-third"); err != nil {
 		t.Fatal(err)
 	}
-	c, err := chooseCurrent(nil, "/srv/agentiscale-second", true, true, false)
+	c, err := chooseCurrent(machineServices, nil, "/srv/agentiscale-second", true, true, false)
 	if err != nil || !c.use || c.from == nil || *c.from != nodestate.DefaultContext {
 		t.Fatalf("choice: %+v, %v", c, err)
 	}
@@ -370,7 +370,7 @@ func TestMakeCurrentKeepsASwitchMadeMeanwhile(t *testing.T) {
 	}
 
 	// Unchanged meanwhile, it switches.
-	c, _ = chooseCurrent(nil, "/srv/agentiscale-second", true, true, false)
+	c, _ = chooseCurrent(machineServices, nil, "/srv/agentiscale-second", true, true, false)
 	out.Reset()
 	applyCurrent(&out, "/srv/agentiscale-second", c)
 	if cs, _ := nodestate.LoadClientSettings(); cs.CurrentName() != "second" || !strings.Contains(out.String(), "agentiscale now reaches this node") {
@@ -384,7 +384,7 @@ func TestChooseCurrent(t *testing.T) {
 	def := withDefaultDataDir(t)
 	t.Setenv(nodestate.DataDirEnv, "")
 	second := filepath.Join(filepath.Dir(def), "agentiscale-second")
-	if c, err := chooseCurrent(nil, second, false, false, false); err != nil || !c.use {
+	if c, err := chooseCurrent(machineServices, nil, second, false, false, false); err != nil || !c.use {
 		t.Fatalf("with no usable current node: %t, %v", c.use, err)
 	}
 	working := filepath.Join(filepath.Dir(def), "agentiscale-working")
@@ -416,7 +416,7 @@ func TestChooseCurrent(t *testing.T) {
 		{"default for a new node", answer("\n"), second, false, false, true, true},
 		{"default for a node set up before", answer("\n"), second, false, false, false, false},
 	} {
-		if c, err := chooseCurrent(tc.ask, tc.dir, tc.given, tc.use, tc.newNode); err != nil || c.use != tc.want {
+		if c, err := chooseCurrent(machineServices, tc.ask, tc.dir, tc.given, tc.use, tc.newNode); err != nil || c.use != tc.want {
 			t.Errorf("%s: %t, %v; want %t", tc.name, c.use, err, tc.want)
 		}
 	}

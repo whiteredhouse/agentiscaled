@@ -94,11 +94,19 @@ func newAgentHarness(t *testing.T, sender string) *agentHarness {
 // directory are dir, as a node started again on the same data would.
 func newAgentHarnessIn(t *testing.T, sender, dir string) *agentHarness {
 	t.Helper()
+	return newAgentHarnessWith(t, sender, dir, func(*agentService) {})
+}
+
+// newAgentHarnessWith is newAgentHarnessIn with an agent service that set
+// changes before it serves.
+func newAgentHarnessWith(t *testing.T, sender, dir string, set func(*agentService)) *agentHarness {
+	t.Helper()
 	fix := newFixture()
 	svc, err := newAgentService(dir, fix, dir, "helper", "helper")
 	if err != nil {
 		t.Fatal(err)
 	}
+	set(svc)
 	srv := httptest.NewServer(svc.handler("codex", "secret"))
 	t.Cleanup(srv.Close)
 	return &agentHarness{svc: svc, fix: fix, url: srv.URL, dir: dir, client: a2aClient(t, srv.URL, meshHeaders{"secret", sender})}

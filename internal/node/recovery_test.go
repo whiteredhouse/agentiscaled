@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -64,12 +67,16 @@ func TestMain(m *testing.M) {
 		return filepath.Join(filepath.Dir(exe), clientCommand), err
 	}
 	// and no service manager, whatever this machine has.
-	systemdBooted = func() bool { return false }
-	commandRunner = func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		if name == "launchctl" {
-			return []byte("Could not find service"), errors.New("exit status 113")
-		}
-		return nil, errors.New("no service manager in tests")
+	machineServices = &serviceManager{
+		booted: func() bool { return false },
+		home:   os.UserHomeDir,
+		wait:   machineServices.wait,
+		command: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if name == "launchctl" {
+				return []byte("Could not find service"), errors.New("exit status 113")
+			}
+			return nil, errors.New("no service manager in tests")
+		},
 	}
 	// A tool that an agent stub starts (TestCancelledRunStopsItsTools).
 	if pidFile := os.Getenv("AGENTISCALED_TEST_TOOL"); pidFile != "" {
@@ -118,6 +125,17 @@ func TestMain(m *testing.M) {
 	// Tests reach the nodes they name, whichever this shell selects.
 	for _, env := range []string{nodestate.DataDirEnv, nodestate.ContextEnv} {
 		if err := os.Unsetenv(env); err != nil {
+			panic(err)
+		}
+	}
+	// The parallel tests mostly wait, for processes and for time to pass, so
+	// more of them run at once than there are CPUs, unless -parallel says
+	// how many.
+	flag.Parse()
+	given := false
+	flag.Visit(func(f *flag.Flag) { given = given || f.Name == "test.parallel" })
+	if !given {
+		if err := flag.Set("test.parallel", strconv.Itoa(4*goruntime.GOMAXPROCS(0))); err != nil {
 			panic(err)
 		}
 	}
@@ -470,6 +488,7 @@ func TestNodeStopsWhenItsNetworkNoLongerAdmitsIt(t *testing.T) {
 		{"signing key rejected", "rekeyed", http.StatusOK, "", "signed with a key this node no longer trusts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			mesh := newStandInMesh(t, tc.mesh)
 			control := newStandInControl(t, tc.status, tc.code)
 			dir := shortTempDir(t)
@@ -727,6 +746,7 @@ func (connectedProbe) RefreshEnrollment(context.Context) error { return nil }
 // On recheck the watch asks the control service at once, also while the
 // node is still connected, and halts the node only on its final answer.
 func TestWatchNetworkRecheck(t *testing.T) {
+	t.Parallel()
 	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

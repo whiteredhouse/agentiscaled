@@ -181,6 +181,7 @@ func TestAgentThatGivesNothing(t *testing.T) {
 // comment on a line the diff doesn't show, is refused when the agent gives
 // it, and the agent may give it again.
 func TestAgentReviewLimits(t *testing.T) {
+	t.Parallel()
 	comment := func(path string, line int) map[string]any {
 		return map[string]any{"path": path, "line": line, "body": "Finding."}
 	}
@@ -349,6 +350,7 @@ func (f takenUnseen) RoundTrip(r *http.Request) (*http.Response, error) {
 // the event is done and a later attempt posts nothing; one GitHub refuses
 // for good is recorded as refused and drops the event.
 func TestEventAfterItsPost(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name       string
 		set        func(h *triggerHarness)

@@ -56,30 +56,52 @@ type service interface {
 	hint() string
 }
 
-// launchdWait bounds how long a restart waits for launchd to unload the old
-// job (longer than launchd's default 20 seconds before it kills a job that
-// ignores SIGTERM) and how long it keeps trying to load the new one. Tests
-// shorten it.
-var launchdWait = struct{ unload, load, poll time.Duration }{30 * time.Second, 5 * time.Second, 250 * time.Millisecond}
+// serviceManager is the user's service manager, launchd or systemd, as the
+// commands that find and change a node's service reach it.
+type serviceManager struct {
+	// command runs a system command, which ctx ends.
+	command func(ctx context.Context, name string, args ...string) ([]byte, error)
+	// booted says whether systemd runs this system (sd_booted).
+	booted func() bool
+	// home is the home of the user whose services these are.
+	home func() (string, error)
+	// wait bounds how long a restart waits for launchd to unload the old job
+	// (longer than launchd's default 20 seconds before it kills a job that
+	// ignores SIGTERM) and how long it keeps trying to load the new one.
+	wait launchdWait
+}
 
-// commandRunner runs a system command, which ctx ends; tests replace it.
-var commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+type launchdWait struct{ unload, load, poll time.Duration }
+
+// machineServices is this machine's service manager. The tests have one that
+// answers as a machine without any (TestMain); a test that needs another
+// gives its own to the command, or, when it does not run in parallel, puts it
+// here (useServices).
+var machineServices = &serviceManager{
+	command: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).CombinedOutput()
+	},
+	booted: func() bool {
+		_, err := os.Stat("/run/systemd/system")
+		return !errors.Is(err, os.ErrNotExist)
+	},
+	home: os.UserHomeDir,
+	wait: launchdWait{unload: 30 * time.Second, load: 5 * time.Second, poll: 250 * time.Millisecond},
 }
 
 // newService returns the background service for a node's data directory on
 // this system, installed or still to be, or nil where agentiscaled has none.
 // It fails when services are in conflict, or the service manager does not
 // say which there are: then the node may have one.
-func newService(ctx context.Context, dataDir string) (svc service, err error) {
-	home, err := os.UserHomeDir()
+func (m *serviceManager) newService(ctx context.Context, dataDir string) (svc service, err error) {
+	home, err := m.home()
 	if err != nil {
 		// Without HOME it is the account's. A container's user may have none.
 		u, uerr := user.Current()
 		switch {
 		case uerr == nil && u.HomeDir != "":
 			home = u.HomeDir
-		case goruntime.GOOS == "linux" && !systemdBooted():
+		case goruntime.GOOS == "linux" && !m.booted():
 			return nil, nil
 		default:
 			return nil, err
@@ -89,9 +111,9 @@ func newService(ctx context.Context, dataDir string) (svc service, err error) {
 	defer cancel()
 	switch goruntime.GOOS {
 	case "darwin":
-		svc, err = findLaunchdService(ctx, dataDir, home)
+		svc, err = m.findLaunchdService(ctx, dataDir, home)
 	case "linux":
-		svc, err = findSystemdService(ctx, dataDir, home)
+		svc, err = m.findSystemdService(ctx, dataDir, home)
 	}
 	if conflict := (*conflictError)(nil); errors.As(err, &conflict) {
 		return nil, err
@@ -163,6 +185,8 @@ func writeServiceFile(path, text string) error {
 // launchdService is a LaunchAgent in ~/Library/LaunchAgents, run in the
 // user's GUI session.
 type launchdService struct {
+	manager *serviceManager
+
 	label string
 	home  string
 	uid   int
@@ -194,16 +218,16 @@ func (s *launchdService) start(spec serviceSpec) error {
 	}
 	// launchd can still refuse the job for a moment after it is gone, with
 	// the same error 5, so try again until the wait is over.
-	deadline := time.Now().Add(launchdWait.load)
+	deadline := time.Now().Add(s.manager.wait.load)
 	for {
-		out, err := commandRunner(context.Background(), "launchctl", "bootstrap", "gui/"+strconv.Itoa(s.uid), s.plistPath())
+		out, err := s.manager.command(context.Background(), "launchctl", "bootstrap", "gui/"+strconv.Itoa(s.uid), s.plistPath())
 		if err == nil {
 			return nil
 		}
 		if job, _ := s.job(context.Background()); job.loaded || time.Now().After(deadline) {
 			return fmt.Errorf("launchctl bootstrap: %v: %s", err, strings.TrimSpace(string(out)))
 		}
-		time.Sleep(launchdWait.poll)
+		time.Sleep(s.manager.wait.poll)
 	}
 }
 
@@ -213,8 +237,8 @@ func (s *launchdService) start(spec serviceSpec) error {
 // error".
 func (s *launchdService) stop() error {
 	// bootout fails when the agent is not loaded, which is fine.
-	_, _ = commandRunner(context.Background(), "launchctl", "bootout", s.target())
-	deadline := time.Now().Add(launchdWait.unload)
+	_, _ = s.manager.command(context.Background(), "launchctl", "bootout", s.target())
+	deadline := time.Now().Add(s.manager.wait.unload)
 	for {
 		job, err := s.job(context.Background())
 		if err == nil && !job.loaded {
@@ -224,9 +248,9 @@ func (s *launchdService) stop() error {
 			if err != nil {
 				return err
 			}
-			return fmt.Errorf("%s is still loaded %s after launchctl bootout", s.name(), launchdWait.unload)
+			return fmt.Errorf("%s is still loaded %s after launchctl bootout", s.name(), s.manager.wait.unload)
 		}
-		time.Sleep(launchdWait.poll)
+		time.Sleep(s.manager.wait.poll)
 	}
 }
 
@@ -251,9 +275,9 @@ func launchdHasNone(out []byte) bool {
 
 // launchdLabels are the labels, by agentiscaled's names, that launchd knows
 // in the user's GUI session: of jobs, and of ones only enabled or disabled.
-func launchdLabels(ctx context.Context, uid int) ([]string, error) {
+func (m *serviceManager) launchdLabels(ctx context.Context, uid int) ([]string, error) {
 	domain := "gui/" + strconv.Itoa(uid)
-	out, err := commandRunner(ctx, "launchctl", "print", domain)
+	out, err := m.command(ctx, "launchctl", "print", domain)
 	if err != nil {
 		if launchdHasNone(out) {
 			return nil, nil
@@ -271,7 +295,7 @@ func launchdLabels(ctx context.Context, uid int) ([]string, error) {
 
 // job asks launchd for the agent's job.
 func (s *launchdService) job(ctx context.Context) (launchdJob, error) {
-	out, err := commandRunner(ctx, "launchctl", "print", s.target())
+	out, err := s.manager.command(ctx, "launchctl", "print", s.target())
 	if err != nil {
 		if launchdHasNone(out) {
 			return launchdJob{}, nil
@@ -386,6 +410,8 @@ func launchdPlist(label string, spec serviceSpec) string {
 // systemdService is a systemd user unit in the directory where the user's
 // service manager looks for its owner's units (managerUnitDir).
 type systemdService struct {
+	manager *serviceManager
+
 	unit string
 	home string
 	dir  string // empty is ~/.config/systemd/user
@@ -397,9 +423,9 @@ type systemdService struct {
 // manager itself runs with another XDG_CONFIG_HOME, and then only there. It
 // is the manager's that counts, not this process's, so that systemd loads
 // the unit, and every command finds the same one.
-func managerUnitDir(ctx context.Context, home string) (string, error) {
+func (m *serviceManager) managerUnitDir(ctx context.Context, home string) (string, error) {
 	dir := filepath.Join(home, ".config", "systemd", "user")
-	out, err := askSystemctl(ctx, "show", "--property=UnitPath", "--value")
+	out, err := m.askSystemctl(ctx, "show", "--property=UnitPath", "--value")
 	if err != nil {
 		return dir, err
 	}
@@ -435,7 +461,7 @@ func (s *systemdService) unitPath() string {
 }
 
 func (s *systemdService) systemctl(args ...string) error {
-	out, err := commandRunner(context.Background(), "systemctl", append([]string{"--user"}, args...)...)
+	out, err := s.manager.command(context.Background(), "systemctl", append([]string{"--user"}, args...)...)
 	if err != nil {
 		return fmt.Errorf("systemctl --user %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
@@ -475,7 +501,7 @@ func (s *systemdService) ready(dataDir string) error {
 	if err := s.systemctl("daemon-reload"); err != nil {
 		return err
 	}
-	units, err := showUnits(context.Background(), []string{s.unit})
+	units, err := s.manager.showUnits(context.Background(), []string{s.unit})
 	if err != nil {
 		return err
 	}
@@ -518,7 +544,7 @@ func (s *systemdService) state(ctx context.Context) (string, bool, error) {
 		return "not installed", false, nil
 	}
 	// It fails too for a unit that is not active, and then says so.
-	out, err := commandRunner(ctx, "systemctl", "--user", "is-active", s.unit)
+	out, err := s.manager.command(ctx, "systemctl", "--user", "is-active", s.unit)
 	switch v := strings.TrimSpace(string(out)); v {
 	case "active", "reloading", "refreshing", "inactive", "failed", "activating", "deactivating", "maintenance", "unknown":
 		return "installed, " + v, v == "active", nil
@@ -536,7 +562,7 @@ func (s *systemdService) hint() string {
 	if err != nil {
 		return ""
 	}
-	out, err := commandRunner(context.Background(), "loginctl", "show-user", u.Username, "--property=Linger", "--value")
+	out, err := s.manager.command(context.Background(), "loginctl", "show-user", u.Username, "--property=Linger", "--value")
 	if err != nil || strings.TrimSpace(string(out)) == "yes" {
 		return ""
 	}
