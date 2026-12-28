@@ -185,6 +185,7 @@ func (r *withRestart) prepare(c *settingsChange) error {
 	if r.exe, err = stableExecutable(); err != nil {
 		return err
 	}
+	c.after.Service = r.svc.id()
 	// The last step before the stop, so that no agent checked before it can
 	// have begun a task since.
 	if err := r.busyCheck(c); err != nil {

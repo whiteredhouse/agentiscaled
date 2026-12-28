@@ -545,6 +545,8 @@ func TestServiceCommandsInEveryState(t *testing.T) {
 					bad("%q still installed after it succeeded", ofNode(units(t, m.dir)))
 				case err == nil && c.name == "up" && len(s.units) > 0 && runs[0] != named(s.units[0]):
 					bad("%s took the place of the one there was", runs[0])
+				case err == nil && c.name == "up" && now.Service != runs[0]:
+					bad("%s runs, and %q is saved", runs[0], now.Service)
 				case err == nil && c.name == "up" && now.LogLevel != "debug":
 					bad("the settings are not changed")
 				case err != nil && c.name == "up" && s.running != "" && !stays && (len(runs) != 1 || now.LogLevel != "info"):
@@ -607,6 +609,55 @@ func TestUpKeepsTheServicesName(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(m.dir, plainUnit)); strings.Contains(string(b), "/old/agentiscaled") {
 		t.Errorf("the service still runs the old executable:\n%s", b)
 	}
+}
+
+// The settings keep the name of the service that a command started, whatever
+// gave it that name, until a command starts one of another name.
+func TestTheServicesNameIsSaved(t *testing.T) {
+	dir, m := customNode(t)
+	saved := func(what, want string) {
+		t.Helper()
+		if s, err := loadSettings(dir); err != nil || s.Service != want {
+			t.Errorf("%s: saved service %q, %v; want %q", what, s.Service, err, want)
+		}
+	}
+	up := func(args ...string) {
+		t.Helper()
+		// No node runs here to wait for: up stops once it has started it.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		m.onStart = cancel
+		if err := RunUp(ctx, append([]string{"-y", "-clients", "none", "-data-dir", dir}, args...), io.Discard); err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("up: %v", err)
+		}
+	}
+	m.add(plainUnit, dir) // by an older version
+	saved("before", "")
+
+	// A change of the agents that restarts the service.
+	s, err := loadSettings(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	by := &withRestart{serviceChange: serviceChange{dataDir: dir, out: io.Discard}, ctx: context.Background(), force: true}
+	if err := (&settingsChange{dataDir: dir, before: s, after: s, warn: t.Logf}).apply(by); err != nil {
+		t.Fatal(err)
+	}
+	saved("a change of the agents", plainUnit)
+
+	s.Service = ""
+	writeSettings(t, dir, s)
+	up()
+	saved("up", plainUnit)
+	up("-foreground")
+	saved("up -foreground", plainUnit)
+	if err := RunDown([]string{"-data-dir", dir}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	saved("down", plainUnit)
+	up("-foreground=false")
+	saved("up of a new one", unitName(dir))
+	m.want(unitName(dir))
 }
 
 // Another node may have the name that a node's service would be given.
