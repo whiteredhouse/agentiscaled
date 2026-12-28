@@ -36,10 +36,11 @@ const (
 // they descend from, since a runtime may leave it out of what it starts
 // (Codex's MCP servers). Found, they keep to the turn: they never serve the owner's MCP server
 // (such as the one an agentiscale plugin of the owner's configuration
-// starts), nor act on the node with the owner's credential. With the
-// owner's configuration a run can still reach the node's socket by other
-// means: this keeps the owner's own tools from doing it on a task's behalf,
-// and is no boundary against an agent that sets out to;
+// starts), nor act on the node with the owner's credential. The node
+// refuses its runs on its sockets as well, also where the marker is lost
+// (refuseAgentRun in internal/node). Both keep a task's ordinary commands
+// from acting as the owner, and are no boundary against an agent that sets
+// out to with the owner's configuration;
 // -owner-config=false is.
 const AgentRunEnv = "AGENTISCALE_AGENT_RUN"
 

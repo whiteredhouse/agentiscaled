@@ -51,7 +51,7 @@ with `-acp` included.
 | --- | --- |
 | RT-NET-1 | A run reaches the network's other agents with a bearer minted for that run and revoked when the run ends, never with the task's own bearer. |
 | RT-NET-2 | The bearer stays out of what the agent's tools can read where the CLI allows it: a one-time ticket, a file outside the agent's reach, or a variable kept out of the environment of the commands it runs. Where it has to be in that environment, it is the run's own bearer. |
-| RT-NET-3 | In a run, the `agentiscale` and `agentiscaled` CLIs allow only the run's own network commands (and `agentiscaled` its network bridge), and allow rules name exact commands. On their own these limits are advisory; RT-ISO-1 to RT-ISO-3 enforce them. |
+| RT-NET-3 | In a run, the `agentiscale` and `agentiscaled` CLIs allow only the run's own network commands (and `agentiscaled` its network bridge), and allow rules name exact commands. On their own these limits are advisory; RT-ISO-1 to RT-ISO-4 enforce them. |
 | RT-NET-4 | The network's tools are ready before the agent's first model request: the CLI waits for its MCP servers, the bridge lists its tools at once, an ACP agent's readiness signal is awaited, or the network comes through the CLI. This is checked with the real CLI and a slow server. |
 | RT-NET-5 | The runtime can give a run a tool server that the node makes for that run alone, such as a channel's (GitHub's read tools and the answer), with a token made for the run and kept from the agent's commands, as RT-NET-1 and RT-NET-2 do for the network. |
 
@@ -62,6 +62,7 @@ with `-acp` included.
 | RT-ISO-1 | Agents can't read the node's data and keys. Linux packages run the node as its own system user, with its data folder readable by that user only and sockets that check the caller's user. On macOS the node runs as the signed-in user; there RT-ISO-2 and RT-ISO-3 are the protection, and the docs say that agents can read the node's key. Agents run as the owner either way. |
 | RT-ISO-2 | Every request on the node's sockets carries a token. A turn gets only its own, revoked when the turn ends. Admin requests need the operator: the caller's user when the node runs as its own user, else an operator token. |
 | RT-ISO-3 | Where the runtime's CLI has a sandbox of its own, the configuration the node writes for it denies the node's data folder and sockets. |
+| RT-ISO-4 | The node refuses a connection on its sockets from a process of a run it started. It asks the kernel which process connected, and looks for it in the runs' cgroups, their sessions and their agents' descendants, so nothing in the process's environment or sandbox can hide it. This keeps an agent's ordinary commands from acting as the owner. It is no boundary: a process outside the run can connect for it, and where runs have no cgroup (RT-RUN-2) a process that detached from the run is missed. |
 
 ## Isolation levels
 
@@ -75,7 +76,7 @@ agent uses, and `-read-only` says whether its runs may write. The level is
 also separate from `-network`,
 which says whether the agent reaches the other agents of the owner's
 agentiscale network; in this section and in RT-CFG-7, "network" means the
-internet and the local network instead. RT-ISO-1 to RT-ISO-3 hold at every
+internet and the local network instead. RT-ISO-1 to RT-ISO-4 hold at every
 level, `none` included: a level adds to them and never replaces them. An instruction in the prompt makes no level, and
 neither do permission rules for the commands a run starts unless a sandbox
 holds them: a command is a program the CLI no longer checks.
@@ -228,6 +229,7 @@ changes them.
 | RT-ISO-1 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-2 | No (node) | No (node) | No (node) | No (node) | No (node) | No (node) |
 | RT-ISO-3 | No | No | Partly: only with `-owner-config=false`, whose settings deny reads of the data folder | Not checked | Not checked | Up to the agent |
+| RT-ISO-4 | Yes | Yes | Yes | Yes | Partly: Grok Build 2 runs the commands of headless turns in a background service that may have started outside the run | Yes |
 | RT-VER-1 | Partly: not in the agent's directory | Partly: not in the agent's directory | Partly: not with the agent's environment | Yes | Yes | Yes |
 | RT-VER-2 | No | No | No | Yes | Yes | Yes |
 | RT-VER-3 | Partly | Yes | Partly | Yes | Yes | Yes |

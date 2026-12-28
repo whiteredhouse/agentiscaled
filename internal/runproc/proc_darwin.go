@@ -15,21 +15,33 @@ func list() ([]proc, error) {
 	}
 	procs := make([]proc, 0, len(kinfo))
 	for _, k := range kinfo {
-		pid := int(k.Proc.P_pid)
-		if pid <= 0 {
-			continue
+		if k.Proc.P_pid > 0 {
+			procs = append(procs, procOf(&k))
 		}
-		sid, err := unix.Getsid(pid)
-		if err != nil {
-			sid = -1
-		}
-		procs = append(procs, proc{
-			pid: pid, ppid: int(k.Eproc.Ppid), sid: sid,
-			start:  startOf(&k),
-			zombie: k.Proc.P_stat == szomb,
-		})
 	}
 	return procs, nil
+}
+
+func procOf(k *unix.KinfoProc) proc {
+	pid := int(k.Proc.P_pid)
+	sid, err := unix.Getsid(pid)
+	if err != nil {
+		sid = -1
+	}
+	return proc{
+		pid: pid, ppid: int(k.Eproc.Ppid), sid: sid,
+		start:  startOf(k),
+		zombie: k.Proc.P_stat == szomb,
+	}
+}
+
+// readProc reads process pid, if it is in the process table.
+func readProc(pid int) (proc, bool) {
+	k, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil || int(k.Proc.P_pid) != pid {
+		return proc{}, false
+	}
+	return procOf(k), true
 }
 
 func startOf(k *unix.KinfoProc) uint64 {

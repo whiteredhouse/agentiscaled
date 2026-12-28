@@ -1083,6 +1083,7 @@ func nodeOptions(c config, store *meshnode.Store, priv crypto.PrivKey) (func([]b
 			ControlPlaneSyncInterval: meshnode.DefaultControlPlaneSyncInterval,
 			BootstrapTokenPath:       c.bootstrapTokenPath,
 			SecretsDir:               meshnode.DefaultSecretsDir,
+			LocalSocketGuard:         refuseAgentRun,
 		}
 	}, nil
 }

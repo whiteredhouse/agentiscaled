@@ -24,3 +24,5 @@ func (*runCgroup) kill()                       {}
 func (*runCgroup) remove()                     {}
 
 func (*tree) dir() string { return "" }
+
+func (*tree) holds(int) bool { return false }

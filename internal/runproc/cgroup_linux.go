@@ -319,3 +319,6 @@ func removeCgroup(dir string) {
 }
 
 func (t *tree) dir() string { return t.self }
+
+// holds says whether process pid is in a run's cgroup.
+func (t *tree) holds(pid int) bool { return inCgroup(pid, t.runs) }

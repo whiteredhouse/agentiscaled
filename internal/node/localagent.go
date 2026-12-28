@@ -121,6 +121,10 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 	authorization.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	go func() { <-ctx.Done(); authorization.CloseIdleConnections() }()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err, _ := r.Context().Value(refusedRunKey{}).(error); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
 		if local, _ := r.Context().Value(agentSocketContextKey{}).(bool); !local {
 			http.Error(w, "Unix socket required", http.StatusForbidden)
 			return
@@ -247,6 +251,10 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 		return nil, err
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+		if err := refuseAgentRun(c); err != nil {
+			log.Printf("local agent API: connection refused: %v", err)
+			return context.WithValue(ctx, refusedRunKey{}, err)
+		}
 		return context.WithValue(ctx, agentSocketContextKey{}, c.LocalAddr().Network() == "unix")
 	}}
 	go func() {

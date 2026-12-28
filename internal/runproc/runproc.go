@@ -108,8 +108,9 @@ func (r *Run) Start() error {
 	if err != nil {
 		return fmt.Errorf("give the run a cgroup of its own: %w", err)
 	}
+	pid := func() int { return r.cmd.Process.Pid }
 	if cg == nil {
-		return r.cmd.Start()
+		return startRun(r.cmd.Start, pid)
 	}
 	cg.attach(r.cmd.SysProcAttr)
 	// Set first: a cancel of the command's context may stop the run as
@@ -117,7 +118,7 @@ func (r *Run) Start() error {
 	r.mu.Lock()
 	r.cg = cg
 	r.mu.Unlock()
-	err = r.cmd.Start()
+	err = startRun(r.cmd.Start, pid)
 	cg.started()
 	if err != nil {
 		r.mu.Lock()
@@ -143,6 +144,9 @@ func (r *Run) Wait() error {
 // are, and the cgroup removed.
 func (r *Run) Reap() error {
 	r.end()
+	if r.cmd.Process != nil {
+		endRun(r.cmd.Process.Pid)
+	}
 	err := r.cmd.Wait()
 	r.mu.Lock()
 	cg := r.cg
