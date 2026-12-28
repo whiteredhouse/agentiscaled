@@ -134,7 +134,9 @@ claude plugin install agentiscale@whiteredhouse --scope user
 `client list` shows it as connected while the plugin is turned on for your user,
 installed from a marketplace or synced from your claude.ai account, and
 `client disconnect claude` uninstalls it (a synced one you remove on the
-claude.ai plugins page). The plugin reaches the current node only, so connecting
+claude.ai plugins page). A plugin from another marketplace is yours: `client
+disconnect claude` leaves it, since it can bring more than this server, and
+prints how to turn off the server or uninstall the plugin. The plugin reaches the current node only, so connecting
 a node that is not current installs nothing: make it current with `agentiscale
 context use NAME` first. A later `up` brings a plugin from a marketplace up to
 its own version once the marketplace has it. If the plugin does not install,

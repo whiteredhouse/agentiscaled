@@ -73,11 +73,22 @@ func (c *claudeCode) add(ctx context.Context, _ string, e mcpEntry) (string, err
 	return "installed the agentiscale plugin, with the agentiscale skill and MCP server; new Claude Code sessions load it.", nil
 }
 
-// remove uninstalls the agentiscale plugin with the id name. One synced
-// from the owner's claude.ai account is removed there.
-func (c *claudeCode) remove(ctx context.Context, name string, _ mcpEntry) (string, error) {
+// remove uninstalls whiteredhouse's agentiscale plugin. One synced from the
+// owner's claude.ai account is removed there. One from another marketplace is
+// the owner's, and can bring more than this node's server: it says how to turn
+// that off, or uninstall the plugin.
+func (c *claudeCode) remove(ctx context.Context, name string, e mcpEntry) (string, error) {
 	if marketplace := name[strings.IndexByte(name, '@')+1:]; slices.Contains([]string{"synced", "inline", "skills-dir"}, marketplace) {
 		return "", fmt.Errorf("%s is not installed from a marketplace (remove one synced from claude.ai on the claude.ai plugins page)", name)
+	}
+	if name != agentiscalePluginID {
+		if e.Disabled {
+			return fmt.Sprintf("left the plugin %s as it is; it is turned off.", name), nil
+		}
+		return "", &stepError{
+			why:  fmt.Sprintf("left %q as it is: agentiscaled did not install that plugin, and uninstalling it removes everything it brings. Turn off only its agentiscale server with /mcp in Claude Code, in each project, or uninstall the plugin", name),
+			step: fmt.Sprintf("    claude plugin uninstall %s --scope user\n", shellQuote(name)),
+		}
 	}
 	if _, err := claudeCommand(ctx, c.command, 2*time.Minute, "plugin", "uninstall", name, "--scope", "user"); err != nil {
 		return "", err
