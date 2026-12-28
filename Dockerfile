@@ -6,7 +6,7 @@
 
 # CA certificates and the node's user, prepared on the build machine.
 # Both stages name the same base literally, so Dependabot can update them.
-FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS base
+FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS base
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends ca-certificates \
 	&& groupadd --system --gid 65532 agentiscaled \
@@ -27,7 +27,7 @@ RUN dpkg --add-architecture "$TARGETARCH" \
 	&& cp /tmp/bubblewrap/usr/bin/bwrap /out/usr/bin/bwrap \
 	&& cp /tmp/bubblewrap/usr/share/doc/bubblewrap/copyright /out/usr/share/doc/bubblewrap/copyright
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG TARGETPLATFORM
 COPY --from=base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=base /etc/passwd /etc/group /etc/
