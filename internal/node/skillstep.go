@@ -58,14 +58,26 @@ func findSkillTargets(ctx context.Context) []skillTarget {
 			}
 		}
 		t := skillTarget{runtime: rt, dir: dir, installed: caller.SkillInstalled(dir), cli: err == nil, command: command}
-		if rt == "claude" && t.cli {
-			_, t.plugin = claudeAgentiscalePlugin(ctx, command)
-		}
+		t.plugin = t.hasPlugin(ctx)
 		if t.installed || t.cli {
 			targets = append(targets, t)
 		}
 	}
 	return targets
+}
+
+// hasPlugin tells whether the runtime has the agentiscale plugin now.
+func (t skillTarget) hasPlugin(ctx context.Context) bool {
+	switch {
+	case !t.cli:
+		return false
+	case t.runtime == "claude":
+		_, ok := claudeAgentiscalePlugin(ctx, t.command)
+		return ok
+	case t.runtime == "codex":
+		return codexHasPlugin(ctx, t.command)
+	}
+	return false
 }
 
 // claudePlugin is a plugin as `claude plugin list --json` lists it.
@@ -171,27 +183,31 @@ type skillStep struct {
 	install bool
 	// leave is -skill=false: install nothing and update nothing.
 	leave bool
-	// claudeClient is whether up connects Claude Code as an agent client,
-	// which installs the agentiscale plugin, with the skill: Claude Code
-	// then gets no copy, unless it has no plugin when the step runs.
-	claudeClient bool
+	// connecting are the runtimes that up connects as agent clients
+	// through the agentiscale plugin, which brings the skill: they then get
+	// no copy, unless they have no plugin when the step runs.
+	connecting map[string]bool
 }
 
-// newSkillStep is up's skill step for the -clients choice.
-func newSkillStep(ctx context.Context, clients string) *skillStep {
-	s := &skillStep{targets: skillTargets(ctx)}
+// newSkillStep is up's skill step for the -clients choice and the node in
+// dataDir.
+func newSkillStep(ctx context.Context, clients, dataDir string) *skillStep {
+	s := &skillStep{targets: skillTargets(ctx), connecting: map[string]bool{}}
 	for _, c := range selectClients(clients) {
-		if _, ok := c.(*claudeCode); ok && c.installed() {
-			s.claudeClient = true
+		switch c := c.(type) {
+		case *claudeCode:
+			s.connecting["claude"] = c.installed()
+		case *codexClient:
+			s.connecting["codex"] = c.bringsPlugin(ctx, dataDir)
 		}
 	}
 	return s
 }
 
 // covered tells whether t has the skill another way than a copy: the
-// agentiscale plugin, which it has or which connecting Claude Code brings.
+// agentiscale plugin, which it has or which connecting it brings.
 func (s *skillStep) covered(t skillTarget) bool {
-	return t.plugin || s.claudeClient && t.runtime == "claude" && t.cli
+	return t.plugin || s.connecting[t.runtime] && t.cli
 }
 
 // missing are the runtimes of the targets without the skill.
@@ -249,10 +265,10 @@ func (s *skillStep) run(ctx context.Context, out io.Writer) error {
 	var twice []skillTarget
 	for i := range targets {
 		t := &targets[i]
-		if t.runtime == "claude" && t.cli {
-			// Look again: connecting Claude Code installs, updates or
-			// may have failed to install the plugin since.
-			_, t.plugin = claudeAgentiscalePlugin(ctx, t.command)
+		if t.cli {
+			// Look again: connecting the client installs, updates or may
+			// have failed to install the plugin since.
+			t.plugin = t.hasPlugin(ctx)
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -261,12 +277,12 @@ func (s *skillStep) run(ctx context.Context, out io.Writer) error {
 		// found take time, in which another installer may have written
 		// a copy.
 		installed := caller.SkillInstalled(t.dir)
-		if !installed && (!s.install && !(s.claudeClient && t.runtime == "claude") || t.plugin) {
+		if !installed && (!s.install && !s.connecting[t.runtime] || t.plugin) {
 			continue
 		}
 		name, shown := skillRuntimeNames[t.runtime], cli.HomeRelative(t.dir)
-		if !installed && s.claudeClient && t.runtime == "claude" && t.cli {
-			// Connecting Claude Code was to bring the skill in the plugin.
+		if !installed && s.connecting[t.runtime] && t.cli {
+			// Connecting the client was to bring the skill in the plugin.
 			say("  %s: has no agentiscale plugin (see above); installing the skill alone instead.\n", name)
 		}
 		if t.plugin {

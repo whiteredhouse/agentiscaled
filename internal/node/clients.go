@@ -57,23 +57,24 @@ type agentClient interface {
 }
 
 // refresher is a client whose connection up brings up to date when it is
-// there already, such as the agentiscale plugin's version (claudeCode).
+// there already, such as the agentiscale plugin's version (claudeCode,
+// codexClient).
 type refresher interface {
 	refresh(ctx context.Context, name string) string
 }
 
 // caveater is a client that can be connected and still unable to start
-// the server (claudeCode, when agentiscale is not on PATH). caveat says
-// why, or is "".
+// the server (the agentiscale plugin's, when agentiscale is not on PATH).
+// caveat says why for the server named found, or is "".
 type caveater interface {
-	caveat() string
+	caveat(found string) string
 }
 
-// withCaveat adds the client's caveat, if it has one, to a sentence that
-// says it is connected.
-func withCaveat(c agentClient, connected string) string {
+// withCaveat adds the client's caveat about the server named found, if it
+// has one, to a sentence that says it is connected.
+func withCaveat(c agentClient, found, connected string) string {
 	if c, ok := c.(caveater); ok {
-		if caveat := c.caveat(); caveat != "" {
+		if caveat := c.caveat(found); caveat != "" {
 			return connected + ", " + caveat
 		}
 	}
@@ -341,7 +342,7 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. Turn it on again in its configuration.\n", c.name(), found)
 			continue
 		case found != "" && !old:
-			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, fmt.Sprintf("already connected to this node as %q", found)))
+			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, found, fmt.Sprintf("already connected to this node as %q", found)))
 			if r, ok := c.(refresher); ok {
 				if did := r.refresh(ctx, found); did != "" {
 					fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
@@ -738,11 +739,17 @@ func (c *claudeDesktop) shownPath() string {
 	return cli.HomeRelative(c.path)
 }
 
-// codexClient is the Codex CLI, configured through its own `codex mcp`
-// commands, which keep the rest of its config.toml as it is.
+// codexClient is the Codex CLI, configured through its own commands, which
+// keep the rest of its config.toml as it is. It connects to the current
+// node through the agentiscale plugin, which brings the agentiscale skill
+// and MCP server (codexplugin.go), and through an entry of its own, with
+// `codex mcp add`, to another node or where the plugin does not install,
+// such as in a Codex from before plugins.
 type codexClient struct {
 	command string // codex, as found on PATH; empty if not installed
 	home    string // CODEX_HOME, where config.toml is
+	// noPlugin is set once the plugin did not install.
+	noPlugin bool
 }
 
 func newCodexClient() *codexClient {
@@ -762,9 +769,15 @@ func (c *codexClient) name() string    { return "Codex CLI" }
 func (c *codexClient) installed() bool { return c.command != "" }
 
 func (c *codexClient) run(ctx context.Context, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	return runCodex(ctx, c.command, 30*time.Second, args...)
+}
+
+// runCodex runs the codex command with args and returns what it printed,
+// with what it said on standard error in the error.
+func runCodex(ctx context.Context, command string, timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.command, args...)
+	cmd := exec.CommandContext(ctx, command, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.Output()
@@ -821,13 +834,32 @@ func (c *codexClient) entries(ctx context.Context) (map[string]mcpEntry, error) 
 			Disabled:  s.Enabled != nil && !*s.Enabled,
 		}
 	}
+	c.withPlugins(ctx, have)
 	return have, nil
 }
 
+// add installs the agentiscale plugin for an entry that follows the current
+// node, and otherwise, or when that fails, adds the entry to config.toml.
 func (c *codexClient) add(ctx context.Context, name string, e mcpEntry) (string, error) {
 	backup, err := c.backup()
 	if err != nil {
 		return "", err
+	}
+	var why string
+	if takesPlugin(name, e) {
+		err := c.installPlugin(ctx, e)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if err == nil {
+			did := "installed the agentiscale plugin, with the agentiscale skill and MCP server"
+			if backup != "" {
+				did += fmt.Sprintf(" (config.toml before: %s)", backup)
+			}
+			return did + "; new Codex sessions load it.", nil
+		}
+		c.noPlugin = true
+		why = fmt.Sprintf(" The agentiscale plugin did not install: %s.", firstLine(err))
 	}
 	args := append([]string{"mcp", "add", name, "--", e.Command}, e.Args...)
 	if _, err := c.run(ctx, args...); err != nil {
@@ -837,7 +869,7 @@ func (c *codexClient) add(ctx context.Context, name string, e mcpEntry) (string,
 	if backup != "" {
 		did += fmt.Sprintf(" (config.toml before: %s)", backup)
 	}
-	return did + "; new Codex sessions have it.", nil
+	return did + "; new Codex sessions have it." + why, nil
 }
 
 func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
@@ -845,10 +877,16 @@ func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := c.run(ctx, "mcp", "remove", name); err != nil {
+	did := fmt.Sprintf("removed %q with codex mcp remove", name)
+	if isCodexPlugin(name) {
+		did = fmt.Sprintf("uninstalled the agentiscale plugin %s", name)
+		_, err = c.run(ctx, "plugin", "remove", name)
+	} else {
+		_, err = c.run(ctx, "mcp", "remove", name)
+	}
+	if err != nil {
 		return "", err
 	}
-	did := fmt.Sprintf("removed %q with codex mcp remove", name)
 	if backup != "" {
 		did += fmt.Sprintf(" (config.toml before: %s)", backup)
 	}
@@ -1065,6 +1103,9 @@ func (c *codexClient) backup() (string, error) {
 }
 
 func (c *codexClient) step(name string, e mcpEntry) string {
+	if takesPlugin(name, e) && !c.noPlugin {
+		return fmt.Sprintf("    codex plugin marketplace add %s\n    codex plugin add %s\n", pluginMarketplaceRepo, agentiscalePluginID)
+	}
 	quoted := []string{shellQuote(e.Command)}
 	for _, a := range e.Args {
 		quoted = append(quoted, shellQuote(a))

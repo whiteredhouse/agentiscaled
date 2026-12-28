@@ -114,8 +114,8 @@ func (c *claudeCode) step(_ string, e mcpEntry) string {
 	return first + fmt.Sprintf("    claude plugin marketplace add %s\n    claude plugin install %s --scope user\n", pluginMarketplaceRepo, agentiscalePluginID)
 }
 
-// clientOnPath checks that Claude Code can start the plugin's server,
-// which runs agentiscale by name, from PATH, while up and client connect
+// clientOnPath checks that a client can start the plugin's server, which
+// runs agentiscale by name, from PATH, while up and client connect
 // find it next to agentiscaled as well (e's command).
 func clientOnPath(e mcpEntry) error {
 	if _, err := exec.LookPath(clientCommand); err != nil {
@@ -126,9 +126,13 @@ func clientOnPath(e mcpEntry) error {
 
 // caveat says what keeps the plugin's server from starting although the
 // plugin is there, or "".
-func (c *claudeCode) caveat() string {
+func (c *claudeCode) caveat(string) string { return notOnPath("Claude Code") }
+
+// notOnPath says that client cannot start the plugin's server when
+// agentiscale is not on PATH, or "".
+func notOnPath(client string) string {
 	if _, err := exec.LookPath(clientCommand); err != nil {
-		return fmt.Sprintf("but %s is not on PATH, so Claude Code cannot start the plugin's server", clientCommand)
+		return fmt.Sprintf("but %s is not on PATH, so %s cannot start the plugin's server", clientCommand, client)
 	}
 	return ""
 }

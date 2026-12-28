@@ -24,7 +24,8 @@ const clientsUsage = `usage: agentiscaled client list|connect|disconnect [-data-
   disconnect  remove this node from the clients' MCP configuration (default: every one)
 
 Clients: claude (Claude Code: installs or uninstalls the agentiscale plugin, for the
-current node only), claude-desktop, codex`
+current node only), claude-desktop, codex (Codex CLI: the agentiscale plugin for the
+current node, an MCP server entry for another)`
 
 // RunClients is `agentiscaled client`: it connects agent clients to a node
 // that `up` set up, or disconnects them, apart from bringing the node up.
@@ -184,7 +185,7 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	case have[found].Disabled:
 		return fmt.Sprintf("connected as %q, but turned off", found)
 	default:
-		return withCaveat(c, fmt.Sprintf("connected as %q", found))
+		return withCaveat(c, found, fmt.Sprintf("connected as %q", found))
 	}
 }
 

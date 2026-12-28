@@ -235,7 +235,7 @@ def test_marketplace_pins_the_published_release(publisher):
     plugin = json.loads(PLUGIN.read_text())
     assert entry["name"] == plugin["name"] and entry["description"] == plugin["description"]
     assert entry["version"] == "1.2.3"
-    assert entry["source"] == {"source": "github", "repo": "whiteredhouse/agentiscaled",
+    assert entry["source"] == {"source": "url", "url": "https://github.com/whiteredhouse/agentiscaled.git",
                                "ref": TAG, "sha": "1" * 40}
 
 
