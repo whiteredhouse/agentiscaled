@@ -560,7 +560,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	for enabled, want := range map[string]string{
-		"true":  "or uninstall the plugin:\n    claude plugin uninstall agentiscale@mine --scope user\n",
+		"true":  "only /mcp turns the server on again. Or uninstall the plugin:\n    claude plugin uninstall agentiscale@mine --scope user\n",
 		"false": "left the plugin agentiscale@mine as it is; it is turned off.",
 	} {
 		t.Run("another marketplace's plugin left to its owner, enabled "+enabled, func(t *testing.T) {

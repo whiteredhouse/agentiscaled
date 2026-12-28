@@ -136,9 +136,17 @@ installed from a marketplace or synced from your claude.ai account, and
 `client disconnect claude` uninstalls it (a synced one you remove on the
 claude.ai plugins page). A plugin from another marketplace is yours: `client
 disconnect claude` leaves it, since it can bring more than this server, and
-prints how to turn off the server or uninstall the plugin. The plugin reaches the current node only, so connecting
-a node that is not current installs nothing: make it current with `agentiscale
-context use NAME` first. A later `up` brings a plugin from a marketplace up to
+prints how to turn off the server or uninstall the plugin.
+
+Claude Code's `/mcp` turns the plugin's server off and on in one project, and
+leaves the plugin turned on. `client list` and `client connect claude` go by the
+plugin, not by that choice: they say connected although the server is off in a
+project. To use the server there again, turn it on in `/mcp`; `claude mcp list`,
+run in the project, says when it is off.
+
+The plugin reaches the current node only, so connecting a node that is not
+current installs nothing: make it current with `agentiscale context use NAME`
+first. A later `up` brings a plugin from a marketplace up to
 its own version once the marketplace has it. If the plugin does not install,
 `up` says why and gives Claude Code a copy of the skill instead.
 

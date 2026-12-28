@@ -86,7 +86,7 @@ func (c *claudeCode) remove(ctx context.Context, name string, e mcpEntry) (strin
 			return fmt.Sprintf("left the plugin %s as it is; it is turned off.", name), nil
 		}
 		return "", &stepError{
-			why:  fmt.Sprintf("left %q as it is: agentiscaled did not install that plugin, and uninstalling it removes everything it brings. Turn off only its agentiscale server with /mcp in Claude Code, in each project, or uninstall the plugin", name),
+			why:  fmt.Sprintf("left %q as it is: agentiscaled did not install that plugin, and uninstalling it removes everything it brings. To turn off only its agentiscale server, use /mcp in Claude Code, in each project: client list still shows the plugin as connected, and only /mcp turns the server on again. Or uninstall the plugin", name),
 			step: fmt.Sprintf("    claude plugin uninstall %s --scope user\n", shellQuote(name)),
 		}
 	}
