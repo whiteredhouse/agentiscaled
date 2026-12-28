@@ -112,6 +112,7 @@ func TestReviewThroughControlInlineRefused(t *testing.T) {
 // the run said refused; a failure whose outcome only the control service
 // knows defers it, and leaves the run as the control service recorded it.
 func TestReviewThroughControlNotPosted(t *testing.T) {
+	t.Parallel()
 	h := newWritesHarness(t, giveReview(t))
 	h.inbox.githubPostStatuses = []int{http.StatusConflict}
 	h.t.handleAll(context.Background(), []inboxEvent{postingEvent(1)})

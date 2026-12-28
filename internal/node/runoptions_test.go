@@ -229,6 +229,7 @@ func TestAwaitInboxEnd(t *testing.T) {
 // that long, and exits cleanly: the whole stop, as `agentiscaled run`
 // makes it.
 func TestIdleExitStopsTheNode(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("starts a mesh and a node")
 	}

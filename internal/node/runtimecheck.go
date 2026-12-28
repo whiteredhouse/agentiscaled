@@ -26,11 +26,13 @@ const (
 	checkLongTask     = checkprompt.Long
 )
 
-// checkCancelAfter is how long the cancelled turn runs before it is
-// cancelled.
-var checkCancelAfter = 3 * time.Second
-
 func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
+	return checkRuntime(ctx, args, out, 3*time.Second)
+}
+
+// checkRuntime is runRuntimeCheck, whose cancelled turn runs for cancelAfter
+// before it is cancelled.
+func checkRuntime(ctx context.Context, args []string, out io.Writer, cancelAfter time.Duration) error {
 	fs := flag.NewFlagSet("runtime check", flag.ContinueOnError)
 	command := fs.String("command", "", "Command line of the agent, which speaks ACP on stdio (required)")
 	name := fs.String("name", "", "Select the named agent's private configuration when checking with -owner-config=false and its -data-dir")
@@ -245,8 +247,8 @@ func runRuntimeCheck(ctx context.Context, args []string, out io.Writer) error {
 	var cancelAt, stoppedAt time.Time
 	var stop string
 	r.prompted = func(*acpSession, bool) {
-		cancelAt = time.Now().Add(checkCancelAfter)
-		timer = time.AfterFunc(checkCancelAfter, cancel)
+		cancelAt = time.Now().Add(cancelAfter)
+		timer = time.AfterFunc(cancelAfter, cancel)
 	}
 	r.stopped = func(reason string) {
 		stop, stoppedAt = reason, time.Now()
