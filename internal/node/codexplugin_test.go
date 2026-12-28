@@ -64,7 +64,7 @@ func codexWithPlugins(t *testing.T, servers, plugins, add, upgrade string) strin
 func TestCodexPluginClient(t *testing.T) {
 	const (
 		exe       = "/opt/agentiscale/bin/agentiscale"
-		install   = "plugin marketplace add whiteredhouse/agent-plugins\nplugin add agentiscale@whiteredhouse\n"
+		install   = "plugin marketplace add whiteredhouse/agent-plugins\nplugin marketplace upgrade whiteredhouse\nplugin add agentiscale@whiteredhouse\n"
 		ownEntry  = "mcp add agentiscale -- " + exe + " mcp\n"
 		installed = `connected as "agentiscale@whiteredhouse"`
 	)
@@ -96,6 +96,12 @@ func TestCodexPluginClient(t *testing.T) {
 			plugins: codexPluginAt("0.34.0"), wantOut: `already connected to this node as "agentiscale".`},
 		{name: "another entry beside the plugin", servers: `[{"name":"mesh","transport":{"command":"/x/agentiscale","args":["mcp"]}}]`,
 			plugins: codexPluginAt("0.34.0"), wantOut: `has "mesh" for this node too`},
+		{name: "another node's server in place of the plugin's", servers: `[{"name":"agentiscale","transport":{"command":"/x/agentiscale","args":["mcp","-data-dir","/srv/other"]}}]`,
+			plugins: codexPluginAt("0.34.0"), wantOut: `has another server named "agentiscale"; left it as it is. Connect this node under another name:` + "\n    codex mcp add agentiscale-2 -- " + exe + " mcp"},
+		{name: "another server in place of a plugin turned off", servers: `[{"name":"agentiscale","transport":{"command":"/x/other","args":[]}}]`,
+			plugins: codexPluginOff, wantOut: "codex mcp add agentiscale-2 -- " + exe + " mcp"},
+		{name: "connected beside a server in place of the plugin's", servers: `[{"name":"agentiscale","transport":{"command":"/x/other","args":[]}},{"name":"agentiscale-2","transport":{"command":"/x/agentiscale","args":["mcp"]}}]`,
+			plugins: codexPluginAt("0.34.0"), wantOut: `already connected to this node as "agentiscale-2".`},
 		{name: "name taken", servers: `[{"name":"agentiscale","transport":{"command":"/x/other","args":[]}}]`, add: have,
 			wantOut: "codex mcp add agentiscale-2 -- " + exe + " mcp"},
 	} {
@@ -123,8 +129,8 @@ func TestCodexPluginClient(t *testing.T) {
 			if !strings.Contains(out.String(), tc.wantOut) {
 				t.Errorf("output %q, want %q", &out, tc.wantOut)
 			}
-			if tc.name == "entry in place of the plugin's server" && strings.Contains(out.String(), "more than once") {
-				t.Errorf("Codex starts only its own entry, but: %q", &out)
+			if strings.Contains(tc.name, "in place of") && (strings.Contains(out.String(), "more than once") || strings.Contains(out.String(), "turned off")) {
+				t.Errorf("Codex does not start the plugin's server, which is on, but: %q", &out)
 			}
 			if tc.wantCalls == install {
 				if got := clientState(ctx, newCodexClient(), tc.dataDir); got != installed {
@@ -147,6 +153,16 @@ func TestCodexPluginClient(t *testing.T) {
 			t.Errorf("output %q", &out)
 		}
 	})
+	t.Run("marketplace not upgraded", func(t *testing.T) {
+		// The reason is the upgrade's failure, not what the old copy lacks.
+		withSkillHome(t, "agentiscale")
+		codexWithPlugins(t, "[]", codexNoPlugin, "printf 'not found\\n' >&2; exit 1", "printf 'no network\\n' >&2; exit 1")
+		var out bytes.Buffer
+		connectClients(ctx, &out, nil, selectClients("codex"), exe, currentDataDir())
+		if !strings.Contains(out.String(), "did not install: codex plugin marketplace: exit status 1: no network. To try it again") {
+			t.Errorf("output %q", &out)
+		}
+	})
 	t.Run("steps by hand", func(t *testing.T) {
 		withSkillHome(t)
 		if step := newCodexClient().step("agentiscale", mcpEntryFor(exe, currentDataDir())); !strings.Contains(step, "codex plugin add agentiscale@whiteredhouse") {
@@ -165,6 +181,9 @@ func TestCodexPluginRefresh(t *testing.T) {
 	t.Cleanup(func() { ReleaseVersion = old })
 	const upgrade = "plugin marketplace upgrade whiteredhouse\n"
 	for _, tc := range []struct{ name, release, plugins, upgrade, wantCalls, wantOut string }{
+		{"older, behind an entry", "0.35.0", codexPluginAt("0.34.0"), "have '" + codexPluginAt("0.35.0") + "'", upgrade, "updated the agentiscale plugin to 0.35.0"},
+		{"older, behind another server", "0.35.0", codexPluginAt("0.34.0"), "have '" + codexPluginAt("0.35.0") + "'", upgrade, "updated the agentiscale plugin to 0.35.0"},
+		{"turned off", "0.35.0", codexPluginOff, "", "", ""},
 		{"older", "0.35.0", codexPluginAt("0.34.0"), "have '" + codexPluginAt("0.35.0") + "'", upgrade, "updated the agentiscale plugin to 0.35.0"},
 		{"not in the marketplace yet", "0.35.0", codexPluginAt("0.34.0"), ":", upgrade, "does not offer a newer one yet"},
 		{"upgrade fails", "0.35.0", codexPluginAt("0.34.0"), "printf 'no network\\n' >&2; exit 1", upgrade, "did not update: codex plugin marketplace: exit status 1: no network"},
@@ -175,7 +194,16 @@ func TestCodexPluginRefresh(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ReleaseVersion = tc.release
 			withSkillHome(t, "agentiscale")
-			calls := codexWithPlugins(t, codexPluginServer, tc.plugins, "", tc.upgrade)
+			servers := codexPluginServer
+			switch tc.name {
+			case "older, behind an entry":
+				servers = `[{"name":"agentiscale","transport":{"command":"/x/agentiscale","args":["mcp"]}}]`
+			case "older, behind another server":
+				servers = `[{"name":"agentiscale","transport":{"command":"/x/other","args":[]}}]`
+			case "turned off":
+				servers = "[]"
+			}
+			calls := codexWithPlugins(t, servers, tc.plugins, "", tc.upgrade)
 			var out bytes.Buffer
 			connectClients(context.Background(), &out, nil, selectClients("codex"), "/x/agentiscale", currentDataDir())
 			if got := claudeCalls(t, calls); got != tc.wantCalls {
@@ -287,7 +315,7 @@ func TestCodexPluginWithTheRealCLI(t *testing.T) {
 	}
 	run(root, "git", "init", "-q", product)
 	run(root, "git", "init", "-q", catalog)
-	release := func(version string) string {
+	release := func(version string) {
 		t.Helper()
 		write(t, filepath.Join(product, "VERSION"), version)
 		run(product, "git", "add", "-A")
@@ -305,7 +333,6 @@ print(json.dumps({**release.MARKETPLACE, "plugins": [entry]}))
 		write(t, filepath.Join(catalog, ".claude-plugin", "marketplace.json"), entry)
 		run(catalog, "git", "add", "-A")
 		run(catalog, "git", "commit", "-q", "-m", version)
-		return commit
 	}
 
 	codexHome := filepath.Join(home, ".codex")
@@ -323,6 +350,19 @@ print(json.dumps({**release.MARKETPLACE, "plugins": [entry]}))
 		}
 		b, _ := os.ReadFile(found[0])
 		return string(b)
+	}
+
+	// Codex already has the marketplace from when its entry had a source
+	// that Codex does not read, and keeps that copy of it.
+	write(t, filepath.Join(catalog, ".claude-plugin", "marketplace.json"),
+		`{"name":"whiteredhouse","owner":{"name":"whiteredhouse"},"plugins":[{"name":"agentiscale","source":{"source":"github","repo":"whiteredhouse/agentiscaled"}}]}`)
+	run(catalog, "git", "add", "-A")
+	run(catalog, "git", "commit", "-q", "-m", "github source")
+	if _, err := c.run(ctx, "plugin", "marketplace", "add", pluginMarketplaceRepo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.run(ctx, "plugin", "add", agentiscalePluginID); err == nil {
+		t.Error("Codex reads a github source now")
 	}
 
 	release("0.34.0")
@@ -370,11 +410,26 @@ print(json.dumps({**release.MARKETPLACE, "plugins": [entry]}))
 		t.Errorf("after the update, installed %s", got)
 	}
 
-	// An entry of the plugin's server's name takes its place.
+	// A server of the plugin's server's name takes its place. The plugin
+	// still brings the skill, so it is kept up to date.
+	if _, err := c.run(ctx, "mcp", "add", "agentiscale", "--", "/x/agentiscale", "mcp", "-data-dir", "/srv/other"); err != nil {
+		t.Fatal(err)
+	}
+	ReleaseVersion = "0.36.0"
+	release("0.36.0")
+	if out := connect(t, c, dir); !strings.Contains(out, `has another server named "agentiscale"`) || !strings.Contains(out, "codex mcp add agentiscale-2 -- ") ||
+		strings.Contains(out, "turned off") || !strings.Contains(out, "updated the agentiscale plugin to 0.36.0") {
+		t.Errorf("connect with another node's server in the plugin's place:\n%s", out)
+	}
+	if got := installedVersion(); got != "0.36.0" {
+		t.Errorf("behind another server, installed %s", got)
+	}
 	if _, err := c.run(ctx, "mcp", "add", "agentiscale", "--", "/x/agentiscale", "mcp"); err != nil {
 		t.Fatal(err)
 	}
-	if out := connect(t, c, dir); !strings.Contains(out, `as "agentiscale".`) || strings.Contains(out, "more than once") {
+	ReleaseVersion = "0.37.0"
+	release("0.37.0")
+	if out := connect(t, c, dir); !strings.Contains(out, "updated the agentiscale plugin to 0.37.0") || !strings.Contains(out, `as "agentiscale".`) || strings.Contains(out, "more than once") {
 		t.Errorf("connect with an entry too:\n%s", out)
 	}
 	var out bytes.Buffer

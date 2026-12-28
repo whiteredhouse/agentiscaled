@@ -74,10 +74,10 @@ func (c *codexClient) withPlugins(ctx context.Context, have map[string]mcpEntry)
 		}
 	}
 	// Codex starts config.toml's server in place of a plugin's of the same
-	// name, so the plugin's is then as good as turned off.
+	// name, also when config.toml turns it off.
 	_, shadowed := have[skills.AgentiscaleName]
 	for _, p := range plugins {
-		have[p.ID] = mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !p.Enabled || shadowed}
+		have[p.ID] = mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !p.Enabled, Shadowed: shadowed}
 	}
 }
 
@@ -111,8 +111,9 @@ func (c *codexClient) bringsPlugin(ctx context.Context, dataDir string) bool {
 }
 
 // installPlugin installs the agentiscale plugin from the whiteredhouse
-// marketplace, which it adds first. Both steps leave what is there already
-// as it is.
+// marketplace, which it adds first. Adding a marketplace that Codex already
+// has keeps Codex's copy of it, which can be from before the plugin, or from
+// before Codex could read its entry, so it is upgraded too.
 func (c *codexClient) installPlugin(ctx context.Context, e mcpEntry) error {
 	if err := clientOnPath(e); err != nil {
 		return err
@@ -120,7 +121,13 @@ func (c *codexClient) installPlugin(ctx context.Context, e mcpEntry) error {
 	if _, err := runCodex(ctx, c.command, codexPluginTimeout, "plugin", "marketplace", "add", pluginMarketplaceRepo); err != nil {
 		return err
 	}
+	_, stale := runCodex(ctx, c.command, codexPluginTimeout, "plugin", "marketplace", "upgrade", pluginMarketplace)
 	if _, err := runCodex(ctx, c.command, codexPluginTimeout, "plugin", "add", agentiscalePluginID); err != nil {
+		if stale != nil {
+			// The copy could not be upgraded, which is why it may have no
+			// such plugin.
+			return stale
+		}
 		return err
 	}
 	if !codexHasPlugin(ctx, c.command) {

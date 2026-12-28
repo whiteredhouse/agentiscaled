@@ -36,6 +36,10 @@ type mcpEntry struct {
 	Forwarded []string `json:"-"`
 	// Disabled is an entry the client keeps but does not start.
 	Disabled bool `json:"-"`
+	// Shadowed is a plugin's entry whose place another server of the same
+	// name takes: the client starts that one instead, and this one serves
+	// no node, though the plugin is on.
+	Shadowed bool `json:"-"`
 }
 
 // agentClient is an agent client whose MCP configuration `up` can add this
@@ -56,8 +60,8 @@ type agentClient interface {
 	step(name string, e mcpEntry) string
 }
 
-// refresher is a client whose connection up brings up to date when it is
-// there already, such as the agentiscale plugin's version (claudeCode,
+// refresher is a client with something that up brings up to date when it is
+// there already, whichever entry serves the node, such as the agentiscale plugin's version (claudeCode,
 // codexClient).
 type refresher interface {
 	refresh(ctx context.Context, name string) string
@@ -303,6 +307,7 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 		return
 	}
 	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
+	var refreshes []func()
 	for _, c := range clients {
 		if !c.installed() {
 			fmt.Fprintf(out, "  %s: not installed. To connect it later:\n%s", c.name(), c.step(name, e))
@@ -312,6 +317,18 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 		if err != nil {
 			fmt.Fprintf(out, "  %s: could not read its configuration (%v); left it as it is. Connect it yourself:\n%s", c.name(), err, c.step(name, e))
 			continue
+		}
+		if r, ok := c.(refresher); ok {
+			for _, n := range slices.Sorted(maps.Keys(have)) {
+				if have[n].Disabled {
+					continue
+				}
+				refreshes = append(refreshes, func() {
+					if did := r.refresh(ctx, n); did != "" {
+						fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
+					}
+				})
+			}
 		}
 		found := entryForNode(have, dataDir)
 		if follows(e) && found != "" && !follows(have[found]) && !oldClientEntry(have[found]) {
@@ -343,11 +360,6 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			continue
 		case found != "" && !old:
 			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, found, fmt.Sprintf("already connected to this node as %q", found)))
-			if r, ok := c.(refresher); ok {
-				if did := r.refresh(ctx, found); did != "" {
-					fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
-				}
-			}
 			continue
 		case found == "":
 			if _, taken := have[name]; taken {
@@ -391,6 +403,9 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 		if hasApp {
 			fmt.Fprintf(out, "  Open %s, then check that it kept the server with 'agentiscaled client list%s'.\n", c.name(), dataDirFlag(dataDir))
 		}
+	}
+	for _, refresh := range refreshes {
+		refresh()
 	}
 }
 
@@ -467,11 +482,12 @@ func dataDirFlag(dataDir string) string {
 }
 
 // entryForNode is the name of an entry that serves the node: the first in
-// name order that is turned on, or else the first that is turned off.
+// name order that is turned on, or else the first that is turned off. One
+// whose place another server takes serves none.
 func entryForNode(have map[string]mcpEntry, dataDir string) string {
 	found := ""
 	for n, e := range have {
-		if !servesNode(e, dataDir) {
+		if e.Shadowed || !servesNode(e, dataDir) {
 			continue
 		}
 		if f := have[found]; found == "" || (f.Disabled && !e.Disabled) || (f.Disabled == e.Disabled && n < found) {
@@ -486,7 +502,7 @@ func entryForNode(have map[string]mcpEntry, dataDir string) string {
 func extraEntries(have map[string]mcpEntry, dataDir, found string) []string {
 	var extra []string
 	for n, e := range have {
-		if n != found && !e.Disabled && servesNode(e, dataDir) {
+		if n != found && !e.Disabled && !e.Shadowed && servesNode(e, dataDir) {
 			extra = append(extra, n)
 		}
 	}
@@ -859,7 +875,7 @@ func (c *codexClient) add(ctx context.Context, name string, e mcpEntry) (string,
 			return did + "; new Codex sessions load it.", nil
 		}
 		c.noPlugin = true
-		why = fmt.Sprintf(" The agentiscale plugin did not install: %s.", firstLine(err))
+		why = fmt.Sprintf(" The agentiscale plugin did not install: %s. To try it again, run 'agentiscaled client disconnect codex', then 'agentiscaled client connect codex'.", firstLine(err))
 	}
 	args := append([]string{"mcp", "add", name, "--", e.Command}, e.Args...)
 	if _, err := c.run(ctx, args...); err != nil {
@@ -1104,7 +1120,7 @@ func (c *codexClient) backup() (string, error) {
 
 func (c *codexClient) step(name string, e mcpEntry) string {
 	if takesPlugin(name, e) && !c.noPlugin {
-		return fmt.Sprintf("    codex plugin marketplace add %s\n    codex plugin add %s\n", pluginMarketplaceRepo, agentiscalePluginID)
+		return fmt.Sprintf("    codex plugin marketplace add %s\n    codex plugin marketplace upgrade %s\n    codex plugin add %s\n", pluginMarketplaceRepo, pluginMarketplace, agentiscalePluginID)
 	}
 	quoted := []string{shellQuote(e.Command)}
 	for _, a := range e.Args {

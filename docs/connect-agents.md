@@ -177,6 +177,7 @@ install it, as these commands do:
 
 ```sh
 codex plugin marketplace add whiteredhouse/agent-plugins
+codex plugin marketplace upgrade whiteredhouse   # if Codex had it already
 codex plugin add agentiscale@whiteredhouse
 ```
 
@@ -206,8 +207,9 @@ args = ["mcp"]
 lists its tools.
 
 A server named `agentiscale` that Codex already has, such as one an earlier `up`
-added, stays, and Codex starts it in place of the plugin's. To change to the
-plugin, run `agentiscaled client disconnect codex`, then
+added, stays, and Codex starts it in place of the plugin's. If it serves another
+node, `up` prints how to add this one under another name. To change to the
+plugin, also after an install that failed, run `agentiscaled client disconnect codex`, then
 `agentiscaled client connect codex`. If an earlier `up` also put a copy of the skill in
 `~/.agents/skills`, Codex then loads the skill twice: remove the copy unless
 another agent reads it.
