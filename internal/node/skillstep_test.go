@@ -640,7 +640,7 @@ func (c *stubClient) entries(context.Context) (map[string]mcpEntry, error) {
 	return map[string]mcpEntry{"agentiscale": c.entry}, nil
 }
 func (c *stubClient) add(context.Context, string, mcpEntry) (string, error) { return "added", nil }
-func (c *stubClient) remove(ctx context.Context, _ string) (string, error) {
+func (c *stubClient) remove(ctx context.Context, _ string, _ mcpEntry) (string, error) {
 	c.removed++
 	if c.onRemove != nil {
 		c.onRemove()

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,10 +25,6 @@ const codexPluginTimeout = 2 * time.Minute
 //     says which plugin brings it (codexPluginOf).
 //   - config.toml has each installed plugin, and whether it is on
 //     (codexClient.plugins).
-
-// isCodexPlugin tells a plugin's id from a server's name in config.toml,
-// which has no @.
-func isCodexPlugin(name string) bool { return strings.Contains(name, "@") }
 
 // isAgentiscalePlugin tells whether id is the agentiscale plugin's, from
 // whichever marketplace.
@@ -85,43 +80,41 @@ func (c *codexClient) plugins() (map[string]bool, error) {
 // loads twice does less harm than one that is missing.
 func (c *codexClient) hasPlugin(ctx context.Context) bool {
 	have, _ := c.entries(ctx)
-	for id, e := range have {
-		if isAgentiscalePlugin(id) && !e.Disabled && !e.Idle {
+	for _, e := range have {
+		if isAgentiscalePlugin(e.Plugin) && !e.Disabled && !e.Idle {
 			return true
 		}
 	}
 	return false
 }
 
-// withPlugins names the servers in have, as `codex mcp list` lists them, that
-// a plugin brings by the plugin's id in place of the server's name, and adds
-// the agentiscale plugins whose server Codex does not start.
+// withPlugins says which of the servers in have, as `codex mcp list` lists
+// them, a plugin brings, and adds the agentiscale plugins whose agentiscale
+// server is not among them, by id, which no server has for a name.
 func (c *codexClient) withPlugins(have map[string]mcpEntry) error {
 	plugins, err := c.plugins()
 	if err != nil {
 		return err
 	}
-	// Codex starts one server of a name: config.toml's, even turned off
-	// there, before a plugin's, and one plugin's before another's.
-	_, taken := have[skills.AgentiscaleName]
-	for n, e := range maps.Clone(have) {
+	for n, e := range have {
 		root, ok := e.Env["PLUGIN_ROOT"]
 		if !ok || !strings.HasPrefix(filepath.Base(e.Command), clientCommand) {
 			continue
 		}
-		id := codexPluginOf(root)
-		if id == "" {
+		if e.Plugin = codexPluginOf(root); e.Plugin == "" {
 			return fmt.Errorf("a plugin brings its server %q, and its directory, %s, does not say which", n, root)
 		}
-		delete(have, n)
 		// The plugin's command is its release's to change (oldClientEntry).
 		e.Command = clientCommand
-		e.Server = n
-		have[id] = e
-		delete(plugins, id)
+		have[n] = e
 	}
+	// Codex starts one server of a name: config.toml's, even turned off
+	// there, before a plugin's, and one plugin's before another's.
+	started, taken := have[skills.AgentiscaleName]
 	for id, on := range plugins {
-		have[id] = mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !on, Idle: on || taken}
+		if id != started.Plugin {
+			have[id] = mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Plugin: id, Disabled: !on, Idle: on || taken}
+		}
 	}
 	return nil
 }
@@ -148,7 +141,8 @@ func (c *codexClient) bringsPlugin(ctx context.Context, dataDir string) bool {
 	if err != nil {
 		return false
 	}
-	return !nameTaken(have, name) && entryToKeep(have, e, dataDir) == ""
+	_, taken := have[name]
+	return !taken && entryToKeep(have, e, dataDir) == ""
 }
 
 // installPlugin installs the agentiscale plugin from the whiteredhouse
@@ -175,7 +169,7 @@ func (c *codexClient) installPlugin(ctx context.Context, e mcpEntry) error {
 	if err != nil {
 		return err
 	}
-	if have[agentiscalePluginID].Server == "" {
+	if e := have[skills.AgentiscaleName]; e.Plugin != agentiscalePluginID || e.Disabled {
 		return errors.New("Codex does not start its server after the install")
 	}
 	return nil
@@ -209,14 +203,13 @@ func (c *codexClient) pluginRelease(ctx context.Context) string {
 	return ""
 }
 
-// refresh brings the plugin with the id name up to this agentiscaled's
+// refresh brings the plugin with the id plugin up to this agentiscaled's
 // release when whiteredhouse's marketplace, as Codex last read it, has an
 // older one, and says what it did, or "" when there was nothing to do.
 // Upgrading the marketplace upgrades the plugins installed from it. Another
-// marketplace is the owner's to upgrade, and a server in config.toml has no
-// version.
-func (c *codexClient) refresh(ctx context.Context, name string) string {
-	if name != agentiscalePluginID {
+// marketplace is the owner's to upgrade.
+func (c *codexClient) refresh(ctx context.Context, plugin string) string {
+	if plugin != agentiscalePluginID {
 		return ""
 	}
 	before := c.pluginRelease(ctx)
@@ -242,10 +235,10 @@ func (c *codexClient) refresh(ctx context.Context, name string) string {
 	return fmt.Sprintf("updated the agentiscale plugin to %s; new Codex sessions load it.", now)
 }
 
-// caveat says what keeps the server found from starting although Codex has
-// it, or "": the plugin's server is started by name, from PATH.
-func (c *codexClient) caveat(found string) string {
-	if !isCodexPlugin(found) {
+// caveat says what keeps the entry e from starting although Codex has it, or
+// "": a plugin's server is started by name, from PATH.
+func (c *codexClient) caveat(e mcpEntry) string {
+	if e.Plugin == "" {
 		return ""
 	}
 	return notOnPath("Codex")

@@ -37,7 +37,7 @@ func (c *claudeCode) installed() bool { return c.command != "" }
 // pluginEntry is the MCP server the agentiscale plugin adds, as an entry:
 // `agentiscale mcp` with no -data-dir, for the current node.
 func pluginEntry(p claudePlugin) mcpEntry {
-	return mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !p.Enabled}
+	return mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Plugin: p.ID, Disabled: !p.Enabled}
 }
 
 // entries are the agentiscale plugins Claude Code has for the user, by id,
@@ -75,7 +75,7 @@ func (c *claudeCode) add(ctx context.Context, _ string, e mcpEntry) (string, err
 
 // remove uninstalls the agentiscale plugin with the id name. One synced
 // from the owner's claude.ai account is removed there.
-func (c *claudeCode) remove(ctx context.Context, name string) (string, error) {
+func (c *claudeCode) remove(ctx context.Context, name string, _ mcpEntry) (string, error) {
 	if marketplace := name[strings.IndexByte(name, '@')+1:]; slices.Contains([]string{"synced", "inline", "skills-dir"}, marketplace) {
 		return "", fmt.Errorf("%s is not installed from a marketplace (remove one synced from claude.ai on the claude.ai plugins page)", name)
 	}
@@ -126,7 +126,7 @@ func clientOnPath(e mcpEntry) error {
 
 // caveat says what keeps the plugin's server from starting although the
 // plugin is there, or "".
-func (c *claudeCode) caveat(string) string { return notOnPath("Claude Code") }
+func (c *claudeCode) caveat(mcpEntry) string { return notOnPath("Claude Code") }
 
 // notOnPath says that client cannot start the plugin's server when
 // agentiscale is not on PATH, or "".

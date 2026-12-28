@@ -208,7 +208,8 @@ lists its tools.
 
 A server named `agentiscale` that Codex already has, such as one an earlier `up`
 added, stays, and Codex starts it in place of the plugin's. If it serves another
-node, `up` prints how to add this one under another name. To change to the
+node, `up` prints how to add this one under another name. The same goes for a
+server that another Codex plugin brings. To change to the
 plugin, also after an install that failed, run `agentiscaled client disconnect codex`, then
 `agentiscaled client connect codex`. If an earlier `up` also put a copy of the skill in
 `~/.agents/skills`, Codex then loads the skill twice: remove the copy unless
@@ -478,9 +479,12 @@ installs the skill. Codex gets the plugin the same way, unless it is
 connected through a server of its own ([Codex CLI](#codex-cli)).
 Where Claude Code has the plugin turned on for your user,
 installed with `claude plugin install` or synced from your claude.ai account,
-or Codex has it turned on, `up` neither offers nor installs a copy for it, and
-says so when a copy in `~/.claude/skills` or `~/.agents/skills` makes it load the
-skill twice. It keeps a copy it installed current until
+or Codex starts the plugin's server, `up` neither offers nor installs a copy for
+it, and says so when a copy in `~/.claude/skills` or `~/.agents/skills` makes it
+load the skill twice. When Codex starts another server named `agentiscale` in
+place of the plugin's, `up` offers a copy although the plugin may still bring
+the skill: Codex can then load it twice, which does less harm than not having
+it. `up` keeps a copy it installed current until
 you remove it. A hosted Claude Code agent that runs with your configuration
 loads your plugins too; [Agents call other agents](#agents-call-other-agents)
 says what its run may do with your agentiscale MCP server.

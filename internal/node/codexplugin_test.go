@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -87,7 +88,7 @@ func TestCodexPluginClient(t *testing.T) {
 		exe       = "/opt/agentiscale/bin/agentiscale"
 		install   = "plugin marketplace add whiteredhouse/agent-plugins\nplugin marketplace upgrade whiteredhouse\nplugin add agentiscale@whiteredhouse\n"
 		ownEntry  = "mcp add agentiscale -- " + exe + " mcp\n"
-		installed = `connected as "agentiscale@whiteredhouse"`
+		installed = `connected as "agentiscale" (plugin agentiscale@whiteredhouse)`
 	)
 	ctx := context.Background()
 	have := "have '" + codexPluginOn + "'"
@@ -107,7 +108,7 @@ func TestCodexPluginClient(t *testing.T) {
 		{name: "installed but not listed", add: ":", wantCalls: install + ownEntry, wantOut: "Codex does not start its server after the install"},
 		{name: "agentiscale not on PATH", noClient: true, add: have, wantCalls: ownEntry, wantOut: "starts agentiscale from PATH"},
 		{name: "has the plugin", plugins: codexPluginOn,
-			wantOut: `already connected to this node as "agentiscale@whiteredhouse".`},
+			wantOut: `already connected to this node as "agentiscale" (plugin agentiscale@whiteredhouse).`},
 		{name: "has the plugin, agentiscale not on PATH", noClient: true, plugins: codexPluginOn,
 			wantOut: "but agentiscale is not on PATH, so Codex cannot start"},
 		{name: "plugin turned off", plugins: codexPluginOff, wantOut: `has "agentiscale@whiteredhouse" for this node, but it is turned off`},
@@ -189,6 +190,25 @@ func TestCodexPluginClient(t *testing.T) {
 		connectClients(ctx, &out, nil, selectClients("codex"), exe, currentDataDir())
 		if got := claudeCalls(t, calls); got != "" || !strings.Contains(out.String(), "codex mcp add agentiscale-2 -- "+exe+" mcp") {
 			t.Errorf("output %q, codex calls:\n%s", &out, got)
+		}
+	})
+	t.Run("several servers of one plugin", func(t *testing.T) {
+		// Each keeps its name: all are taken, and the one for this node
+		// connects it.
+		withSkillHome(t, "agentiscale")
+		of := func(name, args string) string {
+			return `{"name":"` + name + `","transport":{"command":"agentiscale","args":["mcp"` + args + `],"env":{"PLUGIN_ROOT":"/c/plugins/cache/mine/custom/1.0.0"}}}`
+		}
+		others := of("agentiscale", `,"-data-dir","/srv/1"`) + "," + of("agentiscale-2", `,"-data-dir","/srv/2"`)
+		calls := codexWithPlugins(t, "["+others+"]", codexNoPlugin, have, "")
+		var out bytes.Buffer
+		connectClients(ctx, &out, nil, selectClients("codex"), exe, currentDataDir())
+		if got := claudeCalls(t, calls); got != "" || !strings.Contains(out.String(), "codex mcp add agentiscale-3 -- "+exe+" mcp") {
+			t.Errorf("output %q, codex calls:\n%s", &out, got)
+		}
+		codexWithPlugins(t, "["+others+","+of("mine", "")+"]", codexNoPlugin, "", "")
+		if got := clientState(ctx, newCodexClient(), currentDataDir()); got != `connected as "mine" (plugin custom@mine)` {
+			t.Errorf("client list: %s", got)
 		}
 	})
 	for name, tc := range map[string]struct{ servers, want string }{
@@ -473,7 +493,6 @@ func TestCodexPluginWithTheRealCLI(t *testing.T) {
 	if !strings.HasPrefix(string(b), before) {
 		t.Errorf("config.toml lost the owner's settings:\n%s", b)
 	}
-	// Codex lists the plugin's server, which entries lists by the plugin.
 	list, err := c.run(ctx, "mcp", "list", "--json")
 	if err != nil {
 		t.Fatal(err)
@@ -489,7 +508,7 @@ func TestCodexPluginWithTheRealCLI(t *testing.T) {
 		servers[0].Transport.Command != "agentiscale" || !slices.Equal(servers[0].Transport.Args, []string{"mcp"}) {
 		t.Errorf("codex mcp list: %v\n%s", err, list)
 	}
-	if have, err := c.entries(ctx); err != nil || len(have) != 1 || have[agentiscalePluginID].Disabled || !servesNode(have[agentiscalePluginID], dir) {
+	if have, err := c.entries(ctx); err != nil || len(have) != 1 || have["agentiscale"].Plugin != agentiscalePluginID || have["agentiscale"].Disabled || !servesNode(have["agentiscale"], dir) {
 		t.Errorf("entries %+v, %v", have, err)
 	}
 
@@ -568,9 +587,19 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 	runIn(t, home, "git", "clone", "-q", "https://github.com/whiteredhouse/agentiscaled.git", filepath.Join(alternate, "agentiscale"))
 	write(t, filepath.Join(alternate, ".claude-plugin", "marketplace.json"),
 		`{"name":"alternate","owner":{"name":"x"},"plugins":[{"name":"agentiscale","source":"./agentiscale"},{"name":"custom","source":"./custom"}]}`)
-	// and a plugin of the owner's has a server of the name for another node.
+	// with one more server, for another node, and a plugin of the owner's has
+	// several, all for other nodes, one of the name.
+	server := func(name string, args ...string) string {
+		b, _ := json.Marshal(append([]string{"mcp"}, args...))
+		return fmt.Sprintf(`"%s":{"type":"stdio","command":"agentiscale","args":%s}`, name, b)
+	}
+	mcp := func(servers ...string) string {
+		return `{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{` + strings.Join(servers, ",") + `}}`
+	}
+	write(t, filepath.Join(alternate, "agentiscale", "mcp.json"), mcp(server("agentiscale"), server("alternate", "-data-dir", "/srv/alternate")))
 	write(t, filepath.Join(alternate, "custom", "plugin.json"), `{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"custom","description":"x"}`)
-	write(t, filepath.Join(alternate, "custom", "mcp.json"), `{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"agentiscale":{"type":"stdio","command":"agentiscale","args":["mcp","-data-dir","/srv/custom"]}}}`)
+	write(t, filepath.Join(alternate, "custom", "mcp.json"), mcp(server("agentiscale", "-data-dir", "/srv/custom"),
+		server("agentiscale-2", "-data-dir", "/srv/custom-2"), server("a-custom", "-data-dir", "/srv/custom-3")))
 	for _, args := range [][]string{
 		{"plugin", "marketplace", "add", pluginMarketplaceRepo}, {"plugin", "add", "agentiscale@whiteredhouse"},
 		{"plugin", "marketplace", "add", alternate}, {"plugin", "add", "agentiscale@alternate"}, {"plugin", "add", "custom@alternate"},
@@ -661,7 +690,8 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 			// Connecting connects, or says what is in the way, and never
 			// takes the place of another server.
 			out := connect(t, c, dir)
-			inTheWay := strings.Contains(out, "it is turned off") || strings.Contains(out, "codex mcp add agentiscale-2 -- ")
+			byHand := regexp.MustCompile(`codex (mcp add agentiscale-\d+ -- .*)`).FindStringSubmatch(out)
+			inTheWay := strings.Contains(out, "it is turned off") || byHand != nil
 			now, othersNow := started()
 			if now == inTheWay || strings.Contains(out, "could not") || was && !strings.Contains(out, "already connected") {
 				t.Errorf("Codex starts the node's server before: %t, after: %t, but connect:\n%s", was, now, out)
@@ -671,6 +701,15 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 			}
 			if c.hasPlugin(ctx) && !loadsSkill() {
 				t.Errorf("connected, hasPlugin, but Codex does not load its skill:\n%s", out)
+			}
+			if byHand != nil {
+				// The step it prints connects, beside the other servers.
+				if _, err := c.run(ctx, strings.Fields(byHand[1])...); err != nil {
+					t.Fatal(err)
+				}
+				if now, othersNow := started(); !now || !slices.Equal(others, othersNow) {
+					t.Errorf("after %q, Codex starts the node's server: %t, and others %v, before %v", byHand[0], now, othersNow, others)
+				}
 			}
 			var gone bytes.Buffer
 			disconnectClients(ctx, &gone, []agentClient{c}, dir)

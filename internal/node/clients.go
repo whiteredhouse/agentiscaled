@@ -36,9 +36,9 @@ type mcpEntry struct {
 	Forwarded []string `json:"-"`
 	// Disabled is an entry the client keeps but does not start.
 	Disabled bool `json:"-"`
-	// Server is the name of a plugin's server, whose entry goes by the
-	// plugin's id, while the client has it under that name.
-	Server string `json:"-"`
+	// Plugin is the id of the plugin that brings the server, or "" for one in
+	// the client's own configuration. A plugin can bring several servers.
+	Plugin string `json:"-"`
 	// Idle is a plugin's entry that serves no node whether or not the plugin
 	// is on: the client starts another server of its name instead, or has
 	// lost its copy of the plugin.
@@ -50,12 +50,14 @@ type mcpEntry struct {
 type agentClient interface {
 	name() string
 	installed() bool
-	// entries reads the client's MCP servers that run a command.
+	// entries reads the client's MCP servers that run a command, by name. A
+	// plugin whose server the client does not have goes by the plugin's id.
 	entries(ctx context.Context) (map[string]mcpEntry, error)
 	// add adds a server the client does not have yet, and says what it did.
 	add(ctx context.Context, name string, e mcpEntry) (string, error)
-	// remove removes a server by name, and says what it did.
-	remove(ctx context.Context, name string) (string, error)
+	// remove removes the server named name, e, or the plugin that brings it,
+	// and says what it did.
+	remove(ctx context.Context, name string, e mcpEntry) (string, error)
 	// replace replaces the command of the server named name, which the
 	// client has, with e's, and keeps the rest of it; it says what it did.
 	replace(ctx context.Context, name string, old, e mcpEntry) (string, error)
@@ -63,25 +65,24 @@ type agentClient interface {
 	step(name string, e mcpEntry) string
 }
 
-// refresher is a client with something that up brings up to date when it is
-// there already, whichever entry serves the node, such as the agentiscale plugin's version (claudeCode,
-// codexClient).
+// refresher is a client whose plugins, those that bring an entry, up brings up
+// to date, whichever entry serves the node (claudeCode, codexClient).
 type refresher interface {
-	refresh(ctx context.Context, name string) string
+	refresh(ctx context.Context, plugin string) string
 }
 
 // caveater is a client that can be connected and still unable to start
 // the server (the agentiscale plugin's, when agentiscale is not on PATH).
-// caveat says why for the server named found, or is "".
+// caveat says why for the entry e, or is "".
 type caveater interface {
-	caveat(found string) string
+	caveat(e mcpEntry) string
 }
 
-// withCaveat adds the client's caveat about the server named found, if it
-// has one, to a sentence that says it is connected.
-func withCaveat(c agentClient, found, connected string) string {
+// withCaveat adds the client's caveat about the entry e, if it has one, to a
+// sentence that says it is connected.
+func withCaveat(c agentClient, e mcpEntry, connected string) string {
 	if c, ok := c.(caveater); ok {
-		if caveat := c.caveat(found); caveat != "" {
+		if caveat := c.caveat(e); caveat != "" {
 			return connected + ", " + caveat
 		}
 	}
@@ -322,12 +323,15 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			continue
 		}
 		if r, ok := c.(refresher); ok {
-			for _, n := range slices.Sorted(maps.Keys(have)) {
-				if have[n].Disabled {
-					continue
+			plugins := map[string]bool{}
+			for _, e := range have {
+				if e.Plugin != "" && !e.Disabled {
+					plugins[e.Plugin] = true
 				}
+			}
+			for _, id := range slices.Sorted(maps.Keys(plugins)) {
 				refreshes = append(refreshes, func() {
-					if did := r.refresh(ctx, n); did != "" {
+					if did := r.refresh(ctx, id); did != "" {
 						fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
 					}
 				})
@@ -338,21 +342,21 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 		if extra := extraEntries(have, dataDir, found); len(extra) > 0 {
 			// Such as one that names this node's directory, from before it
 			// was the current node, beside the one that follows it.
-			fmt.Fprintf(out, "  %s: has %s for this node too, so it starts this node's server more than once and lists its tools twice. Remove %s from its configuration.\n", c.name(), quotedList(extra), quotedList(extra))
+			fmt.Fprintf(out, "  %s: has %s for this node too, so it starts this node's server more than once and lists its tools twice. Remove %s from its configuration.\n", c.name(), entryList(have, extra), entryList(have, extra))
 		}
 		switch {
 		case found != "" && have[found].Disabled && old:
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. It starts %s, whose MCP server is agentiscale's now: when you turn it on again, change its command to %s.\n", c.name(), found, have[found].Command, e.Command)
 			continue
 		case found != "" && have[found].Disabled:
-			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. Turn it on again in its configuration.\n", c.name(), found)
+			fmt.Fprintf(out, "  %s: has %s for this node, but it is turned off; left it as it is. Turn it on again in its configuration.\n", c.name(), entryLabel(found, have[found]))
 			continue
 		case found != "" && !old:
-			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, found, fmt.Sprintf("already connected to this node as %q", found)))
+			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, have[found], "already connected to this node as "+entryLabel(found, have[found])))
 			continue
 		case found == "":
-			if nameTaken(have, name) {
-				fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
+			if _, taken := have[name]; taken {
+				fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(freeName(have, name), e))
 				continue
 			}
 		}
@@ -486,18 +490,14 @@ func entryForNode(have map[string]mcpEntry, dataDir string) string {
 	return found
 }
 
-// nameTaken tells whether the client has a server named name, its own or a
-// plugin's, whose place a new one of that name would take.
-func nameTaken(have map[string]mcpEntry, name string) bool {
-	if _, ok := have[name]; ok {
-		return true
-	}
-	for _, e := range have {
-		if e.Server == name {
-			return true
+// freeName is name with the first number from 2 that no server in have has.
+func freeName(have map[string]mcpEntry, name string) string {
+	for i := 2; ; i++ {
+		free := fmt.Sprintf("%s-%d", name, i)
+		if _, taken := have[free]; !taken {
+			return free
 		}
 	}
-	return false
 }
 
 // entryToKeep is the name of the entry in have that connecting the node in
@@ -533,11 +533,21 @@ func extraEntries(have map[string]mcpEntry, dataDir, found string) []string {
 	return extra
 }
 
-// quotedList is names quoted and joined with commas and "and".
-func quotedList(names []string) string {
+// entryLabel is how to name the entry e, named name, to the owner: with the
+// plugin that brings it, which is what they can remove or turn on.
+func entryLabel(name string, e mcpEntry) string {
+	if e.Plugin == "" || e.Plugin == name {
+		return strconv.Quote(name)
+	}
+	return fmt.Sprintf("%q (plugin %s)", name, e.Plugin)
+}
+
+// entryList is the labels of the entries named names, joined with commas and
+// "and".
+func entryList(have map[string]mcpEntry, names []string) string {
 	q := make([]string, len(names))
 	for i, n := range names {
-		q[i] = strconv.Quote(n)
+		q[i] = entryLabel(n, have[n])
 	}
 	if len(q) < 2 {
 		return strings.Join(q, "")
@@ -684,7 +694,7 @@ func (c *claudeDesktop) add(_ context.Context, name string, e mcpEntry) (string,
 	return did + ".", nil
 }
 
-func (c *claudeDesktop) remove(_ context.Context, name string) (string, error) {
+func (c *claudeDesktop) remove(_ context.Context, name string, _ mcpEntry) (string, error) {
 	top, servers, err := c.read()
 	if err != nil {
 		return "", err
@@ -914,33 +924,30 @@ func (c *codexClient) add(ctx context.Context, name string, e mcpEntry) (string,
 }
 
 // remove removes the server named name from config.toml, or uninstalls the
-// plugin with that id. codex mcp remove succeeds for a server it does not
-// find in config.toml, and a plugin's server can show once one of its name
-// is gone, so it looks again afterwards.
-func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
+// plugin that brings it. codex mcp remove succeeds for a server it does not
+// find in config.toml, so it looks again afterwards.
+func (c *codexClient) remove(ctx context.Context, name string, e mcpEntry) (string, error) {
+	if e.Plugin != "" && !isAgentiscalePlugin(e.Plugin) {
+		return "", fmt.Errorf("the plugin %s, which is not agentiscale's own, brings %q; left it as it is", e.Plugin, name)
+	}
 	backup, err := c.backup()
 	if err != nil {
 		return "", err
 	}
-	did := fmt.Sprintf("removed %q with codex mcp remove", name)
-	if isCodexPlugin(name) {
-		if !isAgentiscalePlugin(name) {
-			return "", fmt.Errorf("the plugin %s, which is not agentiscale's own, brings the server; left it as it is", name)
-		}
-		did = fmt.Sprintf("uninstalled the agentiscale plugin %s", name)
-		_, err = c.run(ctx, "plugin", "remove", name)
-	} else {
-		_, err = c.run(ctx, "mcp", "remove", name)
+	did, args := fmt.Sprintf("removed %q with codex mcp remove", name), []string{"mcp", "remove", name}
+	if e.Plugin != "" {
+		did, args = "uninstalled the agentiscale plugin "+e.Plugin, []string{"plugin", "remove", e.Plugin}
 	}
-	if err != nil {
+	if _, err := c.run(ctx, args...); err != nil {
 		return "", err
 	}
 	have, err := c.entries(ctx)
 	if err != nil {
 		return "", fmt.Errorf("could not check that Codex is disconnected (%w)", err)
 	}
-	if _, still := have[name]; still {
-		return "", fmt.Errorf("Codex still has %q, which one of its plugins may bring (codex plugin list)", name)
+	// A plugin's server may have taken the place of the one removed.
+	if now, still := have[name]; still && now.Plugin == e.Plugin {
+		return "", fmt.Errorf("Codex still has %s", entryLabel(name, e))
 	}
 	if backup != "" {
 		did += fmt.Sprintf(" (config.toml before: %s)", backup)

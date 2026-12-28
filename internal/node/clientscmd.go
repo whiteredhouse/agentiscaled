@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -183,9 +184,9 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	case found == "":
 		return "not connected"
 	case have[found].Disabled:
-		return fmt.Sprintf("connected as %q, but turned off", found)
+		return "connected as " + entryLabel(found, have[found]) + ", but turned off"
 	default:
-		return withCaveat(c, found, fmt.Sprintf("connected as %q", found))
+		return withCaveat(c, have[found], "connected as "+entryLabel(found, have[found]))
 	}
 }
 
@@ -204,24 +205,30 @@ func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient
 			fmt.Fprintf(out, "  %s: not installed.\n", c.name())
 			continue
 		}
-		have, err := c.entries(ctx)
-		if err != nil {
-			fmt.Fprintf(out, "  %s: could not read its configuration (%v); left it as it is.\n", c.name(), err)
-			continue
-		}
-		var found []string
-		for n, e := range have {
-			if servesNode(e, dataDir) {
-				found = append(found, n)
+		// Removing a server can uncover another of its name, such as a
+		// plugin's, and uninstalling a plugin removes all of its servers, so
+		// this reads them again after each.
+		type server struct{ name, plugin string }
+		done := map[server]bool{}
+		for {
+			have, err := c.entries(ctx)
+			if err != nil {
+				fmt.Fprintf(out, "  %s: could not read its configuration (%v); left it as it is.\n", c.name(), err)
+				break
 			}
-		}
-		if len(found) == 0 {
-			fmt.Fprintf(out, "  %s: not connected to this node.\n", c.name())
-			continue
-		}
-		slices.Sort(found)
-		for _, n := range found {
-			did, err := c.remove(ctx, n)
+			names := slices.Sorted(maps.Keys(have))
+			i := slices.IndexFunc(names, func(n string) bool {
+				return servesNode(have[n], dataDir) && !done[server{n, have[n].Plugin}]
+			})
+			if i < 0 {
+				if len(done) == 0 {
+					fmt.Fprintf(out, "  %s: not connected to this node.\n", c.name())
+				}
+				break
+			}
+			n, e := names[i], have[names[i]]
+			done[server{n, e.Plugin}] = true
+			did, err := c.remove(ctx, n, e)
 			if ctx.Err() != nil {
 				// Stopped, as with Ctrl-C.
 				fmt.Fprintln(out)
