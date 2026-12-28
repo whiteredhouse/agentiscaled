@@ -62,6 +62,24 @@ type refresher interface {
 	refresh(ctx context.Context, name string) string
 }
 
+// caveater is a client that can be connected and still unable to start
+// the server (claudeCode, when agentiscale is not on PATH). caveat says
+// why, or is "".
+type caveater interface {
+	caveat() string
+}
+
+// withCaveat adds the client's caveat, if it has one, to a sentence that
+// says it is connected.
+func withCaveat(c agentClient, connected string) string {
+	if c, ok := c.(caveater); ok {
+		if caveat := c.caveat(); caveat != "" {
+			return connected + ", " + caveat
+		}
+	}
+	return connected
+}
+
 // clientCommand is the client's executable name, which the packages
 // install next to agentiscaled.
 const clientCommand = "agentiscale"
@@ -323,7 +341,7 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. Turn it on again in its configuration.\n", c.name(), found)
 			continue
 		case found != "" && !old:
-			fmt.Fprintf(out, "  %s: already connected to this node as %q.\n", c.name(), found)
+			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, fmt.Sprintf("already connected to this node as %q", found)))
 			if r, ok := c.(refresher); ok {
 				if did := r.refresh(ctx, found); did != "" {
 					fmt.Fprintf(out, "  %s: %s\n", c.name(), did)

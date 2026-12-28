@@ -593,6 +593,12 @@ func TestClaudeCodeClient(t *testing.T) {
 		if got := clientState(ctx, newClaudeCode(), currentDataDir()); !strings.Contains(got, "agentiscale is not on PATH") {
 			t.Errorf("client list: %s", got)
 		}
+		// up, finding the plugin there already, says so too.
+		out.Reset()
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
+		if !strings.Contains(out.String(), "already connected to this node as \"agentiscale@whiteredhouse\", but agentiscale is not on PATH") {
+			t.Errorf("up's output: %q", &out)
+		}
 	})
 	t.Run("manual steps for a node that is not current", func(t *testing.T) {
 		withSkillHome(t, "agentiscale")

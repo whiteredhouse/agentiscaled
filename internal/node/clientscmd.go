@@ -184,12 +184,7 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	case have[found].Disabled:
 		return fmt.Sprintf("connected as %q, but turned off", found)
 	default:
-		if c, ok := c.(interface{ caveat() string }); ok {
-			if caveat := c.caveat(); caveat != "" {
-				return fmt.Sprintf("connected as %q, %s", found, caveat)
-			}
-		}
-		return fmt.Sprintf("connected as %q", found)
+		return withCaveat(c, fmt.Sprintf("connected as %q", found))
 	}
 }
 
