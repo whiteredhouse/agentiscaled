@@ -604,7 +604,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t, "agentiscale")
 		dir := filepath.Join(t.TempDir(), "node2")
 		step := newClaudeCode().step("", mcpEntryFor(exe, dir))
-		if !strings.Contains(step, "-data-dir "+dir+" -use\n") || !strings.Contains(step, "claude plugin install") {
+		if !strings.Contains(step, upCommand(dir)+" -use\n") || !strings.Contains(step, "claude plugin install") {
 			t.Errorf("steps do not make the node current first:\n%s", step)
 		}
 		if step := newClaudeCode().step("", mcpEntryFor(exe, currentDataDir())); strings.Contains(step, "-use") || strings.Contains(step, "context use") {
