@@ -30,6 +30,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -111,6 +112,12 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	sandbox.Recover(sandboxState)
+	// Tests reach the nodes they name, whichever this shell selects.
+	for _, env := range []string{nodestate.DataDirEnv, nodestate.ContextEnv} {
+		if err := os.Unsetenv(env); err != nil {
+			panic(err)
+		}
+	}
 	code := m.Run()
 	cleanup()
 	os.RemoveAll(sandboxState)

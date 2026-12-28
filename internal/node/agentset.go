@@ -65,6 +65,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, dataAbs)
+	}
 	s, err := loadSettings(dataAbs)
 	if errors.Is(err, os.ErrNotExist) {
 		return errors.New("this machine offers no agent")
@@ -399,6 +402,10 @@ func runAgentRename(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if len(rest) != 2 {
 		return errors.New("usage: agentiscaled agent rename OLD NEW")
+	}
+	// agent set is given the directory, and so would not say it.
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, *dataDir)
 	}
 	return runAgentSet(ctx, []string{rest[0], "-name", rest[1], "-data-dir", *dataDir, "-force=" + strconv.FormatBool(*force)}, out)
 }
