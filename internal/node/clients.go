@@ -36,10 +36,10 @@ type mcpEntry struct {
 	Forwarded []string `json:"-"`
 	// Disabled is an entry the client keeps but does not start.
 	Disabled bool `json:"-"`
-	// Shadowed is a plugin's entry whose place another server of the same
-	// name takes: the client starts that one instead, and this one serves
-	// no node, though the plugin is on.
-	Shadowed bool `json:"-"`
+	// Idle is a plugin's entry that serves no node whether or not the plugin
+	// is on: the client starts another server of its name instead, or has
+	// lost its copy of the plugin.
+	Idle bool `json:"-"`
 }
 
 // agentClient is an agent client whose MCP configuration `up` can add this
@@ -468,12 +468,12 @@ func dataDirFlag(dataDir string) string {
 }
 
 // entryForNode is the name of an entry that serves the node: the first in
-// name order that is turned on, or else the first that is turned off. One
-// whose place another server takes serves none.
+// name order that is turned on, or else the first that is turned off. An
+// idle one serves none.
 func entryForNode(have map[string]mcpEntry, dataDir string) string {
 	found := ""
 	for n, e := range have {
-		if e.Shadowed || !servesNode(e, dataDir) {
+		if e.Idle || !servesNode(e, dataDir) {
 			continue
 		}
 		if f := have[found]; found == "" || (f.Disabled && !e.Disabled) || (f.Disabled == e.Disabled && n < found) {
@@ -508,7 +508,7 @@ func entryToKeep(have map[string]mcpEntry, e mcpEntry, dataDir string) string {
 func extraEntries(have map[string]mcpEntry, dataDir, found string) []string {
 	var extra []string
 	for n, e := range have {
-		if n != found && !e.Disabled && !e.Shadowed && servesNode(e, dataDir) {
+		if n != found && !e.Disabled && !e.Idle && servesNode(e, dataDir) {
 			extra = append(extra, n)
 		}
 	}
@@ -856,7 +856,7 @@ func (c *codexClient) entries(ctx context.Context) (map[string]mcpEntry, error) 
 			Disabled:  s.Enabled != nil && !*s.Enabled,
 		}
 	}
-	if err := c.withPlugins(ctx, have); err != nil {
+	if err := c.withPlugins(have); err != nil {
 		return nil, err
 	}
 	return have, nil
@@ -907,6 +907,9 @@ func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 	}
 	did := fmt.Sprintf("removed %q with codex mcp remove", name)
 	if isCodexPlugin(name) {
+		if !isAgentiscalePlugin(name) {
+			return "", fmt.Errorf("the plugin %s, which is not agentiscale's own, brings the server; left it as it is", name)
+		}
 		did = fmt.Sprintf("uninstalled the agentiscale plugin %s", name)
 		_, err = c.run(ctx, "plugin", "remove", name)
 	} else {
