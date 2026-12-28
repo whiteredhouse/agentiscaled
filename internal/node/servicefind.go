@@ -335,6 +335,7 @@ type systemdUnitState struct {
 	id       string     // the unit's own name, whichever of its names was asked for
 	names    []string   // that and its aliases
 	file     string     // where the manager has it from
+	dropIns  string     // the files that change it
 	runs     bool       // it has a process, not only restarts
 	inert    bool       // masked: it only has the name
 	node     string     // the data directory it is verified to run, or ""
@@ -372,7 +373,7 @@ func systemdUnits(ctx context.Context) ([]systemdUnitState, error) {
 // showUnits are the units that names are of.
 func showUnits(ctx context.Context, names []string) ([]systemdUnitState, error) {
 	out, err := askSystemctl(ctx, append([]string{"show", "--property=Id", "--property=Names", "--property=LoadState",
-		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=NeedDaemonReload", "--property=ExecStart"}, names...)...)
+		"--property=ActiveState", "--property=MainPID", "--property=FragmentPath", "--property=DropInPaths", "--property=NeedDaemonReload", "--property=ExecStart"}, names...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -389,7 +390,7 @@ func showUnits(ctx context.Context, names []string) ([]systemdUnitState, error) 
 			}
 		}
 		one := func(k string) string { return strings.Join(is[k], "\n") }
-		u := systemdUnitState{id: one("Id"), names: strings.Fields(one("Names")), file: one("FragmentPath")}
+		u := systemdUnitState{id: one("Id"), names: strings.Fields(one("Names")), file: one("FragmentPath"), dropIns: one("DropInPaths")}
 		load, active := one("LoadState"), one("ActiveState")
 		// The name asked for can be an alias of a unit named otherwise.
 		if u.id == "" || load == "" || active == "" {

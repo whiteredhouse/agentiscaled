@@ -440,10 +440,19 @@ func (s *systemdService) start(spec serviceSpec) error {
 	if err := os.MkdirAll(filepath.Dir(s.unitPath()), 0o755); err != nil {
 		return err
 	}
+	fresh := !s.installed()
 	if err := writeServiceFile(s.unitPath(), systemdUnit(spec)); err != nil {
 		return err
 	}
 	if err := s.ready(spec.dataDir); err != nil {
+		if fresh {
+			// Left there, it would be in the way of the next command.
+			if rerr := os.Remove(s.unitPath()); rerr != nil {
+				return errors.Join(err, rerr)
+			}
+			// Until systemd reads that, it knows a unit that does not run.
+			_ = s.systemctl("daemon-reload")
+		}
 		return err
 	}
 	if err := s.systemctl("enable", s.unit); err != nil {
@@ -470,8 +479,11 @@ func (s *systemdService) ready(dataDir string) error {
 			return nil
 		}
 		why = units[0].why
+		if units[0].dropIns != "" {
+			why += "; it has drop-ins: " + units[0].dropIns
+		}
 	}
-	return fmt.Errorf("%s would not run the node in %s: %s. To look at it: systemctl --user cat %s", s.name(), dataDir, why, s.unit)
+	return fmt.Errorf("%s would not run the node in %s: %s", s.name(), dataDir, why)
 }
 
 func (s *systemdService) stop() error {

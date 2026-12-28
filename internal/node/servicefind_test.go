@@ -223,7 +223,7 @@ func findingUnits(dir string, args []string, active func(unit string) string, re
 			}
 			blocks = append(blocks, "ExecStart={ path="+command[0]+" ; argv[]="+strings.Join(command, " ")+" ; ignore_errors=no ; pid=0 }\nId="+id+"\nNames="+names+
 				"\nLoadState=loaded\nActiveState="+state+"\nMainPID="+pid+"\nFragmentPath="+path+
-				"\nNeedDaemonReload="+map[bool]string{true: "yes", false: "no"}[changed]+"\nDropInPaths=")
+				"\nNeedDaemonReload="+map[bool]string{true: "yes", false: "no"}[changed]+"\nDropInPaths="+map[bool]string{true: path + ".d/x.conf"}[slices.Equal(command, dropIn[id])])
 		}
 		out = strings.Join(blocks, "\n\n") + "\n"
 	default:
@@ -976,12 +976,28 @@ func TestUnitWithADropIn(t *testing.T) {
 		}
 	}
 
-	var m *userManager
-	dir, m = customNode(t)
-	unit := findNodeService(t, dir).(*nodeService).service.(*systemdService).unit
-	m.dropIn[unit] = elsewhere
-	if err := up(); err == nil || !strings.Contains(err.Error(), unit+" would not run the node in "+dir) || len(m.running)+len(m.enabled) > 0 {
-		t.Errorf("up with a drop-in for the new unit: %v; running %v, enabled %v", err, m.running, m.enabled)
+	// A unit that is not started is not left there: the node has none.
+	for name, c := range map[string]struct {
+		change func(m *userManager, unit string)
+		why    string
+	}{
+		"a drop-in for the new unit": {func(m *userManager, unit string) { m.dropIn[unit] = elsewhere }, ".service.d/x.conf"},
+		"no session bus":             {func(m *userManager, _ string) { m.noBus = true }, "Failed to connect to bus"},
+	} {
+		var m *userManager
+		dir, m = customNode(t) // it has a space
+		unit := findNodeService(t, dir).(*nodeService).service.(*systemdService).unit
+		c.change(m, unit)
+		if err := up(); err == nil || !strings.Contains(err.Error(), unit+" would not run the node in "+dir) || !strings.Contains(err.Error(), c.why) {
+			t.Errorf("up with %s: %v", name, err)
+		}
+		m.want()
+		if err := RunDown([]string{"-data-dir", dir}, io.Discard); err != nil {
+			t.Errorf("down after up with %s: %v", name, err)
+		}
+		if err := RunReset(context.Background(), []string{"-data-dir", dir}, io.Discard); err != nil {
+			t.Errorf("reset after up with %s: %v", name, err)
+		}
 	}
 }
 
