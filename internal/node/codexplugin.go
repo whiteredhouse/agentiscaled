@@ -77,15 +77,16 @@ func (c *codexClient) plugins() (map[string]bool, error) {
 	return plugins, nil
 }
 
-// hasPlugin tells whether Codex has an agentiscale plugin turned on, which
-// brings the skill whichever server Codex starts. One whose copy is gone
-// brings none, and a configuration that cannot be read counts as having
-// none, so up goes on as before.
-func (c *codexClient) hasPlugin() bool {
-	plugins, _ := c.plugins()
-	for id, on := range plugins {
-		plugin, marketplace, _ := strings.Cut(id, "@")
-		if copies, _ := os.ReadDir(filepath.Join(c.home, "plugins", "cache", marketplace, plugin)); on && len(copies) > 0 {
+// hasPlugin tells whether Codex starts the agentiscale plugin's server, and so
+// loads its skill as well. It asks for what Codex does and not for what its
+// configuration says: a plugin that is on there can still be off as a whole
+// (features.plugins), or have lost its copy. With another server in place of
+// the plugin's it says no though Codex loads the skill, since a skill that
+// loads twice does less harm than one that is missing.
+func (c *codexClient) hasPlugin(ctx context.Context) bool {
+	have, _ := c.entries(ctx)
+	for id, e := range have {
+		if isAgentiscalePlugin(id) && !e.Disabled && !e.Idle {
 			return true
 		}
 	}
@@ -100,6 +101,9 @@ func (c *codexClient) withPlugins(have map[string]mcpEntry) error {
 	if err != nil {
 		return err
 	}
+	// Codex starts one server of a name: config.toml's, even turned off
+	// there, before a plugin's, and one plugin's before another's.
+	_, taken := have[skills.AgentiscaleName]
 	for n, e := range maps.Clone(have) {
 		root, ok := e.Env["PLUGIN_ROOT"]
 		if !ok || !strings.HasPrefix(filepath.Base(e.Command), clientCommand) {
@@ -112,12 +116,10 @@ func (c *codexClient) withPlugins(have map[string]mcpEntry) error {
 		delete(have, n)
 		// The plugin's command is its release's to change (oldClientEntry).
 		e.Command = clientCommand
+		e.Server = n
 		have[id] = e
 		delete(plugins, id)
 	}
-	// Codex starts one server of a name: config.toml's, even turned off
-	// there, before a plugin's, and one plugin's before another's.
-	_, taken := have[skills.AgentiscaleName]
 	for id, on := range plugins {
 		have[id] = mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !on, Idle: on || taken}
 	}
@@ -146,8 +148,7 @@ func (c *codexClient) bringsPlugin(ctx context.Context, dataDir string) bool {
 	if err != nil {
 		return false
 	}
-	_, taken := have[name]
-	return !taken && entryToKeep(have, e, dataDir) == ""
+	return !nameTaken(have, name) && entryToKeep(have, e, dataDir) == ""
 }
 
 // installPlugin installs the agentiscale plugin from the whiteredhouse
@@ -174,7 +175,7 @@ func (c *codexClient) installPlugin(ctx context.Context, e mcpEntry) error {
 	if err != nil {
 		return err
 	}
-	if e, ok := have[agentiscalePluginID]; !ok || e.Disabled || e.Idle {
+	if have[agentiscalePluginID].Server == "" {
 		return errors.New("Codex does not start its server after the install")
 	}
 	return nil

@@ -75,7 +75,7 @@ func (t skillTarget) hasPlugin(ctx context.Context) bool {
 		_, ok := claudeAgentiscalePlugin(ctx, t.command)
 		return ok
 	case t.runtime == "codex":
-		return newCodexClient().hasPlugin()
+		return newCodexClient().hasPlugin(ctx)
 	}
 	return false
 }

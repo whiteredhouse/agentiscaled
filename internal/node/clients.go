@@ -36,6 +36,9 @@ type mcpEntry struct {
 	Forwarded []string `json:"-"`
 	// Disabled is an entry the client keeps but does not start.
 	Disabled bool `json:"-"`
+	// Server is the name of a plugin's server, whose entry goes by the
+	// plugin's id, while the client has it under that name.
+	Server string `json:"-"`
 	// Idle is a plugin's entry that serves no node whether or not the plugin
 	// is on: the client starts another server of its name instead, or has
 	// lost its copy of the plugin.
@@ -348,7 +351,7 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, found, fmt.Sprintf("already connected to this node as %q", found)))
 			continue
 		case found == "":
-			if _, taken := have[name]; taken {
+			if nameTaken(have, name) {
 				fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(name+"-2", e))
 				continue
 			}
@@ -481,6 +484,20 @@ func entryForNode(have map[string]mcpEntry, dataDir string) string {
 		}
 	}
 	return found
+}
+
+// nameTaken tells whether the client has a server named name, its own or a
+// plugin's, whose place a new one of that name would take.
+func nameTaken(have map[string]mcpEntry, name string) bool {
+	if _, ok := have[name]; ok {
+		return true
+	}
+	for _, e := range have {
+		if e.Server == name {
+			return true
+		}
+	}
+	return false
 }
 
 // entryToKeep is the name of the entry in have that connecting the node in

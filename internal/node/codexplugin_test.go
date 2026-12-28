@@ -177,6 +177,20 @@ func TestCodexPluginClient(t *testing.T) {
 	server := func(root string) string {
 		return `[{"name":"agentiscale","transport":{"command":"agentiscale","args":["mcp"],"env":{"PLUGIN_ROOT":"` + root + `"}}}]`
 	}
+	t.Run("another plugin's server for another node", func(t *testing.T) {
+		// The agentiscale plugin's server would take its place.
+		withSkillHome(t, "agentiscale")
+		servers := `[{"name":"agentiscale","transport":{"command":"agentiscale","args":["mcp","-data-dir","/srv/other"],"env":{"PLUGIN_ROOT":"/c/plugins/cache/alternate/custom/1.0.0"}}}]`
+		calls := codexWithPlugins(t, servers, codexNoPlugin, have, "")
+		if newCodexClient().bringsPlugin(ctx, currentDataDir()) {
+			t.Error("connecting is expected to bring the plugin")
+		}
+		var out bytes.Buffer
+		connectClients(ctx, &out, nil, selectClients("codex"), exe, currentDataDir())
+		if got := claudeCalls(t, calls); got != "" || !strings.Contains(out.String(), "codex mcp add agentiscale-2 -- "+exe+" mcp") {
+			t.Errorf("output %q, codex calls:\n%s", &out, got)
+		}
+	})
 	for name, tc := range map[string]struct{ servers, want string }{
 		"disconnect another plugin's server": {server("/c/plugins/cache/alternate/other/1.0.0"), "the plugin other@alternate, which is not agentiscale's own"},
 		"disconnect an unknown plugin's":     {server("/somewhere"), "its directory, /somewhere, does not say which"},
@@ -260,6 +274,10 @@ func TestSkillStepWithCodexPlugin(t *testing.T) {
 		{name: "connecting brings the plugin", clients: "codex", after: codexPluginOn},
 		{name: "the plugin did not install", clients: "codex", after: codexNoPlugin, wantCopy: true},
 		{name: "has the plugin", clients: "none", plugins: codexPluginOn, after: codexPluginOn},
+		// Another server in the plugin's place leaves unknown whether Codex
+		// loads the skill, so up asks.
+		{name: "another server in the plugin's place", clients: "none", servers: `[{"name":"agentiscale","transport":{"command":"/x/other","args":[]}}]`,
+			plugins: codexPluginOn, after: codexPluginOn, wantMissing: []string{"Codex"}},
 		// None of these brings the plugin: a copy only when asked for.
 		{name: "not connected by up", clients: "none", after: codexNoPlugin, wantMissing: []string{"Codex"}},
 		{name: "connected by an entry", clients: "codex", servers: `[{"name":"agentiscale","transport":{"command":"/x/agentiscale","args":["mcp"]}}]`,
@@ -526,8 +544,9 @@ func TestCodexPluginWithTheRealCLI(t *testing.T) {
 
 // TestCodexPluginStatesWithTheRealCLI connects and disconnects a real Codex
 // CLI from every mix of the agentiscale plugin of two marketplaces, a server
-// of its name in config.toml, and compares what agentiscaled says with the
-// server Codex starts. Another marketplace is broken throughout, which fails
+// of its name in config.toml, with Codex's plugins also turned off as a
+// whole, and compares what agentiscaled says with the servers Codex starts and
+// the skills it loads. Another marketplace is broken throughout, which fails
 // codex plugin list and must change nothing here:
 // AGENTISCALE_TEST_CODEX=$(command -v codex) go test ./internal/node -run TestCodexPluginStatesWithTheRealCLI -v
 func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
@@ -548,10 +567,13 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 	alternate := filepath.Join(t.TempDir(), "alternate")
 	runIn(t, home, "git", "clone", "-q", "https://github.com/whiteredhouse/agentiscaled.git", filepath.Join(alternate, "agentiscale"))
 	write(t, filepath.Join(alternate, ".claude-plugin", "marketplace.json"),
-		`{"name":"alternate","owner":{"name":"x"},"plugins":[{"name":"agentiscale","source":"./agentiscale"}]}`)
+		`{"name":"alternate","owner":{"name":"x"},"plugins":[{"name":"agentiscale","source":"./agentiscale"},{"name":"custom","source":"./custom"}]}`)
+	// and a plugin of the owner's has a server of the name for another node.
+	write(t, filepath.Join(alternate, "custom", "plugin.json"), `{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"custom","description":"x"}`)
+	write(t, filepath.Join(alternate, "custom", "mcp.json"), `{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"agentiscale":{"type":"stdio","command":"agentiscale","args":["mcp","-data-dir","/srv/custom"]}}}`)
 	for _, args := range [][]string{
 		{"plugin", "marketplace", "add", pluginMarketplaceRepo}, {"plugin", "add", "agentiscale@whiteredhouse"},
-		{"plugin", "marketplace", "add", alternate}, {"plugin", "add", "agentiscale@alternate"},
+		{"plugin", "marketplace", "add", alternate}, {"plugin", "add", "agentiscale@alternate"}, {"plugin", "add", "custom@alternate"},
 	} {
 		if _, err := c.run(ctx, args...); err != nil {
 			t.Fatal(err)
@@ -564,9 +586,9 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 	cache, saved := filepath.Join(codexHome, "plugins"), filepath.Join(t.TempDir(), "plugins")
 	runIn(t, home, "cp", "-R", cache, saved)
 
-	// started is the agentiscale server for the node that Codex starts, by
-	// its own account.
-	started := func() bool {
+	// started tells whether Codex starts an agentiscale server for the node,
+	// by its own account, and which other servers it has.
+	started := func() (node bool, others []string) {
 		t.Helper()
 		b, err := c.run(ctx, "mcp", "list", "--json")
 		if err != nil {
@@ -583,11 +605,22 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, s := range list {
-			if s.Enabled && filepath.Base(s.Transport.Command) == "agentiscale" && slices.Equal(s.Transport.Args, []string{"mcp"}) {
-				return true
+			if filepath.Base(s.Transport.Command) != "agentiscale" || !slices.Equal(s.Transport.Args, []string{"mcp"}) {
+				others = append(others, fmt.Sprint(s))
+			} else if s.Enabled {
+				node = true
 			}
 		}
-		return false
+		return node, others
+	}
+	// loadsSkill tells whether Codex tells the model about the plugin's skill.
+	loadsSkill := func() bool {
+		t.Helper()
+		b, err := c.run(ctx, "debug", "prompt-input", "hi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.Contains(b, []byte("agentiscale:agentiscale"))
 	}
 	servers := map[string]string{
 		"none":         "",
@@ -596,51 +629,69 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 		"another node": "command = \"/x/agentiscale\"\nargs = [\"mcp\", \"-data-dir\", \"/srv/other\"]\n",
 		"unrelated":    "command = \"/x/other\"\nargs = []\n",
 	}
-	plugin := map[string]string{"absent": "", "on": "enabled = true\n", "off": "enabled = false\n"}
-	for official, officialTOML := range plugin {
-		for other, otherTOML := range plugin {
-			for server, serverTOML := range servers {
-				t.Run(fmt.Sprintf("whiteredhouse %s, alternate %s, server %s", official, other, server), func(t *testing.T) {
-					config := marketplaces + "\n[marketplaces.broken]\nsource_type = \"local\"\nsource = \"/nonexistent\"\n"
-					if serverTOML != "" {
-						config += "\n[mcp_servers.agentiscale]\n" + serverTOML
-					}
-					if officialTOML != "" {
-						config += "\n[plugins.\"agentiscale@whiteredhouse\"]\n" + officialTOML
-					}
-					if otherTOML != "" {
-						config += "\n[plugins.\"agentiscale@alternate\"]\n" + otherTOML
-					}
-					write(t, filepath.Join(codexHome, "config.toml"), config)
-					if err := os.RemoveAll(cache); err != nil {
-						t.Fatal(err)
-					}
-					runIn(t, home, "cp", "-R", saved, cache)
-
-					was, state := started(), clientState(ctx, c, dir)
-					if says := strings.HasPrefix(state, "connected as") && !strings.Contains(state, "turned off"); says != was {
-						t.Errorf("Codex starts the node's server: %t, but client list: %s", was, state)
-					}
-					if want := official == "on" || other == "on"; c.hasPlugin() != want {
-						t.Errorf("hasPlugin %t", !want)
-					}
-					// Connecting connects, or says what is in the way.
-					out := connect(t, c, dir)
-					inTheWay := strings.Contains(out, "it is turned off") || strings.Contains(out, "codex mcp add agentiscale-2 -- ")
-					if now := started(); now == inTheWay || strings.Contains(out, "could not") || was && !strings.Contains(out, "already connected") {
-						t.Errorf("Codex starts the node's server before: %t, after: %t, but connect:\n%s", was, now, out)
-					}
-					var gone bytes.Buffer
-					disconnectClients(ctx, &gone, []agentClient{c}, dir)
-					if started() || clientState(ctx, c, dir) != "not connected" || strings.Contains(gone.String(), "yourself") {
-						t.Errorf("Codex still starts the node's server: %t, client list: %s, after disconnect:\n%s", started(), clientState(ctx, c, dir), &gone)
-					}
-					left := runIn(t, home, "cat", filepath.Join(codexHome, "config.toml"))
-					if kept := strings.Contains(left, "[mcp_servers.agentiscale]"); kept != (server == "another node" || server == "unrelated") {
-						t.Errorf("server %s kept: %t\n%s", server, kept, &gone)
-					}
-				})
+	on, off := "enabled = true\n", "enabled = false\n"
+	official := map[string]string{"absent": "", "on": "[plugins.\"agentiscale@whiteredhouse\"]\n" + on, "off": "[plugins.\"agentiscale@whiteredhouse\"]\n" + off}
+	other := map[string]string{"absent": "", "on": "[plugins.\"agentiscale@alternate\"]\n" + on, "off": "[plugins.\"agentiscale@alternate\"]\n" + off,
+		"custom": "[plugins.\"custom@alternate\"]\n" + on}
+	check := func(officialName, otherName, serverName string, pluginsOff bool) {
+		t.Run(fmt.Sprintf("whiteredhouse %s, alternate %s, server %s, plugins off %t", officialName, otherName, serverName, pluginsOff), func(t *testing.T) {
+			config := marketplaces + "\n[marketplaces.broken]\nsource_type = \"local\"\nsource = \"/nonexistent\"\n" + official[officialName] + other[otherName]
+			if servers[serverName] != "" {
+				config += "[mcp_servers.agentiscale]\n" + servers[serverName]
 			}
+			if pluginsOff {
+				config += "[features]\nplugins = false\n"
+			}
+			write(t, filepath.Join(codexHome, "config.toml"), config)
+			if err := os.RemoveAll(cache); err != nil {
+				t.Fatal(err)
+			}
+			runIn(t, home, "cp", "-R", saved, cache)
+
+			was, others := started()
+			state := clientState(ctx, c, dir)
+			if says := strings.HasPrefix(state, "connected as") && !strings.Contains(state, "turned off"); says != was {
+				t.Errorf("Codex starts the node's server: %t, but client list: %s", was, state)
+			}
+			// The skill may load twice, behind another server, but is never
+			// taken for loaded when it is not.
+			if has, loads := c.hasPlugin(ctx), loadsSkill(); has && !loads || loads && !has && serverName == "none" {
+				t.Errorf("hasPlugin %t, but Codex loads its skill: %t", has, loads)
+			}
+			// Connecting connects, or says what is in the way, and never
+			// takes the place of another server.
+			out := connect(t, c, dir)
+			inTheWay := strings.Contains(out, "it is turned off") || strings.Contains(out, "codex mcp add agentiscale-2 -- ")
+			now, othersNow := started()
+			if now == inTheWay || strings.Contains(out, "could not") || was && !strings.Contains(out, "already connected") {
+				t.Errorf("Codex starts the node's server before: %t, after: %t, but connect:\n%s", was, now, out)
+			}
+			if !slices.Equal(others, othersNow) {
+				t.Errorf("connecting changed other servers from %v to %v:\n%s", others, othersNow, out)
+			}
+			if c.hasPlugin(ctx) && !loadsSkill() {
+				t.Errorf("connected, hasPlugin, but Codex does not load its skill:\n%s", out)
+			}
+			var gone bytes.Buffer
+			disconnectClients(ctx, &gone, []agentClient{c}, dir)
+			if still, _ := started(); still || clientState(ctx, c, dir) != "not connected" || strings.Contains(gone.String(), "yourself") {
+				t.Errorf("Codex still starts the node's server: %t, client list: %s, after disconnect:\n%s", still, clientState(ctx, c, dir), &gone)
+			}
+			left := runIn(t, home, "cat", filepath.Join(codexHome, "config.toml"))
+			if kept := strings.Contains(left, "[mcp_servers.agentiscale]"); kept != (serverName == "another node" || serverName == "unrelated") {
+				t.Errorf("server %s kept: %t\n%s", serverName, kept, &gone)
+			}
+			if kept := strings.Contains(left, "custom@alternate"); kept != (otherName == "custom") {
+				t.Errorf("the owner's plugin kept: %t\n%s", kept, &gone)
+			}
+		})
+	}
+	for officialName := range official {
+		for otherName := range other {
+			for serverName := range servers {
+				check(officialName, otherName, serverName, false)
+			}
+			check(officialName, otherName, "none", true)
 		}
 	}
 }
