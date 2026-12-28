@@ -39,12 +39,14 @@ type farEnd struct {
 	mu       sync.Mutex
 	sessions []*yamux.Session
 	// refuse, when set, is the status the far end answers a new link with.
-	refuse   int
-	services []map[string]any
-	drains   int
-	signed   [][]byte
-	paths    []string
-	opened   chan struct{}
+	refuse int
+	// serviceFails refuses that many listings first.
+	serviceFails int
+	services     []map[string]any
+	drains       int
+	signed       [][]byte
+	paths        []string
+	opened       chan struct{}
 }
 
 func newFarEnd(t *testing.T, agent string) *farEnd {
@@ -125,6 +127,16 @@ func (f *farEnd) serveOut(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == linkInfoPath:
 		_ = json.NewEncoder(w).Encode(f.info)
 	case r.Method == http.MethodPut && r.URL.Path == linkServicePath:
+		f.mu.Lock()
+		fail := f.serviceFails > 0
+		if fail {
+			f.serviceFails--
+		}
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "not now", http.StatusServiceUnavailable)
+			return
+		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -438,5 +450,53 @@ func TestExecAgent(t *testing.T) {
 	}
 	if a, err := execAgent(settings{Agents: s.Agents[:1]}, ""); err != nil || a.Name != "one" {
 		t.Errorf("the only agent = %v, %v", a.Name, err)
+	}
+}
+
+// A listing the far end did not take is sent again, though the agent's
+// activity has not changed since.
+func TestListAgentRetries(t *testing.T) {
+	defer func(d time.Duration) { activityEvery = d }(activityEvery)
+	activityEvery = 20 * time.Millisecond
+	f := newFarEnd(t, "helper")
+	f.serviceFails = 2
+	link, err := f.dial(t)(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer link.Close()
+	client, _ := linkHTTP(link)
+	dir := t.TempDir()
+	svc, err := newAgentService(dir, newFixture(), dir, "helper", "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); listAgent(ctx, linkClient{http: client}, svc) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		f.mu.Lock()
+		n, left := len(f.services), f.serviceFails
+		f.mu.Unlock()
+		if n > 0 {
+			if left != 0 {
+				t.Fatalf("listed with %d refusals left", left)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a refused listing was never sent again")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Once taken, an unchanged listing is not sent again.
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.services) != 1 {
+		t.Errorf("listed %d times", len(f.services))
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -307,16 +308,7 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	}()
 	// The far end lists the agent with what it does, while it runs and
 	// once it sleeps.
-	go reportActivity(life, func() []*agentService { return []*agentService{svc} },
-		func(_ *agentService, write func()) bool { write(); return true },
-		func(string, *api.ServiceStatus) {},
-		func(_ string, metadata map[string]string) {
-			ctx, cancel := context.WithTimeout(life, 15*time.Second)
-			defer cancel()
-			if err := lc.setService(ctx, svc.cardDescription(), metadata); err != nil && life.Err() == nil {
-				log.Printf("link: the agent's listing was not updated: %v", err)
-			}
-		})
+	go listAgent(life, lc, svc)
 	log.Printf("executor: serving a2a://%s: %s agent in %s", hosted.Name, hosted.Runtime, hosted.Dir)
 
 	var inboxDone chan struct{}
@@ -396,6 +388,34 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	cancel()
 	<-drained
 	return runErr
+}
+
+// listAgent tells the far end the agent's description and activity
+// metadata when it starts and whenever they change, until ctx ends. A
+// listing the far end did not take is sent again at the next look, so it
+// never stays stale.
+func listAgent(ctx context.Context, lc linkClient, svc *agentService) {
+	tick := time.NewTicker(activityEvery)
+	defer tick.Stop()
+	var sent map[string]string
+	for {
+		if md := svc.activity().serviceMetadata(); sent == nil || !maps.Equal(sent, md) {
+			put, cancel := context.WithTimeout(ctx, 15*time.Second)
+			err := lc.setService(put, svc.cardDescription(), md)
+			cancel()
+			switch {
+			case err == nil:
+				sent = md
+			case ctx.Err() == nil:
+				log.Printf("link: the agent's listing was not updated: %v", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // execAuthorizer lets the executor's own calls to its agent (the trigger
