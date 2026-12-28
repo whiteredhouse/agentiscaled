@@ -19,6 +19,7 @@ func withHome(t *testing.T) string {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv(DataDirEnv, "")
+	t.Setenv(ContextEnv, "")
 	return home
 }
 

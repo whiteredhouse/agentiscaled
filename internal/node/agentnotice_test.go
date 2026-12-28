@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 func TestAgentCommandsNameTheCurrentNode(t *testing.T) {
 	def := withDefaultDataDir(t)
 	t.Setenv(nodestate.DataDirEnv, "")
+	t.Setenv(nodestate.ContextEnv, "")
 	dir := filepath.Join(filepath.Dir(def), "agentiscale-second")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -34,10 +36,15 @@ func TestAgentCommandsNameTheCurrentNode(t *testing.T) {
 		if strings.Count(out.String(), note) != 1 {
 			t.Errorf("agent %s does not say once which node it changes:\n%s", args[0], &out)
 		}
-		out.Reset()
-		_ = RunAgent(context.Background(), append(args, "-data-dir", dir), &out)
-		if strings.Contains(out.String(), "Node: ") {
-			t.Errorf("agent %s -data-dir says the node it was given:\n%s", args[0], &out)
+		for _, flag := range [][]string{{"-data-dir", dir}, {"-context", "second"}} {
+			out.Reset()
+			err := RunAgent(context.Background(), append(slices.Clone(args), flag...), &out)
+			if strings.Contains(out.String(), "Node: ") {
+				t.Errorf("agent %s %s says the node it was given:\n%s", args[0], flag[0], &out)
+			}
+			if err != nil && strings.Contains(err.Error(), "context") {
+				t.Errorf("agent %s %s does not find the node: %v", args[0], flag[0], err)
+			}
 		}
 	}
 }

@@ -60,9 +60,11 @@ agentiscale server, so one that is running keeps its node until you restart it
 as waiting for a task it sent, to a node that never sent it. A hosted agent's
 task cannot switch it.
 
-Commands that change the current node without `-data-dir` say so when it is not the
-default one: `up`, `down`, `reset` and `agent add`, `set`, `rename`, `remove`, `drain`
-and `undrain` print `Node: <dir> (the current node, context "<name>")`. If the
+Commands that change a node say which one it is when nothing named it and the
+current node is not the default one: `up`, `down`, `reset` and `agent add`, `set`,
+`rename`, `remove`, `drain` and `undrain` then print
+`Node: <dir> (the current node, context "<name>")`. A node named by a flag or an
+environment variable, as below, is not repeated. If the
 current node's directory no longer holds a node, such as a test node you
 deleted, a plain `agentiscaled up` refuses rather than set up a new node there,
 and commands that find no node say how to switch back with
