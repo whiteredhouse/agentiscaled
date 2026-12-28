@@ -98,7 +98,7 @@ func oldClientEntry(e mcpEntry) bool {
 const clientsAuto = "auto"
 
 // clientNames are the -clients values, in the order `up` connects them.
-var clientNames = []string{"claude-code", "claude-desktop", "codex"}
+var clientNames = []string{"claude", "claude-desktop", "codex"}
 
 // checkClients checks a -clients value before anything is enrolled.
 func checkClients(value string) error {
@@ -144,7 +144,7 @@ func selectClients(value string) []agentClient {
 	var clients []agentClient
 	for _, n := range names {
 		switch n {
-		case "claude-code":
+		case "claude":
 			clients = append(clients, newClaudeCode())
 		case "claude-desktop":
 			clients = append(clients, newClaudeDesktop())

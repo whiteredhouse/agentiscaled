@@ -118,8 +118,8 @@ count it as no node's and never remove it.
 
 Claude Code connects through the agentiscale plugin, which brings the
 agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`
-for the current node. `agentiscaled up` (client `claude-code`) and
-`agentiscaled client connect claude-code` install it for your user:
+for the current node. `agentiscaled up` (client `claude`) and
+`agentiscaled client connect claude` install it for your user:
 
 ```sh
 claude plugin marketplace add whiteredhouse/agent-plugins
@@ -128,7 +128,7 @@ claude plugin install agentiscale@whiteredhouse --scope user
 
 `client list` shows it as connected while the plugin is turned on for your user,
 installed from a marketplace or synced from your claude.ai account, and
-`client disconnect claude-code` uninstalls it (a synced one you remove on the
+`client disconnect claude` uninstalls it (a synced one you remove on the
 claude.ai plugins page). The plugin reaches the current node only, so connecting
 a node that is not current installs nothing: make it current with `agentiscale
 context use NAME` first. A later `up` brings a plugin from a marketplace up to
@@ -438,7 +438,7 @@ and hosted agents read them as below.
 
 `up` gives Claude Code the plugin when it connects Claude Code as an agent
 client ([Claude Code](#claude-code)); with `-clients none`, or a `-clients` list
-without `claude-code`, Claude Code gets a copy of the skill instead when `up`
+without `claude`, Claude Code gets a copy of the skill instead when `up`
 installs the skill. Where Claude Code has the plugin turned on for your user,
 installed with `claude plugin install` or synced from your claude.ai account,
 `up` neither offers nor installs a copy, and says so when a copy in

@@ -483,7 +483,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t)
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
 		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude-code"), exe, currentDataDir())
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
 		if got := claudeCalls(t, calls); !strings.Contains(got, "plugin marketplace add whiteredhouse/agent-plugins\nplugin install agentiscale@whiteredhouse --scope user\n") {
 			t.Errorf("claude calls:\n%s", got)
 		}
@@ -498,7 +498,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t)
 		claudeWithPlugins(t, "", "printf 'no network\\n' >&2; exit 1", "")
 		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude-code"), exe, currentDataDir())
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
 		if !strings.Contains(out.String(), "no network") || !strings.Contains(out.String(), "claude plugin install agentiscale@whiteredhouse --scope user") {
 			t.Errorf("did not say why, and how to connect by hand: %q", &out)
 		}
@@ -507,7 +507,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t)
 		claudeWithPlugins(t, "", ":", "")
 		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude-code"), exe, currentDataDir())
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
 		if !strings.Contains(out.String(), "does not show it after the install") {
 			t.Errorf("output %q", &out)
 		}
@@ -517,7 +517,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t)
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
 		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude-code"), exe, filepath.Join(t.TempDir(), "node two"))
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, filepath.Join(t.TempDir(), "node two"))
 		if got := claudeCalls(t, calls); strings.Contains(got, "install") {
 			t.Errorf("plugin installed for a node that is not current:\n%s", got)
 		}
@@ -529,7 +529,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t)
 		calls := claudeWithPlugins(t, installed, "", "")
 		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude-code"), exe, currentDataDir())
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
 		if got := claudeCalls(t, calls); strings.Contains(got, "install") || !strings.Contains(out.String(), `already connected to this node as "agentiscale@whiteredhouse"`) {
 			t.Errorf("calls:\n%s\noutput %q", got, &out)
 		}
@@ -538,7 +538,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t)
 		calls := claudeWithPlugins(t, installed, "", "")
 		var out bytes.Buffer
-		disconnectClients(ctx, &out, selectClients("claude-code"), currentDataDir())
+		disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
 		if got := claudeCalls(t, calls); !strings.Contains(got, "plugin uninstall agentiscale@whiteredhouse --scope user\n") {
 			t.Errorf("claude calls:\n%s", got)
 		}
@@ -553,7 +553,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		withSkillHome(t)
 		calls := claudeWithPlugins(t, `[{"id":"agentiscale@synced","version":"","scope":"user","enabled":true}]`, "", "")
 		var out bytes.Buffer
-		disconnectClients(ctx, &out, selectClients("claude-code"), currentDataDir())
+		disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
 		if got := claudeCalls(t, calls); strings.Contains(got, "uninstall") || !strings.Contains(out.String(), "claude.ai plugins page") {
 			t.Errorf("calls:\n%s\noutput %q", got, &out)
 		}
@@ -575,7 +575,7 @@ func TestClaudeCodeClient(t *testing.T) {
 	t.Run("not installed", func(t *testing.T) {
 		withSkillHome(t)
 		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude-code"), exe, currentDataDir())
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
 		if !strings.Contains(out.String(), "Claude Code: not installed") || !strings.Contains(out.String(), "claude plugin marketplace add whiteredhouse/agent-plugins") {
 			t.Errorf("output %q", &out)
 		}
@@ -608,7 +608,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("connecting brought no plugin", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude-code")
+		s := newSkillStep(ctx, "claude")
 		var out bytes.Buffer
 		if err := s.run(ctx, &out); err != nil {
 			t.Fatal(err)
@@ -654,7 +654,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("stopped", func(t *testing.T) {
 		withSkillHome(t)
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude-code")
+		s := newSkillStep(ctx, "claude")
 		stopped, cancel := context.WithCancel(ctx)
 		cancel()
 		if err := s.run(stopped, io.Discard); !errors.Is(err, context.Canceled) {
@@ -693,7 +693,7 @@ func TestClaudeCodeRefresh(t *testing.T) {
 			calls := claudeWithPlugins(t, tc.list, "", tc.update)
 			ReleaseVersion = tc.release
 			var out bytes.Buffer
-			connectClients(context.Background(), &out, nil, selectClients("claude-code"), "/usr/local/bin/agentiscale", currentDataDir())
+			connectClients(context.Background(), &out, nil, selectClients("claude"), "/usr/local/bin/agentiscale", currentDataDir())
 			got := claudeCalls(t, calls)
 			if tc.wantCalls == "" && strings.Contains(got, "update") || !strings.Contains(got, tc.wantCalls) {
 				t.Errorf("claude calls:\n%s\nwant %q", got, tc.wantCalls)
