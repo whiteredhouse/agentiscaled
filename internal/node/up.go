@@ -434,7 +434,7 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 	var skill *skillStep
 	noSkill := saved.NoSkill
 	if opts.skill {
-		skill = newSkillStep(ctx, *clients)
+		skill = newSkillStep(ctx, *clients, c.dataDir)
 		switch {
 		case set["skill"]:
 			// -skill=false is for this run only; -skill also
@@ -850,6 +850,9 @@ func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, 
 		var in *bufio.Reader
 		if ask != nil {
 			in = ask.in
+		}
+		if skill != nil {
+			skill.expect(ctx, clients, c.dataDir)
 		}
 		connectClients(ctx, out, in, selectClients(clients), exe, c.dataDir)
 	}

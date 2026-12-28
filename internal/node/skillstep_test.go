@@ -640,7 +640,7 @@ func (c *stubClient) entries(context.Context) (map[string]mcpEntry, error) {
 	return map[string]mcpEntry{"agentiscale": c.entry}, nil
 }
 func (c *stubClient) add(context.Context, string, mcpEntry) (string, error) { return "added", nil }
-func (c *stubClient) remove(ctx context.Context, _ string) (string, error) {
+func (c *stubClient) remove(ctx context.Context, _ string, _ mcpEntry) (string, error) {
 	c.removed++
 	if c.onRemove != nil {
 		c.onRemove()
@@ -660,7 +660,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("connected with the plugin", func(t *testing.T) {
 		claudeDir, codexDir := withSkillHome(t, "codex")
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, clientsAuto)
+		s := newSkillStep(ctx, clientsAuto, currentDataDir())
 		if got := s.missing(); !slices.Equal(got, []string{"Codex"}) {
 			t.Errorf("missing %v; connecting Claude Code brings the skill", got)
 		}
@@ -678,7 +678,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("connecting brought no plugin", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude")
+		s := newSkillStep(ctx, "claude", currentDataDir())
 		var out bytes.Buffer
 		if err := s.run(ctx, &out); err != nil {
 			t.Fatal(err)
@@ -693,7 +693,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 			// nothing installs the plugin.
 			claudeDir, _ := withSkillHome(t)
 			calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-			s := newSkillStep(ctx, clients)
+			s := newSkillStep(ctx, clients, currentDataDir())
 			if got := s.missing(); !slices.Equal(got, []string{"Claude Code"}) {
 				t.Errorf("missing %v, want Claude Code", got)
 			}
@@ -711,7 +711,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 		// copy.
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, installed, "", "")
-		s := newSkillStep(ctx, "none")
+		s := newSkillStep(ctx, "none", currentDataDir())
 		claudeWithPlugins(t, "[]", "", "")
 		s.install = true
 		if err := s.run(ctx, io.Discard); err != nil {
@@ -724,7 +724,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("stopped", func(t *testing.T) {
 		withSkillHome(t)
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude")
+		s := newSkillStep(ctx, "claude", currentDataDir())
 		stopped, cancel := context.WithCancel(ctx)
 		cancel()
 		if err := s.run(stopped, io.Discard); !errors.Is(err, context.Canceled) {

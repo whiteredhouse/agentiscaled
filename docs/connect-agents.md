@@ -170,6 +170,29 @@ agent tools `get_agent_card`, `send_task`, `get_task` and `cancel_task`) then ap
 
 ## Codex CLI
 
+Codex connects to the current node through the agentiscale plugin, which brings
+the agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`.
+`agentiscaled up` (client `codex`) and `agentiscaled client connect codex`
+install it, as these commands do:
+
+```sh
+codex plugin marketplace add whiteredhouse/agent-plugins
+codex plugin marketplace upgrade whiteredhouse   # if Codex had it already
+codex plugin add agentiscale@whiteredhouse
+```
+
+A later `up` brings the plugin up to its own version once the marketplace has
+it, and `client disconnect codex` uninstalls it. A plugin from another
+marketplace that connects the node is yours: `client disconnect codex` leaves it,
+since it can bring more than this server, and prints how to turn off the one.
+
+The plugin starts `agentiscale` by name and reaches the current node only. Where
+that does not do, `up` and `client connect` add a server to Codex's
+configuration instead, with the absolute path of `agentiscale` and, for a node
+that is not current, its directory: when `agentiscale` is not on your `PATH`, when
+Codex has no plugins yet (an older version), or when the install fails, which
+they then say. By hand:
+
 ```sh
 codex mcp add agentiscale -- /absolute/path/to/agentiscale mcp
 ```
@@ -182,7 +205,17 @@ command = "/absolute/path/to/agentiscale"
 args = ["mcp"]
 ```
 
-`codex mcp list` shows the server; `/mcp` inside a session lists its tools.
+`codex mcp list` shows the server, the plugin's too; `/mcp` inside a session
+lists its tools.
+
+A server named `agentiscale` that Codex already has, such as one an earlier `up`
+added, stays, and Codex starts it in place of the plugin's. If it serves another
+node, `up` prints how to add this one under another name. The same goes for a
+server that another Codex plugin brings. To change to the
+plugin, also after an install that failed, run `agentiscaled client disconnect codex`, then
+`agentiscaled client connect codex`. If an earlier `up` also put a copy of the skill in
+`~/.agents/skills`, Codex then loads the skill twice: remove the copy unless
+another agent reads it.
 
 ## Clients that speak Streamable HTTP
 
@@ -405,8 +438,8 @@ claude plugin marketplace add whiteredhouse/agent-plugins
 claude plugin install agentiscale@whiteredhouse
 ```
 
-In the GitHub Copilot CLI, the same with `copilot plugin` in place of
-`claude plugin`. In VS Code, with `chat.plugins.enabled` on, run **Chat: Open
+For Codex, see [Codex CLI](#codex-cli). In the GitHub Copilot CLI, the same with
+`copilot plugin` in place of `claude plugin`. In VS Code, with `chat.plugins.enabled` on, run **Chat: Open
 Customizations**, select **Browse**, then **Configure Marketplaces** in the
 source menu, and add `whiteredhouse/agent-plugins`; then pick agentiscale from
 that marketplace under **Browse** and select **Install**. Where **Browse** is
@@ -444,10 +477,16 @@ and hosted agents read them as below.
 `up` gives Claude Code the plugin when it connects Claude Code as an agent
 client ([Claude Code](#claude-code)); with `-clients none`, or a `-clients` list
 without `claude`, Claude Code gets a copy of the skill instead when `up`
-installs the skill. Where Claude Code has the plugin turned on for your user,
+installs the skill. Codex gets the plugin the same way, unless it is
+connected through a server of its own ([Codex CLI](#codex-cli)).
+Where Claude Code has the plugin turned on for your user,
 installed with `claude plugin install` or synced from your claude.ai account,
-`up` neither offers nor installs a copy, and says so when a copy in
-`~/.claude/skills` makes Claude Code load the skill twice. It keeps a copy it installed current until
+or Codex starts the plugin's server, `up` neither offers nor installs a copy for
+it, and says so when a copy in `~/.claude/skills` or `~/.agents/skills` makes it
+load the skill twice. When Codex starts another server named `agentiscale` in
+place of the plugin's, `up` offers a copy although the plugin may still bring
+the skill: Codex can then load it twice, which does less harm than not having
+it. `up` keeps a copy it installed current until
 you remove it. A hosted Claude Code agent that runs with your configuration
 loads your plugins too; [Agents call other agents](#agents-call-other-agents)
 says what its run may do with your agentiscale MCP server.
