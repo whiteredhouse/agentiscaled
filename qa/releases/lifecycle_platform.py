@@ -240,15 +240,41 @@ class LinuxSupervisor:
                 raise RuntimeError("systemd process remains alive after removal")
             time.sleep(0.1)
 
+    def unit_state(self):
+        values = {}
+        for line in self.ctl("show", self.name, "--property=MainPID,ActiveState,LoadState,UnitFileState,FragmentPath",
+                             check=False).splitlines():
+            key, value = line.split("=", 1)
+            if key in values:
+                raise ValueError("duplicate systemd property")
+            values[key] = value
+        return values
+
+    @staticmethod
+    def unloaded(values):
+        return (values.get("MainPID") == "0" and values.get("ActiveState") == "inactive" and
+                values.get("LoadState") == "not-found" and values.get("FragmentPath") == "")
+
+    def assert_disabled(self):
+        # All that may still lead systemd to the unit is the runtime link that
+        # prepare() made, which is not the product's to remove. An enabled
+        # unit, or one that has a link of its own left, reads otherwise.
+        values, link = self.unit_state(), self.runtime_link()
+        by_fixture = {"MainPID": "0", "ActiveState": "inactive", "LoadState": "loaded",
+                      "UnitFileState": "linked-runtime", "FragmentPath": str(link)}
+        if not (self.unloaded(values) or values == by_fixture and link.is_symlink() and link.resolve() == self.path):
+            raise ValueError("release down left its systemd unit enabled, linked or active")
+
     def assert_removed(self, previous, output=""):
         self.wait_stopped(previous)
         if os.path.lexists(self.path):
-            # The user manager has this unit only through the fixture's link.
-            # Since 0.34.0, down removes the link, keeps the file that it was
-            # to, and names that file. Anything else left there is a failure;
-            # the native state below still has to show the unit as gone.
+            # Enabling this linked unit makes systemd link it again, from the
+            # user's own configuration. Since 0.34.0, down removes that link,
+            # keeps the file that it was to, and names the file.
             if self.path.is_symlink() or str(self.path) not in kept_unit_files(output):
                 raise ValueError("release down left its generated systemd unit installed")
+            # Before any cleanup here can hide it: the product's links are gone.
+            self.assert_disabled()
             self.path.unlink()
         runtime_link = self.runtime_link()
         if os.path.lexists(runtime_link):
@@ -259,15 +285,7 @@ class LinuxSupervisor:
                 raise ValueError("systemd runtime discovery link no longer belongs to this fixture")
             runtime_link.unlink()
             self.ctl("daemon-reload")
-        values = {}
-        for line in self.ctl("show", self.name,
-                             "--property=MainPID,ActiveState,LoadState,FragmentPath", check=False).splitlines():
-            key, value = line.split("=", 1)
-            if key in values:
-                raise ValueError("duplicate systemd property")
-            values[key] = value
-        if (values.get("MainPID") != "0" or values.get("ActiveState") != "inactive" or
-                values.get("LoadState") != "not-found" or values.get("FragmentPath") != ""):
+        if not self.unloaded(self.unit_state()):
             raise ValueError("systemd unit remains loaded or active after release down")
         # Every removal proof passed. A later finally cleanup must not try to
         # stop/disable this now absent unit; prepare restores ownership on up.

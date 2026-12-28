@@ -16,9 +16,10 @@ and stopped status, actual service removal and identity-preserving resumption.
 The original key/credential and saved options must survive, with exactly one
 sign-in enrollment across the primary lifecycle. `up` may add only what an older
 release did not record: the `-clients` choice and the name of its service. On Linux
-the user manager reads the isolated unit through a link that the suite makes, so
-since v0.34.0 `down` removes the link and names the file it was to; the suite
-accepts that file only when `down` names it and systemd no longer has the unit.
+the user manager reads the isolated unit through links. Since v0.34.0 `down` removes
+the ones that `up` had systemd make and names the file they were to; the suite
+accepts that file only when `down` names it and systemd has the unit disabled, by
+nothing but the suite's own runtime link.
 These checks run on all four native targets.
 
 The same case reuses those verified downloads, upgraded installation and companion
