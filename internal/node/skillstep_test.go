@@ -480,7 +480,7 @@ func TestClaudeCodeClient(t *testing.T) {
 	const exe = "/usr/local/bin/agentiscale"
 	ctx := context.Background()
 	t.Run("connect installs the plugin", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
 		var out bytes.Buffer
 		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
@@ -495,7 +495,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	t.Run("install fails", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		claudeWithPlugins(t, "", "printf 'no network\\n' >&2; exit 1", "")
 		var out bytes.Buffer
 		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
@@ -504,7 +504,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	t.Run("installed but not listed", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		claudeWithPlugins(t, "", ":", "")
 		var out bytes.Buffer
 		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
@@ -514,7 +514,7 @@ func TestClaudeCodeClient(t *testing.T) {
 	})
 	t.Run("node that is not current", func(t *testing.T) {
 		// The plugin's server reaches the current node only.
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
 		var out bytes.Buffer
 		connectClients(ctx, &out, nil, selectClients("claude"), exe, filepath.Join(t.TempDir(), "node two"))
@@ -526,7 +526,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	t.Run("already connected", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		calls := claudeWithPlugins(t, installed, "", "")
 		var out bytes.Buffer
 		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
@@ -535,7 +535,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	t.Run("disconnect uninstalls", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		calls := claudeWithPlugins(t, installed, "", "")
 		var out bytes.Buffer
 		disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
@@ -550,7 +550,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	t.Run("synced plugin left to claude.ai", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		calls := claudeWithPlugins(t, `[{"id":"agentiscale@synced","version":"","scope":"user","enabled":true}]`, "", "")
 		var out bytes.Buffer
 		disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
@@ -559,28 +559,92 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	t.Run("turned off", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		claudeWithPlugins(t, `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"user","enabled":false}]`, "", "")
 		if got := clientState(ctx, newClaudeCode(), currentDataDir()); got != `connected as "agentiscale@whiteredhouse", but turned off` {
 			t.Errorf("client list: %s", got)
 		}
 	})
 	t.Run("project scope does not count", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		claudeWithPlugins(t, `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"project","enabled":true}]`, "", "")
 		if got := clientState(ctx, newClaudeCode(), currentDataDir()); got != "not connected" {
 			t.Errorf("client list: %s", got)
 		}
 	})
 	t.Run("not installed", func(t *testing.T) {
-		withSkillHome(t)
+		withSkillHome(t, "agentiscale")
 		var out bytes.Buffer
 		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
 		if !strings.Contains(out.String(), "Claude Code: not installed") || !strings.Contains(out.String(), "claude plugin marketplace add whiteredhouse/agent-plugins") {
 			t.Errorf("output %q", &out)
 		}
 	})
+	t.Run("agentiscale not on PATH", func(t *testing.T) {
+		// The plugin's server starts agentiscale by name.
+		withSkillHome(t)
+		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
+		var out bytes.Buffer
+		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
+		if got := claudeCalls(t, calls); strings.Contains(got, "install") || !strings.Contains(out.String(), "starts agentiscale from PATH") {
+			t.Errorf("calls:\n%s\noutput %q", got, &out)
+		}
+		claudeWithPlugins(t, installed, "", "")
+		if got := clientState(ctx, newClaudeCode(), currentDataDir()); !strings.Contains(got, "agentiscale is not on PATH") {
+			t.Errorf("client list: %s", got)
+		}
+	})
+	t.Run("manual steps for a node that is not current", func(t *testing.T) {
+		withSkillHome(t, "agentiscale")
+		dir := filepath.Join(t.TempDir(), "node2")
+		step := newClaudeCode().step("", mcpEntryFor(exe, dir))
+		if !strings.Contains(step, "-data-dir "+dir+" -use\n") || !strings.Contains(step, "claude plugin install") {
+			t.Errorf("steps do not make the node current first:\n%s", step)
+		}
+		if step := newClaudeCode().step("", mcpEntryFor(exe, currentDataDir())); strings.Contains(step, "-use") || strings.Contains(step, "context use") {
+			t.Errorf("steps for the current node:\n%s", step)
+		}
+	})
+	t.Run("disconnect stopped", func(t *testing.T) {
+		// Ctrl-C while one client is disconnected leaves the next as it is.
+		withSkillHome(t, "agentiscale")
+		stopped, cancel := context.WithCancel(ctx)
+		defer cancel()
+		e := mcpEntryFor(exe, currentDataDir())
+		first := &stubClient{entry: e, onRemove: cancel}
+		next := &stubClient{entry: e}
+		var out bytes.Buffer
+		disconnectClients(stopped, &out, []agentClient{first, next}, currentDataDir())
+		if first.removed != 1 || next.removed != 0 || strings.Contains(out.String(), "yourself") {
+			t.Errorf("removed %d then %d; output %q", first.removed, next.removed, &out)
+		}
+	})
 }
+
+// stubClient is an agent client that has one server, entry.
+type stubClient struct {
+	entry    mcpEntry
+	removed  int
+	onRemove func()
+}
+
+func (c *stubClient) name() string    { return "Stub" }
+func (c *stubClient) installed() bool { return true }
+func (c *stubClient) entries(context.Context) (map[string]mcpEntry, error) {
+	return map[string]mcpEntry{"agentiscale": c.entry}, nil
+}
+func (c *stubClient) add(context.Context, string, mcpEntry) (string, error) { return "added", nil }
+func (c *stubClient) remove(ctx context.Context, _ string) (string, error) {
+	c.removed++
+	if c.onRemove != nil {
+		c.onRemove()
+	}
+	return "", ctx.Err()
+}
+func (c *stubClient) replace(context.Context, string, mcpEntry, mcpEntry) (string, error) {
+	return "", errors.New("no")
+}
+func (c *stubClient) step(string, mcpEntry) string { return "" }
 
 // The skill step leaves Claude Code to its client when up connects it, and
 // installs a copy when it does not, or when connecting brought no plugin.
@@ -689,7 +753,7 @@ func TestClaudeCodeRefresh(t *testing.T) {
 		{"synced", "0.34.0", "agentiscale@synced", plugin("agentiscale@synced", "0.33.0"), "", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			withSkillHome(t)
+			withSkillHome(t, "agentiscale")
 			calls := claudeWithPlugins(t, tc.list, "", tc.update)
 			ReleaseVersion = tc.release
 			var out bytes.Buffer

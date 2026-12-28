@@ -119,7 +119,9 @@ count it as no node's and never remove it.
 Claude Code connects through the agentiscale plugin, which brings the
 agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`
 for the current node. `agentiscaled up` (client `claude`) and
-`agentiscaled client connect claude` install it for your user:
+`agentiscaled client connect claude` install it for your user. The server
+starts `agentiscale` by name, so it has to be on your `PATH`; connecting refuses
+when it is not, and `client list` says so:
 
 ```sh
 claude plugin marketplace add whiteredhouse/agent-plugins

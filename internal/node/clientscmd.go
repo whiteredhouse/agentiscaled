@@ -103,6 +103,10 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 			names = systemClients()
 		}
 		disconnectClients(ctx, out, selectClients(strings.Join(names, ",")), dir)
+		if err := ctx.Err(); err != nil {
+			// Stopped, as with Ctrl-C: the choice is not recorded.
+			return err
+		}
 	}
 	s.Clients = withClients(s.Clients, names, cmd == "connect")
 	return saveSettings(dir, s)
@@ -180,6 +184,11 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	case have[found].Disabled:
 		return fmt.Sprintf("connected as %q, but turned off", found)
 	default:
+		if c, ok := c.(interface{ caveat() string }); ok {
+			if caveat := c.caveat(); caveat != "" {
+				return fmt.Sprintf("connected as %q, %s", found, caveat)
+			}
+		}
 		return fmt.Sprintf("connected as %q", found)
 	}
 }
@@ -192,6 +201,9 @@ func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient
 		return
 	}
 	for _, c := range clients {
+		if ctx.Err() != nil {
+			return
+		}
 		if !c.installed() {
 			fmt.Fprintf(out, "  %s: not installed.\n", c.name())
 			continue
@@ -214,6 +226,11 @@ func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient
 		slices.Sort(found)
 		for _, n := range found {
 			did, err := c.remove(ctx, n)
+			if ctx.Err() != nil {
+				// Stopped, as with Ctrl-C.
+				fmt.Fprintln(out)
+				return
+			}
 			if err != nil {
 				fmt.Fprintf(out, "  %s: %v. Remove %q from its configuration yourself.\n", c.name(), err, n)
 				continue

@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // claudeCode is Claude Code as an agent client. It connects through the
@@ -61,6 +64,9 @@ func (c *claudeCode) add(ctx context.Context, _ string, e mcpEntry) (string, err
 	if !follows(e) {
 		return "", errors.New("the agentiscale plugin reaches the current node only, and this node is not current")
 	}
+	if err := clientOnPath(e); err != nil {
+		return "", err
+	}
 	if err := installClaudePlugin(ctx, c.command); err != nil {
 		return "", err
 	}
@@ -85,8 +91,46 @@ func (c *claudeCode) replace(context.Context, string, mcpEntry, mcpEntry) (strin
 	return "", errors.New("the agentiscale plugin has no command to change")
 }
 
-func (c *claudeCode) step(string, mcpEntry) string {
-	return fmt.Sprintf("    claude plugin marketplace add %s\n    claude plugin install %s --scope user\n", pluginMarketplaceRepo, agentiscalePluginID)
+// step is how to install the plugin by hand. Its server reaches the
+// current node, so for another node it first makes that node current.
+func (c *claudeCode) step(_ string, e mcpEntry) string {
+	var first string
+	if !follows(e) {
+		dir := ""
+		if i := slices.Index(e.Args, "-data-dir"); i >= 0 && i+1 < len(e.Args) {
+			dir = e.Args[i+1]
+		}
+		name := ""
+		if cs, err := nodestate.LoadClientSettings(); err == nil && dir != "" {
+			name = cs.NameOf(dir)
+		}
+		switch {
+		case name != "":
+			first = "    agentiscale context use " + shellQuote(name) + "\n"
+		case dir != "":
+			first = "    " + upCommand(dir) + " -use\n"
+		}
+	}
+	return first + fmt.Sprintf("    claude plugin marketplace add %s\n    claude plugin install %s --scope user\n", pluginMarketplaceRepo, agentiscalePluginID)
+}
+
+// clientOnPath checks that Claude Code can start the plugin's server,
+// which runs agentiscale by name, from PATH, while up and client connect
+// find it next to agentiscaled as well (e's command).
+func clientOnPath(e mcpEntry) error {
+	if _, err := exec.LookPath(clientCommand); err != nil {
+		return fmt.Errorf("the agentiscale plugin starts %s from PATH, and PATH has none: add %s to PATH, then connect again", clientCommand, filepath.Dir(e.Command))
+	}
+	return nil
+}
+
+// caveat says what keeps the plugin's server from starting although the
+// plugin is there, or "".
+func (c *claudeCode) caveat() string {
+	if _, err := exec.LookPath(clientCommand); err != nil {
+		return fmt.Sprintf("but %s is not on PATH, so Claude Code cannot start the plugin's server", clientCommand)
+	}
+	return ""
 }
 
 // refresh brings the plugin with the id name up to this agentiscaled's
