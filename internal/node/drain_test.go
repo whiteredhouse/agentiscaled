@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -610,8 +611,11 @@ func TestDrainRestartAdvice(t *testing.T) {
 	foreground := func(got string) bool {
 		return strings.Contains(got, "stop the 'agentiscaled run -data-dir") && !strings.Contains(got, "background service")
 	}
+	found := func(svc service) func(context.Context, string) (service, error) {
+		return func(context.Context, string) (service, error) { return svc, nil }
+	}
 	running := &adviceService{installedNow: true, runningNow: true}
-	if got := restartAdvice(context.Background(), dir, settings{}, running); got != "restart its background service (test service)" {
+	if got := restartAdvice(context.Background(), dir, settings{}, found(running)); got != "restart its background service (test service)" {
 		t.Fatalf("running service: %q", got)
 	}
 	for name, c := range map[string]struct {
@@ -624,9 +628,13 @@ func TestDrainRestartAdvice(t *testing.T) {
 		// Stopped, while the node runs in the foreground instead.
 		"service stopped": {settings{}, &adviceService{installedNow: true}},
 	} {
-		if got := restartAdvice(context.Background(), dir, c.st, c.svc); !foreground(got) {
+		if got := restartAdvice(context.Background(), dir, c.st, found(c.svc)); !foreground(got) {
 			t.Errorf("%s: %q", name, got)
 		}
+	}
+	silent := func(context.Context, string) (service, error) { return nil, errors.New("no answer") }
+	if got := restartAdvice(context.Background(), dir, settings{}, silent); !strings.Contains(got, "its background service if that runs it, else stop the 'agentiscaled run") {
+		t.Errorf("silent service manager: %q", got)
 	}
 	// A service manager that is slow to answer does not outlast the
 	// caller's deadline; the advice then names both ways.
@@ -634,7 +642,7 @@ func TestDrainRestartAdvice(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	slow := &adviceService{installedNow: true, runningNow: true, slow: time.Second}
-	got := restartAdvice(ctx, dir, settings{}, slow)
+	got := restartAdvice(ctx, dir, settings{}, found(slow))
 	if took := time.Since(start); took > 300*time.Millisecond || !strings.Contains(got, "test service) if that runs it, else stop the 'agentiscaled run") {
 		t.Fatalf("slow service manager: %q after %s", got, took)
 	}
@@ -683,15 +691,15 @@ type adviceService struct {
 
 func (s *adviceService) name() string    { return "test service" }
 func (s *adviceService) installed() bool { return s.installedNow }
-func (s *adviceService) state(ctx context.Context) (string, bool) {
+func (s *adviceService) state(ctx context.Context) (string, bool, error) {
 	select {
 	case <-time.After(s.slow):
 	case <-ctx.Done():
 		// The service manager's process is cancelled with ctx.
 		s.cancelled.Store(true)
-		return "", false
+		return "", false, ctx.Err()
 	}
-	return "", s.runningNow
+	return "", s.runningNow, nil
 }
 
 // A user who may not use the node's socket is told so at once, with the

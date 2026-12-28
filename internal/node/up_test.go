@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -296,7 +298,8 @@ func TestSystemdService(t *testing.T) {
 		if name == "loginctl" {
 			return []byte("no\n"), nil
 		}
-		return nil, nil
+		out, _ := findingUnits(filepath.Join(home, ".config", "systemd", "user"), args[1:], func(string) string { return "inactive" }, nil, nil, nil)
+		return out, nil
 	}
 	defer func() { commandRunner = old }()
 
@@ -316,6 +319,8 @@ func TestSystemdService(t *testing.T) {
 			t.Errorf("unit lacks %q:\n%s", want, unit)
 		}
 	}
+	// What systemd read is looked at before the unit is started.
+	ran = slices.DeleteFunc(ran, func(c string) bool { return strings.Contains(c, " show ") || strings.Contains(c, " get-property ") })
 	if want := []string{"systemctl --user daemon-reload", "systemctl --user enable " + svc.unit, "systemctl --user restart " + svc.unit}; strings.Join(ran, "\n") != strings.Join(want, "\n") {
 		t.Errorf("ran %q, want %q", ran, want)
 	}
@@ -332,7 +337,7 @@ func TestSystemdService(t *testing.T) {
 	if ran[0] != "systemctl --user disable --now "+svc.unit {
 		t.Errorf("remove ran %q", ran)
 	}
-	if state, running := svc.state(context.Background()); state != "not installed" || running {
+	if state, running, _ := svc.state(context.Background()); state != "not installed" || running {
 		t.Errorf("state = %q, %v", state, running)
 	}
 }
@@ -452,8 +457,14 @@ func TestServiceStateSaysWhetherItRuns(t *testing.T) {
 		{systemd, "failed\n", "installed, failed", false},
 	} {
 		commandRunner = func(context.Context, string, ...string) ([]byte, error) { return []byte(c.out), nil }
-		if desc, running := c.svc.state(context.Background()); desc != c.desc || running != c.running {
-			t.Errorf("%s with %q: %q, %v; want %q, %v", c.svc.name(), c.out, desc, running, c.desc, c.running)
+		if desc, running, err := c.svc.state(context.Background()); desc != c.desc || running != c.running || err != nil {
+			t.Errorf("%s with %q: %q, %v, %v; want %q, %v", c.svc.name(), c.out, desc, running, err, c.desc, c.running)
+		}
+		commandRunner = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("Connection refused"), errors.New("exit status 1")
+		}
+		if desc, running, err := c.svc.state(context.Background()); err == nil {
+			t.Errorf("%s without an answer: %q, %v", c.svc.name(), desc, running)
 		}
 	}
 }

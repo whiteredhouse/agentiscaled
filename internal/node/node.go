@@ -100,11 +100,7 @@ var ReleaseVersion = "dev"
 func RunForeground(ctx context.Context) error {
 	var c config
 	fs := flag.CommandLine
-	nodeFlags(fs, &c)
-	agent := agentFlags(fs)
-	fs.StringVar(&c.controlPlane, "control-plane", "", "https URL of the network's mesh (agentmesh-one)")
-	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
-	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
+	agent := foregroundFlags(fs, &c)
 	flag.Parse()
 	if err := cli.ResolveFlags(fs); err != nil {
 		return err
@@ -121,6 +117,16 @@ func RunForeground(ctx context.Context) error {
 		c.control = defaultControl
 	}
 	return run(ctx, c)
+}
+
+// foregroundFlags registers the flags of a node run without a command.
+func foregroundFlags(fs *flag.FlagSet, c *config) (agent func() (*agentConfig, error)) {
+	nodeFlags(fs, c)
+	agent = agentFlags(fs)
+	fs.StringVar(&c.controlPlane, "control-plane", "", "https URL of the network's mesh (agentmesh-one)")
+	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
+	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
+	return agent
 }
 
 // nodeFlags registers the flags that configure a running node, shared by the

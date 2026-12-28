@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,6 +58,14 @@ func TestMain(m *testing.M) {
 	clientExecutable = func() (string, error) {
 		exe, err := os.Executable()
 		return filepath.Join(filepath.Dir(exe), clientCommand), err
+	}
+	// and no service manager, whatever this machine has.
+	systemdBooted = func() bool { return false }
+	commandRunner = func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		if name == "launchctl" {
+			return []byte("Could not find service"), errors.New("exit status 113")
+		}
+		return nil, errors.New("no service manager in tests")
 	}
 	// A tool that an agent stub starts (TestCancelledRunStopsItsTools).
 	if pidFile := os.Getenv("AGENTISCALED_TEST_TOOL"); pidFile != "" {

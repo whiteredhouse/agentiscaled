@@ -58,14 +58,21 @@ func RunReset(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 
-	svc := newService(dir)
-	if svc != nil && svc.installed() {
+	svc, err := newService(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if svc != nil {
 		// Removed, not only stopped: a service left installed would start
 		// a node with no identity at the next login.
+		installed := svc.installed()
 		if err := svc.remove(); err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "Stopped and removed %s.\n", svc.name())
+		if installed {
+			fmt.Fprintf(out, "Stopped and removed %s.\n", svc.name())
+		}
+		printServiceNotes(out, svc)
 	}
 	aside, err := moveIdentityAside(dir)
 	if err != nil {
@@ -101,6 +108,27 @@ func rejoinSteps(dir string, savedSettings bool) string {
 	return fmt.Sprintf("Its settings and agent clients are unchanged. To join your network as a new node, run:\n  %[1]s\nor, on a machine where nobody can sign in:\n  %[1]s -join-code-path <file>\n", up)
 }
 
+// storeHeld says whether opening a node's store failed since a node that
+// runs from its data directory holds it.
+func storeHeld(err error) bool { return err != nil && strings.Contains(err.Error(), "file lock") }
+
+// nodeRuns says whether a node runs from dataDir, however it was started. One
+// that is stopping has the 5 seconds that the store waits for its lock. It
+// fails when the store does not tell.
+func nodeRuns(dataDir string) (bool, error) {
+	if !exists(filepath.Join(dataDir, meshnode.StoreFile)) {
+		return false, nil
+	}
+	store, err := meshnode.NewStore(dataDir)
+	switch {
+	case storeHeld(err):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("cannot tell whether the node in %s runs: open store: %w", dataDir, err)
+	}
+	return false, store.Close()
+}
+
 // moveIdentityAside renames the node's store, which holds only its key and
 // its enrollment (credential, trusted keys, routers, mesh URL), so that the
 // node enrolls anew, and returns where it went. Nothing else in the data
@@ -111,7 +139,7 @@ func moveIdentityAside(dataDir string) (string, error) {
 		return "", nil
 	}
 	store, err := meshnode.NewStore(dataDir)
-	if err != nil && strings.Contains(err.Error(), "file lock") {
+	if storeHeld(err) {
 		return "", fmt.Errorf("another agentiscaled is using %s; stop it first", dataDir)
 	} else if err != nil {
 		return "", fmt.Errorf("open store: %w", err)

@@ -169,10 +169,7 @@ func networkFromMeshURL(meshURL string) string {
 // the network halts the node.
 func RunSaved(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
-	idleExit := fs.Duration("idle-exit", 0, "Stop once no agent has run a task, and no trigger event has been held, for this long; 0 never stops for that")
-	relayOnly := fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
-	exitOnHalt := fs.Bool("exit-on-halt", false, "Exit with an error when the network removes the node or refuses its credential, instead of waiting for a reset")
+	dataDir, idleExit, relayOnly, exitOnHalt := runFlags(fs)
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
@@ -191,6 +188,14 @@ func RunSaved(ctx context.Context, args []string) error {
 	c := s.config(*dataDir)
 	c.idleExit, c.relayOnly, c.haltExits = *idleExit, *relayOnly, *exitOnHalt
 	return run(ctx, c)
+}
+
+func runFlags(fs *flag.FlagSet) (dataDir *string, idleExit *time.Duration, relayOnly, exitOnHalt *bool) {
+	dataDir = nodestate.DataDirFlags(fs, "Data directory of the node")
+	idleExit = fs.Duration("idle-exit", 0, "Stop once no agent has run a task, and no trigger event has been held, for this long; 0 never stops for that")
+	relayOnly = fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
+	exitOnHalt = fs.Bool("exit-on-halt", false, "Exit with an error when the network removes the node or refuses its credential, instead of waiting for a reset")
+	return dataDir, idleExit, relayOnly, exitOnHalt
 }
 
 // saveAgentUIDs gives each of the saved agents that has no ID in the
@@ -391,7 +396,15 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	// with a background service installed, joins as before, after the
 	// wizard, once its service is stopped.
 	var joined *joinedNode
-	if svc := newService(c.dataDir); (svc == nil || !svc.installed()) && !hasIdentity(c.dataDir) {
+	svc, err := newService(ctx, c.dataDir)
+	if err != nil {
+		if !*noService {
+			return err
+		}
+		// The owner runs the node; it does not start while a service does.
+		fmt.Fprintf(out, "Note: %v\n", err)
+	}
+	if (svc == nil || !svc.installed()) && !hasIdentity(c.dataDir) {
 		j, err := ensureJoined(ctx, &c, auth, out)
 		if err != nil {
 			return err
@@ -480,7 +493,11 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		Foreground:     *noService,
 		NoSkill:        noSkill,
 	}
-	by := &withUp{serviceChange: serviceChange{dataDir: c.dataDir, out: out, svc: newService(c.dataDir)}, ctx: ctx, foreground: *noService, haveSaved: haveSaved}
+	// Asked again, since the questions may have taken a while.
+	if svc, err = newService(ctx, c.dataDir); err != nil && !*noService {
+		return err
+	}
+	by := &withUp{serviceChange: serviceChange{dataDir: c.dataDir, out: out, svc: svc}, ctx: ctx, foreground: *noService, haveSaved: haveSaved}
 	// The node joins once its service, which holds its store, is stopped.
 	by.join = func() (joinedNode, error) {
 		if joined != nil {
@@ -495,13 +512,14 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	change := settingsChange{dataDir: c.dataDir, before: saved, restore: restore, after: after,
 		warn: func(format string, args ...any) { fmt.Fprintf(out, format+"\n", args...) }}
 	if err := change.apply(by); err != nil {
+		// One that waits for the node's store has it once the service stops.
+		printServiceNotes(out, svc)
 		return err
 	}
 	// The change is made: what fails from here on, such as Ctrl-C while
 	// connecting a client, leaves the node as it is.
-	svc := by.svc
 	if *noService || svc == nil {
-		if svc == nil {
+		if !*noService {
 			fmt.Fprintln(out, "No background service on this system; run the node yourself:")
 		} else {
 			fmt.Fprintln(out, "Run the node with:")
@@ -517,6 +535,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 	if hint := svc.hint(); hint != "" {
 		fmt.Fprintln(out, hint)
 	}
+	printServiceNotes(out, svc)
 	if err := waitReady(ctx, c.dataDir, 30*time.Second); err != nil {
 		fmt.Fprintf(out, "The node has not connected to the mesh yet (%v). See 'agentiscaled status' and %s.\n", err, filepath.Join(c.dataDir, logFile))
 	} else {
@@ -541,13 +560,13 @@ func checkCurrentNodeThere(dataDir string) error {
 }
 
 // nodeThere tells whether dataDir holds a node: saved settings, an
-// identity or a background service.
+// identity or a background service, or one that can't be ruled out.
 func nodeThere(dataDir string) bool {
 	if exists(filepath.Join(dataDir, settingsFile)) || hasIdentity(dataDir) {
 		return true
 	}
-	svc := newService(dataDir)
-	return svc != nil && svc.installed()
+	svc, err := newService(context.Background(), dataDir)
+	return err != nil || svc != nil && svc.installed()
 }
 
 // currentChoice is whether `up` makes its node the current one, decided
@@ -670,7 +689,10 @@ func (u *withUp) prepare(c *settingsChange) error {
 		return err
 	}
 	if u.svc != nil {
-		_, running := u.svc.state(context.Background())
+		_, running, err := u.svc.state(u.ctx)
+		if err != nil {
+			return err
+		}
 		u.running = running && u.haveSaved
 		// An installed service is stopped also between the system's
 		// attempts to start it.
@@ -976,7 +998,7 @@ func ensureJoined(ctx context.Context, c *config, auth authConfig, out io.Writer
 		return joinedNode{}, err
 	}
 	store, err := meshnode.NewStore(c.dataDir)
-	if err != nil && strings.Contains(err.Error(), "file lock") {
+	if storeHeld(err) {
 		return joinedNode{}, fmt.Errorf("another agentiscaled is using %s; stop it first", c.dataDir)
 	} else if err != nil {
 		return joinedNode{}, fmt.Errorf("open store: %w", err)
@@ -1092,15 +1114,42 @@ func RunDown(args []string, out io.Writer) error {
 	if !dataDirGiven(fs) {
 		noteCurrentNode(out, dir)
 	}
-	svc := newService(dir)
+	svc, err := newService(context.Background(), dir)
+	if err != nil {
+		return err
+	}
 	if svc == nil {
 		return errors.New("no background service on this system")
 	}
+	installed := svc.installed()
 	if err := svc.remove(); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", svc.name(), quoteCommand(upCommand(dir)))
+	// The service may not have been all that starts the node.
+	runs, err := nodeRuns(dir)
+	if runs {
+		err = fmt.Errorf("the node in %s still runs: stop its 'agentiscaled run' process, or what starts that", dir)
+	}
+	if err != nil {
+		printServiceNotes(out, svc)
+		if installed {
+			return fmt.Errorf("stopped %s, but %w", svc.name(), err)
+		}
+		return fmt.Errorf("no background service is installed for this node, but %w", err)
+	}
+	if installed {
+		fmt.Fprintf(out, "Stopped %s. The node keeps its identity; %s starts it again.\n", svc.name(), quoteCommand(upCommand(dir)))
+	} else {
+		fmt.Fprintf(out, "The node in %s has no background service installed; %s installs it.\n", dir, quoteCommand(upCommand(dir)))
+	}
+	printServiceNotes(out, svc)
 	return nil
+}
+
+func printServiceNotes(out io.Writer, svc service) {
+	for _, note := range serviceNotes(svc) {
+		fmt.Fprintf(out, "Note: %s\n", note)
+	}
 }
 
 // RunStatus is `agentiscaled status`.
@@ -1188,9 +1237,16 @@ func printSavedNodeStatus(out io.Writer, dir string, s settings) bool {
 		fmt.Fprintf(out, "Agent:    %s (%s) in %s\n", name, a.Runtime, a.Dir)
 	}
 	fmt.Fprintf(out, "HTTP API: %s\n", httpAPIStatus(dir, s.BindAddr, nodeListening(dir)))
-	if svc := newService(dir); svc != nil {
-		state, serviceRuns := svc.state(context.Background())
+	svc, err := newService(context.Background(), dir)
+	if err != nil {
+		fmt.Fprintf(out, "Service:  %v\n", err)
+	} else if svc != nil {
+		state, serviceRuns, err := svc.state(context.Background())
+		if err != nil {
+			state += fmt.Sprintf(" (%v)", err)
+		}
 		fmt.Fprintf(out, "Service:  %s, %s\n", svc.name(), state)
+		printServiceNotes(out, svc)
 		return serviceRuns
 	}
 	return false
