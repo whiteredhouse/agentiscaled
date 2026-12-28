@@ -451,6 +451,9 @@ type agentService struct {
 	// runtime's default (agentDefinition.modelOn), for callers and the
 	// owner's console.
 	model string
+	// isolationLevel is the agent's isolation level (agentConfig.isolation),
+	// for callers and the owner's console.
+	isolationLevel string
 	// skills names the skills the agent's card listed when the node last
 	// looked (refreshSkills), for its service metadata.
 	skills []string
@@ -1354,6 +1357,9 @@ type agentActivity struct {
 	// Model is the model the agent asks its runtime for, "" for the
 	// runtime's default. Only the service metadata and /info carry it.
 	Model string `json:"-"`
+	// Isolation is the agent's isolation level (none, os, vm). Only the
+	// service metadata and /info carry it.
+	Isolation string `json:"-"`
 	// Skills names the skills the agent loads, as the node last looked
 	// (refreshSkills). Only the service metadata carries them.
 	Skills []string `json:"-"`
@@ -1419,7 +1425,7 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.triggers}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Isolation: s.isolationLevel, Skills: s.skills, ID: s.id, Triggers: s.triggers}
 	if s.unavailable != nil {
 		a.State = activityUnavailable
 		a.Unavailable = unavailableText(s.unavailable)
@@ -1476,8 +1482,8 @@ var activityEvery = time.Second
 
 // serviceMetadata is the agent's service metadata, which callers see when
 // they discover it and the owner's console with its catalog: its ID and
-// whether it calls as itself, its runtime, its model, its drain and its skills. An ID, runtime or model
-// that is not a valid one is left out, and the skills list as many names
+// whether it calls as itself, its runtime, its model, its isolation level, its drain and its
+// skills. An ID, runtime, model or level that is not a valid one is left out, and the skills list as many names
 // as the room the rest leaves allows.
 func (a agentActivity) serviceMetadata() map[string]string {
 	md := map[string]string{}
@@ -1503,10 +1509,18 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	if a.State == activityUnavailable {
 		md[caller.UnavailableMetadataKey] = caller.UnavailableText(a.Unavailable)
 	}
-	room := api.MaxServiceMetadataBytes - len(caller.SkillsMetadataKey)
+	room := api.MaxServiceMetadataBytes
 	for k, v := range md {
 		room -= len(k) + len(v)
 	}
+	// The mesh refuses metadata that is too large whole, so the level goes
+	// in only where it fits beside the drain and why the agent is
+	// unavailable, which callers act on.
+	if size := len(caller.IsolationMetadataKey) + len(a.Isolation); caller.ValidIsolation(a.Isolation) && size <= room {
+		md[caller.IsolationMetadataKey] = a.Isolation
+		room -= size
+	}
+	room -= len(caller.SkillsMetadataKey)
 	if v := caller.SkillsMetadata(a.Skills, min(room, api.MaxServiceMetadataValueLen)); v != "" {
 		md[caller.SkillsMetadataKey] = v
 	}

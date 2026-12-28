@@ -1000,7 +1000,7 @@ func newNetworkServer(listAgents func(context.Context) (*mcp.CallToolResult, lis
 		&mcp.ServerOptions{Instructions: networkInstructions})
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_agents",
-		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default.",
+		Description: "List the agents of your network that you can send tasks to: those on this node (no peer_id) and those on other nodes that are online now (with their peer_id). An agent with draining set refuses new tasks; its reason says why, and drained says it has no task left (without it, it still finishes the ones it has). runtime, when present, says what runs the agent, and model which model it asks for: \"\" when it runs its runtime's default. isolation, when present, is the level its node says it runs the agent at: none, os (a sandbox) or vm; without it the node does not say.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listAgentsOut, error) {
 		return listAgents(ctx)

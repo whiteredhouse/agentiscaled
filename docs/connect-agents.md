@@ -268,8 +268,13 @@ which model the agent asks for: the one `-model` gives it (see [Choose an agent'
 model](#choose-an-agents-model)), else the one its [definition](#give-an-agent-a-subagents-role)
 sets, or `(default)` in the table (`""` in JSON) when neither does and its runtime
 picks the model when it runs, from your own settings for example. A node too
-old to say leaves `model` out, and the table shows `-`. The node writes these
-values itself, so they describe the agent but grant nothing.
+old to say leaves `model` out, and the table shows `-`. The ISOLATION column and
+`isolation` in JSON say the agent's [isolation level](#isolation-levels): `none`,
+`os` or `vm`. When the table shows `-`, and JSON has no `isolation`, the node
+doesn't say, which is not the same as `none`: a node too old to say may run the
+agent at any level. The node writes these
+values itself and nobody checks them, so they describe the agent but grant and
+prove nothing: trust an agent's level as far as you trust the node that runs it.
 To see the agents configured on this machine, use `agentiscaled agent list`.
 
 `network agent card` prints the agent's current A2A card as JSON. Both
@@ -1019,7 +1024,9 @@ and each task sent to it fails with that reason until the node starts it.
 
 Channel events go only to agents at `os` or `vm`
 ([Features that need rules](runtime-standard.md#features-that-need-rules)):
-an agent at `none` takes none. `agent list` shows each agent's level.
+an agent at `none` takes none. `agent list` shows each agent's level. The node
+also shares it with your network: anyone who can discover the agent sees its
+level in `network agent list`.
 
 ### Give an agent a subagent's role
 

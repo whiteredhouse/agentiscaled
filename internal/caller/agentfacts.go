@@ -115,6 +115,27 @@ func ShownModel(model *string) string {
 	return *model
 }
 
+// IsolationMetadataKey is the service metadata key under which a node says
+// the isolation level it runs one of its agents at (none, os, vm). A node
+// too old to say leaves the key out, which says nothing of the level: it is
+// not none. Like the runtime, the node writes it for itself and nobody
+// checks it, so it informs display only.
+const IsolationMetadataKey = "agentiscale.isolation"
+
+// ValidIsolation reports whether level can be an agent's isolation level as
+// callers see it: a word like a runtime's (ValidRuntime), so that a level of
+// a newer node still shows.
+func ValidIsolation(level string) bool { return runtimeWord.MatchString(level) }
+
+// IsolationFromMetadata is the isolation level in an agent's service
+// metadata, or "" when its node does not say or it is not a valid one.
+func IsolationFromMetadata(md map[string]string) string {
+	if l := md[IsolationMetadataKey]; ValidIsolation(l) {
+		return l
+	}
+	return ""
+}
+
 // SkillsMetadataKey is the service metadata key under which a node lists
 // the skills one of its agents loads, by name, for the owner's console and
 // discovery. Its value is a Skills in JSON. Like the runtime, the node

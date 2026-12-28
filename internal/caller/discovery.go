@@ -35,6 +35,10 @@ type AgentRow struct {
 	// "" when it runs its runtime's default. Nil when the node does not say
 	// (one older than it).
 	Model *string `json:"model,omitempty"`
+	// Isolation is the isolation level the agent's node says it runs the
+	// agent at (none, os, vm); empty when the node does not say (one older
+	// than it), which is not none.
+	Isolation string `json:"isolation,omitempty"`
 }
 
 type AgentList struct {
@@ -58,7 +62,7 @@ func ListedAgents(info LocalInfo, self AgentName, providers []*api.DiscoveredPro
 	}
 	for _, name := range info.Services {
 		if name != self {
-			row := AgentRow{Service: name, Runtime: info.Runtimes[name]}
+			row := AgentRow{Service: name, Runtime: info.Runtimes[name], Isolation: info.Isolations[name]}
 			if m, ok := info.Models[name]; ok {
 				row.Model = &m
 			}
@@ -87,7 +91,7 @@ func ListedAgents(info LocalInfo, self AgentName, providers []*api.DiscoveredPro
 		}
 		md := p.GetSrvMetadata()
 		row := AgentRow{Service: name, PeerID: id, Description: p.GetSrvDescription(), Draining: DrainFromMetadata(md),
-			Runtime: RuntimeFromMetadata(md)}
+			Runtime: RuntimeFromMetadata(md), Isolation: IsolationFromMetadata(md)}
 		if m, ok := ModelFromMetadata(md); ok {
 			row.Model = &m
 		}

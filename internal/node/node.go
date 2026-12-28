@@ -569,6 +569,7 @@ func unavailableAgent(a *agentConfig, dataDir string, why error) (*agentService,
 	}
 	s.id = a.UID
 	s.runtimeName = a.Runtime
+	s.isolationLevel = a.isolation()
 	s.description = a.Description
 	s.unavailable = why
 	return s, nil
@@ -662,6 +663,7 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
+	s.isolationLevel = a.isolation()
 	s.description = a.Description
 	if s.description == "" && def != nil {
 		s.description = def.Description

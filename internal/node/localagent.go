@@ -145,6 +145,12 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 						}
 						info.Models[name] = a.Model
 					}
+					if caller.ValidIsolation(a.Isolation) {
+						if info.Isolations == nil {
+							info.Isolations = map[caller.AgentName]string{}
+						}
+						info.Isolations[name] = a.Isolation
+					}
 					if a.Drain != nil {
 						if info.Draining == nil {
 							info.Draining = map[caller.AgentName]drainMark{}
