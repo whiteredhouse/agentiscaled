@@ -234,6 +234,10 @@ func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient
 				fmt.Fprintln(out)
 				return
 			}
+			if step := (*stepError)(nil); errors.As(err, &step) {
+				fmt.Fprintf(out, "  %s: %s:\n%s", c.name(), step.why, step.step)
+				continue
+			}
 			if err != nil {
 				fmt.Fprintf(out, "  %s: %v. Remove %q from its configuration yourself.\n", c.name(), err, n)
 				continue

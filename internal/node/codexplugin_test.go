@@ -212,7 +212,8 @@ func TestCodexPluginClient(t *testing.T) {
 		}
 	})
 	for name, tc := range map[string]struct{ servers, want string }{
-		"disconnect another plugin's server": {server("/c/plugins/cache/alternate/other/1.0.0"), "the plugin other@alternate, which is not agentiscale's own"},
+		"disconnect another plugin's server": {server("/c/plugins/cache/alternate/other/1.0.0"), "[plugins.\"other@alternate\".mcp_servers.agentiscale]\n    enabled = false\n"},
+		"disconnect another marketplace's":   {server("/c/plugins/cache/mine/agentiscale/1.0.0"), "[plugins.\"agentiscale@mine\".mcp_servers.agentiscale]\n    enabled = false\n"},
 		"disconnect an unknown plugin's":     {server("/somewhere"), "its directory, /somewhere, does not say which"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -711,17 +712,36 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 					t.Errorf("after %q, Codex starts the node's server: %t, and others %v, before %v", byHand[0], now, othersNow, others)
 				}
 			}
+			// Disconnecting stops the node's server, or says how to turn off
+			// one that the owner's plugin brings, and leaves every other.
 			var gone bytes.Buffer
 			disconnectClients(ctx, &gone, []agentClient{c}, dir)
-			if still, _ := started(); still || clientState(ctx, c, dir) != "not connected" || strings.Contains(gone.String(), "yourself") {
-				t.Errorf("Codex still starts the node's server: %t, client list: %s, after disconnect:\n%s", still, clientState(ctx, c, dir), &gone)
+			still, othersNow := started()
+			if step := regexp.MustCompile(`\[plugins\..*\]\n +enabled = false\n`).FindString(gone.String()); still != (step != "") {
+				t.Errorf("Codex still starts the node's server: %t, after disconnect:\n%s", still, &gone)
+			} else if still {
+				config := runIn(t, home, "cat", filepath.Join(codexHome, "config.toml"))
+				write(t, filepath.Join(codexHome, "config.toml"), config+"\n"+step)
+				still, othersNow = started()
+			}
+			state = clientState(ctx, c, dir)
+			if still || state != "not connected" && !strings.HasSuffix(state, "but turned off") || strings.Contains(gone.String(), "yourself") {
+				t.Errorf("Codex still starts the node's server: %t, client list: %s, after disconnect:\n%s", still, state, &gone)
+			}
+			for _, o := range others {
+				if !slices.Contains(othersNow, o) {
+					t.Errorf("disconnecting stopped %s:\n%s", o, &gone)
+				}
 			}
 			left := runIn(t, home, "cat", filepath.Join(codexHome, "config.toml"))
 			if kept := strings.Contains(left, "[mcp_servers.agentiscale]"); kept != (serverName == "another node" || serverName == "unrelated") {
 				t.Errorf("server %s kept: %t\n%s", serverName, kept, &gone)
 			}
-			if kept := strings.Contains(left, "custom@alternate"); kept != (otherName == "custom") {
+			if kept := strings.Contains(left, "@alternate"); kept != (otherName != "absent") {
 				t.Errorf("the owner's plugin kept: %t\n%s", kept, &gone)
+			}
+			if strings.Contains(left, "agentiscale@whiteredhouse") {
+				t.Errorf("the plugin agentiscaled installs is still there:\n%s", &gone)
 			}
 		})
 	}

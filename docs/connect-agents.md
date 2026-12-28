@@ -182,7 +182,9 @@ codex plugin add agentiscale@whiteredhouse
 ```
 
 A later `up` brings the plugin up to its own version once the marketplace has
-it, and `client disconnect codex` uninstalls it.
+it, and `client disconnect codex` uninstalls it. A plugin from another
+marketplace that connects the node is yours: `client disconnect codex` leaves it,
+since it can bring more than this server, and prints how to turn off the one.
 
 The plugin starts `agentiscale` by name and reaches the current node only. Where
 that does not do, `up` and `client connect` add a server to Codex's

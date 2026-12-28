@@ -65,6 +65,12 @@ type agentClient interface {
 	step(name string, e mcpEntry) string
 }
 
+// stepError is why a client left a server as it is, and the step that is the
+// owner's to do instead.
+type stepError struct{ why, step string }
+
+func (e *stepError) Error() string { return e.why }
+
 // refresher is a client whose plugins, those that bring an entry, up brings up
 // to date, whichever entry serves the node (claudeCode, codexClient).
 type refresher interface {
@@ -923,12 +929,21 @@ func (c *codexClient) add(ctx context.Context, name string, e mcpEntry) (string,
 	return did + "; new Codex sessions have it." + why, nil
 }
 
-// remove removes the server named name from config.toml, or uninstalls the
-// plugin that brings it. codex mcp remove succeeds for a server it does not
-// find in config.toml, so it looks again afterwards.
+// remove removes the server named name from config.toml, or uninstalls
+// whiteredhouse's agentiscale plugin, which has no other server. Any other
+// plugin is the owner's: uninstalling it could cut off other nodes, or remove
+// other tools, so it says how to turn off the one server. codex mcp remove
+// succeeds for a server it does not find in config.toml, so it looks again
+// afterwards.
 func (c *codexClient) remove(ctx context.Context, name string, e mcpEntry) (string, error) {
-	if e.Plugin != "" && !isAgentiscalePlugin(e.Plugin) {
-		return "", fmt.Errorf("the plugin %s, which is not agentiscale's own, brings %q; left it as it is", e.Plugin, name)
+	if e.Plugin != "" && e.Plugin != agentiscalePluginID {
+		if e.Disabled || e.Idle {
+			return fmt.Sprintf("left the plugin %s as it is; Codex does not start its server.", e.Plugin), nil
+		}
+		return "", &stepError{
+			why:  fmt.Sprintf("left %s as it is: agentiscaled did not install that plugin, and uninstalling it removes everything it brings. To turn off only this server, set in Codex's config.toml", entryLabel(name, e)),
+			step: fmt.Sprintf("    [plugins.%q.mcp_servers.%s]\n    enabled = false\n", e.Plugin, name),
+		}
 	}
 	backup, err := c.backup()
 	if err != nil {
