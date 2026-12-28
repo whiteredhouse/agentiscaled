@@ -54,6 +54,13 @@ type settings struct {
 	// foreground, which a later `up` keeps unless given again.
 	Clients    string `json:"clients,omitempty"`
 	Foreground bool   `json:"foreground,omitempty"`
+	// Service is the name of the node's background service, as systemd or
+	// launchd knows it, since the last command that started it. An older
+	// version saves none. Nothing reads it yet: once nodes have it, the
+	// search for a service by its data directory (findSystemdService) can
+	// go. It can be out of date, as after the service was removed or the
+	// directory was copied: the service has to be checked to run this node.
+	Service string `json:"service,omitempty"`
 	// NoSkill is the owner's no to installing the agentiscale skill, so
 	// that a later `up` does not ask again.
 	NoSkill bool `json:"no_skill,omitempty"`
@@ -491,6 +498,7 @@ func bringUp(ctx context.Context, args []string, out io.Writer, opts upOptions) 
 		Path:           os.Getenv("PATH"),
 		Clients:        *clients,
 		Foreground:     *noService,
+		Service:        saved.Service,
 		NoSkill:        noSkill,
 	}
 	// Asked again, since the questions may have taken a while.
@@ -707,6 +715,9 @@ func (u *withUp) prepare(c *settingsChange) error {
 		return u.startAgain(c, err)
 	}
 	c.after.PeerID, c.after.NetworkID, c.after.MeshURL = joined.peerID, joined.networkID, joined.meshURL
+	if u.svc != nil && !u.foreground {
+		c.after.Service = u.svc.id()
+	}
 	return nil
 }
 

@@ -34,6 +34,8 @@ type serviceSpec struct {
 
 type service interface {
 	name() string
+	// id is the name that the service manager knows it by.
+	id() string
 	// start installs the service, or replaces it, and starts it now and at
 	// every login.
 	start(serviceSpec) error
@@ -168,6 +170,8 @@ type launchdService struct {
 }
 
 func (s *launchdService) name() string { return "launchd agent " + s.label }
+
+func (s *launchdService) id() string { return s.label }
 
 func (s *launchdService) plistPath() string {
 	if s.path != "" {
@@ -417,6 +421,8 @@ func managerUnitDir(ctx context.Context, home string) (string, error) {
 }
 
 func (s *systemdService) name() string { return "systemd user unit " + s.unit }
+
+func (s *systemdService) id() string { return s.unit }
 
 func (s *systemdService) unitPath() string {
 	if s.path != "" {
