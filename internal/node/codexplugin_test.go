@@ -11,9 +11,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 const (
+	codexListFails = "fails"
 	codexNoPlugin  = `{"installed":[],"available":[]}`
 	codexPluginOff = `{"installed":[{"pluginId":"agentiscale@whiteredhouse","version":"1.0.0","installed":true,"enabled":false,"source":{"source":"git","ref":"v0.34.0"}}]}`
 )
@@ -30,25 +33,31 @@ const codexPluginServer = `[{"name":"agentiscale","enabled":true,"transport":{"t
 // codexWithPlugins puts a codex on PATH, which lists servers as its MCP
 // servers and plugins as its plugins at first. Its plugin add and plugin
 // marketplace upgrade run add and upgrade, shell lines that may write the
-// new list with have '<json>' or fail. It returns the file each call that
-// changes something is written to.
+// new list with have '<json>' or fail; with codexListFails for the plugins,
+// it cannot list them. It returns the file each call that changes something
+// is written to.
 func codexWithPlugins(t *testing.T, servers, plugins, add, upgrade string) string {
 	t.Helper()
 	dir := t.TempDir()
-	state, calls := filepath.Join(dir, "plugins"), filepath.Join(dir, "calls")
+	state, mcp, calls := filepath.Join(dir, "plugins"), filepath.Join(dir, "servers"), filepath.Join(dir, "calls")
 	write(t, state, plugins+"\n")
+	write(t, mcp, servers+"\n")
 	// Builtins only: PATH holds nothing else.
 	script := "#!/bin/sh\n" +
 		"have() { printf '%s\\n' \"$1\" > '" + state + "'; }\n" +
+		"read -r l < '" + state + "'\n" +
 		"case \"$*\" in\n" +
-		"'mcp list --json') printf '%s\\n' '" + servers + "'; exit ;;\n" +
-		"'plugin list --json') read -r l < '" + state + "'; printf '%s\\n' \"$l\"; exit ;;\n" +
+		"'mcp list --json') read -r l < '" + mcp + "'; printf '%s\\n' \"$l\"; exit ;;\n" +
+		"'plugin list '*) [ \"$l\" = " + codexListFails + " ] && { printf 'Error: broken\\n' >&2; exit 1; }; printf '%s\\n' \"$l\"; exit ;;\n" +
 		"esac\n" +
 		"printf '%s\\n' \"$*\" >> '" + calls + "'\n" +
 		"case \"$*\" in\n" +
 		"'plugin add agentiscale@whiteredhouse') " + add + " ;;\n" +
 		"'plugin marketplace upgrade whiteredhouse') " + upgrade + " ;;\n" +
-		"'plugin remove agentiscale@whiteredhouse') have '" + codexNoPlugin + "' ;;\n" +
+		"'plugin remove agentiscale@whiteredhouse') have '" + codexNoPlugin + "'; printf '[]\\n' > '" + mcp + "' ;;\n" +
+		// As Codex: no failure for a server that a plugin brings, which
+		// stays, and which shows once config.toml's of its name is gone.
+		"'mcp remove '*) if [ \"$l\" = '" + codexNoPlugin + "' ]; then l='[]'; else l='" + codexPluginServer + "'; fi; printf '%s\\n' \"$l\" > '" + mcp + "' ;;\n" +
 		"esac\n"
 	command := filepath.Join(filepath.SplitList(os.Getenv("PATH"))[0], "codex")
 	write(t, command, script)
@@ -153,6 +162,21 @@ func TestCodexPluginClient(t *testing.T) {
 			t.Errorf("output %q", &out)
 		}
 	})
+	for name, servers := range map[string]string{
+		"disconnect, plugins not listed": codexPluginServer,
+		// The plugin's server shows only once the entry is gone.
+		"disconnect an entry, plugins not listed": `[{"name":"agentiscale","transport":{"command":"/x/agentiscale","args":["mcp"]}}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			withSkillHome(t, "agentiscale")
+			codexWithPlugins(t, servers, codexListFails, "", "")
+			var out bytes.Buffer
+			disconnectClients(ctx, &out, selectClients("codex"), currentDataDir())
+			if strings.Contains(out.String(), "Codex CLI: removed") || strings.Contains(out.String(), "uninstalled") || !strings.Contains(out.String(), "Error: broken") {
+				t.Errorf("the plugin is still there, but: %q", &out)
+			}
+		})
+	}
 	t.Run("marketplace not upgraded", func(t *testing.T) {
 		// The reason is the upgrade's failure, not what the old copy lacks.
 		withSkillHome(t, "agentiscale")
@@ -236,6 +260,10 @@ func TestSkillStepWithCodexPlugin(t *testing.T) {
 		{name: "connected by an entry", clients: "codex", servers: `[{"name":"agentiscale","transport":{"command":"/x/agentiscale","args":["mcp"]}}]`,
 			after: codexNoPlugin, wantMissing: []string{"Codex"}},
 		{name: "agentiscale not on PATH", clients: "codex", noClient: true, after: codexNoPlugin, wantMissing: []string{"Codex"}},
+		// Connecting adds the plugin beside an entry that names the node's
+		// directory, which would not follow the current node.
+		{name: "pinned entry, the plugin did not install", clients: "codex", servers: "PINNED", after: codexNoPlugin, wantCopy: true},
+		{name: "pinned entry, connecting brings the plugin", clients: "codex", servers: "PINNED", after: codexPluginAt("0.34.0")},
 		{name: "plugin turned off", clients: "codex", plugins: codexPluginOff, after: codexPluginOff, wantMissing: []string{"Codex"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,6 +278,9 @@ func TestSkillStepWithCodexPlugin(t *testing.T) {
 			if tc.plugins == "" {
 				tc.plugins = codexNoPlugin
 			}
+			if tc.servers == "PINNED" {
+				tc.servers = `[{"name":"agentiscale-second","transport":{"command":"/x/agentiscale","args":["mcp","-data-dir","` + currentDataDir() + `"]}}]`
+			}
 			codexWithPlugins(t, tc.servers, tc.plugins, "", "")
 			s := newSkillStep(ctx, tc.clients, currentDataDir())
 			if got := s.missing(); !slices.Equal(got, tc.wantMissing) {
@@ -263,6 +294,30 @@ func TestSkillStepWithCodexPlugin(t *testing.T) {
 				t.Errorf("copy %v, want %v", got, tc.wantCopy)
 			}
 		})
+	}
+}
+
+// up decides on the skill before it makes the node current, and connects
+// Codex after: when the plugin then does not install, Codex still gets the
+// skill.
+func TestSkillStepOnceTheNodeIsCurrent(t *testing.T) {
+	ctx := context.Background()
+	_, codexDir := withSkillHome(t, "agentiscale")
+	calls := codexWithPlugins(t, "[]", codexNoPlugin, "exit 1", "")
+	dataDir := filepath.Join(t.TempDir(), "node2")
+	s := newSkillStep(ctx, "codex", dataDir)
+	if got := s.missing(); !slices.Equal(got, []string{"Codex"}) {
+		t.Errorf("missing %v for a node that is not current, want Codex", got)
+	}
+	if _, _, err := nodestate.UseNode(dataDir); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := nextSteps(ctx, &out, nil, "codex", config{dataDir: dataDir}, s); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(claudeCalls(t, calls), "plugin add") || !currentSkill(t, codexDir) {
+		t.Errorf("copy %v; codex calls:\n%s\noutput:\n%s", currentSkill(t, codexDir), claudeCalls(t, calls), &out)
 	}
 }
 
@@ -432,8 +487,17 @@ print(json.dumps({**release.MARKETPLACE, "plugins": [entry]}))
 	if out := connect(t, c, dir); !strings.Contains(out, "updated the agentiscale plugin to 0.37.0") || !strings.Contains(out, `as "agentiscale".`) || strings.Contains(out, "more than once") {
 		t.Errorf("connect with an entry too:\n%s", out)
 	}
+	// One broken marketplace, whichever, fails codex plugin list for all.
+	b, _ = os.ReadFile(filepath.Join(codexHome, "config.toml"))
+	write(t, filepath.Join(codexHome, "config.toml"), string(b)+"\n[marketplaces.broken]\nsource_type = \"local\"\nsource = \"/nonexistent\"\n")
+	if _, err := c.run(ctx, "plugin", "list", "--json"); err == nil {
+		t.Error("codex plugin list works with a broken marketplace now")
+	}
 	var out bytes.Buffer
 	disconnectClients(ctx, &out, []agentClient{c}, dir)
+	if list, err := c.run(ctx, "mcp", "list", "--json"); err != nil || strings.TrimSpace(string(list)) != "[]" {
+		t.Errorf("after disconnect, codex mcp list: %v\n%s\n%s", err, list, &out)
+	}
 	if have, err := c.entries(ctx); err != nil || len(have) != 0 {
 		t.Errorf("after disconnect: %+v, %v\n%s", have, err, &out)
 	}

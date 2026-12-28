@@ -330,21 +330,7 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 				})
 			}
 		}
-		found := entryForNode(have, dataDir)
-		if follows(e) && found != "" && !follows(have[found]) && !oldClientEntry(have[found]) {
-			// An entry that names this node's directory, from before it was
-			// the current node, stays on it when the current node changes:
-			// the entry to keep or add is one that follows. (An old entry
-			// that starts agentiscaled gets agentiscale's command, and keeps
-			// the rest as it is.)
-			following := map[string]mcpEntry{}
-			for n, x := range have {
-				if follows(x) {
-					following[n] = x
-				}
-			}
-			found = entryForNode(following, dataDir)
-		}
+		found := entryToKeep(have, e, dataDir)
 		old := found != "" && oldClientEntry(have[found])
 		if extra := extraEntries(have, dataDir, found); len(extra) > 0 {
 			// Such as one that names this node's directory, from before it
@@ -495,6 +481,26 @@ func entryForNode(have map[string]mcpEntry, dataDir string) string {
 		}
 	}
 	return found
+}
+
+// entryToKeep is the name of the entry in have that connecting the node in
+// dataDir with e keeps, or "" when it adds e.
+func entryToKeep(have map[string]mcpEntry, e mcpEntry, dataDir string) string {
+	found := entryForNode(have, dataDir)
+	if found == "" || !follows(e) || follows(have[found]) || oldClientEntry(have[found]) {
+		return found
+	}
+	// An entry that names this node's directory, from before it was the
+	// current node, stays on it when the current node changes: the entry to
+	// keep or add is one that follows. (An old entry that starts
+	// agentiscaled gets agentiscale's command, and keeps the rest as it is.)
+	following := map[string]mcpEntry{}
+	for n, x := range have {
+		if follows(x) {
+			following[n] = x
+		}
+	}
+	return entryForNode(following, dataDir)
 }
 
 // extraEntries are the entries turned on that serve the node, other than
@@ -850,7 +856,9 @@ func (c *codexClient) entries(ctx context.Context) (map[string]mcpEntry, error) 
 			Disabled:  s.Enabled != nil && !*s.Enabled,
 		}
 	}
-	c.withPlugins(ctx, have)
+	if err := c.withPlugins(ctx, have); err != nil {
+		return nil, err
+	}
 	return have, nil
 }
 
@@ -888,6 +896,10 @@ func (c *codexClient) add(ctx context.Context, name string, e mcpEntry) (string,
 	return did + "; new Codex sessions have it." + why, nil
 }
 
+// remove removes the server named name from config.toml, or uninstalls the
+// plugin with that id. codex mcp remove succeeds for a server it does not
+// find in config.toml, and a plugin's server can show once one of its name
+// is gone, so it looks again afterwards.
 func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 	backup, err := c.backup()
 	if err != nil {
@@ -902,6 +914,13 @@ func (c *codexClient) remove(ctx context.Context, name string) (string, error) {
 	}
 	if err != nil {
 		return "", err
+	}
+	have, err := c.entries(ctx)
+	if err != nil {
+		return "", fmt.Errorf("could not check that Codex is disconnected (%w)", err)
+	}
+	if _, still := have[name]; still {
+		return "", fmt.Errorf("Codex still has %q, which one of its plugins may bring (codex plugin list)", name)
 	}
 	if backup != "" {
 		did += fmt.Sprintf(" (config.toml before: %s)", backup)

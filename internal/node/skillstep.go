@@ -192,7 +192,17 @@ type skillStep struct {
 // newSkillStep is up's skill step for the -clients choice and the node in
 // dataDir.
 func newSkillStep(ctx context.Context, clients, dataDir string) *skillStep {
-	s := &skillStep{targets: skillTargets(ctx), connecting: map[string]bool{}}
+	s := &skillStep{targets: skillTargets(ctx)}
+	s.expect(ctx, clients, dataDir)
+	return s
+}
+
+// expect sets the runtimes that connecting the -clients choice to the node
+// in dataDir is about to bring the plugin (connecting). What it finds
+// changes when the node becomes the current one, so up asks again just
+// before it connects them.
+func (s *skillStep) expect(ctx context.Context, clients, dataDir string) {
+	s.connecting = map[string]bool{}
 	for _, c := range selectClients(clients) {
 		switch c := c.(type) {
 		case *claudeCode:
@@ -201,7 +211,6 @@ func newSkillStep(ctx context.Context, clients, dataDir string) *skillStep {
 			s.connecting["codex"] = c.bringsPlugin(ctx, dataDir)
 		}
 	}
-	return s
 }
 
 // covered tells whether t has the skill another way than a copy: the

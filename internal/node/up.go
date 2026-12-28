@@ -851,6 +851,9 @@ func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, 
 		if ask != nil {
 			in = ask.in
 		}
+		if skill != nil {
+			skill.expect(ctx, clients, c.dataDir)
+		}
 		connectClients(ctx, out, in, selectClients(clients), exe, c.dataDir)
 	}
 	if err := ctx.Err(); err != nil {

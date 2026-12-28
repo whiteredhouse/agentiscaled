@@ -29,10 +29,20 @@ type codexPlugin struct {
 const codexPluginTimeout = 2 * time.Minute
 
 // codexPlugins are the agentiscale plugins, from whichever marketplace,
-// that the Codex run as command has installed. It fails with a Codex from
-// before plugins.
+// that the Codex run as command has installed. One marketplace that Codex
+// cannot read fails its list of them all: the plugins are then those of
+// whiteredhouse's marketplace, if that one can be read, beside the error. It
+// fails with a Codex from before plugins.
 func codexPlugins(ctx context.Context, command string) ([]codexPlugin, error) {
-	b, err := runCodex(ctx, command, 30*time.Second, "plugin", "list", "--json")
+	plugins, err := listCodexPlugins(ctx, command)
+	if err != nil {
+		plugins, _ = listCodexPlugins(ctx, command, "--marketplace", pluginMarketplace)
+	}
+	return plugins, err
+}
+
+func listCodexPlugins(ctx context.Context, command string, args ...string) ([]codexPlugin, error) {
+	b, err := runCodex(ctx, command, 30*time.Second, append([]string{"plugin", "list", "--json"}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -51,8 +61,8 @@ func codexPlugins(ctx context.Context, command string) ([]codexPlugin, error) {
 // plugin turned on. A Codex that cannot say counts as having none, so up
 // goes on as before.
 func codexHasPlugin(ctx context.Context, command string) bool {
-	plugins, err := codexPlugins(ctx, command)
-	return err == nil && slices.ContainsFunc(plugins, func(p codexPlugin) bool { return p.Enabled })
+	plugins, _ := codexPlugins(ctx, command)
+	return slices.ContainsFunc(plugins, func(p codexPlugin) bool { return p.Enabled })
 }
 
 // isCodexPlugin tells a plugin's id from a server's name in config.toml,
@@ -62,16 +72,23 @@ func isCodexPlugin(name string) bool { return strings.Contains(name, "@") }
 // withPlugins adds the agentiscale plugins to have, the servers that
 // `codex mcp list` lists, each by its id as the MCP server it brings.
 // `codex mcp list` lists a plugin's server too, by the server's name, as if
-// config.toml had it: that one is left out.
-func (c *codexClient) withPlugins(ctx context.Context, have map[string]mcpEntry) {
+// config.toml had it: that one is left out. It fails when there is such a
+// server and Codex cannot say which plugin it is of, since it would pass for
+// config.toml's.
+func (c *codexClient) withPlugins(ctx context.Context, have map[string]mcpEntry) error {
 	plugins, err := codexPlugins(ctx, c.command)
-	if err != nil || len(plugins) == 0 {
-		return
-	}
 	for n, e := range have {
-		if _, ok := e.Env["PLUGIN_ROOT"]; ok && strings.HasPrefix(filepath.Base(e.Command), clientCommand) {
-			delete(have, n)
+		if _, ok := e.Env["PLUGIN_ROOT"]; !ok || !strings.HasPrefix(filepath.Base(e.Command), clientCommand) {
+			continue
 		}
+		if len(plugins) > 0 {
+			delete(have, n)
+		} else if err != nil {
+			return fmt.Errorf("a plugin brings its server %q, and %s", n, strings.Join(strings.Fields(err.Error()), " "))
+		}
+	}
+	if len(plugins) == 0 {
+		return nil
 	}
 	// Codex starts config.toml's server in place of a plugin's of the same
 	// name, also when config.toml turns it off.
@@ -79,6 +96,7 @@ func (c *codexClient) withPlugins(ctx context.Context, have map[string]mcpEntry)
 	for _, p := range plugins {
 		have[p.ID] = mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !p.Enabled, Shadowed: shadowed}
 	}
+	return nil
 }
 
 // takesPlugin tells whether connecting the server name with e may install
@@ -89,8 +107,8 @@ func takesPlugin(name string, e mcpEntry) bool {
 }
 
 // bringsPlugin tells whether connecting the node in dataDir is about to
-// install the agentiscale plugin, with the skill: the node is current,
-// Codex is not connected to it yet, and nothing known stops the install.
+// install the agentiscale plugin, with the skill: it adds an entry for the
+// node (entryToKeep), the node is current, and agentiscale is on PATH.
 func (c *codexClient) bringsPlugin(ctx context.Context, dataDir string) bool {
 	if !c.installed() {
 		return false
@@ -99,15 +117,12 @@ func (c *codexClient) bringsPlugin(ctx context.Context, dataDir string) bool {
 	if !takesPlugin(name, e) || clientOnPath(e) != nil {
 		return false
 	}
-	if _, err := codexPlugins(ctx, c.command); err != nil {
-		return false
-	}
 	have, err := c.entries(ctx)
 	if err != nil {
 		return false
 	}
 	_, taken := have[name]
-	return !taken && entryForNode(have, dataDir) == ""
+	return !taken && entryToKeep(have, e, dataDir) == ""
 }
 
 // installPlugin installs the agentiscale plugin from the whiteredhouse
@@ -131,6 +146,9 @@ func (c *codexClient) installPlugin(ctx context.Context, e mcpEntry) error {
 		return err
 	}
 	if !codexHasPlugin(ctx, c.command) {
+		if _, err := codexPlugins(ctx, c.command); err != nil {
+			return err
+		}
 		return errors.New("codex plugin list does not show it after the install")
 	}
 	return nil
@@ -189,5 +207,5 @@ func (c *codexClient) caveat(found string) string {
 // firstLine is the first line of err's message, for a sentence.
 func firstLine(err error) string {
 	line, _, _ := strings.Cut(err.Error(), "\n")
-	return strings.TrimRight(line, ". ")
+	return strings.TrimRight(line, ".: ")
 }
