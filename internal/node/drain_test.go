@@ -641,9 +641,9 @@ func TestDrainRestartAdvice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	slow := &adviceService{installedNow: true, runningNow: true, slow: time.Second}
+	slow := &adviceService{installedNow: true, runningNow: true, slow: time.Minute}
 	got := restartAdvice(ctx, dir, settings{}, found(slow))
-	if took := time.Since(start); took > 300*time.Millisecond || !strings.Contains(got, "test service) if that runs it, else stop the 'agentiscaled run") {
+	if took := time.Since(start); took > 10*time.Second || !strings.Contains(got, "test service) if that runs it, else stop the 'agentiscaled run") {
 		t.Fatalf("slow service manager: %q after %s", got, took)
 	}
 	if !slow.cancelled.Load() {

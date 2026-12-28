@@ -159,7 +159,7 @@ func TestCodexRuntimeReportsSteps(t *testing.T) {
 func TestTaskProgressReachesCaller(t *testing.T) {
 	t.Parallel()
 	h := newAgentHarness(t, testSender)
-	h.svc.progressEvery = 300 * time.Millisecond
+	h.svc.progressEvery = 2 * time.Second
 	task := h.send(t, "", "fix the bug", nil)
 	<-h.fix.prompts
 	h.fix.steps <- "Bash: go test ./..."

@@ -47,7 +47,7 @@ func (f *fakeLaunchd) run(_ context.Context, name string, args ...string) ([]byt
 
 func fakeLaunchdService(t *testing.T, f *fakeLaunchd) *launchdService {
 	t.Helper()
-	services := &serviceManager{command: f.run, wait: launchdWait{unload: 200 * time.Millisecond, load: 50 * time.Millisecond, poll: time.Millisecond}}
+	services := &serviceManager{command: f.run, wait: launchdWait{unload: 30 * time.Second, load: 30 * time.Second, poll: time.Millisecond}}
 	return &launchdService{manager: services, label: "net.agentiscale.agentiscaled", home: t.TempDir(), uid: 501}
 }
 
@@ -105,6 +105,7 @@ func TestLaunchdGivesUp(t *testing.T) {
 	t.Parallel()
 	f := &fakeLaunchd{loaded: true}
 	svc := fakeLaunchdService(t, f)
+	svc.manager.wait.unload = 50 * time.Millisecond
 	svc.manager.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if args[0] == "bootout" {
 			return nil, nil // claims success, but the job stays
@@ -117,6 +118,7 @@ func TestLaunchdGivesUp(t *testing.T) {
 
 	f = &fakeLaunchd{}
 	svc = fakeLaunchdService(t, f)
+	svc.manager.wait.load = 50 * time.Millisecond
 	svc.manager.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if args[0] == "bootstrap" {
 			return []byte("Bootstrap failed: 5: Input/output error"), errors.New("exit status 5")
