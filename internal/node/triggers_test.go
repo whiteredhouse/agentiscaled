@@ -2078,7 +2078,7 @@ func TestTriggerPromptSaysWhy(t *testing.T) {
 // triggers; the node lists no other and says so in its metadata.
 func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 	safe := agentConfig{Name: "reviewer", UID: "u1", Runtime: "claude", OwnConfig: true, NoNetwork: true}
-	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) {
+	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack, triggerWebhook}) {
 		t.Fatalf("isolated claude agent takes %q", got)
 	}
 	// agy's deny rules are a snapshot of the disk at the turn's start, so
@@ -2108,7 +2108,7 @@ func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 		}
 	}
 	md := agentActivity{Name: "reviewer", Triggers: triggersOf(safe)}.serviceMetadata()
-	if md[caller.TriggersMetadataKey] != "github,slack" {
+	if md[caller.TriggersMetadataKey] != "github,slack,webhook" {
 		t.Fatalf("metadata %v", md)
 	}
 	if md := (agentActivity{Name: "reviewer", Triggers: []string{triggerSlack}}).serviceMetadata(); md[caller.TriggersMetadataKey] != "slack" {

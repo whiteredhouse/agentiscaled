@@ -27,7 +27,7 @@ func TestRuntimesList(t *testing.T) {
 	// them at os: on Linux and macOS.
 	channels := "-"
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		channels = "github, slack"
+		channels = "github, slack, webhook"
 	}
 	for _, tc := range []struct {
 		name, codexHome, claudeHome, wantCodex, wantClaude string
