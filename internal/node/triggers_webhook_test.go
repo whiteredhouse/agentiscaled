@@ -35,8 +35,8 @@ func TestTriggerRunsWebhook(t *testing.T) {
 	if len(h.inbox.ackedLeases()) != 1 || len(h.inbox.endedRuns()) != 0 || len(h.inbox.slackReplies) != 0 {
 		t.Fatalf("acked %v ended %v", h.inbox.ackedLeases(), h.inbox.endedRuns())
 	}
-	if got := h.inbox.webhookResults[1]; got != "Noted the prod deploy." {
-		t.Fatalf("result kept %q", got)
+	if got := h.inbox.webhookResults[1]; got != "Noted the prod deploy." || h.inbox.resultAgents[1] != "reviewer" {
+		t.Fatalf("result kept %q for %q", got, h.inbox.resultAgents[1])
 	}
 }
 

@@ -143,10 +143,10 @@ func TestExecOwnVMRunsAnEvent(t *testing.T) {
 	}
 	// Its result went to its run, signed through the link.
 	inbox.mu.Lock()
-	result := inbox.webhookResults[1]
+	result, resultAgent := inbox.webhookResults[1], inbox.resultAgents[1]
 	inbox.mu.Unlock()
-	if result != "looks good" {
-		t.Errorf("result kept %q", result)
+	if result != "looks good" || resultAgent != "uid-1" {
+		t.Errorf("result kept %q for %q", result, resultAgent)
 	}
 	args := " " + strings.ReplaceAll(readRecord(t, record+".args"), "\n", " ")
 	for _, want := range []string{" --restricted ", " --strict-mcp-config ", " --tools Read,Grep,Glob ", " --permission-mode dontAsk "} {

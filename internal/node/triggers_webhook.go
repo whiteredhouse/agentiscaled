@@ -47,13 +47,14 @@ const (
 )
 
 // webhookResult hands the task's result for lease's webhook to the control
-// service, which keeps it with the run, signed over the result's SHA-256.
-// The control service answers 204.
-func (c inboxClient) webhookResult(ctx context.Context, lease inboxLease, result string) error {
+// service, which keeps it with the run, signed over the ID of the agent
+// the event was leased for and the result's SHA-256. The control service
+// answers 204.
+func (c inboxClient) webhookResult(ctx context.Context, lease inboxLease, agentID, result string) error {
 	leases := []inboxLease{lease}
 	r, err := c.request(ctx, "/v1/node-inbox/webhook/result", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-webhook-result", c.network, pid, ts, leases), "\n%s", sha256Hex(result))
-	}, map[string]any{"leases": leases, "result": result})
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-webhook-result", c.network, pid, ts, leases), "\n%s\n%s", agentID, sha256Hex(result))
+	}, map[string]any{"leases": leases, "agent_id": agentID, "result": result})
 	if err != nil {
 		return err
 	}
@@ -195,7 +196,7 @@ func (t *triggerInbox) keepWebhookResult(ctx context.Context, ev inboxEvent, age
 	result := webhookResultText(answer)
 	var err error
 	for try := 1; ; try++ {
-		err = t.inbox.webhookResult(ctx, ev.lease(), result)
+		err = t.inbox.webhookResult(ctx, ev.lease(), ev.Agent, result)
 		wait, retry := webhookResultRetryable(ctx, err)
 		if err == nil || !retry || try == webhookResultTries || wait > webhookResultWait {
 			break
