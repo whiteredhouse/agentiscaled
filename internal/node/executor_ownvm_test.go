@@ -346,3 +346,26 @@ func TestExecKeepsTheCredentialOfAWrongLink(t *testing.T) {
 		}
 	}
 }
+
+// On the agent's own machine a run gets the sign-in itself, in the variable
+// of its kind alone.
+func TestOwnVMSignIn(t *testing.T) {
+	a := agentConfig{Name: "helper", Runtime: "claude", OwnConfig: true, Isolation: isolationVM, ownVM: true}
+	dataDir := t.TempDir()
+	for signIn, want := range map[string]string{
+		"sk-ant-api03-agent": "ANTHROPIC_API_KEY=sk-ant-api03-agent",
+		"sk-ant-oat01-agent": "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-agent",
+	} {
+		if err := writeToken(agentProfileDir(dataDir, a.stateKey()), claudeToken, signIn); err != nil {
+			t.Fatal(err)
+		}
+		env, err := a.checkedPolicy(dataDir, nil).checks.vmEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := slices.DeleteFunc(env, func(v string) bool { return !strings.Contains(v, "sk-ant") })
+		if !slices.Equal(got, []string{want}) {
+			t.Errorf("%s: the run gets %q", signIn, got)
+		}
+	}
+}

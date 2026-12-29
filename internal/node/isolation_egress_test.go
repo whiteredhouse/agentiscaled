@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,19 +21,16 @@ import (
 	"github.com/google/agentmesh/sdk/meshnet"
 )
 
-func TestNativeSandboxEgressCeilingCoversEveryManifest(t *testing.T) {
-	ceiling := sandboxEgressCeiling()
+// Every runtime reaches its provider only through its run's relay: an
+// address in the egress would be a way around it.
+func TestNativeSandboxEgressAllowsNoProvider(t *testing.T) {
 	for runtime, manifest := range isolationManifests {
-		for _, host := range manifest.providerHosts {
-			if !slices.Contains(ceiling, host) {
-				t.Errorf("egress ceiling is missing %s's provider host %q", runtime, host)
-			}
+		if manifest.relay == nil || len(manifest.providerHosts) > 0 {
+			t.Errorf("%s reaches its provider without a relay, at %q", runtime, manifest.providerHosts)
 		}
 	}
-	// Codex reaches OpenAI only through its run's relay: an address in the
-	// egress would be a way around it.
-	if want := []string{"api.anthropic.com", "claude.ai", "platform.claude.com"}; !slices.Equal(ceiling, want) {
-		t.Errorf("egress ceiling %q, want %q", ceiling, want)
+	if ceiling := sandboxEgressCeiling(); len(ceiling) > 0 {
+		t.Errorf("the egress allows %q", ceiling)
 	}
 }
 
@@ -188,13 +184,15 @@ func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
 		{"a TLS proxy", map[string]string{"HTTPS_PROXY": "https://user:secret@proxy.example:3128"}, "", "the proxy in HTTPS_PROXY can't be used"},
 		{"a proxy with a path", map[string]string{"HTTPS_PROXY": "http://proxy.example:3128/path?token=secret"}, "", "with no path"},
 		{"not a URL", map[string]string{"https_proxy": "http://proxy.example:3128/%zz?token=secret"}, "", "https_proxy is not a proxy URL"},
+		{"no kind of proxy", map[string]string{"HTTPS_PROXY": "ftp://proxy.example:3128"}, "", "HTTPS_PROXY is not a proxy URL"},
 		{"no host", map[string]string{"HTTPS_PROXY": "http://"}, "", "HTTPS_PROXY is not a proxy URL"},
 	} {
 		t.Run(c.what, func(t *testing.T) {
 			for _, k := range vars {
 				t.Setenv(k, c.env[k])
 			}
-			upstream, _, err := sandboxEgressUpstream(sandboxEgressCeiling())
+			hosts := []string{"claude.ai", "api.openai.com", "chatgpt.com"}
+			upstream, _, err := sandboxEgressUpstream(hosts)
 			switch {
 			case c.err != "":
 			case err == nil && c.upstream == "" && upstream != nil:
@@ -202,7 +200,7 @@ func TestSandboxEgressUpstreamFromEnvironment(t *testing.T) {
 			case err == nil && c.upstream != "" && (upstream == nil || upstream.Host != c.upstream):
 				t.Errorf("upstream %v, want %s", upstream, c.upstream)
 			}
-			p, err := startSandboxEgress()
+			p, err := startSandboxEgress(hosts)
 			if p != nil {
 				_ = p.Close()
 			}
