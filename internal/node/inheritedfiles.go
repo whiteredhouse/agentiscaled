@@ -17,12 +17,19 @@ func keepInheritedFiles() error {
 	if goruntime.GOOS == "linux" {
 		dir = "/proc/self/fd" // a container may have no /dev/fd
 	}
-	open, err := os.ReadDir(dir)
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	for _, e := range open {
-		if fd, err := strconv.Atoi(e.Name()); err == nil && fd > 2 {
+	defer d.Close()
+	// The names alone: os.ReadDir also looks at each file, and macOS
+	// refuses that for the kqueue Go keeps open.
+	open, err := d.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range open {
+		if fd, err := strconv.Atoi(name); err == nil && fd > 2 {
 			unix.CloseOnExec(fd)
 		}
 	}
