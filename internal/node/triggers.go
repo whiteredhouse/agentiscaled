@@ -127,7 +127,10 @@ func triggersOf(a agentConfig) []string {
 	}
 	var sources []string
 	for _, source := range triggerSources {
-		if runtimeMeets(a.Runtime, channelRules[source]) {
+		// A source without rules is taken by no agent: one added without
+		// them must not fall to every runtime (runtimeMeets of no rules).
+		rules, ok := channelRules[source]
+		if ok && runtimeMeets(a.Runtime, rules) {
 			sources = append(sources, source)
 		}
 	}

@@ -2694,3 +2694,18 @@ func TestStoppingNodeGivesBackUnstartedEvents(t *testing.T) {
 		})
 	}
 }
+
+// A trigger source the node reads without channel rules for it is taken by
+// no agent, whatever its runtime: it fails closed rather than falling to
+// every runtime.
+func TestTriggerSourceWithoutRulesIsTakenByNone(t *testing.T) {
+	sources := triggerSources
+	t.Cleanup(func() { triggerSources = sources })
+	triggerSources = append(slices.Clone(sources), "new-source")
+	for _, rt := range runtimeNames() {
+		a := agentConfig{Name: "reviewer", UID: "u1", Runtime: rt, ACP: rt == "acp", OwnConfig: true, NoNetwork: true}
+		if slices.Contains(triggersOf(a), "new-source") {
+			t.Errorf("an isolated %s agent takes a source with no rules", rt)
+		}
+	}
+}
