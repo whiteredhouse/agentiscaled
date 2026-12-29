@@ -203,6 +203,7 @@ events there. An agent at `none` takes none anywhere.
 
 - **Slack events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-LVL-1, RT-LVL-2, RT-LVL-3, RT-LVL-4, RT-LVL-5 and RT-LVL-7. The task runs in the agent's own directory, and the node reads the thread and posts the answer itself.
 - **GitHub events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-CFG-8, RT-NET-5, RT-LVL-1, RT-LVL-2, RT-LVL-3, RT-LVL-4, RT-LVL-5 and RT-LVL-7. The task runs in a copy of the pull request's repository, whose MCP servers, hooks and plugins must not start, and reads GitHub through tools the node gives the run. Where the runtime can, the node also turns off the repository's instruction files and skills (RT-CFG-2), but a runtime doesn't need to.
+- **Webhook events.** RT-CFG-5, RT-CFG-6, RT-CFG-7, RT-LVL-1, RT-LVL-2, RT-LVL-3, RT-LVL-4, RT-LVL-5 and RT-LVL-7. The task runs in the agent's own directory with the request's body, which the node reads for it. Nothing is posted.
 
 ## Status
 

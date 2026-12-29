@@ -39,11 +39,12 @@ import (
 
 // Trigger sources an agent can take.
 const (
-	triggerGitHub = "github"
-	triggerSlack  = "slack"
+	triggerGitHub  = "github"
+	triggerSlack   = "slack"
+	triggerWebhook = "webhook"
 )
 
-var triggerSources = []string{triggerGitHub, triggerSlack}
+var triggerSources = []string{triggerGitHub, triggerSlack, triggerWebhook}
 
 // The inbox's timings.
 var (
@@ -126,7 +127,10 @@ func triggersOf(a agentConfig) []string {
 	}
 	var sources []string
 	for _, source := range triggerSources {
-		if runtimeMeets(a.Runtime, channelRules[source]) {
+		// A source without rules is taken by no agent: one added without
+		// them must not fall to every runtime (runtimeMeets of no rules).
+		rules, ok := channelRules[source]
+		if ok && runtimeMeets(a.Runtime, rules) {
 			sources = append(sources, source)
 		}
 	}

@@ -75,11 +75,14 @@ var runtimeRules = map[string][]string{
 // A Slack task runs in the agent's own directory, and the node reads the
 // thread and posts the answer; a GitHub task runs in a copy of the pull
 // request's repository, whose MCP servers, hooks and plugins must not
-// start, and reads GitHub through tools the node gives the run. Every
-// channel task runs read-only in the node's sandbox.
+// start, and reads GitHub through tools the node gives the run. A webhook
+// task runs in the agent's own directory like a Slack one, with the body
+// the node read for it; nothing is posted. Every channel task runs
+// read-only in the node's sandbox.
 var channelRules = map[string][]string{
-	triggerSlack:  append([]string{ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch}, channelLevelRules...),
-	triggerGitHub: append([]string{ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch, ruleNoDirectoryCode, ruleRunToolServer}, channelLevelRules...),
+	triggerSlack:   append([]string{ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch}, channelLevelRules...),
+	triggerGitHub:  append([]string{ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch, ruleNoDirectoryCode, ruleRunToolServer}, channelLevelRules...),
+	triggerWebhook: append([]string{ruleOwnConfiguration, ruleReadOnly, ruleNoLocalFetch}, channelLevelRules...),
 }
 
 // levelSystem is the system (GOOS) whose status the node's level rules go

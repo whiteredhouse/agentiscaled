@@ -276,7 +276,7 @@ func TestStandardRuntimeRules(t *testing.T) {
 // TestStandardChannelEvents checks that the standard lists, for each
 // channel, the rules the node holds a runtime to (channelRules).
 func TestStandardChannelEvents(t *testing.T) {
-	for feature, source := range map[string]string{"GitHub events": triggerGitHub, "Slack events": triggerSlack} {
+	for feature, source := range map[string]string{"GitHub events": triggerGitHub, "Slack events": triggerSlack, "Webhook events": triggerWebhook} {
 		if got, want := slices.Sorted(slices.Values(featureRules(t, feature))), slices.Sorted(slices.Values(channelRules[source])); !slices.Equal(got, want) {
 			t.Errorf("the standard says %s need %q; the node holds runtimes to %q (channelRules)", feature, got, want)
 		}

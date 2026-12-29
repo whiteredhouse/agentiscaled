@@ -865,7 +865,7 @@ func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
 	}
 	// The node runs in the foreground and is not running, so the change
 	// applies when it next starts.
-	if !strings.Contains(out.String(), `Agent "helper" will no longer take GitHub or Slack events when the node next starts`) {
+	if !strings.Contains(out.String(), `Agent "helper" will no longer take GitHub, Slack or webhook events when the node next starts`) {
 		t.Errorf("a change that stops events when the node next starts:\n%s", &out)
 	}
 }
