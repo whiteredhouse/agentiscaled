@@ -397,7 +397,7 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings, p
 		} else {
 			fmt.Fprintf(w.out, "\nThe agent signs in to %s on its own, apart from your own sign-in:\n  %s\n", o.runtime, shown)
 		}
-		if t := osToken(policy); t != nil {
+		if t := levelToken(policy); t != nil {
 			// An API key needs no command.
 			fmt.Fprint(w.out, "Or paste an API key for the agent, which it uses instead; press Enter to run the command: ")
 			key, err := readPasted(w)
@@ -450,7 +450,7 @@ func (w *wizard) signedIn(ctx context.Context, o *agentOffer, command, profileDi
 		fmt.Fprintf(w.out, "\nThe node could not check the agent's sign-in (%v); signing it in.\n", err)
 		return false
 	}
-	if t := osToken(policy); t != nil {
+	if t := levelToken(policy); t != nil {
 		_, err := readToken(profileDir, t)
 		return err == nil
 	}

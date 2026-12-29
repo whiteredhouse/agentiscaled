@@ -652,6 +652,7 @@ func TestTriggerReadsNeedTheirOwnDirectory(t *testing.T) {
 // in an empty directory, reading files through GitHub, rather than load
 // them or fail.
 func TestTriggerCopyWithTooManySkills(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	h := newTriggerHarness(t)

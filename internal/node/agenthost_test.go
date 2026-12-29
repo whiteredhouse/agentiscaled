@@ -1193,8 +1193,8 @@ func TestForcedRestartHonorsCancellation(t *testing.T) {
 	def, sup, n := inPlaceNode(t)
 	n.reload = func(bool) (int, any) { return http.StatusNotFound, nil }
 	ctx, cancel := context.WithCancel(shortCtx(t))
-	supervised := commandRunner
-	commandRunner = func(c context.Context, name string, args ...string) ([]byte, error) {
+	supervised := machineServices.command
+	machineServices.command = func(c context.Context, name string, args ...string) ([]byte, error) {
 		if slices.Contains(args, "is-active") || slices.Contains(args, "print") {
 			cancel() // while the command checks the agents it restarts
 		}

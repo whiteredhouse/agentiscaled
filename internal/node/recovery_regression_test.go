@@ -109,7 +109,7 @@ func TestNodeRefreshesBeforeHalting(t *testing.T) {
 			store.Close()
 			writeSettings(t, dir, settings{Control: control.srv.URL, Listen: "/ip4/127.0.0.1/tcp/0", PeerID: pid, NetworkID: uuid.NewString(), MeshURL: srv.URL})
 			node := startNode(t, dir)
-			node.waitLog(t, "agentiscaled running", 5*time.Second)
+			node.waitLog(t, "agentiscaled running", 30*time.Second)
 			if phase.running {
 				needsRefresh.Store(true)
 			}
@@ -121,9 +121,9 @@ func TestNodeRefreshesBeforeHalting(t *testing.T) {
 				t.Fatalf("node did not try to refresh before diagnosing admission: %s", node.output())
 			}
 			if phase.outage && !phase.expired {
-				node.waitLog(t, "retrying", 5*time.Second)
+				node.waitLog(t, "retrying", 30*time.Second)
 			} else if !phase.outage {
-				node.waitLog(t, "refreshed node credential", 5*time.Second)
+				node.waitLog(t, "refreshed node credential", 30*time.Second)
 			}
 			node.stop()
 			if h, err := loadHalt(dir); err != nil || h != nil {

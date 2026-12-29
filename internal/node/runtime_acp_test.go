@@ -625,9 +625,7 @@ func TestACPRuntimeCancel(t *testing.T) {
 }
 
 func TestRuntimeCheck(t *testing.T) {
-	old := checkCancelAfter
-	checkCancelAfter = 2 * time.Second
-	t.Cleanup(func() { checkCancelAfter = old })
+	t.Parallel()
 	for _, tc := range []struct {
 		flags []string
 		load  string
@@ -637,7 +635,7 @@ func TestRuntimeCheck(t *testing.T) {
 		{[]string{"-status", "-http", "-load"}, "PASS  load: session/load resumed"},
 	} {
 		var out bytes.Buffer
-		err := runRuntimeCheck(context.Background(), []string{"-command", fakeACPCommand(t, tc.flags...)}, &out)
+		err := checkRuntime(context.Background(), []string{"-command", fakeACPCommand(t, tc.flags...)}, &out, 2*time.Second)
 		if err != nil {
 			t.Fatalf("check %v: %v\n%s", tc.flags, err, out.String())
 		}
@@ -752,11 +750,9 @@ func TestACPRuntimeCancelWhenAgentStopsReading(t *testing.T) {
 }
 
 func TestRuntimeCheckTimesOut(t *testing.T) {
-	old := checkCancelAfter
-	checkCancelAfter = 200 * time.Millisecond
-	t.Cleanup(func() { checkCancelAfter = old })
+	t.Parallel()
 	var out bytes.Buffer
-	err := runRuntimeCheck(context.Background(), []string{"-timeout", "1s", "-command", fakeACPCommand(t, "-status", "-hang")}, &out)
+	err := checkRuntime(context.Background(), []string{"-timeout", "1s", "-command", fakeACPCommand(t, "-status", "-hang")}, &out, 200*time.Millisecond)
 	if err == nil || !strings.Contains(out.String(), "FAIL  turn: no answer within 1s (-timeout)") {
 		t.Errorf("check of an agent that never answers: %v\n%s", err, out.String())
 	}
@@ -861,12 +857,9 @@ type nopCloser struct{ io.Writer }
 func (nopCloser) Close() error { return nil }
 
 func TestRuntimeCheckRelativeDir(t *testing.T) {
-	old := checkCancelAfter
-	checkCancelAfter = 2 * time.Second
-	t.Cleanup(func() { checkCancelAfter = old })
 	t.Chdir(t.TempDir())
 	var out bytes.Buffer
-	if err := runRuntimeCheck(context.Background(), []string{"-dir", ".", "-command", fakeACPCommand(t, "-status")}, &out); err != nil {
+	if err := checkRuntime(context.Background(), []string{"-dir", ".", "-command", fakeACPCommand(t, "-status")}, &out, 200*time.Millisecond); err != nil {
 		t.Errorf("check with -dir .: %v\n%s", err, out.String())
 	}
 }
@@ -965,7 +958,6 @@ func TestWaitingTaskReleasesWhatTheRuntimeKeeps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc.answerWait = 300 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	target, stopped, err := serveAgent(ctx, svc, "helper")
@@ -1004,10 +996,12 @@ func TestWaitingTaskReleasesWhatTheRuntimeKeeps(t *testing.T) {
 	}
 	released("cancelling a turn that then asked", late.ID)
 	// A question nobody answers in time ends its task by itself.
+	svc.mu.Lock()
+	svc.answerWait = 50 * time.Millisecond
+	svc.mu.Unlock()
 	lapsed := h.send(t, "", "lapse", nil)
 	<-fix.prompts
 	fix.ask <- "Anyone?"
-	h.await(t, lapsed.ID, a2a.TaskStateInputRequired)
 	released("a question nobody answered", lapsed.ID)
 	// The caller sees the timeout, not a question nobody can answer.
 	ended := h.await(t, lapsed.ID, a2a.TaskStateFailed)

@@ -277,6 +277,12 @@ func (t *turnNetwork) localAgents(ctx context.Context) (LocalInfo, error) {
 			}
 			info.Models[row.Service] = *row.Model
 		}
+		if row.Isolation != "" {
+			if info.Isolations == nil {
+				info.Isolations = map[AgentName]string{}
+			}
+			info.Isolations[row.Service] = row.Isolation
+		}
 	}
 	return info, nil
 }

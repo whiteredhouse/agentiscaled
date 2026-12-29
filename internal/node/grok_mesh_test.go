@@ -41,8 +41,6 @@ func TestGrokAcrossNodes(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts a mesh and two nodes")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	// A runs a built agentiscaled, with the agentiscale built next to it
 	// as the packages install it, so that the command grok's prompt names
 	// is agentiscale itself.
@@ -53,6 +51,10 @@ func TestGrokAcrossNodes(t *testing.T) {
 			t.Fatalf("build %s: %v\n%s", name, err, out)
 		}
 	}
+	// The limit starts after the builds, which alone can take minutes on a
+	// slow machine.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
 	mesh, err := standalone.New(standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)

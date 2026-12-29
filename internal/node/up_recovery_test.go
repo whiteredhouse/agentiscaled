@@ -27,12 +27,17 @@ type testSupervisor struct {
 
 func installTestSupervisor(t *testing.T, dir string, running bool) *testSupervisor {
 	t.Helper()
-	old, oldWait := commandRunner, launchdWait
 	// No launchd retries: a bootstrap that fails here fails the start, as a
 	// systemctl restart does.
-	launchdWait.unload, launchdWait.load, launchdWait.poll = 200*time.Millisecond, 0, time.Millisecond
+	services := &serviceManager{booted: machineServices.booted, home: os.UserHomeDir, wait: launchdWait{unload: 200 * time.Millisecond, poll: time.Millisecond}}
 	state := &testSupervisor{}
-	commandRunner = func(_ context.Context, command string, args ...string) ([]byte, error) {
+	services.command = func(_ context.Context, command string, args ...string) ([]byte, error) {
+		if command == "systemctl" || command == "busctl" {
+			units := filepath.Join(os.Getenv("HOME"), ".config", "systemd", "user")
+			if out, ok := findingUnits(units, args[1:], func(string) string { return map[bool]string{true: "active", false: "inactive"}[state.running] }, nil, nil, nil); ok {
+				return out, nil
+			}
+		}
 		action := ""
 		if len(args) > 0 {
 			action = args[0]
@@ -43,12 +48,13 @@ func installTestSupervisor(t *testing.T, dir string, running bool) *testSupervis
 		switch action {
 		case "print":
 			if state.unloaded {
-				return nil, errors.New("test job not loaded")
+				return []byte("Could not find service"), errors.New("test job not loaded")
 			}
-			if state.running {
-				return []byte("state = running\n"), nil
+			job := map[bool]string{true: "\tstate = running\n", false: "\tstate = waiting\n"}[state.running]
+			if b, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), "Library", "LaunchAgents", filepath.Base(args[1])+".plist")); err == nil {
+				job += "\targuments = {\n\t\t" + strings.Join(plistArgs(string(b)), "\n\t\t") + "\n\t}\n"
 			}
-			return []byte("state = waiting\n"), nil
+			return []byte(job), nil
 		case "is-active":
 			if state.running {
 				return []byte("active\n"), nil
@@ -72,8 +78,11 @@ func installTestSupervisor(t *testing.T, dir string, running bool) *testSupervis
 		}
 		return []byte("yes\n"), nil
 	}
-	t.Cleanup(func() { commandRunner, launchdWait = old, oldWait })
-	svc := newService(dir)
+	useServices(t, services)
+	svc, err := machineServices.newService(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if svc == nil {
 		t.Skip("no supported user service")
 	}
@@ -216,8 +225,8 @@ func TestUpChangeIsWhole(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				t.Cleanup(cancel)
 				startedWith := before
-				run := commandRunner
-				commandRunner = func(c context.Context, command string, args ...string) ([]byte, error) {
+				run := machineServices.command
+				machineServices.command = func(c context.Context, command string, args ...string) ([]byte, error) {
 					starts := sup.starts
 					now, _ := os.ReadFile(path)
 					changed := !bytes.Equal(now, before)
@@ -321,8 +330,8 @@ func TestUpLiftsADrainLeftUnderItsNewAgentsID(t *testing.T) {
 func TestUpKeepsTheSettingsOfAServiceItCantStop(t *testing.T) {
 	dir, _ := seededUpSettings(t)
 	supervisor := installTestSupervisor(t, dir, true)
-	run := commandRunner
-	commandRunner = func(ctx context.Context, command string, args ...string) ([]byte, error) {
+	run := machineServices.command
+	machineServices.command = func(ctx context.Context, command string, args ...string) ([]byte, error) {
 		starts := supervisor.starts
 		if starts > 0 && (slices.Contains(args, "stop") || slices.Contains(args, "bootout")) {
 			return nil, errors.New("test service stop failed")
@@ -442,8 +451,8 @@ func TestUpStoppedAfterStartKeepsTheNewNode(t *testing.T) {
 	supervisor := installTestSupervisor(t, dir, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	run := commandRunner
-	commandRunner = func(c context.Context, command string, args ...string) ([]byte, error) {
+	run := machineServices.command
+	machineServices.command = func(c context.Context, command string, args ...string) ([]byte, error) {
 		b, err := run(c, command, args...)
 		if supervisor.starts == 1 {
 			cancel()
@@ -486,8 +495,8 @@ func TestUpStartsTheNodeBesideAnAgentThatCantStart(t *testing.T) {
 	// No node runs here to wait for: up stops once it has started the service.
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	run := commandRunner
-	commandRunner = func(c context.Context, command string, args ...string) ([]byte, error) {
+	run := machineServices.command
+	machineServices.command = func(c context.Context, command string, args ...string) ([]byte, error) {
 		b, err := run(c, command, args...)
 		if supervisor.starts == 1 {
 			cancel()

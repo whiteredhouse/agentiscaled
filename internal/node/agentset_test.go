@@ -717,8 +717,8 @@ func TestAgentSetRestoresTheDefinitionBeforeTheRecoveryStart(t *testing.T) {
 	supervisor := installTestSupervisor(t, def, true)
 	supervisor.failStarts = 1
 	var starts []bool // whether the saved definition's copy was there at each start
-	supervised := commandRunner
-	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	supervised := machineServices.command
+	machineServices.command = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if slices.Contains(args, "restart") || slices.Contains(args, "bootstrap") {
 			_, err := os.Stat(copied)
 			starts = append(starts, err == nil)
@@ -759,8 +759,8 @@ func TestAgentSetReportsSettingsItCouldNotPutBack(t *testing.T) {
 	supervisor := installTestSupervisor(t, def, true)
 	supervisor.failStarts = 1
 	starts := 0
-	supervised := commandRunner
-	commandRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	supervised := machineServices.command
+	machineServices.command = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		if slices.Contains(args, "restart") || slices.Contains(args, "bootstrap") {
 			starts++
 			// The write of the old settings fails from here on.
@@ -865,7 +865,7 @@ func TestAgentSetSaysWhenTheAgentStopsTakingEvents(t *testing.T) {
 	}
 	// The node runs in the foreground and is not running, so the change
 	// applies when it next starts.
-	if !strings.Contains(out.String(), `Agent "helper" will no longer take GitHub or Slack events when the node next starts`) {
+	if !strings.Contains(out.String(), `Agent "helper" will no longer take GitHub, Slack or webhook events when the node next starts`) {
 		t.Errorf("a change that stops events when the node next starts:\n%s", &out)
 	}
 }

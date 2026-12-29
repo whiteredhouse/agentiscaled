@@ -34,7 +34,9 @@ type agentHost struct {
 	ctx     context.Context
 	dataDir string
 	// egress is the node's egress proxy, for the os agents a reload makes.
-	egress   *nodeEgress
+	egress *nodeEgress
+	// registry offers the agents to the network; nil where the caller
+	// does (an executor's far end lists its agent).
 	registry serviceRegistry
 	network  *taskNetwork
 	// github serves trigger tasks' GitHub reads to the agents.
@@ -133,7 +135,7 @@ func (h *agentHost) serve(a *hostedAgent, saved agentConfig, register bool) (*ru
 		Metadata: a.svc.activity().serviceMetadata(),
 	}
 	if register {
-		if err := h.registry.RegisterStaticServices(h.ctx, []api.ServiceConfig{service}); err != nil {
+		if err := h.offer([]api.ServiceConfig{service}); err != nil {
 			cancel()
 			<-done
 			return nil, api.ServiceConfig{}, fmt.Errorf("offer agent %s: %w", a.Name, err)
@@ -163,10 +165,27 @@ func (h *agentHost) start(agents []*hostedAgent, saved []agentConfig) error {
 	h.mu.Lock()
 	h.running = running
 	h.mu.Unlock()
-	if err := h.registry.RegisterStaticServices(h.ctx, services); err != nil {
+	if err := h.offer(services); err != nil {
 		return fmt.Errorf("register agents: %w", err)
 	}
 	return nil
+}
+
+// offer offers services to the network, through the registry if any.
+func (h *agentHost) offer(services []api.ServiceConfig) error {
+	if h.registry == nil {
+		return nil
+	}
+	return h.registry.RegisterStaticServices(h.ctx, services)
+}
+
+// withdraw withdraws the agent name from the network, through the
+// registry if any.
+func (h *agentHost) withdraw(name string) error {
+	if h.registry == nil {
+		return nil
+	}
+	return h.registry.UnregisterService(h.ctx, name)
 }
 
 // stopAll stops agents without withdrawing them, for a start that failed.
@@ -440,7 +459,7 @@ func (p *inPlace) serve(c *settingsChange) error {
 	h := p.h
 	p.stopped = true
 	for _, r := range p.stopping {
-		if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
+		if err := h.withdraw(r.Name); err != nil {
 			log.Printf("agent %s: withdraw from the network: %v", r.Name, err)
 		}
 		r.stop()
@@ -493,7 +512,7 @@ func (p *inPlace) takeBack(_ *settingsChange, startErr, stuck error) error {
 		return startErr
 	}
 	for _, r := range p.started {
-		if err := h.registry.UnregisterService(h.ctx, r.Name); err != nil {
+		if err := h.withdraw(r.Name); err != nil {
 			log.Printf("agent %s: withdraw from the network: %v", r.Name, err)
 		}
 		r.stop()

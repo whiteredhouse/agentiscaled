@@ -18,6 +18,9 @@ agentiscale network agent card AGENT            # its current card: what it does
   has no task left. The table's STATUS column shows the same. Tell the person rather than
   sending it work; `task send` passes over it when another node offers the same
   name.
+- `isolation` is the level the agent's node says it runs the agent at: `none`
+  (as its owner would run it), `os` (a sandbox) or `vm`. Without it the node
+  does not say, so don't report it as `none`; nothing checks what a node says.
 - An agent that is not in the list is offline or not shared: check the name
   with the person rather than guessing others. `-wait-agent 2m` on `task send`
   waits for a remote agent that is not online yet.

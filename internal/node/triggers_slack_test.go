@@ -191,6 +191,7 @@ func TestTriggerSlackReadLimited(t *testing.T) {
 // rate limited, asked again, and after a few tries the run says it was
 // refused and the event waits.
 func TestTriggerSlackReplyFailures(t *testing.T) {
+	t.Parallel()
 	h := newTriggerHarness(t)
 	slackThreadOf(h)
 	h.inbox.replyStatus = http.StatusConflict
@@ -274,6 +275,7 @@ func TestTriggerSlackMentionRead(t *testing.T) {
 // without running the task again. A node stopped while it waits says the
 // post was refused.
 func TestTriggerSlackAnswerKept(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name    string
 		status  int

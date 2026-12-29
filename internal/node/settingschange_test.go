@@ -72,8 +72,8 @@ func TestAgentsChangeIsWhole(t *testing.T) {
 					writeSettings(t, def, s)
 					sup := installTestSupervisor(t, def, true)
 					startedWith, stopFailed := s.Agents, false
-					run := commandRunner
-					commandRunner = func(ctx context.Context, command string, args ...string) ([]byte, error) {
+					run := machineServices.command
+					machineServices.command = func(ctx context.Context, command string, args ...string) ([]byte, error) {
 						starts := sup.starts
 						now, _ := loadSettings(def)
 						changed := !reflect.DeepEqual(now.Agents, s.Agents)

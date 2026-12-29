@@ -107,6 +107,9 @@ type LocalInfo struct {
 	// runtime's default; an agent it leaves out is on a node too old to
 	// say.
 	Models map[AgentName]string `json:"models,omitempty"`
+	// Isolations names the isolation level of each agent (none, os, vm); an
+	// agent it leaves out is on a node too old to say.
+	Isolations map[AgentName]string `json:"isolations,omitempty"`
 	// Unavailable says why the node couldn't start each agent it lists,
 	// whose tasks then fail (UnavailableText).
 	Unavailable map[AgentName]string `json:"unavailable,omitempty"`
@@ -191,8 +194,8 @@ func (t *Client) LocalInfo(ctx context.Context) (LocalInfo, error) {
 	}
 	// The names are parsed one by one: a name outside the rule (from a
 	// node older than it) is left out on its own, so that the node's other
-	// agents stay reachable. Runtimes and models only inform display, so
-	// they are read apart: a malformed one is left out and never fails the
+	// agents stay reachable. Runtimes, models and isolation levels only
+	// inform display, so they are read apart: a malformed one is left out and never fails the
 	// catalog.
 	var raw struct {
 		PeerID      string           `json:"peer_id"`
@@ -200,6 +203,7 @@ func (t *Client) LocalInfo(ctx context.Context) (LocalInfo, error) {
 		Draining    map[string]Drain `json:"draining"`
 		Runtimes    json.RawMessage  `json:"runtimes"`
 		Models      json.RawMessage  `json:"models"`
+		Isolations  json.RawMessage  `json:"isolations"`
 		Unavailable json.RawMessage  `json:"unavailable"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -228,6 +232,14 @@ func (t *Client) LocalInfo(ctx context.Context) (LocalInfo, error) {
 				info.Models = map[AgentName]string{}
 			}
 			info.Models[n] = m
+		}
+	}
+	for name, level := range localStrings(raw.Isolations) {
+		if n, err := ParseAgentName(name); err == nil && ValidIsolation(level) {
+			if info.Isolations == nil {
+				info.Isolations = map[AgentName]string{}
+			}
+			info.Isolations[n] = level
 		}
 	}
 	for name, why := range localStrings(raw.Unavailable) {

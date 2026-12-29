@@ -38,7 +38,7 @@ func TestRuntimeListNamesTheChannels(t *testing.T) {
 			t.Errorf("%s: list says %q, the node takes %q", name, want, got)
 		}
 	}
-	if !strings.HasSuffix(rows["codex"], "github, slack") || !strings.HasSuffix(rows["acp"], " -") {
+	if !strings.HasSuffix(rows["codex"], "github, slack, webhook") || !strings.HasSuffix(rows["acp"], " -") {
 		t.Errorf("codex and acp:\n%s", &out)
 	}
 }

@@ -110,6 +110,9 @@ func runAgentAdd(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, nodeDir)
+	}
 	saved, err := loadSettings(nodeDir)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && saved.PeerID == "") {
 		return notJoinedError(nodeDir)
@@ -324,6 +327,9 @@ func runAgentRemove(ctx context.Context, args []string, out io.Writer) error {
 	dir, err := filepath.Abs(*dataDir)
 	if err != nil {
 		return err
+	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, dir)
 	}
 	unlock, err := lockSettings(ctx, dir, out, false)
 	if err != nil {
@@ -657,6 +663,9 @@ func runAgentDrain(ctx context.Context, args []string, out io.Writer, drain bool
 	if err != nil {
 		return err
 	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, dir)
+	}
 	// The agent is found, and its drain written, under the settings lock,
 	// so that no change of the agents, such as a reload that lifts the
 	// drain of an agent's ID as it takes over, comes in between. The lock
@@ -787,7 +796,7 @@ func target(rest []string) string {
 // errOldNode says that the running node is from before drains: it ignores
 // the drain file until it restarts, so the drain does not hold yet.
 func errOldNode(ctx context.Context, dir string, st settings) error {
-	return fmt.Errorf("the drain is saved, but the running node is older than this command and ignores it until it restarts; %s, which ends the tasks it runs", restartAdvice(ctx, dir, st, newService(dir)))
+	return fmt.Errorf("the drain is saved, but the running node is older than this command and ignores it until it restarts; %s, which ends the tasks it runs", restartAdvice(ctx, dir, st, machineServices.newService))
 }
 
 // errDenied says that this user may not ask the node whether the drain
@@ -806,17 +815,24 @@ var serviceStateWait = 2 * time.Second
 // the node runs in the foreground instead). The question to the service
 // manager ends with ctx, so it keeps within -timeout; without its answer
 // the advice names both ways.
-func restartAdvice(ctx context.Context, dir string, st settings, svc service) string {
+func restartAdvice(ctx context.Context, dir string, st settings, find func(context.Context, string) (service, error)) string {
 	foreground := fmt.Sprintf("stop the 'agentiscaled run -data-dir %s' process (Ctrl-C, or stop its container) and start it again", shellQuote(dir))
-	if svc == nil || st.Foreground || !svc.installed() {
+	if st.Foreground {
 		return "restart the node: " + foreground
 	}
 	// The service manager's process ends with ctx too.
 	ctx, cancel := context.WithTimeout(ctx, serviceStateWait)
 	defer cancel()
-	_, running := svc.state(ctx)
+	svc, err := find(ctx, dir)
+	if err != nil {
+		return "restart the node: its background service if that runs it, else " + foreground
+	}
+	if svc == nil || !svc.installed() {
+		return "restart the node: " + foreground
+	}
+	_, running, err := svc.state(ctx)
 	switch {
-	case ctx.Err() != nil:
+	case err != nil:
 		return fmt.Sprintf("restart the node: its background service (%s) if that runs it, else %s", svc.name(), foreground)
 	case running:
 		return fmt.Sprintf("restart its background service (%s)", svc.name())
@@ -903,7 +919,7 @@ func waitDrained(ctx context.Context, dir string, st settings, held map[caller.A
 			}
 			return fmt.Errorf("the node answered %q, which this command does not know", answer.State)
 		case nodeNoActivity:
-			return fmt.Errorf("the drain holds, but the running node is older than this command and cannot say when its tasks are done; %s to use -wait, or watch 'agentiscaled agent list'", restartAdvice(ctx, dir, st, newService(dir)))
+			return fmt.Errorf("the drain holds, but the running node is older than this command and cannot say when its tasks are done; %s to use -wait, or watch 'agentiscaled agent list'", restartAdvice(ctx, dir, st, machineServices.newService))
 		case nodeDenied:
 			return errDenied(dir)
 		case nodeSilent:

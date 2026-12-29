@@ -157,10 +157,9 @@ func TestCodexRuntimeReportsSteps(t *testing.T) {
 // status, the latest one winning when they come faster than progressEvery,
 // and the task's result is unchanged.
 func TestTaskProgressReachesCaller(t *testing.T) {
-	old := progressEvery
-	progressEvery = 300 * time.Millisecond
-	t.Cleanup(func() { progressEvery = old })
+	t.Parallel()
 	h := newAgentHarness(t, testSender)
+	h.svc.progressEvery = 2 * time.Second
 	task := h.send(t, "", "fix the bug", nil)
 	<-h.fix.prompts
 	h.fix.steps <- "Bash: go test ./..."
@@ -206,10 +205,9 @@ func (h *agentHarness) awaitMessage(t *testing.T, id a2a.TaskID, want string) {
 // get_task passes each new step to an MCP client that asked for progress,
 // and returns the task as before.
 func TestGetTaskNotifiesProgress(t *testing.T) {
-	old := progressEvery
-	progressEvery = 10 * time.Millisecond
-	t.Cleanup(func() { progressEvery = old })
+	t.Parallel()
 	h := newAgentHarness(t, testSender)
+	h.svc.progressEvery = 10 * time.Millisecond
 	// Stands in for the node's mesh route to the agent.
 	proxy := httptest.NewServer(h.svc.handler("codex", "secret"))
 	defer proxy.Close()
@@ -335,10 +333,9 @@ func (m *methodCounter) count(method string) int {
 // that come faster than a poll still each reach the caller, and the task
 // is read only before and after the stream.
 func TestGetTaskFollowsTheStream(t *testing.T) {
-	old := progressEvery
-	progressEvery = 10 * time.Millisecond
-	t.Cleanup(func() { progressEvery = old })
+	t.Parallel()
 	h := newAgentHarness(t, testSender)
+	h.svc.progressEvery = 10 * time.Millisecond
 	proxy := httptest.NewServer(h.svc.handler("codex", "secret"))
 	defer proxy.Close()
 	calls := &methodCounter{next: meshHeaders{"secret", testSender}, seen: map[string]int{}}
@@ -460,10 +457,9 @@ func TestGetTaskOutlivesAStalledStream(t *testing.T) {
 // task goes on: a stream its caller left does not stay open for the
 // task's whole run.
 func TestAgentEndsLongStreams(t *testing.T) {
-	old := maxStream
-	maxStream = 300 * time.Millisecond
-	t.Cleanup(func() { maxStream = old })
-	h := newAgentHarness(t, testSender)
+	t.Parallel()
+	const maxStream = 300 * time.Millisecond
+	h := newAgentHarnessWith(t, testSender, t.TempDir(), func(s *agentService) { s.maxStream = maxStream })
 	task := h.send(t, "", "fix", nil)
 	<-h.fix.prompts
 	start := time.Now()

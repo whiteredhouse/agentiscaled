@@ -31,7 +31,6 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
-	"github.com/whiteredhouse/agentiscaled/internal/runproc"
 )
 
 type config struct {
@@ -100,11 +99,7 @@ var ReleaseVersion = "dev"
 func RunForeground(ctx context.Context) error {
 	var c config
 	fs := flag.CommandLine
-	nodeFlags(fs, &c)
-	agent := agentFlags(fs)
-	fs.StringVar(&c.controlPlane, "control-plane", "", "https URL of the network's mesh (agentmesh-one)")
-	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
-	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
+	agent := foregroundFlags(fs, &c)
 	flag.Parse()
 	if err := cli.ResolveFlags(fs); err != nil {
 		return err
@@ -121,6 +116,16 @@ func RunForeground(ctx context.Context) error {
 		c.control = defaultControl
 	}
 	return run(ctx, c)
+}
+
+// foregroundFlags registers the flags of a node run without a command.
+func foregroundFlags(fs *flag.FlagSet, c *config) (agent func() (*agentConfig, error)) {
+	nodeFlags(fs, c)
+	agent = agentFlags(fs)
+	fs.StringVar(&c.controlPlane, "control-plane", "", "https URL of the network's mesh (agentmesh-one)")
+	fs.StringVar(&c.bootstrapTokenPath, "bootstrap-token-path", "", "File holding the bootstrap token; used only when the node has no identity yet")
+	fs.StringVar(&c.control, "control", "", "URL of the agentiscale control service (default with --join-code-path or --oidc-token-path: "+defaultControl+")")
+	return agent
 }
 
 // nodeFlags registers the flags that configure a running node, shared by the
@@ -201,6 +206,12 @@ type agentConfig struct {
 	// Env locates the owner's configuration of the agent's runtime, such
 	// as CODEX_HOME, as `agent add` found it (agentOwnerEnv).
 	Env []string `json:"env,omitempty"`
+
+	// ownVM says that this process was started on a machine that is the
+	// agent's alone (agentiscaled exec -own-vm), so that the node can run
+	// it at vm (vmRefusal). It is never saved: it says where the process
+	// runs, not what the owner chose.
+	ownVM bool
 }
 
 // newRuntime makes the agent's runtime, which checks that it can run, with
@@ -563,6 +574,7 @@ func unavailableAgent(a *agentConfig, dataDir string, why error) (*agentService,
 	}
 	s.id = a.UID
 	s.runtimeName = a.Runtime
+	s.isolationLevel = a.isolation()
 	s.description = a.Description
 	s.unavailable = why
 	return s, nil
@@ -649,13 +661,15 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	s.id = a.UID
-	if a.isolation() != isolationNone {
+	// At vm the agent's own machine holds its runs, not a sandbox here.
+	if a.isolation() == isolationOS {
 		s.isolation = newAgentIsolation(*a, dataDir, egress)
 		s.isolation.nested() // tells the owner now rather than at the first turn
 	}
 	s.triggers = triggersOf(*a)
 	s.runtimeName = a.Runtime
 	s.model = runModel(a.Model, def, a.Runtime)
+	s.isolationLevel = a.isolation()
 	s.description = a.Description
 	if s.description == "" && def != nil {
 		s.description = def.Description
@@ -721,26 +735,12 @@ func run(ctx context.Context, c config) error {
 		}
 		return waitHalted(ctx, *h)
 	}
-	if err := runproc.Contain(); err != nil {
-		log.Printf("agent runs: no cgroup of their own (%v); a stop finds their processes by session instead", err)
-	} else {
-		log.Printf("agent runs: each in a cgroup of its own under %s", runproc.CgroupDir())
-	}
-	store, err := meshnode.NewStore(c.dataDir)
+	// This node alone runs from its data directory (ownDataDir).
+	store, err := ownDataDir(c.dataDir)
 	if err != nil {
-		return fmt.Errorf("open store: %w", err)
+		return err
 	}
 	defer store.Close()
-	// This node, which holds the store, alone owns the sandbox. An os
-	// agent's checks and runs fail closed without it (sandboxOwned).
-	if err := claimSandbox(c.dataDir); err != nil {
-		log.Print(err)
-	}
-	// It alone holds the agents' task states too: those its last run
-	// left ended with it.
-	clearTaskStates(c.dataDir)
-	// And the files a crash left mid-write (rule I7).
-	dropLeftovers(c.dataDir)
 
 	// The agents as saved, which a reload compares with (agentHost).
 	savedAgents := slices.Clone(c.agents)
@@ -831,15 +831,13 @@ func run(ctx context.Context, c config) error {
 			return fmt.Errorf("register services: %w", err)
 		}
 	}
-	var host *agentHost
+	// stack serves the node's agents, if it has any.
+	var stack *agentStack
 	// gate counts the node's work for its idle stop, if it has one.
 	var gate *workGate
 	if c.idleExit > 0 {
 		gate = newWorkGate(time.Now())
 	}
-	// stopAgents stops the hosted agents, and lets the tasks they sent be
-	// cancelled while the node can still reach them.
-	stopAgents := func() {}
 	// recheck asks the network watch to ask the control service now: the
 	// trigger inbox was refused as from a node the network no longer
 	// admits, and a halt stops every agent, their tasks with them.
@@ -847,16 +845,29 @@ func run(ctx context.Context, c config) error {
 	if len(agents) > 0 {
 		// The agents' tasks reach the network's other agents through the
 		// node's API and the local agent API, both started below.
-		network, err := serveTaskNetwork(nodeCtx, filepath.Join(c.dataDir, nodeclient.MeshSocketName), filepath.Join(c.dataDir, localAgentSocketName),
-			func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
+		stack, err = newAgentStack(nodeCtx, agentStackConfig{
+			dataDir:  c.dataDir,
+			egress:   egress,
+			registry: node,
+			discover: func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
 				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, "")
-			})
+			},
+			gate:         gate,
+			fromSettings: c.agentsFromSettings,
+			ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig }),
+			started: func(ctx context.Context, a *hostedAgent) {
+				go warnDuplicateAgent(ctx, node.Host.ID().String(), a.Name, func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
+					return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, a.Name)
+				})
+			},
+		})
 		if err != nil {
-			return fmt.Errorf("start the agents' network API: %w", err)
+			return err
 		}
+		host := stack.host
 		// Each agent calls as itself where the network makes agents
 		// credentials of their own; the node's otherwise.
-		network.identity = newAgentIdentity(diag.control, diag.network, priv, node.Host.ID().String(), func() []string {
+		stack.network.identity = newAgentIdentity(diag.control, diag.network, priv, node.Host.ID().String(), func() []string {
 			var ids []string
 			for _, s := range host.services() {
 				if s.network != nil && caller.ValidAgentID(s.id) {
@@ -867,50 +878,12 @@ func run(ctx context.Context, c config) error {
 		}, func(ctx context.Context, token string) (agentCredential, error) {
 			return exchangeAgentToken(ctx, node, token)
 		})
-		// Trigger tasks read GitHub through the node, with its access.
-		github, err := serveGitHubGrants(nodeCtx)
-		if err != nil {
-			return fmt.Errorf("start the agents' GitHub reads API: %w", err)
-		}
-		host = &agentHost{ctx: nodeCtx, dataDir: c.dataDir, egress: egress, registry: node, network: network, github: github, gate: gate, fromSettings: c.agentsFromSettings, ownerEnvRead: slices.ContainsFunc(c.agents, func(a agentConfig) bool { return a.policy().OwnerConfig })}
-		host.started = func(ctx context.Context, a *hostedAgent) {
-			// Each agent's skills are read on their own, first right
-			// away, so that a slow directory never holds up the node or
-			// the activity reports. Until then the metadata lists none.
-			go refreshSkillsEvery(ctx, []*agentService{a.svc})
-			log.Printf("serving a2a://%s: %s agent in %s", a.Name, a.Runtime, a.Dir)
-			go warnDuplicateAgent(ctx, node.Host.ID().String(), a.Name, func(ctx context.Context) ([]*api.DiscoveredProvider, error) {
-				return node.DiscoverRemoteServices(ctx, api.ServiceType_SERVICE_TYPE_A2A, a.Name)
-			})
-		}
-		stopAgents = sync.OnceFunc(func() {
-			// Cancel every service before joining any of them, including
-			// when startup fails after a service has begun accepting tasks.
-			stopNode()
-			host.mu.RLock()
-			running := slices.Clone(host.running)
-			host.mu.RUnlock()
-			ctx, cancel := context.WithTimeout(context.Background(), agentsStopWait)
-			defer cancel()
-			for _, r := range running {
-				<-r.done
-			}
-			// A service is done before its last turns are, as is one a
-			// reload took away: each turn ends its task, which cancels
-			// the tasks it sent to other agents, which would go on
-			// working for no one.
-			network.settle(ctx)
-			// The runs are over: closing the egress proxy delivers the
-			// refusals it still holds to the log before the node exits.
-			egressCtx, cancelEgress := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancelEgress()
-			egress.close(egressCtx)
-		})
-		defer stopAgents()
-		if err := host.start(agents, savedAgents); err != nil {
+		// Also when the start fails after an agent began taking tasks.
+		defer stack.stop()
+		if err := stack.start(agents, savedAgents); err != nil {
 			return err
 		}
-		go network.identity.run(nodeCtx)
+		go stack.network.identity.run(nodeCtx)
 		// The catalog reports say what each agent is doing, for the owner's
 		// console; never what a task asks or returns.
 		go reportActivity(nodeCtx, host.services, host.whileServed, func(name string, status *api.ServiceStatus) {
@@ -938,8 +911,8 @@ func run(ctx context.Context, c config) error {
 	// inboxRefused is set once the control service refused the inbox as
 	// from a node the network no longer admits.
 	var inboxRefused atomic.Bool
-	if host != nil {
-		localAPI, err := serveLocalHost(nodeCtx, node, nodeConfig, host, c.dataDir)
+	if stack != nil {
+		localAPI, err := stack.serveLocal(node.Host.ID().String(), nodeAuthorizer(nodeCtx, node, nodeConfig, c.dataDir))
 		if err != nil {
 			return fmt.Errorf("start local agent API: %w", err)
 		}
@@ -947,31 +920,14 @@ func run(ctx context.Context, c config) error {
 		// Agents set to take a trigger get its events from the control
 		// service's inbox.
 		if c.control != "" && diag.network != "" {
-			inbox := &triggerInbox{
-				gone: func() {
-					inboxRefused.Store(true)
-					select {
-					case recheck <- struct{}{}:
-					default:
-					}
-				},
-				inbox:  inboxClient{control: c.control, network: diag.network, priv: priv, http: inboxHTTPClient},
-				agents: host.triggerAgents,
-				runner: callerRunner{client: &caller.Client{
-					Mesh:    nodeclient.SocketClient(filepath.Join(c.dataDir, nodeclient.MeshSocketName)),
-					BaseURL: "http://agentiscaled",
-					Local:   nodeclient.SocketClient(filepath.Join(c.dataDir, localAgentSocketName)),
-				}},
-				github:    githubAPI{http: githubHTTPClient},
-				grants:    host.github,
-				relayOnly: c.relayOnly,
-				gate:      gate,
-			}
-			inboxDone = make(chan struct{})
-			go func() {
-				defer close(inboxDone)
-				inbox.run(nodeCtx)
-			}()
+			stack.runInbox(inboxClient{control: c.control, network: diag.network, priv: priv, http: inboxHTTPClient}, func() {
+				inboxRefused.Store(true)
+				select {
+				case recheck <- struct{}{}:
+				default:
+				}
+			}, c.relayOnly)
+			inboxDone = stack.inboxDone
 		}
 	}
 	log.Printf("agentiscaled running")
@@ -990,16 +946,8 @@ func run(ctx context.Context, c config) error {
 		}
 	}
 	stopNode()
-	stopAgents()
-	if inboxDone != nil {
-		// The inbox's events end before the node does: each says how its
-		// run ended, as a post recorded but never sent must, or a later
-		// lease would skip the review.
-		select {
-		case <-inboxDone:
-		case <-time.After(triggerFinishTimeout + 5*time.Second):
-			log.Printf("triggers: events still ending at shutdown; not waiting longer")
-		}
+	if stack != nil {
+		stack.stop()
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
