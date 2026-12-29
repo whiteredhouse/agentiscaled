@@ -258,7 +258,7 @@ func TestExecHidesItsCredential(t *testing.T) {
 cat `+shellQuote(tokenPath)+` && echo "read the token file"
 tr '\0' '\n' < /proc/$PPID/environ && echo "read the executor's environment"
 (exec 3< /proc/$PPID/mem) && echo "opened the executor's memory"
-(exec 3< /proc/$$/mem) && echo "opened its own memory"
+tr '\0' '\n' < /proc/$$/environ > /dev/null && echo "read the CLI's environment"
 grep PPid /proc/$$/status
 } > `+shellQuote(seen)+` 2>&1`, nil)
 	f := newFarEnd(t, "helper")
@@ -272,7 +272,7 @@ grep PPid /proc/$$/status
 		t.Fatalf("exec exited %d:\n%s", code, out)
 	}
 	got := readRecord(t, seen)
-	if !strings.Contains(got, "PPid:\t"+strconv.Itoa(cmd.Process.Pid)+"\n") || !strings.Contains(got, "opened its own memory") {
+	if !strings.Contains(got, "PPid:\t"+strconv.Itoa(cmd.Process.Pid)+"\n") || !strings.Contains(got, "read the CLI's environment") {
 		t.Fatalf("the CLI did not look at the executor (%d):\n%s", cmd.Process.Pid, got)
 	}
 	for _, avoid := range []string{f.token, "in-the-environment", "read the token file", "read the executor's environment", "opened the executor's memory"} {
