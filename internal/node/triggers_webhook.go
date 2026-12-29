@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -28,8 +30,21 @@ import (
 const maxWebhookBody = 64 << 10
 
 // maxWebhookResult is the most of a task's result the control service
-// keeps with a webhook's run; a longer result is cut to it.
+// keeps with a webhook's run; a longer result is cut to it, ending with
+// webhookResultCut.
 const maxWebhookResult = 32 << 10
+
+// webhookResultCut ends a result cut to maxWebhookResult, so whoever reads
+// it knows there was more.
+const webhookResultCut = "\n\n[The result was cut here: it was longer than 32 KiB.]"
+
+// webhookResultTries is how many times the node hands in a result that a
+// failure that can clear refused, and webhookResultWait the most it waits
+// between two, well within the lease.
+const (
+	webhookResultTries = 3
+	webhookResultWait  = 10 * time.Second
+)
 
 // webhookResult hands the task's result for lease's webhook to the control
 // service, which keeps it with the run, signed over the result's SHA-256.
@@ -54,17 +69,36 @@ func (c inboxClient) webhookResult(ctx context.Context, lease inboxLease, result
 }
 
 // webhookResultText is result as the control service keeps it: valid
-// UTF-8 of at most maxWebhookResult bytes, cut on a character boundary.
+// UTF-8 of at most maxWebhookResult bytes. A longer result is cut on a
+// character boundary and ends with webhookResultCut.
 func webhookResultText(result string) string {
 	result = strings.ToValidUTF8(result, "\uFFFD")
 	if len(result) <= maxWebhookResult {
 		return result
 	}
-	cut := maxWebhookResult
+	cut := maxWebhookResult - len(webhookResultCut)
 	for cut > 0 && !utf8.RuneStart(result[cut]) {
 		cut--
 	}
-	return result[:cut]
+	return result[:cut] + webhookResultCut
+}
+
+// webhookResultRetryable says whether a hand-in that failed with err can
+// succeed if tried again soon, and after how long: no answer (but not the
+// node stopping), or a gateway's or an unavailable control service's.
+func webhookResultRetryable(ctx context.Context, err error) (time.Duration, bool) {
+	if ctx.Err() != nil {
+		return 0, false
+	}
+	var refused *inboxError
+	if !errors.As(err, &refused) {
+		return time.Second, true
+	}
+	switch refused.Status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return cmp.Or(refused.RetryAfter, time.Second), true
+	}
+	return 0, false
 }
 
 // webhookBody reads the body of lease's webhook delivery through the
@@ -152,13 +186,25 @@ func (t *triggerInbox) handleWebhook(ctx context.Context, ev inboxEvent) {
 	}
 }
 
-// keepWebhookResult hands answer to the control service for ev's run. The
-// task has ended either way, so a result the control service doesn't take
-// is only logged: an older control service keeps none (404), and a lease
-// that ended (409) means the run did too.
+// keepWebhookResult hands answer to the control service for ev's run,
+// trying again a failure that can clear. The task has ended either way,
+// so a result the control service doesn't take is only logged: an older
+// control service keeps none (404), and a lease that ended (409) means the
+// run did too.
 func (t *triggerInbox) keepWebhookResult(ctx context.Context, ev inboxEvent, agent, answer string) {
 	result := webhookResultText(answer)
-	err := t.inbox.webhookResult(ctx, ev.lease(), result)
+	var err error
+	for try := 1; ; try++ {
+		err = t.inbox.webhookResult(ctx, ev.lease(), result)
+		wait, retry := webhookResultRetryable(ctx, err)
+		if err == nil || !retry || try == webhookResultTries || wait > webhookResultWait {
+			break
+		}
+		log.Printf("triggers: %s: handing in agent %s's result failed (%v); trying again in %s", ev.Subject, agent, err, wait)
+		if !t.sleep(ctx, wait) {
+			break
+		}
+	}
 	var refused *inboxError
 	switch {
 	case err == nil:

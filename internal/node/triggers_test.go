@@ -117,9 +117,12 @@ type fakeInbox struct {
 	webhookStatus int
 	webhookReads  int
 	// webhookResults are the results handed in, by event; resultStatus,
-	// when set, refuses them with it.
+	// when set, refuses them with it, after resultStatuses, each for one
+	// hand-in (-1 drops the connection); resultCalls counts them.
 	webhookResults map[int64]string
 	resultStatus   int
+	resultStatuses []int
+	resultCalls    int
 	slackReads     []string
 	slackLimited   int
 	// slackRecent is what a recent read gets, the mention alone when
@@ -720,8 +723,19 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.resultStatus != 0 {
-			writeTestJSON(w, f.resultStatus, map[string]string{"error": "refused"})
+		f.resultCalls++
+		status := f.resultStatus
+		if len(f.resultStatuses) > 0 {
+			status, f.resultStatuses = f.resultStatuses[0], f.resultStatuses[1:]
+		}
+		if status == -1 {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				conn.Close()
+			}
+			return
+		}
+		if status != 0 {
+			writeTestJSON(w, status, map[string]string{"error": "refused"})
 			return
 		}
 		if slices.Contains(f.acked, req.Leases[0]) {
