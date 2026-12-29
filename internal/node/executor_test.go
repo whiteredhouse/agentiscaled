@@ -237,6 +237,8 @@ func execFixture(t *testing.T) (dataDir, record string) {
 // execFixtureAs is execFixture with the agent as edit changes it.
 func execFixtureAs(t *testing.T, edit func(*agentConfig)) (dataDir, record string) {
 	t.Helper()
+	// The executor claims the sandbox for its data directory.
+	giveBackTestSandbox(t)
 	dataDir = shortTempDir(t)
 	work := t.TempDir()
 	command, record := fakeCodex(t, t.TempDir(), fakeOutput{Out: codexThreadStarted, Final: "done"})
