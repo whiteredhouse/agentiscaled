@@ -27,7 +27,7 @@ func (c inboxClient) githubPost(ctx context.Context, lease inboxLease, p githubP
 	}
 	leases := []inboxLease{lease}
 	_, err = c.call(ctx, "/v1/node-inbox/github/post", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-github-post", c.network, pid, ts, leases), "\n%s", sha256Hex(string(raw)))
+		return fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-github-post", pid, ts, leases), "\n%s", sha256Hex(string(raw)))
 	}, map[string]any{"leases": leases, "post": json.RawMessage(raw)}, &out)
 	return out.ID, out.State, out.Resolving, err
 }

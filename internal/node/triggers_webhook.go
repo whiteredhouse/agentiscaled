@@ -53,7 +53,7 @@ const (
 func (c inboxClient) webhookResult(ctx context.Context, lease inboxLease, agentID, result string) error {
 	leases := []inboxLease{lease}
 	r, err := c.request(ctx, "/v1/node-inbox/webhook/result", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-webhook-result", c.network, pid, ts, leases), "\n%s\n%s", agentID, sha256Hex(result))
+		return fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-webhook-result", pid, ts, leases), "\n%s\n%s", agentID, sha256Hex(result))
 	}, map[string]any{"leases": leases, "agent_id": agentID, "result": result})
 	if err != nil {
 		return err
@@ -111,7 +111,7 @@ func (c inboxClient) webhookBody(ctx context.Context, lease inboxLease) (id stri
 	}
 	leases := []inboxLease{lease}
 	if _, err := c.call(ctx, "/v1/node-inbox/webhook/body", func(pid string, ts int64) []byte {
-		return inboxLeasesPayload("agentiscale-node-inbox-webhook-body", c.network, pid, ts, leases)
+		return c.leasesPayload("agentiscale-node-inbox-webhook-body", pid, ts, leases)
 	}, map[string]any{"leases": leases}, &out); err != nil {
 		return "", nil, err
 	}

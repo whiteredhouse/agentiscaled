@@ -108,7 +108,7 @@ func (c inboxClient) slackThread(ctx context.Context, lease inboxLease, part str
 	}
 	leases := []inboxLease{lease}
 	_, err := c.call(ctx, "/v1/node-inbox/slack/thread", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-slack-thread", c.network, pid, ts, leases), "\n%s", part)
+		return fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-slack-thread", pid, ts, leases), "\n%s", part)
 	}, map[string]any{"leases": leases, "part": part}, &out)
 	return out.Messages, out.More, err
 }
@@ -124,7 +124,7 @@ func (c inboxClient) slackReply(ctx context.Context, lease inboxLease, text stri
 	}
 	leases := []inboxLease{lease}
 	_, err := c.call(ctx, "/v1/node-inbox/slack/reply", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-slack-reply", c.network, pid, ts, leases), "\n%s", sha256Hex(text))
+		return fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-slack-reply", pid, ts, leases), "\n%s", sha256Hex(text))
 	}, map[string]any{"leases": leases, "text": text}, &out)
 	if err == nil && !slackTS.MatchString(out.TS) {
 		err = errors.New("control service: reply answer without a timestamp")

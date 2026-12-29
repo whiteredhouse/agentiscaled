@@ -36,6 +36,9 @@ type fakeInbox struct {
 	t   *testing.T
 	pub crypto.PubKey
 	srv *httptest.Server
+	// leaseAgent, when set, is the agent every lease of a request must
+	// name, signed and sent, as a client acting for one agent names it.
+	leaseAgent string
 
 	mu       sync.Mutex
 	events   []inboxEvent
@@ -755,9 +758,35 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		f.resultAgents[req.Leases[0].ID] = req.AgentID
 		w.WriteHeader(http.StatusNoContent)
 	})
-	f.srv = httptest.NewServer(mux)
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// A lease request of a client acting for one agent names it with
+		// each lease.
+		if agent := f.agentOfLeases(); agent != "" && strings.HasPrefix(r.URL.Path, "/v1/node-inbox/") {
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Leases []struct {
+					Agent *string `json:"agent"`
+				} `json:"leases"`
+			}
+			_ = json.Unmarshal(body, &req)
+			for _, l := range req.Leases {
+				if l.Agent == nil || *l.Agent != agent {
+					writeTestJSON(w, http.StatusBadRequest, map[string]string{"error": "a lease names no agent, or another"})
+					return
+				}
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(f.srv.Close)
 	return f
+}
+
+func (f *fakeInbox) agentOfLeases() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.leaseAgent
 }
 
 type signedFields struct {
@@ -768,6 +797,17 @@ type signedFields struct {
 }
 
 func (f *fakeInbox) verify(s signedFields, payload string) bool {
+	// The leases of a client acting for one agent each name it.
+	if agent := f.agentOfLeases(); agent != "" && strings.HasPrefix(payload, "agentiscale-node-inbox-") {
+		if lines := strings.Split(payload, "\n"); len(lines) > 4 {
+			leases := strings.Split(lines[4], ",")
+			for i := range leases {
+				leases[i] += "@" + agent
+			}
+			lines[4] = strings.Join(leases, ",")
+			payload = strings.Join(lines, "\n")
+		}
+	}
 	pid, err := peer.IDFromPublicKey(f.pub)
 	if err != nil || s.PeerID != pid.String() || s.NetworkID != testNetwork {
 		return false

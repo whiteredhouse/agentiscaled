@@ -52,7 +52,7 @@ func (g githubAPI) relayed(ctx context.Context, tok githubToken, method, path, a
 	r := tok.relay
 	leases := []inboxLease{r.lease}
 	req, err := r.inbox.request(ctx, "/v1/node-inbox/github/read", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-github-read", r.inbox.network, pid, ts, leases), "\n%s", sha256Hex(string(raw)))
+		return fmt.Appendf(r.inbox.leasesPayload("agentiscale-node-inbox-github-read", pid, ts, leases), "\n%s", sha256Hex(string(raw)))
 	}, map[string]any{"leases": leases, "read": json.RawMessage(raw)})
 	if err != nil {
 		return nil, err

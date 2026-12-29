@@ -385,7 +385,7 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	go listAgent(life, lc, svc)
 
 	if info.ControlURL != "" && takesTriggers(hosted.agentConfig) {
-		stack.runInbox(inboxClient{control: info.ControlURL, network: info.NetworkID, priv: linkSigner{client: lc, peer: info.PeerID}, peer: info.PeerID, http: inboxHTTPClient}, func() {}, c.relayOnly)
+		stack.runInbox(inboxClient{control: info.ControlURL, network: info.NetworkID, priv: linkSigner{client: lc, peer: info.PeerID}, peer: info.PeerID, http: inboxHTTPClient, agent: hosted.UID}, func() {}, c.relayOnly)
 	}
 
 	idle := watchIdle(life, gate, c.idleExit, idleCheckEvery)
