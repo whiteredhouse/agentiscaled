@@ -111,6 +111,11 @@ type fakeInbox struct {
 	// turn.
 	slackMessages []map[string]any
 	slackMore     bool
+	// webhookBodies are the webhook bodies by event, webhookStatus, when
+	// set, refuses their reads with it, and webhookReads counts them.
+	webhookBodies map[int64][]byte
+	webhookStatus int
+	webhookReads  int
 	slackReads    []string
 	slackLimited  int
 	// slackRecent is what a recent read gets, the mention alone when
@@ -672,6 +677,30 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		ts := fmt.Sprintf("1700000100.%06d", len(f.slackReplies))
 		f.outcomes[l.ID], f.postedIDs[l.ID] = "posted", ts
 		writeTestJSON(w, http.StatusOK, map[string]any{"ts": ts, "state": "posted"})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/webhook/body", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease `json:"leases"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-webhook-body\n%s\n%s\n%d\n%d:%d", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.webhookReads++
+		if f.webhookStatus != 0 {
+			writeTestJSON(w, f.webhookStatus, map[string]string{"error": "refused"})
+			return
+		}
+		body, ok := f.webhookBodies[req.Leases[0].ID]
+		if !ok {
+			writeTestJSON(w, http.StatusGone, map[string]string{"error": "webhook body is gone"})
+			return
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"webhook_id": "msg_2Lq", "body": base64.StdEncoding.EncodeToString(body)})
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
