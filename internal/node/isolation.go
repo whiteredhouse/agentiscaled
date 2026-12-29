@@ -93,7 +93,9 @@ const (
 	// a sandbox the node makes for each run (internal/sandbox), reaching
 	// the network only through the native Agent Mesh gateway proxy.
 	isolationOS = "os"
-	// isolationVM runs each agent in a microVM of its own.
+	// isolationVM runs each agent in a microVM of its own. The node makes
+	// none: it runs an agent at vm only where whoever started it gave the
+	// agent the machine (agentConfig.ownVM), and then without a sandbox.
 	isolationVM = "vm"
 )
 
@@ -303,7 +305,7 @@ func isolationRefusal(a agentConfig) error {
 	case isolationNone:
 		return nil
 	case isolationVM:
-		return errors.New("this node can't run an agent at -isolation vm yet: use -isolation os or none")
+		return vmRefusal(a)
 	case isolationOS:
 	default:
 		return fmt.Errorf("unknown isolation level %q (have none, os, vm)", level)
@@ -320,6 +322,23 @@ func isolationRefusal(a agentConfig) error {
 	}
 	if err := sandboxAvailable(); err != nil {
 		return fmt.Errorf("-isolation os: %w; or use -isolation none, which runs the agent without the sandbox", err)
+	}
+	return nil
+}
+
+// vmRefusal is isolationRefusal at vm: the node makes no VM, so it holds
+// the level only where the machine is the agent's own (ownVM), and only for
+// a runtime whose own settings hold its runs there (RT-LVL-9).
+func vmRefusal(a agentConfig) error {
+	switch {
+	case !a.ownVM:
+		return errors.New("this node can't run an agent at -isolation vm yet: use -isolation os or none")
+	case a.policy().OwnerConfig:
+		return errors.New("-own-vm needs the agent's own configuration: set the agent's -owner-config=false")
+	case a.runsACP():
+		return errors.New("-own-vm can't run an ACP agent: nothing would hold its runs read-only")
+	case !runtimeMeets(a.Runtime, []string{ruleOwnMachine}):
+		return fmt.Errorf("-own-vm can't run %s on %s: without the node's sandbox nothing would hold its runs read-only", a.Runtime, levelSystem)
 	}
 	return nil
 }
@@ -993,10 +1012,10 @@ func writeToken(profileDir string, t *tokenSignIn, token string) error {
 	return replaceFileMaking(tokenPath(profileDir, t), []byte(token+"\n"))
 }
 
-// osToken is the token sign-in of the os agent whose policy is policy, or
-// nil for an agent that doesn't sign in so.
-func osToken(policy agentPolicy) *tokenSignIn {
-	if c := policy.checks; c != nil && c.level == isolationOS {
+// levelToken is the token sign-in of the agent at os or vm whose policy is
+// policy, or nil for an agent that doesn't sign in so.
+func levelToken(policy agentPolicy) *tokenSignIn {
+	if c := policy.checks; c != nil && (c.level == isolationOS || c.level == isolationVM) {
 		return c.manifest.token
 	}
 	return nil
@@ -1196,8 +1215,9 @@ var checkInSandbox = sandboxedCheck
 
 // sandboxedProbe gives how to run cmd, bound by ctx, a check of the CLI
 // of the agent whose policy is policy, for its output, as exec.Cmd.Output
-// does: as cmd is for an agent at none, else in the node's sandbox, or not
-// at all. done ends the sandbox once the check has run.
+// does: as cmd is for an agent at none, the same with the agent's sign-in
+// token at vm, else in the node's sandbox, or not at all. done ends the
+// sandbox once the check has run.
 func sandboxedProbe(ctx context.Context, policy agentPolicy, cmd *exec.Cmd) (output func() ([]byte, error), done func(), err error) {
 	c := policy.checks
 	switch {
@@ -1207,6 +1227,15 @@ func sandboxedProbe(ctx context.Context, policy agentPolicy, cmd *exec.Cmd) (out
 		return cmd.Output, func() {}, nil
 	case c.refused != nil:
 		return nil, nil, c.refused
+	case c.level == isolationVM:
+		// On the agent's own machine a check runs as a run does, with
+		// the agent's sign-in token. One not signed in yet goes without.
+		if t := c.manifest.token; t != nil {
+			if token, err := readToken(c.profile, t); err == nil {
+				cmd.Env = append(withoutEnv(cmd.Environ(), []string{t.env}), t.env+"="+token)
+			}
+		}
+		return cmd.Output, func() {}, nil
 	}
 	return checkInSandbox(ctx, c, cmd)
 }

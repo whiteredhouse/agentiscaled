@@ -206,6 +206,12 @@ type agentConfig struct {
 	// Env locates the owner's configuration of the agent's runtime, such
 	// as CODEX_HOME, as `agent add` found it (agentOwnerEnv).
 	Env []string `json:"env,omitempty"`
+
+	// ownVM says that this process was started on a machine that is the
+	// agent's alone (agentiscaled exec -own-vm), so that the node can run
+	// it at vm (vmRefusal). It is never saved: it says where the process
+	// runs, not what the owner chose.
+	ownVM bool
 }
 
 // newRuntime makes the agent's runtime, which checks that it can run, with
@@ -655,7 +661,8 @@ func newAgent(ctx context.Context, a *agentConfig, dataDir string, pinned map[st
 		return nil, err
 	}
 	s.id = a.UID
-	if a.isolation() != isolationNone {
+	// At vm the agent's own machine holds its runs, not a sandbox here.
+	if a.isolation() == isolationOS {
 		s.isolation = newAgentIsolation(*a, dataDir, egress)
 		s.isolation.nested() // tells the owner now rather than at the first turn
 	}

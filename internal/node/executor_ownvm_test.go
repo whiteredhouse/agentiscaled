@@ -1,0 +1,286 @@
+package node
+
+import (
+	"context"
+	"crypto/ed25519"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
+)
+
+// ownVMAgent is an agent that exec -own-vm can run, as edit changes it.
+func ownVMAgent(edit func(*agentConfig)) agentConfig {
+	a := agentConfig{Name: "helper", UID: "uid-1", Runtime: "claude", OwnConfig: true, NoNetwork: true, Isolation: isolationVM, ownVM: true}
+	if edit != nil {
+		edit(&a)
+	}
+	return a
+}
+
+// TestOwnVMRefusal: the node runs an agent at vm only on a machine it was
+// told is the agent's own, and there only an agent whose runtime's own
+// settings hold its runs read-only (RT-LVL-9). Every agent it refuses the
+// level takes no channel's events either.
+func TestOwnVMRefusal(t *testing.T) {
+	system := levelSystem
+	t.Cleanup(func() { levelSystem = system })
+	levelSystem = "linux"
+	if err := isolationRefusal(ownVMAgent(nil)); err != nil {
+		t.Errorf("claude on its own machine: %v", err)
+	}
+	if got := triggersOf(ownVMAgent(nil)); !slices.Equal(got, []string{triggerGitHub, triggerSlack, triggerWebhook}) {
+		t.Errorf("claude on its own machine takes %q", got)
+	}
+	if err := isolationRefusal(ownVMAgent(func(a *agentConfig) { a.ownVM = false })); err == nil || !strings.Contains(err.Error(), "vm yet") {
+		t.Errorf("vm without -own-vm: %v", err)
+	}
+	for what, c := range map[string]struct {
+		edit func(*agentConfig)
+		want string
+	}{
+		"the owner's configuration": {func(a *agentConfig) { a.OwnConfig = false }, "own configuration"},
+		"ACP":                       {func(a *agentConfig) { a.ACP = true }, "ACP"},
+		"codex":                     {func(a *agentConfig) { a.Runtime = "codex" }, "can't run codex"},
+		"agy":                       {func(a *agentConfig) { a.Runtime = "agy" }, "can't run agy"},
+		"opencode":                  {func(a *agentConfig) { a.Runtime = "opencode" }, "can't run opencode"},
+		"grok":                      {func(a *agentConfig) { a.Runtime = "grok" }, "can't run grok"},
+	} {
+		a := ownVMAgent(c.edit)
+		if err := isolationRefusal(a); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: got %v, want it to say %q", what, err, c.want)
+		}
+		if got := triggersOf(a); got != nil {
+			t.Errorf("%s: takes %q", what, got)
+		}
+	}
+	levelSystem = "darwin"
+	if err := isolationRefusal(ownVMAgent(nil)); err == nil || !strings.Contains(err.Error(), "on darwin") {
+		t.Errorf("claude on its own machine on macOS: %v", err)
+	}
+}
+
+// ownVMFixture is a data directory whose agent is a Claude Code one, saved
+// as edit changes it, signed in with its token as at os.
+// onAuth is shell that the CLI also runs when asked whether it is signed in.
+func ownVMFixture(t *testing.T, onAuth string, edit func(*agentConfig)) (dataDir, record string) {
+	t.Helper()
+	command, record := writeFakeCLI(t, fakeDir(t), fakeCLI{name: "claude", version: "9.9.9 (Claude Code)", promptFromStdin: true,
+		// Signed in only with the agent's token, as its CLI would be.
+		commands: `--help) echo --restricted --permission-prompts; exit 0;;
+auth) ` + onAuth + `
+test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-agent && echo '{"loggedIn":true}' || echo '{"loggedIn":false}'; exit 0;;`},
+		fakeOutput{Out: claudeTurn("looks good", false)})
+	var a agentConfig
+	dataDir, _ = execFixtureAs(t, func(saved *agentConfig) {
+		saved.Runtime, saved.Command, saved.Isolation = "claude", command, ""
+		if edit != nil {
+			edit(saved)
+		}
+		a = *saved
+	})
+	if err := writeToken(agentProfileDir(dataDir, a.stateKey()), isolationManifests["claude"].token, "sk-ant-oat01-agent"); err != nil {
+		t.Fatal(err)
+	}
+	return dataDir, record
+}
+
+// On a machine of the agent's own, an executor runs an event end to end: it
+// pulls it for its agent, runs the agent's CLI outside any sandbox, with
+// its own settings and sign-in token, and says that the event ended. The
+// agent is saved at its default level, os, which this machine can't hold.
+func TestExecOwnVMRunsAnEvent(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "owner-key")
+	dataDir, record := ownVMFixture(t, "", nil)
+	f := newFarEnd(t, "helper")
+	pub, err := crypto.UnmarshalEd25519PublicKey(f.key.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := peer.IDFromPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.info.PeerID, f.info.NetworkID = pid.String(), testNetwork
+	inbox := newFakeInbox(t, pub)
+	ev := webhookEvent(1, "deploy.finished")
+	ev.Agent = "uid-1"
+	inbox.events = []inboxEvent{ev}
+	inbox.webhookBodies = map[int64][]byte{1: []byte(`{"env":"prod"}`)}
+	f.info.ControlURL = inbox.srv.URL
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour, ownVM: true}, f)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		inbox.mu.Lock()
+		acked, retried, deferred, ended := len(inbox.acked), len(inbox.retried), len(inbox.deferred), len(inbox.ended)
+		inbox.mu.Unlock()
+		if retried+deferred+ended > 0 {
+			t.Fatalf("the event did not run: retried %d, deferred %d, ended %d", retried, deferred, ended)
+		}
+		if acked > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the event was never handled")
+		}
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatalf("exec = %v", err)
+	}
+	args := " " + strings.ReplaceAll(readRecord(t, record+".args"), "\n", " ")
+	for _, want := range []string{" --restricted ", " --strict-mcp-config ", " --tools Read,Grep,Glob ", " --permission-mode dontAsk "} {
+		if !strings.Contains(args, want) {
+			t.Errorf("claude arguments %q lack %q", args, want)
+		}
+	}
+	env := readRecord(t, record+".env")
+	if !strings.Contains(env, "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-agent\n") {
+		t.Error("the run lacks the agent's sign-in token")
+	}
+	if strings.Contains(env, "owner-key") {
+		t.Error("the owner's credential reached the run")
+	}
+	// The level is this machine's, not the owner's choice.
+	if s, err := loadSettings(dataDir); err != nil || len(s.Agents) != 1 || s.Agents[0].Isolation != "" {
+		t.Errorf("saved after the run: %+v, %v", s.Agents, err)
+	}
+}
+
+// An agent -own-vm can't run is listed as unavailable, with why, and takes
+// no channel's events; nothing of its CLI runs.
+func TestExecOwnVMRefusesTheAgent(t *testing.T) {
+	for what, edit := range map[string]func(*agentConfig){
+		"the owner's configuration": func(a *agentConfig) { a.OwnConfig = false },
+		"codex":                     func(a *agentConfig) { a.Runtime = "codex" },
+	} {
+		t.Run(what, func(t *testing.T) {
+			dataDir, record := ownVMFixture(t, "touch \"$rec.ran\"", edit)
+			f := newFarEnd(t, "helper")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			run, stop := context.WithCancel(ctx)
+			defer stop()
+			done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour, ownVM: true}, f)
+			var md map[string]any
+			for ; md == nil; time.Sleep(20 * time.Millisecond) {
+				if ctx.Err() != nil {
+					t.Fatal("the agent was never listed")
+				}
+				f.mu.Lock()
+				if len(f.services) > 0 {
+					md, _ = f.services[0]["metadata"].(map[string]any)
+				}
+				f.mu.Unlock()
+			}
+			if why, _ := md[caller.UnavailableMetadataKey].(string); !strings.Contains(why, "-own-vm") || md[caller.TriggersMetadataKey] != nil {
+				t.Errorf("listed with %v", md)
+			}
+			stop()
+			if err := <-done; err != nil {
+				t.Fatalf("exec = %v", err)
+			}
+			for _, ran := range []string{".ran", ".args"} {
+				if _, err := os.Stat(record + ran); err == nil {
+					t.Errorf("the agent's CLI ran (%s)", ran)
+				}
+			}
+		})
+	}
+}
+
+// The link's credential is gone from its file once the executor has read
+// it, through a link too; one it can't delete, or too long, stops it. A pipe
+// has nothing to delete.
+func TestTakeSecret(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "token")
+	link := filepath.Join(dir, "link")
+	for _, p := range []string{path, link} {
+		if err := os.WriteFile(path, []byte("secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Symlink(path, link)
+		if got, err := takeSecret(p); err != nil || got != "secret" {
+			t.Fatalf("%s: %q, %v", p, got, err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("%s: the file is still there: %v", p, err)
+		}
+	}
+	if err := os.WriteFile(path, make([]byte, maxToken+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := takeSecret(path); err == nil {
+		t.Error("a file too long for a credential was taken")
+	}
+	if _, err := takeSecret(filepath.Join(dir, "none")); err == nil {
+		t.Error("no file, no error")
+	}
+	if os.Getuid() != 0 {
+		locked := filepath.Join(dir, "locked")
+		writeFiles(t, locked, map[string]string{"token": "secret"})
+		if err := os.Chmod(locked, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+		if _, err := takeSecret(filepath.Join(locked, "token")); err == nil {
+			t.Error("a file that stays was taken")
+		}
+	}
+}
+
+// What the agent's CLI starts runs as the executor's user on a machine of
+// the agent's own, and finds the link's credential neither in its file nor
+// in the executor's memory or environment (RT-LVL-9).
+func TestExecHidesItsCredential(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("an executor runs no agent as its own user without a sandbox here")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root reads every process's memory")
+	}
+	files := t.TempDir()
+	tokenPath, caPath, seen := filepath.Join(files, "token"), filepath.Join(files, "ca.pem"), filepath.Join(files, "seen")
+	dataDir, _ := ownVMFixture(t, `{
+cat `+shellQuote(tokenPath)+` && echo "read the token file"
+tr '\0' '\n' < /proc/$PPID/environ && echo "read the executor's environment"
+(exec 3< /proc/$PPID/mem) && echo "opened the executor's memory"
+(exec 3< /proc/$$/mem) && echo "opened its own memory"
+grep PPid /proc/$$/status
+} > `+shellQuote(seen)+` 2>&1`, nil)
+	f := newFarEnd(t, "helper")
+	// The agent's CLI is checked before the link opens; that is enough.
+	f.refuse = 401
+	writeFiles(t, files, map[string]string{"token": f.token, "ca.pem": string(f.ca())})
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-data-dir", dataDir, "-link", f.srv.URL, "-link-token-path", tokenPath, "-link-ca-path", caPath, "-own-vm")
+	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_EXEC=1", "START_SECRET=in-the-environment")
+	out, _ := cmd.CombinedOutput()
+	if code := cmd.ProcessState.ExitCode(); code != ExecExitRefused {
+		t.Fatalf("exec exited %d:\n%s", code, out)
+	}
+	got := readRecord(t, seen)
+	if !strings.Contains(got, "PPid:\t"+strconv.Itoa(cmd.Process.Pid)+"\n") || !strings.Contains(got, "opened its own memory") {
+		t.Fatalf("the CLI did not look at the executor (%d):\n%s", cmd.Process.Pid, got)
+	}
+	for _, avoid := range []string{f.token, "in-the-environment", "read the token file", "read the executor's environment", "opened the executor's memory"} {
+		if strings.Contains(got, avoid) {
+			t.Errorf("the agent's CLI saw %q:\n%s", avoid, got)
+		}
+	}
+	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
+		t.Errorf("the token file is still there: %v", err)
+	}
+}

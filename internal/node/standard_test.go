@@ -233,6 +233,11 @@ func TestStandardRuntimeRules(t *testing.T) {
 			}
 		}
 	}
+	for _, id := range ownMachineRules {
+		if !slices.Contains(tracked, id) {
+			tracked = append(tracked, id)
+		}
+	}
 	slices.Sort(tracked)
 	for rt := range platformRules {
 		if _, ok := runtimes[rt]; !ok {
@@ -280,6 +285,9 @@ func TestStandardChannelEvents(t *testing.T) {
 		if got, want := slices.Sorted(slices.Values(featureRules(t, feature))), slices.Sorted(slices.Values(channelRules[source])); !slices.Equal(got, want) {
 			t.Errorf("the standard says %s need %q; the node holds runtimes to %q (channelRules)", feature, got, want)
 		}
+	}
+	if got, want := slices.Sorted(slices.Values(featureRules(t, "Any channel on a machine of the agent's own"))), slices.Sorted(slices.Values(ownMachineRules)); !slices.Equal(got, want) {
+		t.Errorf("the standard says a channel at vm needs %q; the node holds runtimes to %q (ownMachineRules)", got, want)
 	}
 	if len(channelRules) != len(triggerSources) {
 		t.Errorf("channelRules has %d sources, the node reads %d", len(channelRules), len(triggerSources))

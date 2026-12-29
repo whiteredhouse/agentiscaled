@@ -102,8 +102,8 @@ func newClaudeRuntime(command, profileDir string, policy agentPolicy, env ownerS
 		if err := os.MkdirAll(config, 0o700); err != nil {
 			return nil, err
 		}
-		if t := osToken(policy); t != nil && !claudeSignedIn(path, profileDir, policy, env) {
-			return nil, fmt.Errorf("the agent's Claude Code is not signed in. At -isolation os it signs in with a long-lived token of its own, which the node keeps and gives each run: run\n  %s %s\nand save the token it prints, readable only by you, as\n  %s", shellQuote(path), strings.Join(t.command, " "), shellQuote(tokenPath(profileDir, t)))
+		if t := levelToken(policy); t != nil && !claudeSignedIn(path, profileDir, policy, env) {
+			return nil, fmt.Errorf("the agent's Claude Code is not signed in. At -isolation %s it signs in with a long-lived token of its own, which the node keeps and gives each run: run\n  %s %s\nand save the token it prints, readable only by you, as\n  %s", policy.checks.level, shellQuote(path), strings.Join(t.command, " "), shellQuote(tokenPath(profileDir, t)))
 		}
 		if !claudeSignedIn(path, profileDir, policy, env) {
 			return nil, fmt.Errorf("the agent's Claude Code is not signed in. With -agent-owner-config=false it signs in apart from your own Claude Code, so that a remote request cannot reach your Claude Code skills, plugins or settings: run\n  CLAUDE_CONFIG_DIR=%s %s auth login", shellQuote(config), shellQuote(path))
@@ -144,7 +144,7 @@ func claudeSignedIn(command, profileDir string, policy agentPolicy, env ownerSet
 	if err != nil {
 		return false
 	}
-	if t := osToken(policy); t != nil {
+	if t := levelToken(policy); t != nil {
 		if _, err := readToken(profileDir, t); err != nil {
 			return false
 		}
@@ -187,7 +187,7 @@ func claudeEnvSignedIn(policy agentPolicy) bool {
 
 // claudeLogin is `claude auth login`, Claude Code's own sign-in flow: the
 // owner's own with policy.OwnerConfig, else for the agent's own
-// CLAUDE_CONFIG_DIR, which it creates first. An os agent's is instead
+// CLAUDE_CONFIG_DIR, which it creates first. At os and vm it is instead
 // `claude setup-token`, which prints a long-lived token for it. Where the
 // agent's folder can't be made, the error says so and nothing runs.
 func claudeLogin(ctx context.Context, command, profileDir string, policy agentPolicy, env ownerSettings) (*exec.Cmd, string, error) {
@@ -204,9 +204,9 @@ func claudeLogin(ctx context.Context, command, profileDir string, policy agentPo
 		return nil, "", fmt.Errorf("the folder for the agent's Claude Code sign-in: %w", err)
 	}
 	env2 := append(withoutEnv(os.Environ(), append([]string{"CLAUDE_CONFIG_DIR"}, claudeEnvCredentials...)), "CLAUDE_CONFIG_DIR="+config)
-	// An os agent signs in with a token, which the owner gives the node
+	// An agent at os or vm signs in with a token, which the owner gives the node
 	// once the command has printed it (wizard.signIn).
-	if t := osToken(policy); t != nil {
+	if t := levelToken(policy); t != nil {
 		cmd := exec.CommandContext(ctx, command, t.command...)
 		cmd.Env = env2
 		return cmd, shellQuote(command) + " " + strings.Join(t.command, " "), nil
@@ -411,6 +411,14 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 		cmd.Env = claudeEnv(os.Environ(), req.Sandbox.state)
 	default:
 		cmd.Env = claudeEnv(os.Environ(), r.config)
+		// At vm no sandbox gives the run the agent's token.
+		if t := levelToken(r.policy); t != nil {
+			token, err := readToken(r.policy.checks.profile, t)
+			if err != nil {
+				return turnResult{}, err
+			}
+			cmd.Env = append(cmd.Env, t.env+"="+token)
+		}
 	}
 	if !dirInstructions {
 		cmd.Env = append(cmd.Env, "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1")
