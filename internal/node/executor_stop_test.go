@@ -207,10 +207,10 @@ func TestExecLeavesARunningNodeAlone(t *testing.T) {
 	socket := filepath.Join(dataDir, nodeclient.MeshSocketName)
 
 	t.Run("another executor", func(t *testing.T) {
-		run, stop := context.WithCancel(ctx)
+		life, stop := context.WithCancel(ctx)
 		defer stop()
 		first := newFarEnd(t, "helper")
-		done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, first)
+		done := startExec(t, life, execConfig{dataDir: dataDir, idleExit: time.Hour}, first)
 		// Its node API comes up just after the link.
 		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 			err := discoverOver(ctx, dataDir)
@@ -223,7 +223,7 @@ func TestExecLeavesARunningNodeAlone(t *testing.T) {
 		}
 		second := newFarEnd(t, "helper")
 		err := runExec(ctx, execConfig{dataDir: dataDir, idleExit: time.Hour}, second.dial(t))
-		if ExecExitCode(err) != ExecExitSetup || !strings.Contains(err.Error(), "running from") {
+		if ExecExitCode(err) != ExecExitSetup || !strings.Contains(err.Error(), "already running from") {
 			t.Fatalf("second exec = %v", err)
 		}
 		if len(second.opened) != 0 {
@@ -231,6 +231,14 @@ func TestExecLeavesARunningNodeAlone(t *testing.T) {
 		}
 		if err := discoverOver(ctx, dataDir); err != nil {
 			t.Fatalf("the first executor's node API after the second's try: %v", err)
+		}
+		// Nor does a node start there.
+		err = run(ctx, config{dataDir: dataDir, agentsFromSettings: true, logLevel: "error"})
+		if err == nil || !strings.Contains(err.Error(), "already running from") {
+			t.Fatalf("run = %v", err)
+		}
+		if err := discoverOver(ctx, dataDir); err != nil {
+			t.Fatalf("the first executor's node API after a node's try: %v", err)
 		}
 		stop()
 		if err := <-done; err != nil {
@@ -246,7 +254,7 @@ func TestExecLeavesARunningNodeAlone(t *testing.T) {
 		defer store.Close()
 		f := newFarEnd(t, "helper")
 		err = runExec(ctx, execConfig{dataDir: dataDir, idleExit: time.Hour}, f.dial(t))
-		if ExecExitCode(err) != ExecExitSetup || !strings.Contains(err.Error(), "running from") {
+		if ExecExitCode(err) != ExecExitSetup || !strings.Contains(err.Error(), "already running from") {
 			t.Fatalf("exec = %v", err)
 		}
 		if len(f.opened) != 0 {
