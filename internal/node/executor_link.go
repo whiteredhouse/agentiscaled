@@ -182,8 +182,8 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 // linkCanClear says whether a failed open of the link may succeed if
 // tried again: the far end cannot serve it yet (503), or the network on
 // the way failed (refused, reset, timed out, cut off). Any other answer, a
-// certificate the link's CA does not vouch for, or another protocol does
-// not change by itself.
+// certificate the link's CA does not vouch for, a TLS alert from the far
+// end (such as no TLS 1.3), or another protocol does not change by itself.
 func linkCanClear(err error) bool {
 	var status *linkStatusError
 	if errors.As(err, &status) {
@@ -193,12 +193,16 @@ func linkCanClear(err error) bool {
 	var unknownCA x509.UnknownAuthorityError
 	var badHost x509.HostnameError
 	var invalid x509.CertificateInvalidError
-	var alert tls.AlertError
 	var record tls.RecordHeaderError
 	var upgrade *linkUpgradeError
 	switch {
 	case errors.As(err, &verify), errors.As(err, &unknownCA), errors.As(err, &badHost), errors.As(err, &invalid),
-		errors.As(err, &alert), errors.As(err, &record), errors.As(err, &upgrade):
+		errors.As(err, &record), errors.As(err, &upgrade):
+		return false
+	}
+	// Over TCP, crypto/tls reports the far end's alert as a "remote error".
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "remote error" {
 		return false
 	}
 	return true

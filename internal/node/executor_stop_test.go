@@ -358,6 +358,7 @@ func TestOpenLinkEndsOnWhatCannotClear(t *testing.T) {
 		{"500", &linkStatusError{status: http.StatusInternalServerError}, 1},
 		{"another protocol", &linkUpgradeError{protocol: "websocket"}, 1},
 		{"unknown CA", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, 1},
+		{"TLS alert", &net.OpError{Op: "remote error", Err: errors.New("tls: protocol version not supported")}, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tries := 0
@@ -384,6 +385,20 @@ func TestOpenLinkEndsOnWhatCannotClear(t *testing.T) {
 	start := time.Now()
 	if _, err := openLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) }, time.Minute); err == nil || time.Since(start) > 5*time.Second {
 		t.Errorf("open with another CA = %v after %s", err, time.Since(start))
+	}
+
+	// And so does a far end that speaks no TLS 1.3, whose alert says so.
+	old := httptest.NewUnstartedServer(http.NotFoundHandler())
+	old.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	old.StartTLS()
+	defer old.Close()
+	lc, err = newLinkConfig(old.URL, f.token, f.ca())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	if _, err := openLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) }, time.Minute); err == nil || time.Since(start) > 5*time.Second {
+		t.Errorf("open with TLS 1.2 only = %v after %s", err, time.Since(start))
 	}
 }
 
@@ -459,13 +474,14 @@ func TestExecNodeSocketRefusesLinkPaths(t *testing.T) {
 	}
 }
 
-// On an idle exit, the executor lets the inbox's pull in flight end, as a
-// node does, rather than cancel it and lose a lease the control service
-// may just have made.
+// On an idle exit, the executor tells the far end to drain at once, and
+// then lets the inbox's pull in flight end, as a node does, rather than
+// cancel it and lose a lease the control service may just have made.
 func TestExecIdleExitLetsTheInboxPullEnd(t *testing.T) {
 	t.Parallel()
 	var mu sync.Mutex
-	var pulls, ended, cancelled int
+	var pulls, ended, cancelled, drainedFirst int
+	var f *farEnd
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/node-inbox" {
 			writeTestJSON(w, http.StatusOK, map[string]any{})
@@ -476,8 +492,14 @@ func TestExecIdleExitLetsTheInboxPullEnd(t *testing.T) {
 		mu.Unlock()
 		select {
 		case <-time.After(2 * time.Second):
+			f.mu.Lock()
+			drains := f.drains
+			f.mu.Unlock()
 			mu.Lock()
 			ended++
+			if drains > 0 {
+				drainedFirst++
+			}
 			mu.Unlock()
 			writeTestJSON(w, http.StatusOK, map[string]any{"events": []any{}})
 		case <-r.Context().Done():
@@ -489,7 +511,7 @@ func TestExecIdleExitLetsTheInboxPullEnd(t *testing.T) {
 	defer control.Close()
 	// An agent that takes triggers: its own configuration, no network, os.
 	dataDir, _ := execFixtureAs(t, func(a *agentConfig) { a.Isolation = isolationOS })
-	f := newFarEnd(t, "helper")
+	f = newFarEnd(t, "helper")
 	f.info.ControlURL = control.URL
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -506,6 +528,11 @@ func TestExecIdleExitLetsTheInboxPullEnd(t *testing.T) {
 	defer mu.Unlock()
 	if pulls == 0 || cancelled != 0 || ended != pulls {
 		t.Errorf("pulls %d, ended %d, cancelled %d", pulls, ended, cancelled)
+	}
+	// The far end was told to drain while the last pull was still held,
+	// not once it ended: until then it would send tasks the agent refuses.
+	if drainedFirst == 0 {
+		t.Error("the drain came only after the inbox's last pull")
 	}
 }
 

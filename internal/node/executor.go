@@ -376,23 +376,13 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 
 	idle := watchIdle(life, gate, c.idleExit, idleCheckEvery)
 	var runErr error
+	idled := false
 	select {
 	case <-ctx.Done():
 		log.Printf("executor: stopping")
 	case <-idle:
 		log.Printf("executor: no work for %s; stopping", c.idleExit)
-		// The inbox ends by itself once the gate has closed: it lets its
-		// pull end and gives back what it leased, as on a node
-		// (awaitInboxEnd). Cancelling the pull could lose a lease the
-		// control service has just made.
-		if inboxDone != nil {
-			select {
-			case <-inboxDone:
-			case <-ctx.Done():
-			case <-time.After(inboxHTTPClient.Timeout + giveBackTimeout + 5*time.Second):
-				log.Printf("triggers: the inbox's last pull has not ended; not waiting longer")
-			}
-		}
+		idled = true
 	case <-link.Done():
 		runErr = &execError{code: ExecExitLinkLost, err: errLinkLost}
 	}
@@ -414,6 +404,18 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 		}
 	} else {
 		close(drained)
+	}
+	// Idle, and the far end told: the inbox ends by itself once the gate
+	// has closed. It lets its pull end and gives back what it leased, as on
+	// a node (awaitInboxEnd); cancelling the pull could lose a lease the
+	// control service has just made.
+	if idled && inboxDone != nil {
+		select {
+		case <-inboxDone:
+		case <-ctx.Done():
+		case <-time.After(inboxHTTPClient.Timeout + giveBackTimeout + 5*time.Second):
+			log.Printf("triggers: the inbox's last pull has not ended; not waiting longer")
+		}
 	}
 	stopLife()
 	<-agentDone
