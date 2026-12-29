@@ -953,8 +953,9 @@ the agent's runs apart from the rest of your machine:
   it reach its model provider and the node's servers for that run. It needs
   `-owner-config=false`, and it is the default with it. The node checks the
   CLI's version and sign-in in the same sandbox.
-- `vm` runs the agent in a microVM of its own. The node refuses it where it
-  can't start one.
+- `vm` runs the agent in a microVM of its own. The node can't make one yet, so
+  it refuses the level, except where it was told that the machine
+  is the agent's own ([RT-LVL-9](runtime-standard.md#isolation-levels)).
 
 The node holds an agent at `os` only where it can: `agent add` refuses the
 level otherwise and says what to change, and an agent saved earlier fails
