@@ -1,0 +1,36 @@
+name: Go with a cache per job
+description: >-
+  Set up go.mod's Go with a module and build cache of the job's own.
+  setup-go's cache has one key for every job on a system, so the first job to
+  finish, which builds the least, saves it for all of them.
+inputs:
+  cache:
+    description: The cache's name. Jobs that build the same things may share one.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v7.1.0
+      id: go
+      with:
+        go-version-file: go.mod
+        cache: false
+    # main saves, from an empty cache whenever go.mod or go.sum changes, so
+    # that what is no longer used goes.
+    - uses: actions/cache@v6
+      if: github.ref == 'refs/heads/main'
+      with:
+        path: |
+          ${{ steps.go.outputs.GOMODCACHE }}
+          ${{ steps.go.outputs.GOCACHE }}
+        key: go-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
+    # Pull requests only read main's: one that changes a dependency starts
+    # from main's newest and builds the rest.
+    - uses: actions/cache/restore@v6
+      if: github.ref != 'refs/heads/main'
+      with:
+        path: |
+          ${{ steps.go.outputs.GOMODCACHE }}
+          ${{ steps.go.outputs.GOCACHE }}
+        key: go-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'go.sum') }}
+        restore-keys: go-${{ inputs.cache }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-

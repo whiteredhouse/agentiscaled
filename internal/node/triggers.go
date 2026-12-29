@@ -39,11 +39,12 @@ import (
 
 // Trigger sources an agent can take.
 const (
-	triggerGitHub = "github"
-	triggerSlack  = "slack"
+	triggerGitHub  = "github"
+	triggerSlack   = "slack"
+	triggerWebhook = "webhook"
 )
 
-var triggerSources = []string{triggerGitHub, triggerSlack}
+var triggerSources = []string{triggerGitHub, triggerSlack, triggerWebhook}
 
 // The inbox's timings.
 var (
@@ -118,15 +119,19 @@ type triggerAgent struct {
 // posted unattended, so only an agent with its own configuration
 // (-owner-config=false), not over ACP, without the network (-network=false)
 // and at os or vm, takes any, and only the sources whose rules its runtime
-// meets on this system (channelRules, runtimeRules, platformRules). The console names the agent by its ID
+// meets on this system (channelRulesAt, runtimeRules, platformRules). The console names the agent by its ID
 // in the network, so an agent saved before IDs takes none until it has one.
 func triggersOf(a agentConfig) []string {
-	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" || a.isolation() == isolationNone {
+	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" {
 		return nil
 	}
 	var sources []string
 	for _, source := range triggerSources {
-		if runtimeMeets(a.Runtime, channelRules[source]) {
+		// A source without rules, or a level that takes no events, is
+		// taken by no agent: one added without them must not fall to
+		// every runtime (runtimeMeets of no rules).
+		rules := channelRulesAt(source, a.isolation())
+		if len(rules) > 0 && runtimeMeets(a.Runtime, rules) {
 			sources = append(sources, source)
 		}
 	}
@@ -146,8 +151,32 @@ func takesTriggers(a agentConfig) bool {
 type inboxClient struct {
 	control string
 	network string
-	priv    crypto.PrivKey
-	http    *http.Client
+	// priv signs for the node: its key, or what signs with it elsewhere
+	// (linkSigner), when peer names the node.
+	priv signer
+	peer string
+	http *http.Client
+}
+
+// signer signs with the node's key.
+type signer interface {
+	Sign(data []byte) ([]byte, error)
+}
+
+// peerID is the node the client signs for.
+func (c inboxClient) peerID() (string, error) {
+	if c.peer != "" {
+		return c.peer, nil
+	}
+	key, ok := c.priv.(crypto.PrivKey)
+	if !ok {
+		return "", errors.New("the inbox client has no peer ID")
+	}
+	pid, err := peer.IDFromPrivateKey(key)
+	if err != nil {
+		return "", err
+	}
+	return pid.String(), nil
 }
 
 // inboxLease names one lease of an event: the event and the attempt the
@@ -262,16 +291,16 @@ func (c inboxClient) call(ctx context.Context, path string, payload func(peerID 
 // request is the request call sends: body, with the fields of the node's
 // signature of payload, posted to path.
 func (c inboxClient) request(ctx context.Context, path string, payload func(peerID string, unixMs int64) []byte, body map[string]any) (*http.Request, error) {
-	pid, err := peer.IDFromPrivateKey(c.priv)
+	pid, err := c.peerID()
 	if err != nil {
 		return nil, err
 	}
 	ts := time.Now().UnixMilli()
-	sig, err := c.priv.Sign(payload(pid.String(), ts))
+	sig, err := c.priv.Sign(payload(pid, ts))
 	if err != nil {
 		return nil, err
 	}
-	req := map[string]any{"network_id": c.network, "peer_id": pid.String(), "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
+	req := map[string]any{"network_id": c.network, "peer_id": pid, "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
 	for k, v := range body {
 		req[k] = v
 	}

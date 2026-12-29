@@ -32,7 +32,7 @@ func (f *fakeLaunchd) run(_ context.Context, name string, args ...string) ([]byt
 			return []byte("state = not running\n"), nil
 		}
 		if !f.loaded {
-			return nil, errors.New("exit status 113")
+			return []byte("Could not find service"), errors.New("exit status 113")
 		}
 		return []byte("state = running\n"), nil
 	case "bootstrap":
@@ -45,22 +45,20 @@ func (f *fakeLaunchd) run(_ context.Context, name string, args ...string) ([]byt
 	return nil, nil
 }
 
-func useFakeLaunchd(t *testing.T, f *fakeLaunchd) *launchdService {
+func fakeLaunchdService(t *testing.T, f *fakeLaunchd) *launchdService {
 	t.Helper()
-	oldRunner, oldWait := commandRunner, launchdWait
-	commandRunner = f.run
-	launchdWait.unload, launchdWait.load, launchdWait.poll = 200*time.Millisecond, 50*time.Millisecond, time.Millisecond
-	t.Cleanup(func() { commandRunner, launchdWait = oldRunner, oldWait })
-	return &launchdService{label: "net.agentiscale.agentiscaled", home: t.TempDir(), uid: 501}
+	services := &serviceManager{command: f.run, wait: launchdWait{unload: 30 * time.Second, load: 30 * time.Second, poll: time.Millisecond}}
+	return &launchdService{manager: services, label: "net.agentiscale.agentiscaled", home: t.TempDir(), uid: 501}
 }
 
 // Restarting a running node waits until launchd has unloaded the old job
 // before it loads the new one, instead of failing with error 5.
 func TestLaunchdRestartWaitsForBootout(t *testing.T) {
+	t.Parallel()
 	f := &fakeLaunchd{loaded: true}
-	svc := useFakeLaunchd(t, f)
+	svc := fakeLaunchdService(t, f)
 	orig := f.run
-	commandRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+	svc.manager.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		out, err := orig(context.Background(), name, args...)
 		if args[0] == "bootout" && err == nil {
 			f.lingering = 3
@@ -81,11 +79,12 @@ func TestLaunchdRestartWaitsForBootout(t *testing.T) {
 // launchd can refuse a bootstrap for a moment after the job is gone; start
 // tries again within its wait.
 func TestLaunchdStartRetriesBootstrap(t *testing.T) {
+	t.Parallel()
 	f := &fakeLaunchd{}
-	svc := useFakeLaunchd(t, f)
+	svc := fakeLaunchdService(t, f)
 	refusals := 2
 	orig := f.run
-	commandRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+	svc.manager.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if args[0] == "bootstrap" && refusals > 0 {
 			refusals--
 			return []byte("Bootstrap failed: 5: Input/output error"), errors.New("exit status 5")
@@ -103,9 +102,11 @@ func TestLaunchdStartRetriesBootstrap(t *testing.T) {
 // A job that never unloads, and a bootstrap that keeps failing, are
 // reported instead of waited on forever.
 func TestLaunchdGivesUp(t *testing.T) {
+	t.Parallel()
 	f := &fakeLaunchd{loaded: true}
-	svc := useFakeLaunchd(t, f)
-	commandRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+	svc := fakeLaunchdService(t, f)
+	svc.manager.wait.unload = 50 * time.Millisecond
+	svc.manager.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if args[0] == "bootout" {
 			return nil, nil // claims success, but the job stays
 		}
@@ -116,8 +117,9 @@ func TestLaunchdGivesUp(t *testing.T) {
 	}
 
 	f = &fakeLaunchd{}
-	svc = useFakeLaunchd(t, f)
-	commandRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+	svc = fakeLaunchdService(t, f)
+	svc.manager.wait.load = 50 * time.Millisecond
+	svc.manager.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if args[0] == "bootstrap" {
 			return []byte("Bootstrap failed: 5: Input/output error"), errors.New("exit status 5")
 		}

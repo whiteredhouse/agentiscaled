@@ -65,6 +65,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, dataAbs)
+	}
 	s, err := loadSettings(dataAbs)
 	if errors.Is(err, os.ErrNotExist) {
 		return errors.New("this machine offers no agent")
@@ -308,8 +311,9 @@ func runAgentSet(ctx context.Context, args []string, out io.Writer) error {
 
 // triggerSourceNames are the trigger sources as the console names them.
 var triggerSourceNames = map[string]string{
-	triggerGitHub: "GitHub",
-	triggerSlack:  "Slack",
+	triggerGitHub:  "GitHub",
+	triggerSlack:   "Slack",
+	triggerWebhook: "webhook",
 }
 
 // lostTriggersNote says which trigger sources agent name took before a
@@ -328,12 +332,21 @@ func lostTriggersNote(name string, before, after []string, live bool) string {
 	if len(lost) == 0 {
 		return ""
 	}
-	channels, rules := strings.Join(lost, " or "), strings.Join(lost, " and ")
+	channels, rules := joinWords(lost, "or"), joinWords(lost, "and")
 	const why = "an agent takes them only with -owner-config=false -network=false, on a runtime that takes them (CHANNELS in 'agentiscaled runtime list')."
 	if !live {
 		return fmt.Sprintf("Agent %q will no longer take %s events when the node next starts: %s From then on its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
 	}
 	return fmt.Sprintf("Agent %q no longer takes %s events: %s Its %s rules on the console's Channels page send it nothing until it takes them again or the rules name another agent.", name, channels, why, rules)
+}
+
+// joinWords joins words as a sentence lists them: "a", "a or b",
+// "a, b or c".
+func joinWords(words []string, conj string) string {
+	if len(words) <= 1 {
+		return strings.Join(words, "")
+	}
+	return strings.Join(words[:len(words)-1], ", ") + " " + conj + " " + words[len(words)-1]
 }
 
 // busyAgentsError says which agents of the node running from dataDir, of
@@ -399,6 +412,10 @@ func runAgentRename(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if len(rest) != 2 {
 		return errors.New("usage: agentiscaled agent rename OLD NEW")
+	}
+	// agent set is given the directory, and so would not say it.
+	if !dataDirGiven(fs) {
+		noteCurrentNode(out, *dataDir)
 	}
 	return runAgentSet(ctx, []string{rest[0], "-name", rest[1], "-data-dir", *dataDir, "-force=" + strconv.FormatBool(*force)}, out)
 }

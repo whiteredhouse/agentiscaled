@@ -105,7 +105,7 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 	// A drain reason can hold wide characters, so the table pads by
 	// display width.
 	var table cli.Table
-	table.Row("AGENT", "PEER", "STATUS", "RUNTIME", "MODEL", "DESCRIPTION")
+	table.Row("AGENT", "PEER", "STATUS", "RUNTIME", "MODEL", "ISOLATION", "DESCRIPTION")
 	for _, agent := range list.Agents {
 		where := agent.PeerID
 		if where == "" {
@@ -136,7 +136,13 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 		}
 		// The model is a plain word too (ValidModel): "(default)" when the
 		// runtime picks it, "-" when the node does not say.
-		table.Row(agent.Service.String(), where, state, runtime, ShownModel(agent.Model), description)
+		// The isolation level is a plain word (ValidIsolation), and "-"
+		// when the node does not say, which is not none.
+		isolation := agent.Isolation
+		if isolation == "" {
+			isolation = "-"
+		}
+		table.Row(agent.Service.String(), where, state, runtime, ShownModel(agent.Model), isolation, description)
 	}
 	_, err = table.WriteTo(out)
 	return err

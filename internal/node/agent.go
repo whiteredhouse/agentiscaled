@@ -393,6 +393,15 @@ type agentService struct {
 	description string
 	deadline    time.Duration
 	answerWait  time.Duration
+	// progressEvery is the least time between two progress messages of a
+	// task.
+	progressEvery time.Duration
+	// maxStream bounds how long the agent streams a task's events to one
+	// request. The mesh does not pass a caller's hang-up on to the agent: a
+	// stream the caller left stays open on the agent's side until its next
+	// event. Ended on time, it closes all the way through the mesh. A caller
+	// that still wants the events subscribes again (SubscribeToTask).
+	maxStream time.Duration
 	// life ends when the node stops, and with it any task still running.
 	life context.Context
 	// name is the agent's service name, and network, when set, opens the
@@ -442,6 +451,9 @@ type agentService struct {
 	// runtime's default (agentDefinition.modelOn), for callers and the
 	// owner's console.
 	model string
+	// isolationLevel is the agent's isolation level (agentConfig.isolation),
+	// for callers and the owner's console.
+	isolationLevel string
 	// skills names the skills the agent's card listed when the node last
 	// looked (refreshSkills), for its service metadata.
 	skills []string
@@ -537,7 +549,7 @@ func newAgentService(dir string, rt runtime, dataDir string, name caller.AgentNa
 	if err != nil {
 		return nil, err
 	}
-	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
+	return &agentService{dir: dir, rt: rt, name: name, deadline: taskDeadline, answerWait: defaultAnswerWait, progressEvery: 3 * time.Second, maxStream: 2 * time.Minute, life: context.Background(), delivered: delivered, waiting: map[a2a.TaskID]*waitingTask{}, drainFile: drainPath(dataDir, key)}, nil
 }
 
 // takesTriggerOf reports whether the agent may start a task whose message
@@ -845,7 +857,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 				if sent >= maxProgress {
 					continue
 				}
-				if wait := progressEvery - time.Since(last); wait > 0 {
+				if wait := s.progressEvery - time.Since(last); wait > 0 {
 					select {
 					case res = <-done:
 						break follow
@@ -931,10 +943,7 @@ func (s *agentService) execute(ctx context.Context, execCtx *a2asrv.ExecutorCont
 	}
 }
 
-// progressEvery is the least time between two progress messages of a
-// task, and maxProgress the most in one turn.
-var progressEvery = 3 * time.Second
-
+// maxProgress is the most progress messages in one turn.
 const maxProgress = 100
 
 type runOutcome struct {
@@ -1360,6 +1369,9 @@ type agentActivity struct {
 	// Model is the model the agent asks its runtime for, "" for the
 	// runtime's default. Only the service metadata and /info carry it.
 	Model string `json:"-"`
+	// Isolation is the agent's isolation level (none, os, vm). Only the
+	// service metadata and /info carry it.
+	Isolation string `json:"-"`
 	// Skills names the skills the agent loads, as the node last looked
 	// (refreshSkills). Only the service metadata carries them.
 	Skills []string `json:"-"`
@@ -1425,7 +1437,7 @@ func agentsActivity(agents []*agentService) []agentActivity {
 // that ended after it. A waiting question counts until now reaches its
 // expiry, whatever the clock says by the time it is read.
 func (s *agentService) activityLocked(now time.Time) agentActivity {
-	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Skills: s.skills, ID: s.id, Triggers: s.triggers}
+	a := agentActivity{Name: s.name.String(), State: activityIdle, Drain: s.drain(), Runtime: s.runtimeName, Model: s.model, Isolation: s.isolationLevel, Skills: s.skills, ID: s.id, Triggers: s.triggers}
 	if s.unavailable != nil {
 		a.State = activityUnavailable
 		a.Unavailable = unavailableText(s.unavailable)
@@ -1482,8 +1494,8 @@ var activityEvery = time.Second
 
 // serviceMetadata is the agent's service metadata, which callers see when
 // they discover it and the owner's console with its catalog: its ID and
-// whether it calls as itself, its runtime, its model, its drain and its skills. An ID, runtime or model
-// that is not a valid one is left out, and the skills list as many names
+// whether it calls as itself, its runtime, its model, its isolation level, its drain and its
+// skills. An ID, runtime, model or level that is not a valid one is left out, and the skills list as many names
 // as the room the rest leaves allows.
 func (a agentActivity) serviceMetadata() map[string]string {
 	md := map[string]string{}
@@ -1509,10 +1521,18 @@ func (a agentActivity) serviceMetadata() map[string]string {
 	if a.State == activityUnavailable {
 		md[caller.UnavailableMetadataKey] = caller.UnavailableText(a.Unavailable)
 	}
-	room := api.MaxServiceMetadataBytes - len(caller.SkillsMetadataKey)
+	room := api.MaxServiceMetadataBytes
 	for k, v := range md {
 		room -= len(k) + len(v)
 	}
+	// The mesh refuses metadata that is too large whole, so the level goes
+	// in only where it fits beside the drain and why the agent is
+	// unavailable, which callers act on.
+	if size := len(caller.IsolationMetadataKey) + len(a.Isolation); caller.ValidIsolation(a.Isolation) && size <= room {
+		md[caller.IsolationMetadataKey] = a.Isolation
+		room -= size
+	}
+	room -= len(caller.SkillsMetadataKey)
 	if v := caller.SkillsMetadata(a.Skills, min(room, api.MaxServiceMetadataValueLen)); v != "" {
 		md[caller.SkillsMetadataKey] = v
 	}
@@ -1714,7 +1734,7 @@ func (s *agentService) handler(name, token string) http.Handler {
 		a2asrv.WithCallInterceptors(peerIdentity{tasks: store}))
 	s.updates, _ = requests.(a2asrv.TaskUpdater)
 	s.mu.Unlock()
-	rpc := a2asrv.NewJSONRPCHandler(boundedStreams{requests})
+	rpc := a2asrv.NewJSONRPCHandler(boundedStreams{requests, s.maxStream})
 	want := []byte("Bearer " + token)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
@@ -1757,35 +1777,29 @@ func (p peerIdentity) Before(ctx context.Context, callCtx *a2asrv.CallContext, r
 	return ctx, nil, nil
 }
 
-// maxStream bounds how long the agent streams a task's events to one
-// request. The mesh does not pass a caller's hang-up on to the agent: a
-// stream the caller left stays open on the agent's side until its next
-// event. Ended on time, it closes all the way through the mesh. A caller
-// that still wants the events subscribes again (SubscribeToTask).
-var maxStream = 2 * time.Minute
-
-// boundedStreams ends each stream of task events after maxStream.
+// boundedStreams ends each stream of task events after max.
 type boundedStreams struct {
 	a2asrv.RequestHandler
+	max time.Duration
 }
 
 func (b boundedStreams) SendStreamingMessage(ctx context.Context, req *a2a.SendMessageRequest) iter.Seq2[a2a.Event, error] {
-	return boundStream(ctx, func(ctx context.Context) iter.Seq2[a2a.Event, error] {
+	return boundStream(ctx, b.max, func(ctx context.Context) iter.Seq2[a2a.Event, error] {
 		return b.RequestHandler.SendStreamingMessage(ctx, req)
 	})
 }
 
 func (b boundedStreams) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {
-	return boundStream(ctx, func(ctx context.Context) iter.Seq2[a2a.Event, error] {
+	return boundStream(ctx, b.max, func(ctx context.Context) iter.Seq2[a2a.Event, error] {
 		return b.RequestHandler.SubscribeToTask(ctx, req)
 	})
 }
 
-// boundStream runs stream for at most maxStream and then ends it, without
+// boundStream runs stream for at most max and then ends it, without
 // an error: the task goes on, only this stream of its events ends.
-func boundStream(ctx context.Context, stream func(context.Context) iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
+func boundStream(ctx context.Context, max time.Duration, stream func(context.Context) iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		bounded, cancel := context.WithTimeout(ctx, maxStream)
+		bounded, cancel := context.WithTimeout(ctx, max)
 		defer cancel()
 		for ev, err := range stream(bounded) {
 			if err != nil && bounded.Err() != nil && ctx.Err() == nil {

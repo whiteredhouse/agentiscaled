@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -23,7 +24,9 @@ const clientsUsage = `usage: agentiscaled client list|connect|disconnect [-data-
   connect     add this node to the clients' MCP configuration (default: every installed one)
   disconnect  remove this node from the clients' MCP configuration (default: every one)
 
-Clients: ` + "claude-desktop, codex"
+Clients: claude (Claude Code: installs or uninstalls the agentiscale plugin, for the
+current node only), claude-desktop, codex (Codex CLI: the agentiscale plugin for the
+current node, an MCP server entry for another)`
 
 // RunClients is `agentiscaled client`: it connects agent clients to a node
 // that `up` set up, or disconnects them, apart from bringing the node up.
@@ -102,6 +105,10 @@ func RunClients(ctx context.Context, args []string, out io.Writer) error {
 			names = systemClients()
 		}
 		disconnectClients(ctx, out, selectClients(strings.Join(names, ",")), dir)
+		if err := ctx.Err(); err != nil {
+			// Stopped, as with Ctrl-C: the choice is not recorded.
+			return err
+		}
 	}
 	s.Clients = withClients(s.Clients, names, cmd == "connect")
 	return saveSettings(dir, s)
@@ -177,9 +184,9 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	case found == "":
 		return "not connected"
 	case have[found].Disabled:
-		return fmt.Sprintf("connected as %q, but turned off", found)
+		return "connected as " + entryLabel(found, have[found]) + ", but turned off"
 	default:
-		return fmt.Sprintf("connected as %q", found)
+		return withCaveat(c, have[found], "connected as "+entryLabel(found, have[found]))
 	}
 }
 
@@ -191,28 +198,46 @@ func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient
 		return
 	}
 	for _, c := range clients {
+		if ctx.Err() != nil {
+			return
+		}
 		if !c.installed() {
 			fmt.Fprintf(out, "  %s: not installed.\n", c.name())
 			continue
 		}
-		have, err := c.entries(ctx)
-		if err != nil {
-			fmt.Fprintf(out, "  %s: could not read its configuration (%v); left it as it is.\n", c.name(), err)
-			continue
-		}
-		var found []string
-		for n, e := range have {
-			if servesNode(e, dataDir) {
-				found = append(found, n)
+		// Removing a server can uncover another of its name, such as a
+		// plugin's, and uninstalling a plugin removes all of its servers, so
+		// this reads them again after each.
+		type server struct{ name, plugin string }
+		done := map[server]bool{}
+		for {
+			have, err := c.entries(ctx)
+			if err != nil {
+				fmt.Fprintf(out, "  %s: could not read its configuration (%v); left it as it is.\n", c.name(), err)
+				break
 			}
-		}
-		if len(found) == 0 {
-			fmt.Fprintf(out, "  %s: not connected to this node.\n", c.name())
-			continue
-		}
-		slices.Sort(found)
-		for _, n := range found {
-			did, err := c.remove(ctx, n)
+			names := slices.Sorted(maps.Keys(have))
+			i := slices.IndexFunc(names, func(n string) bool {
+				return servesNode(have[n], dataDir) && !done[server{n, have[n].Plugin}]
+			})
+			if i < 0 {
+				if len(done) == 0 {
+					fmt.Fprintf(out, "  %s: not connected to this node.\n", c.name())
+				}
+				break
+			}
+			n, e := names[i], have[names[i]]
+			done[server{n, e.Plugin}] = true
+			did, err := c.remove(ctx, n, e)
+			if ctx.Err() != nil {
+				// Stopped, as with Ctrl-C.
+				fmt.Fprintln(out)
+				return
+			}
+			if step := (*stepError)(nil); errors.As(err, &step) {
+				fmt.Fprintf(out, "  %s: %s:\n%s", c.name(), step.why, step.step)
+				continue
+			}
 			if err != nil {
 				fmt.Fprintf(out, "  %s: %v. Remove %q from its configuration yourself.\n", c.name(), err, n)
 				continue

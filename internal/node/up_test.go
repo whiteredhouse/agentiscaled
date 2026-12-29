@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -77,10 +79,12 @@ type fakeIdP struct {
 	polls []string // OAuth error codes, or "" for a token
 	forms []map[string]string
 	srv   *httptest.Server
+	// interval is the seconds that it says to wait between polls.
+	interval int
 }
 
 func newFakeIdP(t *testing.T, polls ...string) *fakeIdP {
-	f := &fakeIdP{polls: polls}
+	f := &fakeIdP{polls: polls, interval: 1}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		form := map[string]string{"path": r.URL.Path}
@@ -97,7 +101,7 @@ func newFakeIdP(t *testing.T, polls ...string) *fakeIdP {
 				"device_code": "DEV", "user_code": "ABCD-EFGH",
 				"verification_uri":          f.srv.URL + "/activate",
 				"verification_uri_complete": f.srv.URL + "/activate?user_code=ABCD-EFGH",
-				"expires_in":                900, "interval": 0,
+				"expires_in":                900, "interval": f.interval,
 			})
 		case "/oauth2/token":
 			f.mu.Lock()
@@ -130,6 +134,7 @@ func (f *fakeIdP) config() authConfig {
 // returns the access token.
 func TestDeviceLogin(t *testing.T) {
 	f := newFakeIdP(t, "authorization_pending", "slow_down", "")
+	f.interval = 0 // so it says nothing of how often to ask
 	var out bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -290,17 +295,17 @@ func TestSystemdService(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
 	var ran []string
-	old := commandRunner
-	commandRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+	services := &serviceManager{}
+	services.command = func(_ context.Context, name string, args ...string) ([]byte, error) {
 		ran = append(ran, name+" "+strings.Join(args, " "))
 		if name == "loginctl" {
 			return []byte("no\n"), nil
 		}
-		return nil, nil
+		out, _ := findingUnits(filepath.Join(home, ".config", "systemd", "user"), args[1:], func(string) string { return "inactive" }, nil, nil, nil)
+		return out, nil
 	}
-	defer func() { commandRunner = old }()
 
-	svc := &systemdService{unit: unitName("/srv/node b"), home: home}
+	svc := &systemdService{manager: services, unit: unitName("/srv/node b"), home: home}
 	if !strings.HasPrefix(svc.unit, "agentiscaled-") || svc.unit == unitName(defaultDataDir()) {
 		t.Fatalf("unit for another data directory = %q", svc.unit)
 	}
@@ -316,6 +321,8 @@ func TestSystemdService(t *testing.T) {
 			t.Errorf("unit lacks %q:\n%s", want, unit)
 		}
 	}
+	// What systemd read is looked at before the unit is started.
+	ran = slices.DeleteFunc(ran, func(c string) bool { return strings.Contains(c, " show ") || strings.Contains(c, " get-property ") })
 	if want := []string{"systemctl --user daemon-reload", "systemctl --user enable " + svc.unit, "systemctl --user restart " + svc.unit}; strings.Join(ran, "\n") != strings.Join(want, "\n") {
 		t.Errorf("ran %q, want %q", ran, want)
 	}
@@ -332,7 +339,7 @@ func TestSystemdService(t *testing.T) {
 	if ran[0] != "systemctl --user disable --now "+svc.unit {
 		t.Errorf("remove ran %q", ran)
 	}
-	if state, running := svc.state(context.Background()); state != "not installed" || running {
+	if state, running, _ := svc.state(context.Background()); state != "not installed" || running {
 		t.Errorf("state = %q, %v", state, running)
 	}
 }
@@ -412,7 +419,7 @@ func TestServiceIgnoresXDGConfigHome(t *testing.T) {
 		}
 		units = append(units, unitName(other))
 		labels = append(labels, serviceLabel(other))
-		paths = append(paths, (&systemdService{unit: unitName(other), home: home}).unitPath())
+		paths = append(paths, (&systemdService{manager: machineServices, unit: unitName(other), home: home}).unitPath())
 	}
 	for _, l := range [][]string{units, labels, paths} {
 		if l[0] != l[1] || l[1] != l[2] {
@@ -425,11 +432,10 @@ func TestServiceIgnoresXDGConfigHome(t *testing.T) {
 }
 
 func TestServiceStateSaysWhetherItRuns(t *testing.T) {
-	old := commandRunner
-	defer func() { commandRunner = old }()
+	services := &serviceManager{}
 	home := t.TempDir()
-	launchd := &launchdService{label: "net.agentiscale.agentiscaled", home: home, uid: 501}
-	systemd := &systemdService{unit: "agentiscaled.service", home: home}
+	launchd := &launchdService{manager: services, label: "net.agentiscale.agentiscaled", home: home, uid: 501}
+	systemd := &systemdService{manager: services, unit: "agentiscaled.service", home: home}
 	t.Setenv("XDG_CONFIG_HOME", "")
 	for _, path := range []string{launchd.plistPath(), systemd.unitPath()} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -451,9 +457,15 @@ func TestServiceStateSaysWhetherItRuns(t *testing.T) {
 		{systemd, "activating\n", "installed, activating", false},
 		{systemd, "failed\n", "installed, failed", false},
 	} {
-		commandRunner = func(context.Context, string, ...string) ([]byte, error) { return []byte(c.out), nil }
-		if desc, running := c.svc.state(context.Background()); desc != c.desc || running != c.running {
-			t.Errorf("%s with %q: %q, %v; want %q, %v", c.svc.name(), c.out, desc, running, c.desc, c.running)
+		services.command = func(context.Context, string, ...string) ([]byte, error) { return []byte(c.out), nil }
+		if desc, running, err := c.svc.state(context.Background()); desc != c.desc || running != c.running || err != nil {
+			t.Errorf("%s with %q: %q, %v, %v; want %q, %v", c.svc.name(), c.out, desc, running, err, c.desc, c.running)
+		}
+		services.command = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("Connection refused"), errors.New("exit status 1")
+		}
+		if desc, running, err := c.svc.state(context.Background()); err == nil {
+			t.Errorf("%s without an answer: %q, %v", c.svc.name(), desc, running)
 		}
 	}
 }

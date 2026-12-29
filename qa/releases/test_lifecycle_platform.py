@@ -163,7 +163,14 @@ class NativeServiceControlTests(unittest.TestCase):
             run = mock.Mock(return_value="")
             supervisor = self.supervisor(LinuxSupervisor, root, run)
             supervisor.prepare()
-            self.assertIn("ExecStart=/usr/bin/false", supervisor.path.read_text())
+            # The unit names its node, and is still told from one that up wrote.
+            unit = supervisor.path.read_text()
+            self.assertIn(f'\nExecStart="{supervisor.stable}" run -data-dir "{supervisor.data}"\n', unit)
+            with mock.patch.object(supervisor, "properties", return_value={"FragmentPath": str(supervisor.path)}):
+                with self.assertRaisesRegex(ValueError, "did not generate"):
+                    supervisor.validate_generated()
+                supervisor.path.write_text(unit.replace(supervisor.bootstrap, ""))
+                supervisor.validate_generated()
             supervisor.path.unlink()  # The product, rather than prepare, removes the generated unit.
             supervisor.prepare()
             self.assertEqual(run.call_args_list.count(mock.call(
@@ -241,6 +248,60 @@ class NativeServiceControlTests(unittest.TestCase):
                         ValueError, "left its generated"):
                     supervisor.assert_removed({"pid": 4123, "start": 90421})
                 run.assert_not_called()
+
+    def test_linux_removal_accepts_only_the_kept_file_that_down_names(self):
+        note = "Stopped it.\nNote: systemd does not use these service files for this node, and they can be deleted: "
+        for output, accepted in ((note + "/elsewhere/agentiscaled.service, {path}", True), (note + "{path}\nmore", True),
+                                 ("", False), ("Stopped it.", False), (note + "/elsewhere/agentiscaled.service", False),
+                                 (note + "{path}.old", False), ("{path}", False)):
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as directory:
+                run = mock.Mock(return_value="MainPID=0\nActiveState=inactive\nLoadState=not-found\nFragmentPath=\n")
+                supervisor = self.supervisor(LinuxSupervisor, Path(directory).resolve(), run)
+                supervisor.path.parent.mkdir(parents=True)
+                supervisor.path.write_text("generated unit")
+                with mock.patch.object(supervisor, "wait_stopped"):
+                    if accepted:
+                        supervisor.assert_removed({"pid": 4123}, output.format(path=supervisor.path))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "left its generated"):
+                            supervisor.assert_removed({"pid": 4123}, output.format(path=supervisor.path))
+                self.assertEqual(supervisor.path.exists(), not accepted)
+
+    def test_linux_kept_file_does_not_hide_a_unit_that_down_left(self):
+        # systemd answers by the links there are, as it does: with the
+        # fixture's cleaned up first, each of these would read as removed.
+        for case, accepted in (("only the fixture's link", True), ("no link", True), ("enabled", False),
+                               ("own link left", False), ("running", False), ("foreign runtime link", False)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+
+                def answer(*command, **_):
+                    if "show" not in command:
+                        return ""
+                    if not supervisor.path.exists() or not link.is_symlink():
+                        return "MainPID=0\nActiveState=inactive\nLoadState=not-found\nUnitFileState=\nFragmentPath="
+                    active = ("4123", "active") if case == "running" else ("0", "inactive")
+                    state = {"enabled": "enabled", "own link left": "linked"}.get(case, "linked-runtime")
+                    fragment = root / "config" / supervisor.name if case in ("enabled", "own link left") else link
+                    return (f"MainPID={active[0]}\nActiveState={active[1]}\nLoadState=loaded\n"
+                            f"UnitFileState={state}\nFragmentPath={fragment}")
+
+                supervisor = self.supervisor(LinuxSupervisor, root, mock.Mock(side_effect=answer))
+                supervisor.path.parent.mkdir(parents=True)
+                supervisor.path.write_text("generated unit")
+                link = supervisor.runtime_link()
+                if case != "no link":
+                    link.parent.mkdir(parents=True)
+                    link.symlink_to(root / "foreign-unit" if case == "foreign runtime link" else supervisor.path)
+                note = f"Note: systemd does not use these service files for this node, and they can be deleted: {supervisor.path}"
+                with mock.patch.object(supervisor, "wait_stopped"):
+                    if accepted:
+                        supervisor.assert_removed({"pid": 4123}, note)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "enabled, linked or active"):
+                            supervisor.assert_removed({"pid": 4123}, note)
+                self.assertEqual(supervisor.path.exists(), not accepted)
+                self.assertEqual(link.is_symlink(), not accepted)
 
     def test_linux_removal_cleans_only_its_own_dangling_discovery_link(self):
         for own_link in (True, False):

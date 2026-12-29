@@ -17,6 +17,7 @@ func TestContextCommands(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv(nodestate.DataDirEnv, "")
+	t.Setenv(nodestate.ContextEnv, "")
 	run := func(args ...string) (string, string, error) {
 		var out, errOut bytes.Buffer
 		err := RunContext(args, &out, &errOut)
@@ -113,6 +114,7 @@ func TestNoNodeAtTheCurrentNode(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv(nodestate.DataDirEnv, "")
+	t.Setenv(nodestate.ContextEnv, "")
 	gone := filepath.Join(home, "agentiscale-gone")
 	if _, _, err := nodestate.UseNode(gone); err != nil {
 		t.Fatal(err)

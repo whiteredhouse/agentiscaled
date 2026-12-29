@@ -121,10 +121,23 @@ func (r *withRestart) busyCheck(c *settingsChange) error {
 // prepare checks the change and stops the service, so that no node runs
 // while the settings change.
 func (r *withRestart) prepare(c *settingsChange) error {
-	r.svc = newService(r.dataDir)
-	r.installed = r.svc != nil && !c.before.Foreground && r.svc.installed()
+	if !c.before.Foreground {
+		var err error
+		if r.svc, err = machineServices.newService(r.ctx, r.dataDir); err != nil {
+			// A service that runs the node must not run on with other
+			// settings than those saved. Where no node runs, none does.
+			if nodeListening(r.dataDir) {
+				return err
+			}
+			fmt.Fprintf(r.out, "Note: %v\n", err)
+		}
+	}
+	r.installed = r.svc != nil && r.svc.installed()
 	if r.installed {
-		_, r.running = r.svc.state(context.Background())
+		var err error
+		if _, r.running, err = r.svc.state(r.ctx); err != nil {
+			return err
+		}
 		// A restart starts every agent again, so out says which of those the
 		// change leaves as they are can't start. They are checked as copies,
 		// so that what the check resolves is not saved. A node restarted by
@@ -172,6 +185,7 @@ func (r *withRestart) prepare(c *settingsChange) error {
 	if r.exe, err = stableExecutable(); err != nil {
 		return err
 	}
+	c.after.Service = r.svc.id()
 	// The last step before the stop, so that no agent checked before it can
 	// have begun a task since.
 	if err := r.busyCheck(c); err != nil {

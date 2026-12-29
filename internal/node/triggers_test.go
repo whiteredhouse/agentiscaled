@@ -111,6 +111,11 @@ type fakeInbox struct {
 	// turn.
 	slackMessages []map[string]any
 	slackMore     bool
+	// webhookBodies are the webhook bodies by event, webhookStatus, when
+	// set, refuses their reads with it, and webhookReads counts them.
+	webhookBodies map[int64][]byte
+	webhookStatus int
+	webhookReads  int
 	slackReads    []string
 	slackLimited  int
 	// slackRecent is what a recent read gets, the mention alone when
@@ -673,6 +678,30 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 		f.outcomes[l.ID], f.postedIDs[l.ID] = "posted", ts
 		writeTestJSON(w, http.StatusOK, map[string]any{"ts": ts, "state": "posted"})
 	})
+	mux.HandleFunc("POST /v1/node-inbox/webhook/body", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease `json:"leases"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-webhook-body\n%s\n%s\n%d\n%d:%d", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.webhookReads++
+		if f.webhookStatus != 0 {
+			writeTestJSON(w, f.webhookStatus, map[string]string{"error": "refused"})
+			return
+		}
+		body, ok := f.webhookBodies[req.Leases[0].ID]
+		if !ok {
+			writeTestJSON(w, http.StatusGone, map[string]string{"error": "webhook body is gone"})
+			return
+		}
+		writeTestJSON(w, http.StatusOK, map[string]any{"webhook_id": "msg_2Lq", "body": base64.StdEncoding.EncodeToString(body)})
+	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	return f
@@ -1232,6 +1261,7 @@ func TestTriggerCommentReadsConversation(t *testing.T) {
 // back: the comments right before the mention, however many came before
 // them.
 func TestTriggerCommentReadsLongConversation(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct{ total, at int }{
 		{1100, 1050}, {2100, 1050}, {2100, 30}, {2100, 2100}, {100000, 50000}, {100000, 21}, {250, 5},
 	} {
@@ -1323,6 +1353,7 @@ func TestTriggerSkipsUntrustedEvents(t *testing.T) {
 // CONTRIBUTOR, and a member who can only read as MEMBER. For a comment,
 // its author is asked for, not the pull request's.
 func TestTriggerAsksGitHubWhoMayStart(t *testing.T) {
+	t.Parallel()
 	comment := func(command string) inboxEvent {
 		d := map[string]any{"repository_id": 10, "repository": "acme/app", "number": 7, "author_association": "OWNER", "comment_id": 99}
 		if command != "" {
@@ -1412,6 +1443,7 @@ func permissionStatus(next http.Handler, status int) http.Handler {
 // again after a wait (retried), or deferred while the runtime's account is
 // out of its limit, which spends no attempt.
 func TestTriggerFailures(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name  string
 		setup func(h *triggerHarness)
@@ -2046,7 +2078,7 @@ func TestTriggerPromptSaysWhy(t *testing.T) {
 // triggers; the node lists no other and says so in its metadata.
 func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 	safe := agentConfig{Name: "reviewer", UID: "u1", Runtime: "claude", OwnConfig: true, NoNetwork: true}
-	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) {
+	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack, triggerWebhook}) {
 		t.Fatalf("isolated claude agent takes %q", got)
 	}
 	// agy's deny rules are a snapshot of the disk at the turn's start, so
@@ -2076,7 +2108,7 @@ func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 		}
 	}
 	md := agentActivity{Name: "reviewer", Triggers: triggersOf(safe)}.serviceMetadata()
-	if md[caller.TriggersMetadataKey] != "github,slack" {
+	if md[caller.TriggersMetadataKey] != "github,slack,webhook" {
 		t.Fatalf("metadata %v", md)
 	}
 	if md := (agentActivity{Name: "reviewer", Triggers: []string{triggerSlack}}).serviceMetadata(); md[caller.TriggersMetadataKey] != "slack" {
@@ -2660,5 +2692,20 @@ func TestStoppingNodeGivesBackUnstartedEvents(t *testing.T) {
 				t.Fatalf("leases still held: %v", h.t.held)
 			}
 		})
+	}
+}
+
+// A trigger source the node reads without channel rules for it is taken by
+// no agent, whatever its runtime: it fails closed rather than falling to
+// every runtime.
+func TestTriggerSourceWithoutRulesIsTakenByNone(t *testing.T) {
+	sources := triggerSources
+	t.Cleanup(func() { triggerSources = sources })
+	triggerSources = append(slices.Clone(sources), "new-source")
+	for _, rt := range runtimeNames() {
+		a := agentConfig{Name: "reviewer", UID: "u1", Runtime: rt, ACP: rt == "acp", OwnConfig: true, NoNetwork: true}
+		if slices.Contains(triggersOf(a), "new-source") {
+			t.Errorf("an isolated %s agent takes a source with no rules", rt)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -187,10 +188,12 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	activityEvery = 5 * time.Millisecond
 	h := newAgentHarness(t, testSender)
 	h.svc.runtimeName = "codex"
+	h.svc.isolationLevel = isolationOS
 	h.svc.id = "helper"
 	// Every report names the agent and says what runs it, drained or not,
-	// and that it runs its runtime's default model.
-	facts := map[string]string{caller.AgentIDMetadataKey: "helper", caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: ""}
+	// that it runs its runtime's default model,
+	// and its isolation level.
+	facts := map[string]string{caller.AgentIDMetadataKey: "helper", caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: "", caller.IsolationMetadataKey: "os"}
 	published := make(chan map[string]string, 64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -245,23 +248,44 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	}
 }
 
-// A runtime or model that is not a valid one is left out rather than
+// A runtime, model or isolation level that is not a valid one is left out rather than
 // published, and the largest metadata still fits.
 func TestServiceMetadataLeavesOutAnInvalidRuntime(t *testing.T) {
-	if md := (agentActivity{Runtime: "Codex CLI", Model: "son net"}).serviceMetadata(); len(md) != 0 {
+	if md := (agentActivity{Runtime: "Codex CLI", Model: "son net", Isolation: "no ne"}).serviceMetadata(); len(md) != 0 {
 		t.Fatalf("metadata = %v, want none", md)
 	}
 	var skills []string
 	for i := range 64 {
 		skills = append(skills, fmt.Sprintf("%s-%02d", strings.Repeat("s", 61), i))
 	}
-	largest := agentActivity{Runtime: "acp", Model: strings.Repeat("m", 128), Skills: skills,
+	largest := agentActivity{Runtime: "acp", Model: strings.Repeat("m", 128), Isolation: isolationNone, Skills: skills,
 		Drain: &drainMark{Reason: strings.Repeat("\"", caller.MaxDrainReasonBytes)}}.serviceMetadata()
 	if err := api.ValidateServiceMetadata(largest); err != nil {
 		t.Fatalf("largest metadata does not fit: %v", err)
 	}
 	if m, ok := caller.ModelFromMetadata(largest); !ok || m != strings.Repeat("m", 128) {
 		t.Fatalf("largest metadata lost the model: %v", largest)
+	}
+	if caller.IsolationFromMetadata(largest) != isolationNone {
+		t.Fatalf("largest metadata lost the isolation level: %v", largest)
+	}
+	// Where the rest leaves no room, the level is left out whole rather
+	// than make the mesh refuse the agent's metadata.
+	full := agentActivity{ID: strings.Repeat("i", 128), Runtime: strings.Repeat("r", 32), Model: strings.Repeat("m", 128),
+		Drain: &drainMark{Reason: strings.Repeat("\"", caller.MaxDrainReasonBytes)}}
+	for n := 0; ; n++ {
+		full.Triggers = []string{strings.Repeat("t", n)}
+		full.Isolation = ""
+		if api.ValidateServiceMetadata(full.serviceMetadata()) != nil {
+			if n == 0 {
+				t.Fatal("no room to fill")
+			}
+			break
+		}
+		full.Isolation = isolationNone
+		if err := api.ValidateServiceMetadata(full.serviceMetadata()); err != nil {
+			t.Fatalf("the isolation level made the metadata too large: %v", err)
+		}
 	}
 }
 
@@ -610,8 +634,11 @@ func TestDrainRestartAdvice(t *testing.T) {
 	foreground := func(got string) bool {
 		return strings.Contains(got, "stop the 'agentiscaled run -data-dir") && !strings.Contains(got, "background service")
 	}
+	found := func(svc service) func(context.Context, string) (service, error) {
+		return func(context.Context, string) (service, error) { return svc, nil }
+	}
 	running := &adviceService{installedNow: true, runningNow: true}
-	if got := restartAdvice(context.Background(), dir, settings{}, running); got != "restart its background service (test service)" {
+	if got := restartAdvice(context.Background(), dir, settings{}, found(running)); got != "restart its background service (test service)" {
 		t.Fatalf("running service: %q", got)
 	}
 	for name, c := range map[string]struct {
@@ -624,18 +651,22 @@ func TestDrainRestartAdvice(t *testing.T) {
 		// Stopped, while the node runs in the foreground instead.
 		"service stopped": {settings{}, &adviceService{installedNow: true}},
 	} {
-		if got := restartAdvice(context.Background(), dir, c.st, c.svc); !foreground(got) {
+		if got := restartAdvice(context.Background(), dir, c.st, found(c.svc)); !foreground(got) {
 			t.Errorf("%s: %q", name, got)
 		}
+	}
+	silent := func(context.Context, string) (service, error) { return nil, errors.New("no answer") }
+	if got := restartAdvice(context.Background(), dir, settings{}, silent); !strings.Contains(got, "its background service if that runs it, else stop the 'agentiscaled run") {
+		t.Errorf("silent service manager: %q", got)
 	}
 	// A service manager that is slow to answer does not outlast the
 	// caller's deadline; the advice then names both ways.
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	slow := &adviceService{installedNow: true, runningNow: true, slow: time.Second}
-	got := restartAdvice(ctx, dir, settings{}, slow)
-	if took := time.Since(start); took > 300*time.Millisecond || !strings.Contains(got, "test service) if that runs it, else stop the 'agentiscaled run") {
+	slow := &adviceService{installedNow: true, runningNow: true, slow: time.Minute}
+	got := restartAdvice(ctx, dir, settings{}, found(slow))
+	if took := time.Since(start); took > 10*time.Second || !strings.Contains(got, "test service) if that runs it, else stop the 'agentiscaled run") {
 		t.Fatalf("slow service manager: %q after %s", got, took)
 	}
 	if !slow.cancelled.Load() {
@@ -683,15 +714,15 @@ type adviceService struct {
 
 func (s *adviceService) name() string    { return "test service" }
 func (s *adviceService) installed() bool { return s.installedNow }
-func (s *adviceService) state(ctx context.Context) (string, bool) {
+func (s *adviceService) state(ctx context.Context) (string, bool, error) {
 	select {
 	case <-time.After(s.slow):
 	case <-ctx.Done():
 		// The service manager's process is cancelled with ctx.
 		s.cancelled.Store(true)
-		return "", false
+		return "", false, ctx.Err()
 	}
-	return "", s.runningNow
+	return "", s.runningNow, nil
 }
 
 // A user who may not use the node's socket is told so at once, with the

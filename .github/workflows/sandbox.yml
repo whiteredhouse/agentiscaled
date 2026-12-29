@@ -10,6 +10,8 @@ on:
     paths:
       - internal/sandbox/**
       - internal/node/isolation*.go
+      - internal/node/executor*.go
+      - internal/node/agentstack.go
       - internal/node/runtime_claude.go
       - internal/node/runtime_codex.go
       - internal/node/codex_*.go
@@ -25,6 +27,8 @@ on:
     paths:
       - internal/sandbox/**
       - internal/node/isolation*.go
+      - internal/node/executor*.go
+      - internal/node/agentstack.go
       - internal/node/runtime_claude.go
       - internal/node/runtime_codex.go
       - internal/node/codex_*.go
