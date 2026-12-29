@@ -457,7 +457,14 @@ func decodeToken(token string) ([]byte, error) {
 	return nil, errors.New("the token is not base64")
 }
 
-func listenAgentSocket(path string) (net.Listener, error) {
+// listenAgentSocket listens on the local agent API's socket at path.
+func listenAgentSocket(path string) (net.Listener, error) { return listenSocket(path, "agent API") }
+
+// listenSocket listens on the Unix socket at path, only for this node's
+// user. A socket left there by a process that ended makes way; anything
+// else there, a socket another process listens on (what names its API) or
+// a file that is no socket, is left as it is and refused.
+func listenSocket(path, what string) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
@@ -468,10 +475,10 @@ func listenAgentSocket(path string) (net.Listener, error) {
 		conn, err := net.DialTimeout("unix", path, time.Second)
 		if err == nil {
 			conn.Close()
-			return nil, fmt.Errorf("another agent API is listening on %s", path)
+			return nil, fmt.Errorf("another %s is listening on %s", what, path)
 		}
 		if !errors.Is(err, syscall.ECONNREFUSED) {
-			return nil, fmt.Errorf("check existing agent socket: %w", err)
+			return nil, fmt.Errorf("check the socket at %s: %w", path, err)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, err

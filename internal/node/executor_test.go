@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -47,6 +48,13 @@ type farEnd struct {
 	signed       [][]byte
 	paths        []string
 	opened       chan struct{}
+	// providers are the network's other agents, served by mesh, which
+	// takes the calls to them.
+	providers []*api.DiscoveredProvider
+	mesh      http.Handler
+	// minted counts the turn tokens made; revoked are those revoked.
+	minted  int
+	revoked []string
 }
 
 func newFarEnd(t *testing.T, agent string) *farEnd {
@@ -167,7 +175,24 @@ func (f *farEnd) serveOut(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]string{"peer_id": f.info.PeerID, "signature": base64.RawURLEncoding.EncodeToString(ed25519.Sign(f.key, payload))})
 	case r.Method == http.MethodGet && r.URL.Path == "/mesh/service/discover":
-		_ = json.NewEncoder(w).Encode([]*api.DiscoveredProvider{})
+		f.mu.Lock()
+		providers := append([]*api.DiscoveredProvider{}, f.providers...)
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(providers)
+	case r.Method == http.MethodPost && r.URL.Path == "/oauth/token":
+		f.mu.Lock()
+		f.minted++
+		token := fmt.Sprintf("turn-token-%d", f.minted)
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": token, "token_type": "Bearer", "expires_in": 3600})
+	case r.Method == http.MethodPost && r.URL.Path == "/oauth/revoke":
+		_ = r.ParseForm()
+		f.mu.Lock()
+		f.revoked = append(f.revoked, r.PostForm.Get("token"))
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	case strings.HasPrefix(r.URL.Path, "/mesh/") && f.mesh != nil:
+		f.mesh.ServeHTTP(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -206,10 +231,19 @@ func (m *meshHeadersOver) RoundTrip(r *http.Request) (*http.Response, error) {
 // whose fake answers "done".
 func execFixture(t *testing.T) (dataDir, record string) {
 	t.Helper()
+	return execFixtureAs(t, nil)
+}
+
+// execFixtureAs is execFixture with the agent as edit changes it.
+func execFixtureAs(t *testing.T, edit func(*agentConfig)) (dataDir, record string) {
+	t.Helper()
 	dataDir = shortTempDir(t)
 	work := t.TempDir()
 	command, record := fakeCodex(t, t.TempDir(), fakeOutput{Out: codexThreadStarted, Final: "done"})
 	s := settings{Agents: []agentConfig{{Name: "helper", UID: "uid-1", Runtime: "codex", Command: command, Dir: work, OwnConfig: true, NoNetwork: true, Isolation: isolationNone}}}
+	if edit != nil {
+		edit(&s.Agents[0])
+	}
 	if err := saveSettings(dataDir, s); err != nil {
 		t.Fatal(err)
 	}

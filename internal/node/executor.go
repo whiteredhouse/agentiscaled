@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/agentmesh/api"
+	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/libp2p/go-yamux/v5"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
@@ -105,6 +106,9 @@ type execConfig struct {
 	// idleExit is how long the executor runs with no work before it stops.
 	idleExit  time.Duration
 	relayOnly bool
+	// runtime, when set, runs the agent's tasks in place of its CLI: for
+	// tests of what the executor does around them.
+	runtime runtime
 }
 
 // RunExec runs agentiscaled exec (ExecExitCode says how it ended).
@@ -193,9 +197,29 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	if err != nil {
 		return setup(err)
 	}
+	// The executor runs from the data directory alone, as a node does:
+	// holding the node's store refuses a node or another executor there,
+	// and their start refuses this one, before either changes anything in
+	// it. The store holds no key the executor reads; it is the node's lock.
+	store, err := meshnode.NewStore(c.dataDir)
+	if errors.Is(err, meshnode.ErrStoreLocked) {
+		return setup(fmt.Errorf("a node or another executor is running from %s", c.dataDir))
+	} else if err != nil {
+		return setup(fmt.Errorf("open the node's store: %w", err))
+	}
+	defer store.Close()
 	if err := runproc.Contain(); err != nil {
 		log.Printf("agent runs: no cgroup of their own (%v); a stop finds their processes by session instead", err)
 	}
+	// Owning the directory, it owns the sandbox, as the node does (run):
+	// an os agent's checks and runs fail closed without it (sandboxOwned).
+	if err := claimSandbox(c.dataDir); err != nil {
+		log.Print(err)
+	}
+	// And the task states and half-written files a node or executor that
+	// ended there left.
+	clearTaskStates(c.dataDir)
+	dropLeftovers(c.dataDir)
 	nc := s.config(c.dataDir)
 	nc.agents = []agentConfig{a}
 	// The executor's own egress proxy, for an os agent's runs, closed once
@@ -212,6 +236,9 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	}
 	hosted := agents[0]
 	svc := hosted.svc
+	if c.runtime != nil {
+		svc.rt = c.runtime
+	}
 
 	link, err := dial(ctx)
 	if errors.Is(err, errLinkRefused) {
@@ -238,13 +265,18 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	// life is the agent's: it ends when the executor stops.
 	life, stopLife := context.WithCancel(ctx)
 	defer stopLife()
+	// apis is the node API's and the local agent API's: they outlast the
+	// agent, since its tasks' end cancels the tasks they sent and revokes
+	// their tokens through them, and end only once that has settled.
+	apis, stopAPIs := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopAPIs()
 	gate := newWorkGate(time.Now())
 	svc.gate = gate
 
 	// The turns, and the trigger inbox's tasks, reach the network through
 	// the node API on its usual socket, which here leads over the link.
 	socket := filepath.Join(c.dataDir, nodeclient.MeshSocketName)
-	nodeAPI, err := serveOverLink(life, socket, link)
+	nodeAPI, err := serveOverLink(apis, socket, link)
 	if err != nil {
 		return setup(fmt.Errorf("serve the node API: %w", err))
 	}
@@ -282,7 +314,7 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	// The node's own calls to the agent (the trigger inbox's) take the
 	// local agent API, as on any node.
 	name := caller.AgentName(hosted.Name)
-	localAPI, err := serveLocalAgentFrom(life, info.PeerID, execAuthorizer, localAgentSource{
+	localAPI, err := serveLocalAgentFrom(apis, info.PeerID, execAuthorizer, localAgentSource{
 		proxy: func(n caller.AgentName) *httputil.ReverseProxy {
 			if n == name {
 				return proxy
@@ -309,6 +341,8 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	// The far end lists the agent with what it does, while it runs and
 	// once it sleeps.
 	go listAgent(life, lc, svc)
+	// with the skills it loads, looked at again as a node does.
+	go refreshSkillsEvery(life, []*agentService{svc})
 	log.Printf("executor: serving a2a://%s: %s agent in %s", hosted.Name, hosted.Runtime, hosted.Dir)
 
 	var inboxDone chan struct{}
@@ -382,6 +416,7 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 		network.settle(settle)
 		cancel()
 	}
+	stopAPIs()
 	// The last events of the agent's tasks reach the far end.
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = calls.Shutdown(shutdown)
@@ -432,16 +467,9 @@ func execAuthorizer(_ context.Context, _, _, _, callerToken string) (string, err
 // serveOverLink serves socket by forwarding each request over the link to
 // its far end.
 func serveOverLink(ctx context.Context, socket string, link execLink) (*http.Server, error) {
-	// A socket left from an earlier run of the node is in the way.
-	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	ln, err := net.Listen("unix", socket)
+	// Only a socket no one listens on, left from an earlier run, makes way.
+	ln, err := listenSocket(socket, "node API")
 	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(socket, 0o600); err != nil {
-		ln.Close()
 		return nil, err
 	}
 	_, transport := linkHTTP(link)
