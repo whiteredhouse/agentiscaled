@@ -204,6 +204,14 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	if err != nil {
 		return setup(err)
 	}
+	// The agent calls other agents as itself, by its ID in the network
+	// (agentIdentity), and the far end names the agent by that ID too. An
+	// agent saved before agents had IDs has none: a node gives it one at
+	// its start (saveAgentUIDs), but an ID the executor made up would not
+	// be the one the network knows, so it is refused, not run as the node.
+	if a.UID == "" {
+		return setup(fmt.Errorf("agent %s has no ID in the network: start the node once with 'agentiscaled run' or change the agent with 'agentiscaled agent set', either of which gives it one", caller.ShownAgentName(a.Name)))
+	}
 	// It alone runs from the data directory, as a node does (ownDataDir).
 	// The store holds no key the executor reads: it is the node's lock.
 	store, err := ownDataDir(c.dataDir)

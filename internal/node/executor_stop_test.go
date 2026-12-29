@@ -736,23 +736,24 @@ func TestExecAgentCallsAsItself(t *testing.T) {
 	run, stop := context.WithCancel(ctx)
 	defer stop()
 	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, f)
-	// A turn that starts before the credential comes opens without a
-	// token (its calls wait for it), so the task goes once it is here.
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	// A turn that starts before the credential is held opens without a
+	// token (its calls wait for it), and this agent's turns make no call,
+	// so tasks go until a turn has made its token.
+	c := a2aClient(t, "http://agent", f.agent(testSender).Transport)
+	for deadline := time.Now().Add(20 * time.Second); ; {
+		if _, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}); err != nil {
+			t.Fatal(err)
+		}
 		f.mu.Lock()
-		traded := len(f.agentTokens)
+		minted := len(f.subjects)
 		f.mu.Unlock()
-		if traded > 0 {
+		if minted > 0 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("no agent token was traded over the link")
+			t.Fatal("no turn made a token")
 		}
-	}
-
-	c := a2aClient(t, "http://agent", f.agent(testSender).Transport)
-	if _, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}); err != nil {
-		t.Fatal(err)
+		time.Sleep(50 * time.Millisecond)
 	}
 	stop()
 	if err := <-done; err != nil {
@@ -818,5 +819,29 @@ func TestExecAgentWaitsForItsOwnCredential(t *testing.T) {
 		if s == "" {
 			t.Error("a turn's token was made from the node's credential")
 		}
+	}
+}
+
+// An agent saved before agents had IDs in the network has none: the
+// executor refuses it, rather than run it with the node's credential or
+// with an ID the network does not know.
+func TestExecRefusesAnAgentWithoutAnID(t *testing.T) {
+	t.Parallel()
+	dataDir, record := execFixtureAs(t, func(a *agentConfig) { a.UID, a.NoNetwork = "", false })
+	f := newFarEnd(t, "helper")
+	f.info.AgentID = ""
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err := runExec(ctx, execConfig{dataDir: dataDir, idleExit: time.Hour}, f.dial(t))
+	if ExecExitCode(err) != ExecExitSetup || err == nil || !strings.Contains(err.Error(), "no ID in the network") {
+		t.Fatalf("exec = %v (status %d)", err, ExecExitCode(err))
+	}
+	if _, err := os.Stat(record + ".runs"); err == nil {
+		t.Error("the agent ran")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sessions) != 0 {
+		t.Error("the link was opened")
 	}
 }
