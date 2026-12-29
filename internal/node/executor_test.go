@@ -271,7 +271,7 @@ func execFixtureAs(t *testing.T, edit func(*agentConfig)) (dataDir, record strin
 		t.Fatal(err)
 	}
 	// The agent's Codex is signed in, in its own profile.
-	writeFiles(t, agentProfileDir(dataDir, s.Agents[0].stateKey()), map[string]string{"auth.json": "{}"})
+	writeFiles(t, agentProfileDir(dataDir, s.Agents[0].stateKey()), map[string]string{"auth.json": `{"OPENAI_API_KEY":"sk-agent"}`})
 	return dataDir, record
 }
 

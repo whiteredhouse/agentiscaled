@@ -24,7 +24,7 @@ func fakeCodex(t *testing.T, dir string, out fakeOutput) (command, record string
 	t.Helper()
 	return writeFakeCLI(t, dir, fakeCLI{
 		name:            "codex",
-		version:         "codex-cli 0.0.0",
+		version:         "codex-cli 9.9.9",
 		promptFromStdin: true,
 		capture: `printf '%s\n' "$0" > "$rec.exe"
 prev=
