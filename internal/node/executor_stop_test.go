@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
@@ -549,4 +550,76 @@ func otherCA(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// The executor's inbox takes the events of the sources its agent takes,
+// as a node's does: it names them for the agent (triggersOf), so an event
+// for it is not deferred as one of a source the agent takes no events of.
+func TestExecInboxTakesItsAgentsSources(t *testing.T) {
+	t.Parallel()
+	dataDir, _ := execFixtureAs(t, func(a *agentConfig) { a.Isolation = isolationOS })
+	f := newFarEnd(t, "helper")
+	pub, err := crypto.UnmarshalEd25519PublicKey(f.key.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := peer.IDFromPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.info.PeerID, f.info.NetworkID = pid.String(), testNetwork
+	inbox := newFakeInbox(t, pub)
+	ev := prEvent(1, nil)
+	ev.Agent = "uid-1"
+	inbox.events = []inboxEvent{ev}
+	f.info.ControlURL = inbox.srv.URL
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, f)
+	// The event is taken, and handled one way or another: the agent here
+	// has no sandbox, so its run fails, which is not the point.
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		inbox.mu.Lock()
+		handled := len(inbox.acked)+len(inbox.retried)+len(inbox.deferred)+len(inbox.ended) > 0
+		deferred := slices.Clone(inbox.deferred)
+		inbox.mu.Unlock()
+		if handled {
+			if len(deferred) != 0 {
+				t.Fatalf("the event was deferred: %v", deferred)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the event was never handled")
+		}
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatalf("exec = %v", err)
+	}
+}
+
+// Told to stop while it is still opening its link, the executor exits as
+// stopped (0), not with a setup error.
+func TestExecStoppedWhileStarting(t *testing.T) {
+	t.Parallel()
+	dataDir, record := execFixture(t)
+	f := newFarEnd(t, "helper")
+	f.refuse = http.StatusServiceUnavailable
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(300*time.Millisecond, cancel)
+	start := time.Now()
+	err := runExec(ctx, execConfig{dataDir: dataDir, idleExit: time.Hour}, f.dial(t))
+	if err != nil || ExecExitCode(err) != ExecExitDone {
+		t.Fatalf("exec = %v (status %d)", err, ExecExitCode(err))
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Errorf("stopped after %s", time.Since(start))
+	}
+	if _, err := os.Stat(record + ".runs"); err == nil {
+		t.Error("the agent ran")
+	}
 }

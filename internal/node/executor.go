@@ -187,7 +187,15 @@ var execStopWait = 30 * time.Second
 // runExec sets up the agent, opens the link with dial, serves the agent
 // over it until it has been idle for c.idleExit or ctx ends, and stops.
 func runExec(ctx context.Context, c execConfig, dial func(context.Context) (execLink, error)) error {
-	setup := func(err error) error { return &execError{code: ExecExitSetup, err: err} }
+	// A setup that ends because the executor was told to stop, as by
+	// SIGTERM while the link opens, is a stop (0), not a setup error.
+	setup := func(err error) error {
+		if ctx.Err() != nil {
+			log.Printf("executor: stopped while starting: %v", err)
+			return nil
+		}
+		return &execError{code: ExecExitSetup, err: err}
+	}
 	s, err := loadSettings(c.dataDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return setup(fmt.Errorf("no settings in %s", c.dataDir))
@@ -355,7 +363,9 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 				if svc.drain() != nil {
 					return nil
 				}
-				return []triggerAgent{{ID: hosted.UID, Name: hosted.Name, Busy: svc.busy()}}
+				// With the sources it takes events of, as a node names them
+				// (agentHost.triggerAgents): without, none is ever its.
+				return []triggerAgent{{ID: hosted.UID, Name: hosted.Name, Busy: svc.busy(), Sources: triggersOf(hosted.agentConfig)}}
 			},
 			runner: callerRunner{client: &caller.Client{
 				Mesh:    nodeclient.SocketClient(socket),
@@ -413,6 +423,7 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 		select {
 		case <-inboxDone:
 		case <-ctx.Done():
+		case <-link.Done():
 		case <-time.After(inboxHTTPClient.Timeout + giveBackTimeout + 5*time.Second):
 			log.Printf("triggers: the inbox's last pull has not ended; not waiting longer")
 		}
