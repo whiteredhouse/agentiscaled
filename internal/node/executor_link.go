@@ -48,11 +48,12 @@ const (
 )
 
 // linkRedialFor bounds how long the executor tries to open its link again
-// after it dropped.
+// after it dropped, counted from the drop: the backoff before the first
+// try is part of it.
 var linkRedialFor = time.Minute
 
 // linkOpenFor bounds how long the executor tries to open its link while
-// the failure can clear (linkCanClear).
+// the failure can clear (linkCanClear), the last try included.
 var linkOpenFor = 3 * time.Minute
 
 // A link that drops sooner than linkStableFor after it opened is opened
@@ -216,17 +217,25 @@ func (e *linkUpgradeError) Error() string {
 	return fmt.Sprintf("the link upgraded to %q, not %s", e.protocol, linkProtocol)
 }
 
-// openLink opens the link, trying again up to wait while the failure can
-// clear (linkCanClear): a 503 after the wait it asks for, the network
-// after a backoff. A refusal wraps errLinkRefused; any other failure ends
+// openLink opens the link, trying again until deadline while the failure
+// can clear (linkCanClear): a 503 after the wait it asks for, the network
+// after a backoff. The deadline bounds each try too, so no try runs or
+// succeeds past it. A refusal wraps errLinkRefused; any other failure ends
 // it at once.
-func openLink(ctx context.Context, open func(context.Context) (*yamux.Session, error), wait time.Duration) (*yamux.Session, error) {
-	deadline := time.Now().Add(wait)
+func openLink(ctx context.Context, open func(context.Context) (*yamux.Session, error), deadline time.Time) (*yamux.Session, error) {
+	bounded, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	backoff := time.Second
 	for {
-		sess, err := open(ctx)
+		sess, err := open(bounded)
 		if err == nil {
-			return sess, nil
+			if bounded.Err() != nil {
+				// Opened as the deadline passed: too late.
+				sess.Close()
+				err = bounded.Err()
+			} else {
+				return sess, nil
+			}
 		}
 		var status *linkStatusError
 		if errors.As(err, &status) && status.refused() {
@@ -234,6 +243,9 @@ func openLink(ctx context.Context, open func(context.Context) (*yamux.Session, e
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if bounded.Err() != nil {
+			return nil, fmt.Errorf("the link did not open in time: %w", err)
 		}
 		if !linkCanClear(err) {
 			return nil, err
@@ -273,7 +285,7 @@ type taskLink struct {
 
 // dialTaskLink opens the link (openLink) and keeps it open.
 func dialTaskLink(ctx context.Context, open func(context.Context) (*yamux.Session, error)) (*taskLink, error) {
-	sess, err := openLink(ctx, open, linkOpenFor)
+	sess, err := openLink(ctx, open, time.Now().Add(linkOpenFor))
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +309,8 @@ func (l *taskLink) run(sess *yamux.Session) {
 			return
 		case <-sess.CloseChan():
 		}
-		if time.Since(opened) >= linkStableFor {
+		dropped := time.Now()
+		if dropped.Sub(opened) >= linkStableFor {
 			backoff = 0
 		} else {
 			backoff = min(max(2*backoff, linkRedialMin), linkRedialMax)
@@ -308,9 +321,7 @@ func (l *taskLink) run(sess *yamux.Session) {
 			return
 		case <-time.After(backoff):
 		}
-		redial, cancel := context.WithTimeout(l.ctx, linkRedialFor)
-		next, err := openLink(redial, l.open, linkRedialFor)
-		cancel()
+		next, err := openLink(l.ctx, l.open, dropped.Add(linkRedialFor))
 		if err != nil {
 			if l.ctx.Err() == nil {
 				log.Printf("link: lost: %v", err)

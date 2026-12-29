@@ -377,7 +377,7 @@ func TestOpenLinkEndsOnWhatCannotClear(t *testing.T) {
 					return nil, c.err
 				}
 				return nil, errors.New("stop")
-			}, 1500*time.Millisecond)
+			}, time.Now().Add(1500*time.Millisecond))
 			if err == nil || tries != c.tries {
 				t.Errorf("tries = %d, err = %v", tries, err)
 			}
@@ -392,7 +392,7 @@ func TestOpenLinkEndsOnWhatCannotClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, err := openLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) }, time.Minute); err == nil || time.Since(start) > 5*time.Second {
+	if _, err := openLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) }, time.Now().Add(time.Minute)); err == nil || time.Since(start) > 5*time.Second {
 		t.Errorf("open with another CA = %v after %s", err, time.Since(start))
 	}
 
@@ -406,7 +406,7 @@ func TestOpenLinkEndsOnWhatCannotClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	start = time.Now()
-	if _, err := openLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) }, time.Minute); err == nil || time.Since(start) > 5*time.Second {
+	if _, err := openLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) }, time.Now().Add(time.Minute)); err == nil || time.Since(start) > 5*time.Second {
 		t.Errorf("open with TLS 1.2 only = %v after %s", err, time.Since(start))
 	}
 }
@@ -629,5 +629,83 @@ func TestExecStoppedWhileStarting(t *testing.T) {
 	}
 	if _, err := os.Stat(record + ".runs"); err == nil {
 		t.Error("the agent ran")
+	}
+}
+
+// The link's retry windows are hard bounds: a try that hangs ends at the
+// deadline, a try that opens the link past it does not count, and after a
+// drop the window runs from the drop, its backoff included.
+func TestLinkWindowsAreHardBounds(t *testing.T) {
+	f := newFarEnd(t, "helper")
+	lc, err := newLinkConfig(f.srv.URL, f.token, f.ca())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hang := func(ctx context.Context) (*yamux.Session, error) {
+		<-ctx.Done()
+		return nil, &net.OpError{Op: "dial", Err: ctx.Err()}
+	}
+
+	start := time.Now()
+	if _, err := openLink(context.Background(), hang, time.Now().Add(300*time.Millisecond)); err == nil {
+		t.Error("a hanging try opened the link")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("a hanging try ended after %s, the window was 300ms", d)
+	}
+
+	late, closed := false, make(chan struct{})
+	_, err = openLink(context.Background(), func(context.Context) (*yamux.Session, error) {
+		time.Sleep(400 * time.Millisecond)
+		sess, err := openLinkSession(context.Background(), lc)
+		if err == nil {
+			late = true
+			go func() { <-sess.CloseChan(); close(closed) }()
+		}
+		return sess, err
+	}, time.Now().Add(200*time.Millisecond))
+	if !late {
+		t.Fatal("the late try did not open")
+	}
+	if err == nil {
+		t.Error("a link opened past the deadline was taken")
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Error("a link opened past the deadline was left open")
+	}
+
+	defer func(stable, low, high, redial time.Duration) {
+		linkStableFor, linkRedialMin, linkRedialMax, linkRedialFor = stable, low, high, redial
+	}(linkStableFor, linkRedialMin, linkRedialMax, linkRedialFor)
+	linkStableFor, linkRedialMin, linkRedialMax, linkRedialFor = time.Hour, 400*time.Millisecond, 400*time.Millisecond, 500*time.Millisecond
+	// A far end of its own, set before it serves anything.
+	f = newFarEnd(t, "helper")
+	f.dropOnOpen = true
+	if lc, err = newLinkConfig(f.srv.URL, f.token, f.ca()); err != nil {
+		t.Fatal(err)
+	}
+	first := true
+	link, err := dialTaskLink(context.Background(), func(ctx context.Context) (*yamux.Session, error) {
+		if first {
+			first = false
+			return openLinkSession(ctx, lc)
+		}
+		return hang(ctx)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropped := time.Now()
+	defer link.Close()
+	select {
+	case <-link.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the link was never given up")
+	}
+	// 400ms of backoff and the rest of the 500ms window, not 400ms + 500ms.
+	if d := time.Since(dropped); d > 750*time.Millisecond {
+		t.Errorf("given up %s after the drop, the window was 500ms", d)
 	}
 }
