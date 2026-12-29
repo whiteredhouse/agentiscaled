@@ -52,6 +52,11 @@ type farEnd struct {
 	// takes the calls to them.
 	providers []*api.DiscoveredProvider
 	mesh      http.Handler
+	// drainDelay holds each drain's answer that long; drains counts the
+	// drains answered.
+	drainDelay time.Duration
+	// dropOnOpen closes each link as soon as it is open.
+	dropOnOpen bool
 	// minted counts the turn tokens made; revoked are those revoked.
 	minted  int
 	revoked []string
@@ -121,9 +126,17 @@ func (f *farEnd) serveLink(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	f.sessions = append(f.sessions, sess)
+	drop := f.dropOnOpen
 	f.mu.Unlock()
-	go func() { _ = (&http.Server{Handler: http.HandlerFunc(f.serveOut)}).Serve(sess) }()
-	f.opened <- struct{}{}
+	if drop {
+		sess.Close()
+	} else {
+		go func() { _ = (&http.Server{Handler: http.HandlerFunc(f.serveOut)}).Serve(sess) }()
+	}
+	select {
+	case f.opened <- struct{}{}:
+	default:
+	}
 }
 
 // serveOut serves the executor's calls out.
@@ -155,6 +168,14 @@ func (f *farEnd) serveOut(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodPost && r.URL.Path == linkDrainPath:
+		f.mu.Lock()
+		delay := f.drainDelay
+		f.mu.Unlock()
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
 		f.mu.Lock()
 		f.drains++
 		f.mu.Unlock()

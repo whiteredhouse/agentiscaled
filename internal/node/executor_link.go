@@ -51,9 +51,20 @@ const (
 // after it dropped.
 var linkRedialFor = time.Minute
 
-// linkOpenFor bounds how long the executor waits for a link that the far
-// end cannot serve yet (503).
+// linkOpenFor bounds how long the executor tries to open its link while
+// the failure can clear (linkCanClear).
 var linkOpenFor = 3 * time.Minute
+
+// A link that drops sooner than linkStableFor after it opened is opened
+// again only after a backoff, from linkRedialMin doubling up to
+// linkRedialMax, so that a far end that takes the link and drops it at
+// once is not dialled in a loop. One that stayed up that long starts the
+// backoff again.
+var (
+	linkStableFor = 30 * time.Second
+	linkRedialMin = time.Second
+	linkRedialMax = 15 * time.Second
+)
 
 // linkConfig is where the link is and what opens it.
 type linkConfig struct {
@@ -146,7 +157,7 @@ func openLinkSession(ctx context.Context, c linkConfig) (*yamux.Session, error) 
 	}
 	if !strings.EqualFold(resp.Header.Get("Upgrade"), linkProtocol) {
 		conn.Close()
-		return nil, fmt.Errorf("the link upgraded to %q, not %s", resp.Header.Get("Upgrade"), linkProtocol)
+		return nil, &linkUpgradeError{protocol: resp.Header.Get("Upgrade")}
 	}
 	_ = conn.SetDeadline(time.Time{})
 	cfg := yamux.DefaultConfig()
@@ -168,8 +179,43 @@ type bufferedConn struct {
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
-// openLink opens the link, waiting for a far end that cannot serve it yet
-// (503) up to wait. A refusal wraps errLinkRefused.
+// linkCanClear says whether a failed open of the link may succeed if
+// tried again: the far end cannot serve it yet (503), or the network on
+// the way failed (refused, reset, timed out, cut off). Any other answer, a
+// certificate the link's CA does not vouch for, or another protocol does
+// not change by itself.
+func linkCanClear(err error) bool {
+	var status *linkStatusError
+	if errors.As(err, &status) {
+		return status.status == http.StatusServiceUnavailable
+	}
+	var verify *tls.CertificateVerificationError
+	var unknownCA x509.UnknownAuthorityError
+	var badHost x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var alert tls.AlertError
+	var record tls.RecordHeaderError
+	var upgrade *linkUpgradeError
+	switch {
+	case errors.As(err, &verify), errors.As(err, &unknownCA), errors.As(err, &badHost), errors.As(err, &invalid),
+		errors.As(err, &alert), errors.As(err, &record), errors.As(err, &upgrade):
+		return false
+	}
+	return true
+}
+
+// linkUpgradeError is a far end that upgraded the connection to another
+// protocol than the link's.
+type linkUpgradeError struct{ protocol string }
+
+func (e *linkUpgradeError) Error() string {
+	return fmt.Sprintf("the link upgraded to %q, not %s", e.protocol, linkProtocol)
+}
+
+// openLink opens the link, trying again up to wait while the failure can
+// clear (linkCanClear): a 503 after the wait it asks for, the network
+// after a backoff. A refusal wraps errLinkRefused; any other failure ends
+// it at once.
 func openLink(ctx context.Context, open func(context.Context) (*yamux.Session, error), wait time.Duration) (*yamux.Session, error) {
 	deadline := time.Now().Add(wait)
 	backoff := time.Second
@@ -181,6 +227,12 @@ func openLink(ctx context.Context, open func(context.Context) (*yamux.Session, e
 		var status *linkStatusError
 		if errors.As(err, &status) && status.refused() {
 			return nil, fmt.Errorf("%w: %v", errLinkRefused, err)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !linkCanClear(err) {
+			return nil, err
 		}
 		delay := backoff
 		if errors.As(err, &status) && status.retryAfter > 0 {
@@ -227,10 +279,13 @@ func dialTaskLink(ctx context.Context, open func(context.Context) (*yamux.Sessio
 	return l, nil
 }
 
-// run serves sess's streams and opens the link again once it drops.
+// run serves sess's streams and opens the link again once it drops,
+// after a backoff when it dropped soon after it opened (linkStableFor).
 func (l *taskLink) run(sess *yamux.Session) {
 	defer close(l.done)
+	var backoff time.Duration
 	for {
+		opened := time.Now()
 		go l.acceptFrom(sess)
 		select {
 		case <-l.ctx.Done():
@@ -238,7 +293,17 @@ func (l *taskLink) run(sess *yamux.Session) {
 			return
 		case <-sess.CloseChan():
 		}
-		log.Printf("link: dropped; opening it again")
+		if time.Since(opened) >= linkStableFor {
+			backoff = 0
+		} else {
+			backoff = min(max(2*backoff, linkRedialMin), linkRedialMax)
+		}
+		log.Printf("link: dropped; opening it again in %s", backoff)
+		select {
+		case <-l.ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
 		redial, cancel := context.WithTimeout(l.ctx, linkRedialFor)
 		next, err := openLink(redial, l.open, linkRedialFor)
 		cancel()

@@ -12,6 +12,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -380,11 +381,23 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 		log.Printf("executor: stopping")
 	case <-idle:
 		log.Printf("executor: no work for %s; stopping", c.idleExit)
+		// The inbox ends by itself once the gate has closed: it lets its
+		// pull end and gives back what it leased, as on a node
+		// (awaitInboxEnd). Cancelling the pull could lose a lease the
+		// control service has just made.
+		if inboxDone != nil {
+			select {
+			case <-inboxDone:
+			case <-ctx.Done():
+			case <-time.After(inboxHTTPClient.Timeout + giveBackTimeout + 5*time.Second):
+				log.Printf("triggers: the inbox's last pull has not ended; not waiting longer")
+			}
+		}
 	case <-link.Done():
 		runErr = &execError{code: ExecExitLinkLost, err: errLinkLost}
 	}
 	// The far end sends no more calls, and answers once those in flight
-	// have ended: on a stop that is when the agent has ended its run.
+	// have ended: on a stop that is when the agent has stopped, below.
 	drained := make(chan struct{})
 	if runErr == nil {
 		go func() {
@@ -416,12 +429,15 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 		network.settle(settle)
 		cancel()
 	}
+	// The drain ends while the link is still open: shutting the calls'
+	// server down closes its listener, which is the link. A call still
+	// open when the agent stopped ends with the agent's server, without a
+	// last status, as on a node.
+	<-drained
 	stopAPIs()
-	// The last events of the agent's tasks reach the far end.
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = calls.Shutdown(shutdown)
 	cancel()
-	<-drained
 	return runErr
 }
 
@@ -464,8 +480,22 @@ func execAuthorizer(_ context.Context, _, _, _, callerToken string) (string, err
 	return "", nil
 }
 
-// serveOverLink serves socket by forwarding each request over the link to
-// its far end.
+// nodeAPIPath says whether u is a path of the node API that the socket
+// forwards over the link: the sidecar's token paths and its /mesh/ ones,
+// as the far end serves them, written plainly. The link's own paths
+// (/v1/link/...) are the executor's alone: through the socket any process
+// of the node's user could have the node's key sign what it chose, drain
+// the link or change the agent's listing.
+func nodeAPIPath(u *url.URL) bool {
+	p := u.EscapedPath()
+	if p != u.Path || path.Clean(p) != p {
+		return false
+	}
+	return p == "/oauth/token" || p == "/oauth/revoke" || strings.HasPrefix(p, "/mesh/")
+}
+
+// serveOverLink serves socket by forwarding each request for the node API
+// (nodeAPIPath) over the link to its far end.
 func serveOverLink(ctx context.Context, socket string, link execLink) (*http.Server, error) {
 	// Only a socket no one listens on, left from an earlier run, makes way.
 	ln, err := listenSocket(socket, "node API")
@@ -481,7 +511,14 @@ func serveOverLink(ctx context.Context, socket string, link execLink) (*http.Ser
 		Transport:     transport,
 		FlushInterval: -1,
 	}
-	srv := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !nodeAPIPath(r.URL) {
+			http.NotFound(w, r)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("node API over the link: %v", err)

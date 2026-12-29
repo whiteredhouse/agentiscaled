@@ -2,13 +2,24 @@ package node
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +28,7 @@ import (
 	meshnode "github.com/google/agentmesh/export/node"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-yamux/v5"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
@@ -271,4 +283,243 @@ func TestExecLeavesARunningNodeAlone(t *testing.T) {
 			t.Fatalf("the file = %q, %v", b, err)
 		}
 	})
+}
+
+// Told to stop, as by SIGTERM, an executor drains the link while it is
+// still open, also when the far end takes a while to answer, so the far
+// end learns that it stops.
+func TestExecDrainsWhenToldToStop(t *testing.T) {
+	t.Parallel()
+	dataDir, _ := execFixture(t)
+	f := newFarEnd(t, "helper")
+	f.drainDelay = 200 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, f)
+	for deadline := time.Now().Add(10 * time.Second); discoverOver(ctx, dataDir) != nil; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the executor never served its node API")
+		}
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatalf("exec = %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.drains != 1 {
+		t.Errorf("drains answered = %d", f.drains)
+	}
+}
+
+// A link that drops as soon as it opens is opened again after a growing
+// pause, not in a loop.
+func TestLinkRedialBacksOff(t *testing.T) {
+	defer func(stable, low, high time.Duration) {
+		linkStableFor, linkRedialMin, linkRedialMax = stable, low, high
+	}(linkStableFor, linkRedialMin, linkRedialMax)
+	linkStableFor, linkRedialMin, linkRedialMax = time.Hour, 100*time.Millisecond, 400*time.Millisecond
+	f := newFarEnd(t, "helper")
+	f.dropOnOpen = true
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	link, err := f.dial(t)(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	link.Close()
+	f.mu.Lock()
+	opens := len(f.sessions)
+	f.mu.Unlock()
+	// 0, 100, 200, 400, 400, 400 ms: about six in 1.5 s.
+	if opens < 3 || opens > 8 {
+		t.Errorf("%d links opened in 1.5 s", opens)
+	}
+}
+
+// Opening the link is tried again only while the failure can clear: a 503
+// or the network, not another answer, a certificate the link's CA does not
+// vouch for, or another protocol.
+func TestOpenLinkEndsOnWhatCannotClear(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, c := range []struct {
+		name  string
+		err   error
+		tries int
+	}{
+		{"503", &linkStatusError{status: http.StatusServiceUnavailable}, 2},
+		{"network", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, 2},
+		{"404", &linkStatusError{status: http.StatusNotFound}, 1},
+		{"500", &linkStatusError{status: http.StatusInternalServerError}, 1},
+		{"another protocol", &linkUpgradeError{protocol: "websocket"}, 1},
+		{"unknown CA", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tries := 0
+			_, err := openLink(ctx, func(context.Context) (*yamux.Session, error) {
+				tries++
+				if tries == 1 {
+					return nil, c.err
+				}
+				return nil, errors.New("stop")
+			}, 1500*time.Millisecond)
+			if err == nil || tries != c.tries {
+				t.Errorf("tries = %d, err = %v", tries, err)
+			}
+		})
+	}
+
+	// And a far end whose certificate the link's CA does not vouch for
+	// fails at once.
+	f := newFarEnd(t, "helper")
+	lc, err := newLinkConfig(f.srv.URL, f.token, otherCA(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := openLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) }, time.Minute); err == nil || time.Since(start) > 5*time.Second {
+		t.Errorf("open with another CA = %v after %s", err, time.Since(start))
+	}
+}
+
+// The node API socket forwards only the node API's paths over the link,
+// never the link's own: through it, any process of the node's user could
+// have the node's key sign what it chose.
+func TestNodeAPIPath(t *testing.T) {
+	t.Parallel()
+	for path, want := range map[string]bool{
+		"/oauth/token":                   true,
+		"/oauth/revoke":                  true,
+		"/mesh/service/discover":         true,
+		"/mesh/12D3Koo/a2a/helper":       true,
+		"/v1/link/sign":                  false,
+		"/v1/link/drain":                 false,
+		"/v1/link/service":               false,
+		"/v1/link/info":                  false,
+		"/mesh/../v1/link/sign":          false,
+		"/mesh/%2e%2e/v1/link/sign":      false,
+		"/mesh/a%2F..%2F..%2Fv1/link":    false,
+		"//v1/link/sign":                 false,
+		"/oauth/token/../../v1/link/sig": false,
+		"/":                              false,
+	} {
+		u, err := url.Parse("http://agentiscaled" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := nodeAPIPath(u); got != want {
+			t.Errorf("%s: %v", path, got)
+		}
+	}
+}
+
+// Through the executor's node API socket the link's own paths answer 404,
+// and the far end signs nothing.
+func TestExecNodeSocketRefusesLinkPaths(t *testing.T) {
+	t.Parallel()
+	dataDir, _ := execFixture(t)
+	f := newFarEnd(t, "helper")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, f)
+	for deadline := time.Now().Add(10 * time.Second); discoverOver(ctx, dataDir) != nil; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the executor never served its node API")
+		}
+	}
+	client := nodeclient.SocketClient(filepath.Join(dataDir, nodeclient.MeshSocketName))
+	for _, p := range []string{linkSignPath, linkDrainPath, linkServicePath, linkInfoPath, "/mesh/../v1/link/sign"} {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://agentiscaled"+p, strings.NewReader(`{"payload":"eA"}`))
+		req.URL.Path, req.URL.RawPath = p, ""
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("%s: %s", p, resp.Status)
+		}
+	}
+	f.mu.Lock()
+	signed, drains := len(f.signed), f.drains
+	f.mu.Unlock()
+	if signed != 0 || drains != 0 {
+		t.Errorf("through the socket: %d signed, %d drains", signed, drains)
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatalf("exec = %v", err)
+	}
+}
+
+// On an idle exit, the executor lets the inbox's pull in flight end, as a
+// node does, rather than cancel it and lose a lease the control service
+// may just have made.
+func TestExecIdleExitLetsTheInboxPullEnd(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var pulls, ended, cancelled int
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/node-inbox" {
+			writeTestJSON(w, http.StatusOK, map[string]any{})
+			return
+		}
+		mu.Lock()
+		pulls++
+		mu.Unlock()
+		select {
+		case <-time.After(2 * time.Second):
+			mu.Lock()
+			ended++
+			mu.Unlock()
+			writeTestJSON(w, http.StatusOK, map[string]any{"events": []any{}})
+		case <-r.Context().Done():
+			mu.Lock()
+			cancelled++
+			mu.Unlock()
+		}
+	}))
+	defer control.Close()
+	// An agent that takes triggers: its own configuration, no network, os.
+	dataDir, _ := execFixtureAs(t, func(a *agentConfig) { a.Isolation = isolationOS })
+	f := newFarEnd(t, "helper")
+	f.info.ControlURL = control.URL
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	done := startExec(t, ctx, execConfig{dataDir: dataDir, idleExit: 300 * time.Millisecond}, f)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("exec = %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("an idle executor did not stop")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if pulls == 0 || cancelled != 0 || ended != pulls {
+		t.Errorf("pulls %d, ended %d, cancelled %d", pulls, ended, cancelled)
+	}
+}
+
+// otherCA is the PEM of a CA no test server chains to.
+func otherCA(t *testing.T) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "other CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
