@@ -39,6 +39,25 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// testSandboxState is where the test binary keeps the sandbox's state
+// (TestMain), which a test that claims the sandbox for a node or an
+// executor gives back (giveBackTestSandbox).
+var testSandboxState string
+
+// giveBackTestSandbox makes the test binary the sandbox's owner again once
+// the test ends, after it ran a node or an executor, which claim it for
+// their data directory, so that the tests after it run theirs.
+func giveBackTestSandbox(t *testing.T) {
+	t.Cleanup(func() {
+		if err := sandbox.Recover(testSandboxState); err != nil {
+			t.Errorf("give the sandbox back to the tests: %v", err)
+		}
+		sandboxOwner.Lock()
+		sandboxOwner.dataDir, sandboxOwner.err = "", nil
+		sandboxOwner.Unlock()
+	})
+}
+
 // TestMain lets a test start the node as its own process, the way the
 // background service does, with its output in a log file.
 func TestMain(m *testing.M) {
@@ -121,6 +140,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	testSandboxState = sandboxState
 	sandbox.Recover(sandboxState)
 	// Tests reach the nodes they name, whichever this shell selects.
 	for _, env := range []string{nodestate.DataDirEnv, nodestate.ContextEnv} {
