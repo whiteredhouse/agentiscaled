@@ -102,6 +102,14 @@ func TestMain(m *testing.M) {
 		runTestTool(pidFile)
 		return
 	}
+	// agentiscaled exec, as its own process (TestExecHidesItsCredential).
+	if os.Getenv("AGENTISCALED_TEST_EXEC") == "1" {
+		err := RunExec(context.Background(), os.Args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(ExecExitCode(err))
+	}
 	if os.Getenv("AGENTISCALED_TEST_MCP") == "1" {
 		if err := caller.RunMCP(context.Background(), os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)

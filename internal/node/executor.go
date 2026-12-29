@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net"
@@ -105,10 +106,16 @@ type execConfig struct {
 	// idleExit is how long the executor runs with no work before it stops.
 	idleExit  time.Duration
 	relayOnly bool
+	// ownVM says the machine is the agent's alone (ownVMUsage): the agent
+	// runs at vm, whatever level it is saved with.
+	ownVM bool
 	// runtime, when set, runs the agent's tasks in place of its CLI: for
 	// tests of what the executor does around them.
 	runtime runtime
 }
+
+// ownVMUsage documents exec's -own-vm.
+const ownVMUsage = "Say that this machine is a VM (or a container in a VM of its own) that runs this agent alone, with its network limited from outside: the agent then runs at isolation level vm, without a sandbox of the node's. Only whoever starts the machine can know this; the executor does not check it"
 
 // RunExec runs agentiscaled exec (ExecExitCode says how it ended).
 func RunExec(ctx context.Context, args []string) error {
@@ -116,10 +123,11 @@ func RunExec(ctx context.Context, args []string) error {
 	dataDir := nodestate.DataDirFlags(fs, "Data directory of the node")
 	agent := fs.String("agent", "", "The agent to run, by its ID in the network or its name; may be left out when the node has only one")
 	linkURL := fs.String("link", "", "The link to the node's place in the network, https://host:port")
-	tokenPath := fs.String("link-token-path", "", "File holding the link's credential")
+	tokenPath := fs.String("link-token-path", "", "File holding the link's credential, which the executor deletes once it has read it; or a pipe, such as /dev/fd/3")
 	caPath := fs.String("link-ca-path", "", "File holding the CA certificates (PEM) that the link's server must chain to")
 	idleExit := fs.Duration("idle-exit", 15*time.Minute, "Stop once the agent has had no task, and the trigger inbox no event, for this long")
 	relayOnly := fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
+	ownVM := fs.Bool("own-vm", false, ownVMUsage)
 	setup := func(err error) error { return &execError{code: ExecExitSetup, err: err} }
 	if err := cli.Parse(fs, args); err != nil {
 		return setup(err)
@@ -137,23 +145,68 @@ func RunExec(ctx context.Context, args []string) error {
 		return setup(errors.New("-idle-exit must be positive"))
 	}
 	// The credential is read before any agent process runs, and kept
-	// where none inherits it.
-	token, err := readSecret(*tokenPath)
-	if err != nil {
-		return setup(fmt.Errorf("-link-token-path: %w", err))
+	// where none inherits it or finds it: not in its file, nor open, nor in
+	// this process's memory, which an agent run as the same user could read.
+	for _, keep := range []func() error{hideMemory, keepInheritedFiles} {
+		if err := keep(); err != nil {
+			return setup(fmt.Errorf("keep the link's credential from the agent: %w", err))
+		}
 	}
+	if *ownVM {
+		if err := memoryStaysHidden(); err != nil {
+			return setup(fmt.Errorf("-own-vm: keep the link's credential from the agent: %w", err))
+		}
+	}
+	// The rest of the link is checked first: reading the credential
+	// deletes it.
 	ca, err := os.ReadFile(*caPath)
 	if err != nil {
 		return setup(fmt.Errorf("-link-ca-path: %w", err))
 	}
-	lc, err := newLinkConfig(*linkURL, token, ca)
+	lc, err := newLinkConfig(*linkURL, "", ca)
 	if err != nil {
 		return setup(err)
 	}
-	c := execConfig{dataDir: *dataDir, agent: *agent, idleExit: *idleExit, relayOnly: *relayOnly}
+	if lc.token, err = takeSecret(*tokenPath); err != nil {
+		return setup(fmt.Errorf("-link-token-path: %w", err))
+	}
+	c := execConfig{dataDir: *dataDir, agent: *agent, idleExit: *idleExit, relayOnly: *relayOnly, ownVM: *ownVM}
 	return runExec(ctx, c, func(ctx context.Context) (execLink, error) {
 		return dialTaskLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) })
 	})
+}
+
+// takeSecret reads the secret in the file at path and deletes the file, or
+// reads it from a pipe. A file it can't delete is an error: whoever runs as
+// this user could still read it there.
+func takeSecret(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxToken+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxToken {
+		return "", fmt.Errorf("%s is too long for a credential", path)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode().IsRegular() {
+		// The file itself, not a link to it.
+		file, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", err
+		}
+		if err := os.Remove(file); err != nil {
+			return "", fmt.Errorf("delete it once read: %w", err)
+		}
+	}
+	return strings.TrimSpace(string(b)), nil
 }
 
 // execAgent finds the agent that name names, by its ID in the network or
@@ -211,6 +264,12 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	// be the one the network knows, so it is refused, not run as the node.
 	if a.UID == "" {
 		return setup(fmt.Errorf("agent %s has no ID in the network: start the node once with 'agentiscaled run' or change the agent with 'agentiscaled agent set', either of which gives it one", caller.ShownAgentName(a.Name)))
+	}
+	if c.ownVM {
+		// vm is the highest level, so this never runs the agent lower
+		// than its owner chose (RT-LVL-1).
+		a.Isolation, a.ownVM = isolationVM, true
+		log.Printf("executor: this machine is the agent's own (-own-vm): agent %s runs at -isolation vm", caller.QuotedAgentName(a.effectiveName()))
 	}
 	// It alone runs from the data directory, as a node does (ownDataDir).
 	// The store holds no key the executor reads: it is the node's lock.

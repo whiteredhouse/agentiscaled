@@ -400,7 +400,7 @@ func (w *wizard) signIn(ctx context.Context, o *agentOffer, env ownerSettings, p
 		if err := runAttached(ctx, cmd); err != nil {
 			return fmt.Errorf("the agent's sign-in: %w", err)
 		}
-		if t := osToken(policy); t != nil {
+		if t := levelToken(policy); t != nil {
 			return w.keepToken(profileDir, t)
 		}
 	}
@@ -431,7 +431,7 @@ func (w *wizard) signedIn(ctx context.Context, o *agentOffer, command, profileDi
 		fmt.Fprintf(w.out, "\nThe node could not check the agent's sign-in (%v); signing it in.\n", err)
 		return false
 	}
-	if t := osToken(policy); t != nil {
+	if t := levelToken(policy); t != nil {
 		_, err := readToken(profileDir, t)
 		return err == nil
 	}

@@ -119,18 +119,19 @@ type triggerAgent struct {
 // posted unattended, so only an agent with its own configuration
 // (-owner-config=false), not over ACP, without the network (-network=false)
 // and at os or vm, takes any, and only the sources whose rules its runtime
-// meets on this system (channelRules, runtimeRules, platformRules). The console names the agent by its ID
+// meets on this system (channelRulesAt, runtimeRules, platformRules). The console names the agent by its ID
 // in the network, so an agent saved before IDs takes none until it has one.
 func triggersOf(a agentConfig) []string {
-	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" || a.isolation() == isolationNone {
+	if a.ACP || a.policy().OwnerConfig || !a.NoNetwork || a.UID == "" {
 		return nil
 	}
 	var sources []string
 	for _, source := range triggerSources {
-		// A source without rules is taken by no agent: one added without
-		// them must not fall to every runtime (runtimeMeets of no rules).
-		rules, ok := channelRules[source]
-		if ok && runtimeMeets(a.Runtime, rules) {
+		// A source without rules, or a level that takes no events, is
+		// taken by no agent: one added without them must not fall to
+		// every runtime (runtimeMeets of no rules).
+		rules := channelRulesAt(source, a.isolation())
+		if len(rules) > 0 && runtimeMeets(a.Runtime, rules) {
 			sources = append(sources, source)
 		}
 	}
