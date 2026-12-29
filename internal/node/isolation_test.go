@@ -873,7 +873,7 @@ func TestChannelsNeedTheSandbox(t *testing.T) {
 	t.Cleanup(func() { levelSystem = system })
 	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, NoNetwork: true, UID: "x"}
 	levelSystem = "linux"
-	if got := triggersOf(a); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) && !slices.Equal(got, []string{triggerSlack, triggerGitHub}) {
+	if got := triggersOf(a); !slices.Equal(got, []string{triggerGitHub, triggerSlack, triggerWebhook}) {
 		t.Errorf("claude at os on linux takes %q", got)
 	}
 	a.Isolation = isolationNone
@@ -1031,7 +1031,11 @@ func TestAnAgentTheNodeCantHoldRunsNoCLI(t *testing.T) {
 		if a.State != activityUnavailable || !strings.Contains(a.Unavailable, "can't run at -isolation") {
 			t.Errorf("%s: %s %q", a.Name, a.State, a.Unavailable)
 		}
-		if md := a.serviceMetadata(); md[caller.UnavailableMetadataKey] == "" || md[caller.TriggersMetadataKey] != "" {
+		wantLevel := isolationOS
+		if a.Name == "claude-vm" {
+			wantLevel = isolationVM
+		}
+		if md := a.serviceMetadata(); md[caller.UnavailableMetadataKey] == "" || md[caller.TriggersMetadataKey] != "" || md[caller.IsolationMetadataKey] != wantLevel {
 			t.Errorf("%s: metadata %q", a.Name, md)
 		}
 		// Not ready for work: never idle (rule I3).

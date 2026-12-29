@@ -64,13 +64,13 @@ func serveLocalAgent(ctx context.Context, node *meshnode.AgentMeshNode, cfg *mes
 	if drains != nil {
 		src.drains = func() []*agentService { return drains }
 	}
-	return serveLocalAgentFrom(ctx, node, cfg, src, dataDir)
+	return serveLocalAgentFrom(ctx, node.Host.ID().String(), nodeAuthorizer(ctx, node, cfg, dataDir), src, dataDir)
 }
 
 // serveLocalHost serves the local agent API for the agents host serves,
 // which a reload changes (POST reloadPath).
 func serveLocalHost(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, host *agentHost, dataDir string) (*http.Server, error) {
-	return serveLocalAgentFrom(ctx, node, cfg, localAgentSource{
+	return serveLocalAgentFrom(ctx, node.Host.ID().String(), nodeAuthorizer(ctx, node, cfg, dataDir), localAgentSource{
 		proxy:    host.proxy,
 		names:    host.names,
 		activity: func() []agentActivity { return agentsActivity(host.services()) },
@@ -114,22 +114,34 @@ type reloadRequest struct {
 	Force bool `json:"force,omitempty"`
 }
 
-func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, src localAgentSource, dataDir string) (*http.Server, error) {
-	activity := src.activity
+// localAuthorizer decides whether the local agent API lets a call to the
+// agent name (method and path, as the agent serves them) through: with the
+// node's own credential, or with callerToken, a task's token, when set. It
+// returns the name of the task callerToken is for.
+type localAuthorizer func(ctx context.Context, name, method, path, callerToken string) (task string, err error)
+
+// nodeAuthorizer authorizes local agent calls with the node's identity and
+// policy (authorizeLocalAgent).
+func nodeAuthorizer(ctx context.Context, node *meshnode.AgentMeshNode, cfg *meshnode.NodeConfigComplete, dataDir string) localAuthorizer {
 	authorization := nodeclient.SocketClient(filepath.Join(dataDir, nodeclient.MeshSocketName))
 	authorization.Timeout = 5 * time.Second
 	authorization.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	go func() { <-ctx.Done(); authorization.CloseIdleConnections() }()
+	return func(ctx context.Context, name, method, path, callerToken string) (string, error) {
+		return authorizeLocalAgent(ctx, node, cfg, name, method, path, authorization, callerToken)
+	}
+}
+
+// serveLocalAgentFrom serves the local agent API of the node peerID, for
+// the agents src names, letting through the calls authorize allows.
+func serveLocalAgentFrom(ctx context.Context, peerID string, authorize localAuthorizer, src localAgentSource, dataDir string) (*http.Server, error) {
+	activity := src.activity
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err, _ := r.Context().Value(refusedRunKey{}).(error); err != nil {
-			http.Error(w, err.Error(), http.StatusForbidden)
-			return
-		}
 		if local, _ := r.Context().Value(agentSocketContextKey{}).(bool); !local {
 			http.Error(w, "Unix socket required", http.StatusForbidden)
 			return
 		}
-		info := localAgentInfo{PeerID: node.Host.ID().String(), Services: src.names()}
+		info := localAgentInfo{PeerID: peerID, Services: src.names()}
 		if r.Method == http.MethodGet && r.URL.Path == "/info" {
 			if activity != nil {
 				for _, a := range activity() {
@@ -148,6 +160,12 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 							info.Models = map[caller.AgentName]string{}
 						}
 						info.Models[name] = a.Model
+					}
+					if caller.ValidIsolation(a.Isolation) {
+						if info.Isolations == nil {
+							info.Isolations = map[caller.AgentName]string{}
+						}
+						info.Isolations[name] = a.Isolation
 					}
 					if a.Drain != nil {
 						if info.Draining == nil {
@@ -220,7 +238,7 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 			}
 			callerToken = strings.TrimSpace(bearer)
 		}
-		task, err := authorizeLocalAgent(r.Context(), node, cfg, name.String(), r.Method, backendPath, authorization, callerToken)
+		task, err := authorize(r.Context(), name.String(), r.Method, backendPath, callerToken)
 		if err != nil {
 			log.Printf("local agent %s refused: %v", name, err)
 			http.Error(w, "local agent authorization failed", http.StatusForbidden)
@@ -251,12 +269,9 @@ func serveLocalAgentFrom(ctx context.Context, node *meshnode.AgentMeshNode, cfg 
 		return nil, err
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, ConnContext: func(ctx context.Context, c net.Conn) context.Context {
-		if err := refuseAgentRun(c); err != nil {
-			log.Printf("local agent API: connection refused: %v", err)
-			return context.WithValue(ctx, refusedRunKey{}, err)
-		}
 		return context.WithValue(ctx, agentSocketContextKey{}, c.LocalAddr().Network() == "unix")
 	}}
+	refuseAgentRuns(server, "local agent API")
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("local agent API: %v", err)
@@ -443,7 +458,14 @@ func decodeToken(token string) ([]byte, error) {
 	return nil, errors.New("the token is not base64")
 }
 
-func listenAgentSocket(path string) (net.Listener, error) {
+// listenAgentSocket listens on the local agent API's socket at path.
+func listenAgentSocket(path string) (net.Listener, error) { return listenSocket(path, "agent API") }
+
+// listenSocket listens on the Unix socket at path, only for this node's
+// user. A socket left there by a process that ended makes way; anything
+// else there, a socket another process listens on (what names its API) or
+// a file that is no socket, is left as it is and refused.
+func listenSocket(path, what string) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
@@ -454,10 +476,10 @@ func listenAgentSocket(path string) (net.Listener, error) {
 		conn, err := net.DialTimeout("unix", path, time.Second)
 		if err == nil {
 			conn.Close()
-			return nil, fmt.Errorf("another agent API is listening on %s", path)
+			return nil, fmt.Errorf("another %s is listening on %s", what, path)
 		}
 		if !errors.Is(err, syscall.ECONNREFUSED) {
-			return nil, fmt.Errorf("check existing agent socket: %w", err)
+			return nil, fmt.Errorf("check the socket at %s: %w", path, err)
 		}
 		if err := os.Remove(path); err != nil {
 			return nil, err

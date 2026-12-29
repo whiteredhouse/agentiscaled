@@ -1,9 +1,12 @@
 package node
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
+	"net/http"
 	"os"
 
 	"github.com/whiteredhouse/agentiscaled/internal/runproc"
@@ -49,6 +52,30 @@ func refuseAgentRun(c net.Conn) error {
 		return errAgentRun
 	}
 	return nil
+}
+
+// refuseAgentRuns has srv, which serves a Unix socket and is not serving
+// yet, answer 403 with refuseAgentRun's reason to each request on a
+// connection that refuseAgentRun refuses. name is the API's, for the log.
+func refuseAgentRuns(srv *http.Server, name string) {
+	handler, connContext := srv.Handler, srv.ConnContext
+	srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		if err := refuseAgentRun(c); err != nil {
+			log.Printf("%s: connection refused: %v", name, err)
+			return context.WithValue(ctx, refusedRunKey{}, err)
+		}
+		if connContext != nil {
+			return connContext(ctx, c)
+		}
+		return ctx
+	}
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err, _ := r.Context().Value(refusedRunKey{}).(error); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
 }
 
 // noPeerPID is peerPID's answer for a process that has no ID the node can

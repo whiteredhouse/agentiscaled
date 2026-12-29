@@ -139,6 +139,7 @@ func anthropicText(content json.RawMessage) string {
 // The stand-in answers each of runtime check's prompts as TestACPRealAgent
 // needs, streamed or not.
 func TestAnthropicStandIn(t *testing.T) {
+	t.Parallel()
 	longs := make(chan context.Context, 1)
 	ms := httptest.NewServer(anthropicStandIn{longs: longs})
 	defer ms.Close()

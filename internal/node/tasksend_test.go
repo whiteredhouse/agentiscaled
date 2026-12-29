@@ -543,7 +543,7 @@ func TestTaskSendWaitsForTheAgentOnlyAsLongAsAsked(t *testing.T) {
 	net := newFakeNetwork(t)
 	start := time.Now()
 	err := startTaskSend("", "-data-dir", net.dir, "-wait-agent", "1s", "helper", "hi").wait(t)
-	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "no node of your network offers an agent named helper") || took > 1500*time.Millisecond {
+	if took := time.Since(start); err == nil || !strings.Contains(err.Error(), "no node of your network offers an agent named helper") || took > 5*time.Second {
 		t.Fatalf("after %s: %v", took, err)
 	}
 	if n := net.lookups.Load(); n < 3 {

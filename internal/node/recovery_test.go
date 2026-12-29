@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -35,6 +38,25 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// testSandboxState is where the test binary keeps the sandbox's state
+// (TestMain), which a test that claims the sandbox for a node or an
+// executor gives back (giveBackTestSandbox).
+var testSandboxState string
+
+// giveBackTestSandbox makes the test binary the sandbox's owner again once
+// the test ends, after it ran a node or an executor, which claim it for
+// their data directory, so that the tests after it run theirs.
+func giveBackTestSandbox(t *testing.T) {
+	t.Cleanup(func() {
+		if err := sandbox.Recover(testSandboxState); err != nil {
+			t.Errorf("give the sandbox back to the tests: %v", err)
+		}
+		sandboxOwner.Lock()
+		sandboxOwner.dataDir, sandboxOwner.err = "", nil
+		sandboxOwner.Unlock()
+	})
+}
 
 // TestMain lets a test start the node as its own process, the way the
 // background service does, with its output in a log file.
@@ -64,12 +86,16 @@ func TestMain(m *testing.M) {
 		return filepath.Join(filepath.Dir(exe), clientCommand), err
 	}
 	// and no service manager, whatever this machine has.
-	systemdBooted = func() bool { return false }
-	commandRunner = func(_ context.Context, name string, _ ...string) ([]byte, error) {
-		if name == "launchctl" {
-			return []byte("Could not find service"), errors.New("exit status 113")
-		}
-		return nil, errors.New("no service manager in tests")
+	machineServices = &serviceManager{
+		booted: func() bool { return false },
+		home:   os.UserHomeDir,
+		wait:   machineServices.wait,
+		command: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			if name == "launchctl" {
+				return []byte("Could not find service"), errors.New("exit status 113")
+			}
+			return nil, errors.New("no service manager in tests")
+		},
 	}
 	// A tool that an agent stub starts (TestCancelledRunStopsItsTools).
 	if pidFile := os.Getenv("AGENTISCALED_TEST_TOOL"); pidFile != "" {
@@ -81,6 +107,14 @@ func TestMain(m *testing.M) {
 	if dir := os.Getenv("AGENTISCALED_TEST_SOCKETS"); dir != "" {
 		fmt.Println(callSockets(dir))
 		return
+	}
+	// agentiscaled exec, as its own process (TestExecHidesItsCredential).
+	if os.Getenv("AGENTISCALED_TEST_EXEC") == "1" {
+		err := RunExec(context.Background(), os.Args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		os.Exit(ExecExitCode(err))
 	}
 	if os.Getenv("AGENTISCALED_TEST_MCP") == "1" {
 		if err := caller.RunMCP(context.Background(), os.Args[2:]); err != nil {
@@ -120,10 +154,22 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	testSandboxState = sandboxState
 	sandbox.Recover(sandboxState)
 	// Tests reach the nodes they name, whichever this shell selects.
 	for _, env := range []string{nodestate.DataDirEnv, nodestate.ContextEnv} {
 		if err := os.Unsetenv(env); err != nil {
+			panic(err)
+		}
+	}
+	// The parallel tests mostly wait, for processes and for time to pass, so
+	// more of them run at once than there are CPUs, unless -parallel says
+	// how many.
+	flag.Parse()
+	given := false
+	flag.Visit(func(f *flag.Flag) { given = given || f.Name == "test.parallel" })
+	if !given {
+		if err := flag.Set("test.parallel", strconv.Itoa(4*goruntime.GOMAXPROCS(0))); err != nil {
 			panic(err)
 		}
 	}
@@ -476,6 +522,7 @@ func TestNodeStopsWhenItsNetworkNoLongerAdmitsIt(t *testing.T) {
 		{"signing key rejected", "rekeyed", http.StatusOK, "", "signed with a key this node no longer trusts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			mesh := newStandInMesh(t, tc.mesh)
 			control := newStandInControl(t, tc.status, tc.code)
 			dir := shortTempDir(t)
@@ -733,6 +780,7 @@ func (connectedProbe) RefreshEnrollment(context.Context) error { return nil }
 // On recheck the watch asks the control service at once, also while the
 // node is still connected, and halts the node only on its final answer.
 func TestWatchNetworkRecheck(t *testing.T) {
+	t.Parallel()
 	priv, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	if err != nil {
 		t.Fatal(err)

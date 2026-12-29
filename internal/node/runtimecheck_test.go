@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,8 +13,7 @@ import (
 )
 
 func TestRuntimeCheckObservesAnswersAndCancellation(t *testing.T) {
-	// Each fixture is a fresh test process, including under the race detector.
-	t.Setenv("GORACE", strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
+	t.Parallel()
 	for _, tc := range []struct {
 		mode, want string
 		pass       bool
@@ -30,11 +28,10 @@ func TestRuntimeCheckObservesAnswersAndCancellation(t *testing.T) {
 		{"exit-after-question", "FAIL  answer: the process that asked did not take the answer", false},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			old := checkCancelAfter
-			checkCancelAfter = 100 * time.Millisecond
-			t.Cleanup(func() { checkCancelAfter = old })
+			t.Parallel()
+			cancelAfter := 100 * time.Millisecond
 			if tc.mode == "quick-result" || tc.mode == "prompt-error" || tc.mode == "timeout" {
-				checkCancelAfter = 5 * time.Second
+				cancelAfter = 5 * time.Second
 			}
 
 			dir := t.TempDir()
@@ -61,7 +58,7 @@ func TestRuntimeCheckObservesAnswersAndCancellation(t *testing.T) {
 			if tc.mode == "timeout" {
 				args = append(args, "-timeout=2s")
 			}
-			err := runRuntimeCheck(ctx, args, report)
+			err := checkRuntime(ctx, args, report, cancelAfter)
 			if tc.mode == "interrupted" && !errors.Is(err, context.Canceled) {
 				t.Fatalf("interrupted check returned %v", err)
 			}
@@ -79,9 +76,7 @@ func TestRuntimeCheckObservesAnswersAndCancellation(t *testing.T) {
 // models the agent offers. Its model line says how choosing the model
 // went, and a model the agent cannot run with ends the check there.
 func TestRuntimeCheckModel(t *testing.T) {
-	old := checkCancelAfter
-	checkCancelAfter = 100 * time.Millisecond
-	t.Cleanup(func() { checkCancelAfter = old })
+	t.Parallel()
 	models := []string{"-models", "fast,smart,review[effort=fast]"}
 	for _, tc := range []struct {
 		name, model, want string
@@ -98,13 +93,14 @@ func TestRuntimeCheckModel(t *testing.T) {
 		{"advertised as is", "_review", "PASS  model: the turns run with _review;", []string{"-models", "fast,_review"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var out bytes.Buffer
 			command := fakeACPCommand(t, append([]string{"-status", "-load", "-check-mode", "slow-start"}, tc.flags...)...)
 			args := []string{"-command", command, "-dir", t.TempDir(), "-data-dir", t.TempDir(), "-timeout", "20s"}
 			if tc.model != "" {
 				args = append(args, "-model", tc.model)
 			}
-			err := runRuntimeCheck(t.Context(), args, &out)
+			err := checkRuntime(t.Context(), args, &out, 100*time.Millisecond)
 			if (err == nil) != tc.pass || !strings.Contains(out.String(), tc.want) {
 				t.Fatalf("err %v, want pass %v and %q in:\n%s", err, tc.pass, tc.want, &out)
 			}

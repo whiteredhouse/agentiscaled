@@ -294,6 +294,7 @@ func TestSameLinesPushedAgainKeepTheReview(t *testing.T) {
 // resolves none itself, since GitHub resolves a thread only for a token
 // that may write contents, which the node's isn't.
 func TestReviewReportsTheThreadsItFixed(t *testing.T) {
+	t.Parallel()
 	var refused, other string
 	var h *triggerHarness
 	review := func(s *mcp.ClientSession) {

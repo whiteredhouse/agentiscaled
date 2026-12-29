@@ -134,9 +134,19 @@ claude plugin install agentiscale@whiteredhouse --scope user
 `client list` shows it as connected while the plugin is turned on for your user,
 installed from a marketplace or synced from your claude.ai account, and
 `client disconnect claude` uninstalls it (a synced one you remove on the
-claude.ai plugins page). The plugin reaches the current node only, so connecting
-a node that is not current installs nothing: make it current with `agentiscale
-context use NAME` first. A later `up` brings a plugin from a marketplace up to
+claude.ai plugins page). A plugin from another marketplace is yours: `client
+disconnect claude` leaves it, since it can bring more than this server, and
+prints how to turn off the server or uninstall the plugin.
+
+Claude Code's `/mcp` turns the plugin's server off and on in one project, and
+leaves the plugin turned on. `client list` and `client connect claude` go by the
+plugin, not by that choice: they say connected although the server is off in a
+project. To use the server there again, turn it on in `/mcp`; `claude mcp list`,
+run in the project, says when it is off.
+
+The plugin reaches the current node only, so connecting a node that is not
+current installs nothing: make it current with `agentiscale context use NAME`
+first. A later `up` brings a plugin from a marketplace up to
 its own version once the marketplace has it. If the plugin does not install,
 `up` says why and gives Claude Code a copy of the skill instead.
 
@@ -170,6 +180,29 @@ agent tools `get_agent_card`, `send_task`, `get_task` and `cancel_task`) then ap
 
 ## Codex CLI
 
+Codex connects to the current node through the agentiscale plugin, which brings
+the agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`.
+`agentiscaled up` (client `codex`) and `agentiscaled client connect codex`
+install it, as these commands do:
+
+```sh
+codex plugin marketplace add whiteredhouse/agent-plugins
+codex plugin marketplace upgrade whiteredhouse   # if Codex had it already
+codex plugin add agentiscale@whiteredhouse
+```
+
+A later `up` brings the plugin up to its own version once the marketplace has
+it, and `client disconnect codex` uninstalls it. A plugin from another
+marketplace that connects the node is yours: `client disconnect codex` leaves it,
+since it can bring more than this server, and prints how to turn off the one.
+
+The plugin starts `agentiscale` by name and reaches the current node only. Where
+that does not do, `up` and `client connect` add a server to Codex's
+configuration instead, with the absolute path of `agentiscale` and, for a node
+that is not current, its directory: when `agentiscale` is not on your `PATH`, when
+Codex has no plugins yet (an older version), or when the install fails, which
+they then say. By hand:
+
 ```sh
 codex mcp add agentiscale -- /absolute/path/to/agentiscale mcp
 ```
@@ -182,7 +215,17 @@ command = "/absolute/path/to/agentiscale"
 args = ["mcp"]
 ```
 
-`codex mcp list` shows the server; `/mcp` inside a session lists its tools.
+`codex mcp list` shows the server, the plugin's too; `/mcp` inside a session
+lists its tools.
+
+A server named `agentiscale` that Codex already has, such as one an earlier `up`
+added, stays, and Codex starts it in place of the plugin's. If it serves another
+node, `up` prints how to add this one under another name. The same goes for a
+server that another Codex plugin brings. To change to the
+plugin, also after an install that failed, run `agentiscaled client disconnect codex`, then
+`agentiscaled client connect codex`. If an earlier `up` also put a copy of the skill in
+`~/.agents/skills`, Codex then loads the skill twice: remove the copy unless
+another agent reads it.
 
 ## Clients that speak Streamable HTTP
 
@@ -225,8 +268,13 @@ which model the agent asks for: the one `-model` gives it (see [Choose an agent'
 model](#choose-an-agents-model)), else the one its [definition](#give-an-agent-a-subagents-role)
 sets, or `(default)` in the table (`""` in JSON) when neither does and its runtime
 picks the model when it runs, from your own settings for example. A node too
-old to say leaves `model` out, and the table shows `-`. The node writes these
-values itself, so they describe the agent but grant nothing.
+old to say leaves `model` out, and the table shows `-`. The ISOLATION column and
+`isolation` in JSON say the agent's [isolation level](#isolation-levels): `none`,
+`os` or `vm`. When the table shows `-`, and JSON has no `isolation`, the node
+doesn't say, which is not the same as `none`: a node too old to say may run the
+agent at any level. The node writes these
+values itself and nobody checks them, so they describe the agent but grant and
+prove nothing: trust an agent's level as far as you trust the node that runs it.
 To see the agents configured on this machine, use `agentiscaled agent list`.
 
 `network agent card` prints the agent's current A2A card as JSON. Both
@@ -405,8 +453,8 @@ claude plugin marketplace add whiteredhouse/agent-plugins
 claude plugin install agentiscale@whiteredhouse
 ```
 
-In the GitHub Copilot CLI, the same with `copilot plugin` in place of
-`claude plugin`. In VS Code, with `chat.plugins.enabled` on, run **Chat: Open
+For Codex, see [Codex CLI](#codex-cli). In the GitHub Copilot CLI, the same with
+`copilot plugin` in place of `claude plugin`. In VS Code, with `chat.plugins.enabled` on, run **Chat: Open
 Customizations**, select **Browse**, then **Configure Marketplaces** in the
 source menu, and add `whiteredhouse/agent-plugins`; then pick agentiscale from
 that marketplace under **Browse** and select **Install**. Where **Browse** is
@@ -444,10 +492,16 @@ and hosted agents read them as below.
 `up` gives Claude Code the plugin when it connects Claude Code as an agent
 client ([Claude Code](#claude-code)); with `-clients none`, or a `-clients` list
 without `claude`, Claude Code gets a copy of the skill instead when `up`
-installs the skill. Where Claude Code has the plugin turned on for your user,
+installs the skill. Codex gets the plugin the same way, unless it is
+connected through a server of its own ([Codex CLI](#codex-cli)).
+Where Claude Code has the plugin turned on for your user,
 installed with `claude plugin install` or synced from your claude.ai account,
-`up` neither offers nor installs a copy, and says so when a copy in
-`~/.claude/skills` makes Claude Code load the skill twice. It keeps a copy it installed current until
+or Codex starts the plugin's server, `up` neither offers nor installs a copy for
+it, and says so when a copy in `~/.claude/skills` or `~/.agents/skills` makes it
+load the skill twice. When Codex starts another server named `agentiscale` in
+place of the plugin's, `up` offers a copy although the plugin may still bring
+the skill: Codex can then load it twice, which does less harm than not having
+it. `up` keeps a copy it installed current until
 you remove it. A hosted Claude Code agent that runs with your configuration
 loads your plugins too; [Agents call other agents](#agents-call-other-agents)
 says what its run may do with your agentiscale MCP server.
@@ -899,8 +953,9 @@ the agent's runs apart from the rest of your machine:
   it reach its model provider and the node's servers for that run. It needs
   `-owner-config=false`, and it is the default with it. The node checks the
   CLI's version and sign-in in the same sandbox.
-- `vm` runs the agent in a microVM of its own. The node refuses it where it
-  can't start one.
+- `vm` runs the agent in a microVM of its own. The node can't make one yet, so
+  it refuses the level, except where it was told that the machine
+  is the agent's own ([RT-LVL-9](runtime-standard.md#isolation-levels)).
 
 The node holds an agent at `os` only where it can: `agent add` refuses the
 level otherwise and says what to change, and an agent saved earlier fails
@@ -970,7 +1025,9 @@ and each task sent to it fails with that reason until the node starts it.
 
 Channel events go only to agents at `os` or `vm`
 ([Features that need rules](runtime-standard.md#features-that-need-rules)):
-an agent at `none` takes none. `agent list` shows each agent's level.
+an agent at `none` takes none. `agent list` shows each agent's level. The node
+also shares it with your network: anyone who can discover the agent sees its
+level in `network agent list`.
 
 ### Give an agent a subagent's role
 

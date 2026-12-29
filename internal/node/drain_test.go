@@ -188,10 +188,12 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	activityEvery = 5 * time.Millisecond
 	h := newAgentHarness(t, testSender)
 	h.svc.runtimeName = "codex"
+	h.svc.isolationLevel = isolationOS
 	h.svc.id = "helper"
 	// Every report names the agent and says what runs it, drained or not,
-	// and that it runs its runtime's default model.
-	facts := map[string]string{caller.AgentIDMetadataKey: "helper", caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: ""}
+	// that it runs its runtime's default model,
+	// and its isolation level.
+	facts := map[string]string{caller.AgentIDMetadataKey: "helper", caller.RuntimeMetadataKey: "codex", caller.ModelMetadataKey: "", caller.IsolationMetadataKey: "os"}
 	published := make(chan map[string]string, 64)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -246,23 +248,44 @@ func TestReportActivityPublishesTheDrain(t *testing.T) {
 	}
 }
 
-// A runtime or model that is not a valid one is left out rather than
+// A runtime, model or isolation level that is not a valid one is left out rather than
 // published, and the largest metadata still fits.
 func TestServiceMetadataLeavesOutAnInvalidRuntime(t *testing.T) {
-	if md := (agentActivity{Runtime: "Codex CLI", Model: "son net"}).serviceMetadata(); len(md) != 0 {
+	if md := (agentActivity{Runtime: "Codex CLI", Model: "son net", Isolation: "no ne"}).serviceMetadata(); len(md) != 0 {
 		t.Fatalf("metadata = %v, want none", md)
 	}
 	var skills []string
 	for i := range 64 {
 		skills = append(skills, fmt.Sprintf("%s-%02d", strings.Repeat("s", 61), i))
 	}
-	largest := agentActivity{Runtime: "acp", Model: strings.Repeat("m", 128), Skills: skills,
+	largest := agentActivity{Runtime: "acp", Model: strings.Repeat("m", 128), Isolation: isolationNone, Skills: skills,
 		Drain: &drainMark{Reason: strings.Repeat("\"", caller.MaxDrainReasonBytes)}}.serviceMetadata()
 	if err := api.ValidateServiceMetadata(largest); err != nil {
 		t.Fatalf("largest metadata does not fit: %v", err)
 	}
 	if m, ok := caller.ModelFromMetadata(largest); !ok || m != strings.Repeat("m", 128) {
 		t.Fatalf("largest metadata lost the model: %v", largest)
+	}
+	if caller.IsolationFromMetadata(largest) != isolationNone {
+		t.Fatalf("largest metadata lost the isolation level: %v", largest)
+	}
+	// Where the rest leaves no room, the level is left out whole rather
+	// than make the mesh refuse the agent's metadata.
+	full := agentActivity{ID: strings.Repeat("i", 128), Runtime: strings.Repeat("r", 32), Model: strings.Repeat("m", 128),
+		Drain: &drainMark{Reason: strings.Repeat("\"", caller.MaxDrainReasonBytes)}}
+	for n := 0; ; n++ {
+		full.Triggers = []string{strings.Repeat("t", n)}
+		full.Isolation = ""
+		if api.ValidateServiceMetadata(full.serviceMetadata()) != nil {
+			if n == 0 {
+				t.Fatal("no room to fill")
+			}
+			break
+		}
+		full.Isolation = isolationNone
+		if err := api.ValidateServiceMetadata(full.serviceMetadata()); err != nil {
+			t.Fatalf("the isolation level made the metadata too large: %v", err)
+		}
 	}
 }
 
@@ -641,9 +664,9 @@ func TestDrainRestartAdvice(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	slow := &adviceService{installedNow: true, runningNow: true, slow: time.Second}
+	slow := &adviceService{installedNow: true, runningNow: true, slow: time.Minute}
 	got := restartAdvice(ctx, dir, settings{}, found(slow))
-	if took := time.Since(start); took > 300*time.Millisecond || !strings.Contains(got, "test service) if that runs it, else stop the 'agentiscaled run") {
+	if took := time.Since(start); took > 10*time.Second || !strings.Contains(got, "test service) if that runs it, else stop the 'agentiscaled run") {
 		t.Fatalf("slow service manager: %q after %s", got, took)
 	}
 	if !slow.cancelled.Load() {

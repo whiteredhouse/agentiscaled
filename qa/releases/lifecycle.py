@@ -305,8 +305,8 @@ def exercise_headless(fixture, root, home, env, primary, primary_peer, primary_i
     fixture_post(control, "/v1/join", request, expected=403)
     fixture_post(control, "/lock-enrollment")
     previous = details["observations"][-1]
-    run(stable, "down", "-data-dir", data, env=env, captured=outputs)
-    secondary.assert_removed(previous)
+    output = run(stable, "down", "-data-dir", data, env=env, captured=outputs)
+    secondary.assert_removed(previous, output)
     identity = http_json(control + "/inspect-secondary")
     if (identity["peer_id"] != peer or identity["mesh_url"] != fixture["mesh_url"] or
             identity["key_sha256"] == primary_identity["key_sha256"]):
@@ -335,8 +335,8 @@ def exercise_headless(fixture, root, home, env, primary, primary_peer, primary_i
         raise ValueError("running up changed settings beyond the requested log level")
     details["updated_status"] = check_status(stable, data, env, secondary, updated, True, captured=outputs)
     isolated("running headless up option update")
-    run(stable, "down", "-data-dir", data, env=env, captured=outputs)
-    secondary.assert_removed(details["observations"][-1])
+    output = run(stable, "down", "-data-dir", data, env=env, captured=outputs)
+    secondary.assert_removed(details["observations"][-1], output)
     if http_json(control + "/inspect-secondary") != identity or json.loads(settings_path.read_text()) != updated:
         raise ValueError("headless resume/update/down changed key, credential or saved options")
     isolated("final headless down")
@@ -347,6 +347,17 @@ def exercise_headless(fixture, root, home, env, primary, primary_peer, primary_i
     secret_absent(fixture["join_code"], (home, primary.data, data), outputs)
     details.update(identity_preserved=True, options_updated=True, code_removed=True,
                    service_removed=True, independent_services=True, authentication_evidence=evidence)
+
+
+def expected_after_up(saved, resumed, service):
+    # up records what a release before it did not: since 0.4.0 the -clients
+    # choice it is given, and since 0.34.0 the name of the service it starts.
+    # A node set up by an older release gains exactly these, with these values.
+    expected = dict(saved)
+    for key, value in (("clients", "none"), ("service", service)):
+        if key not in saved and resumed.get(key) == value:
+            expected[key] = value
+    return expected
 
 
 def exercise(payloads, root, report, installation):
@@ -455,8 +466,8 @@ def exercise(payloads, root, report, installation):
         report["product_lifecycle"] = {"running_status": check_status(stable, data, env, supervisor, saved_settings, True)}
         previous = report["observations"][-1]
         supervisor.unchanged_process(previous)
-        run(stable, "down", "-data-dir", data, env=env)
-        supervisor.assert_removed(previous)
+        output = run(stable, "down", "-data-dir", data, env=env)
+        supervisor.assert_removed(previous, output)
         if http_json(fixture["control"] + "/inspect") != identity_before or settings.read_bytes() != preserved[settings]:
             raise ValueError("product down changed the enrolled identity or settings")
         report["product_lifecycle"]["stopped_status"] = check_status(stable, data, env, supervisor, saved_settings, False)
@@ -470,13 +481,8 @@ def exercise(payloads, root, report, installation):
             "-auth-audience", "ci-control", env=env, timeout=150)
         if running(supervisor, new_image, data, new[0], report, since_us, previous) != old_peer:
             raise ValueError("product up after down changed the enrolled peer identity")
-        # Since 0.4.0, up records the -clients choice it is given, so a node
-        # first set up by an older release gains exactly that one option.
-        expected_settings = dict(saved_settings)
         resumed_settings = json.loads(settings.read_text())
-        if "clients" not in saved_settings and resumed_settings.get("clients") == "none":
-            expected_settings["clients"] = "none"
-        if resumed_settings != expected_settings:
+        if resumed_settings != expected_after_up(saved_settings, resumed_settings, supervisor.name):
             raise ValueError("product up after down changed the saved options")
         report["product_lifecycle"]["resumed_status"] = check_status(stable, data, env, supervisor, saved_settings, True)
         report["stage"] = "native headless join-code, running option update and independent services"

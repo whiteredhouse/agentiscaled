@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/agentmesh/export/standalone"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
@@ -22,7 +23,7 @@ import (
 func callSockets(dir string) string {
 	var said []string
 	for _, call := range []struct{ socket, path string }{
-		{nodeclient.MeshSocketName, "/metrics"},
+		{nodeclient.MeshSocketName, "/mesh/service/discover?type=a2a"},
 		{localAgentSocketName, "/agents"},
 	} {
 		client := nodeclient.SocketClient(filepath.Join(dir, call.socket))
@@ -83,14 +84,15 @@ func TestNodeRefusesItsRunsOnItsSockets(t *testing.T) {
 	})
 }
 
-// runCallsSockets starts a node whose agent, on a task, runs exe through
-// the shell words in within with an environment of its own, and checks what
-// callSockets says there and in this process.
-func runCallsSockets(t *testing.T, ctx context.Context, meshURL, joinToken, exe, within string) {
-	dir, notes, home := shortTempDir(t), t.TempDir(), codexTempDir(t)
-	started, proceed := filepath.Join(notes, "started"), filepath.Join(notes, "proceed")
-	// Codex as far as the node knows.
-	helper := filepath.Join(t.TempDir(), "codex")
+// codexCallsSockets writes helper, Codex as far as the node knows: a run of
+// it makes the file started, waits for the file proceed, runs exe through
+// the shell words in within with an environment of its own, and answers with
+// what callSockets says there of the node of dir.
+func codexCallsSockets(t *testing.T, dir, exe, within string) (helper, started, proceed string) {
+	t.Helper()
+	notes := t.TempDir()
+	started, proceed = filepath.Join(notes, "started"), filepath.Join(notes, "proceed")
+	helper = filepath.Join(t.TempDir(), "codex")
 	script := "#!/bin/sh\ncase \"$1\" in --version) echo 'codex-cli 0.169.0'; exit 0;; login) exit 0;; esac\n" +
 		"cat > /dev/null; : > " + shellQuote(started) + "\n" +
 		"while [ ! -e " + shellQuote(proceed) + " ]; do sleep 0.05; done\n" +
@@ -100,6 +102,14 @@ func runCallsSockets(t *testing.T, ctx context.Context, meshURL, joinToken, exe,
 	if err := writeExecutable(helper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	return helper, started, proceed
+}
+
+// runCallsSockets starts a node whose agent is codexCallsSockets's, sends it
+// a task, and checks what callSockets says in the run and in this process.
+func runCallsSockets(t *testing.T, ctx context.Context, meshURL, joinToken, exe, within string) {
+	dir, home := shortTempDir(t), codexTempDir(t)
+	helper, started, proceed := codexCallsSockets(t, dir, exe, within)
 	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"OPENAI_API_KEY": "unused"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -147,5 +157,74 @@ func runCallsSockets(t *testing.T, ctx context.Context, meshURL, joinToken, exe,
 	}
 	if want := "mesh.sock: 403 " + errAgentRun.Error() + "; agent.sock: 403 " + errAgentRun.Error(); done.Terminal != "completed" || done.Result != want {
 		t.Errorf("the run's calls: %+v\nwant the result %q\n%s", done, want, p.output())
+	}
+}
+
+// The same holds for the sockets of an executor, whose mesh.sock leads over
+// its link to the node that holds the key.
+func TestExecRefusesItsRunsOnItsSockets(t *testing.T) {
+	t.Parallel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started, proceed string
+	dataDir, _ := execFixture(t)
+	s, err := loadSettings(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Agents[0].Command, started, proceed = codexCallsSockets(t, dataDir, exe, "")
+	if err := saveSettings(dataDir, s); err != nil {
+		t.Fatal(err)
+	}
+	f := newFarEnd(t, "helper")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, f)
+
+	type answer struct {
+		task *a2a.Task
+		err  error
+	}
+	answered := make(chan answer, 1)
+	client := a2aClient(t, "http://agent", f.agent(testSender).Transport)
+	go func() {
+		for {
+			res, err := client.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("call the sockets"))})
+			// The agent may not be served yet.
+			if err != nil && ctx.Err() == nil && !exists(started) {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			task, _ := res.(*a2a.Task)
+			answered <- answer{task, err}
+			return
+		}
+	}()
+	for !exists(started) {
+		if ctx.Err() != nil {
+			t.Fatal("the run never started")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got, want := callSockets(dataDir), "mesh.sock: 200; agent.sock: 200"; got != want {
+		t.Errorf("the owner's calls during the run: %q, want %q", got, want)
+	}
+	if err := os.WriteFile(proceed, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := <-answered
+	if a.err != nil || a.task == nil {
+		t.Fatalf("the task: %v, %v", a.task, a.err)
+	}
+	if got, want := caller.DescribeTask(a.task).Result, "mesh.sock: 403 "+errAgentRun.Error()+"; agent.sock: 403 "+errAgentRun.Error(); got != want {
+		t.Errorf("the run's calls: %q, want %q", got, want)
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatalf("exec = %v", err)
 	}
 }

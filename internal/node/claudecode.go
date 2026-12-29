@@ -37,7 +37,7 @@ func (c *claudeCode) installed() bool { return c.command != "" }
 // pluginEntry is the MCP server the agentiscale plugin adds, as an entry:
 // `agentiscale mcp` with no -data-dir, for the current node.
 func pluginEntry(p claudePlugin) mcpEntry {
-	return mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Disabled: !p.Enabled}
+	return mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Plugin: p.ID, Disabled: !p.Enabled}
 }
 
 // entries are the agentiscale plugins Claude Code has for the user, by id,
@@ -73,11 +73,22 @@ func (c *claudeCode) add(ctx context.Context, _ string, e mcpEntry) (string, err
 	return "installed the agentiscale plugin, with the agentiscale skill and MCP server; new Claude Code sessions load it.", nil
 }
 
-// remove uninstalls the agentiscale plugin with the id name. One synced
-// from the owner's claude.ai account is removed there.
-func (c *claudeCode) remove(ctx context.Context, name string) (string, error) {
+// remove uninstalls whiteredhouse's agentiscale plugin. One synced from the
+// owner's claude.ai account is removed there. One from another marketplace is
+// the owner's, and can bring more than this node's server: it says how to turn
+// that off, or uninstall the plugin.
+func (c *claudeCode) remove(ctx context.Context, name string, e mcpEntry) (string, error) {
 	if marketplace := name[strings.IndexByte(name, '@')+1:]; slices.Contains([]string{"synced", "inline", "skills-dir"}, marketplace) {
 		return "", fmt.Errorf("%s is not installed from a marketplace (remove one synced from claude.ai on the claude.ai plugins page)", name)
+	}
+	if name != agentiscalePluginID {
+		if e.Disabled {
+			return fmt.Sprintf("left the plugin %s as it is; it is turned off.", name), nil
+		}
+		return "", &stepError{
+			why:  fmt.Sprintf("left %q as it is: agentiscaled did not install that plugin, and uninstalling it removes everything it brings. To turn off only its agentiscale server, use /mcp in Claude Code, in each project: client list still shows the plugin as connected, and only /mcp turns the server on again. Or uninstall the plugin", name),
+			step: fmt.Sprintf("    claude plugin uninstall %s --scope user\n", shellQuote(name)),
+		}
 	}
 	if _, err := claudeCommand(ctx, c.command, 2*time.Minute, "plugin", "uninstall", name, "--scope", "user"); err != nil {
 		return "", err
@@ -114,8 +125,8 @@ func (c *claudeCode) step(_ string, e mcpEntry) string {
 	return first + fmt.Sprintf("    claude plugin marketplace add %s\n    claude plugin install %s --scope user\n", pluginMarketplaceRepo, agentiscalePluginID)
 }
 
-// clientOnPath checks that Claude Code can start the plugin's server,
-// which runs agentiscale by name, from PATH, while up and client connect
+// clientOnPath checks that a client can start the plugin's server, which
+// runs agentiscale by name, from PATH, while up and client connect
 // find it next to agentiscaled as well (e's command).
 func clientOnPath(e mcpEntry) error {
 	if _, err := exec.LookPath(clientCommand); err != nil {
@@ -126,9 +137,13 @@ func clientOnPath(e mcpEntry) error {
 
 // caveat says what keeps the plugin's server from starting although the
 // plugin is there, or "".
-func (c *claudeCode) caveat() string {
+func (c *claudeCode) caveat(mcpEntry) string { return notOnPath("Claude Code") }
+
+// notOnPath says that client cannot start the plugin's server when
+// agentiscale is not on PATH, or "".
+func notOnPath(client string) string {
 	if _, err := exec.LookPath(clientCommand); err != nil {
-		return fmt.Sprintf("but %s is not on PATH, so Claude Code cannot start the plugin's server", clientCommand)
+		return fmt.Sprintf("but %s is not on PATH, so %s cannot start the plugin's server", clientCommand, client)
 	}
 	return ""
 }

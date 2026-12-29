@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whiteredhouse/agentiscaled/skills"
 )
@@ -558,6 +559,20 @@ func TestClaudeCodeClient(t *testing.T) {
 			t.Errorf("calls:\n%s\noutput %q", got, &out)
 		}
 	})
+	for enabled, want := range map[string]string{
+		"true":  "only /mcp turns the server on again. Or uninstall the plugin:\n    claude plugin uninstall agentiscale@mine --scope user\n",
+		"false": "left the plugin agentiscale@mine as it is; it is turned off.",
+	} {
+		t.Run("another marketplace's plugin left to its owner, enabled "+enabled, func(t *testing.T) {
+			withSkillHome(t, "agentiscale")
+			calls := claudeWithPlugins(t, `[{"id":"agentiscale@mine","version":"0.33.0","scope":"user","enabled":`+enabled+`}]`, "", "")
+			var out bytes.Buffer
+			disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
+			if got := claudeCalls(t, calls); strings.Contains(got, "uninstall") || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "yourself") {
+				t.Errorf("calls:\n%s\noutput %q", got, &out)
+			}
+		})
+	}
 	t.Run("turned off", func(t *testing.T) {
 		withSkillHome(t, "agentiscale")
 		claudeWithPlugins(t, `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"user","enabled":false}]`, "", "")
@@ -640,7 +655,7 @@ func (c *stubClient) entries(context.Context) (map[string]mcpEntry, error) {
 	return map[string]mcpEntry{"agentiscale": c.entry}, nil
 }
 func (c *stubClient) add(context.Context, string, mcpEntry) (string, error) { return "added", nil }
-func (c *stubClient) remove(ctx context.Context, _ string) (string, error) {
+func (c *stubClient) remove(ctx context.Context, _ string, _ mcpEntry) (string, error) {
 	c.removed++
 	if c.onRemove != nil {
 		c.onRemove()
@@ -660,7 +675,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("connected with the plugin", func(t *testing.T) {
 		claudeDir, codexDir := withSkillHome(t, "codex")
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, clientsAuto)
+		s := newSkillStep(ctx, clientsAuto, currentDataDir())
 		if got := s.missing(); !slices.Equal(got, []string{"Codex"}) {
 			t.Errorf("missing %v; connecting Claude Code brings the skill", got)
 		}
@@ -678,7 +693,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("connecting brought no plugin", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude")
+		s := newSkillStep(ctx, "claude", currentDataDir())
 		var out bytes.Buffer
 		if err := s.run(ctx, &out); err != nil {
 			t.Fatal(err)
@@ -693,7 +708,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 			// nothing installs the plugin.
 			claudeDir, _ := withSkillHome(t)
 			calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-			s := newSkillStep(ctx, clients)
+			s := newSkillStep(ctx, clients, currentDataDir())
 			if got := s.missing(); !slices.Equal(got, []string{"Claude Code"}) {
 				t.Errorf("missing %v, want Claude Code", got)
 			}
@@ -711,7 +726,7 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 		// copy.
 		claudeDir, _ := withSkillHome(t)
 		claudeWithPlugins(t, installed, "", "")
-		s := newSkillStep(ctx, "none")
+		s := newSkillStep(ctx, "none", currentDataDir())
 		claudeWithPlugins(t, "[]", "", "")
 		s.install = true
 		if err := s.run(ctx, io.Discard); err != nil {
@@ -724,13 +739,60 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	t.Run("stopped", func(t *testing.T) {
 		withSkillHome(t)
 		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude")
+		s := newSkillStep(ctx, "claude", currentDataDir())
 		stopped, cancel := context.WithCancel(ctx)
 		cancel()
 		if err := s.run(stopped, io.Discard); !errors.Is(err, context.Canceled) {
 			t.Errorf("run after Ctrl-C: %v", err)
 		}
 	})
+}
+
+// TestClaudeCodeDisconnectWithTheRealCLI disconnects a real Claude Code,
+// AGENTISCALE_TEST_CLAUDE, that has the agentiscale plugin of a marketplace of
+// the owner's, with servers for two nodes: both stay, until the owner runs the
+// command it prints.
+//
+//	AGENTISCALE_TEST_CLAUDE=$(command -v claude) go test ./internal/node -run TestClaudeCodeDisconnectWithTheRealCLI -v
+func TestClaudeCodeDisconnectWithTheRealCLI(t *testing.T) {
+	command := os.Getenv("AGENTISCALE_TEST_CLAUDE")
+	if command == "" {
+		t.Skip("set AGENTISCALE_TEST_CLAUDE to a Claude Code CLI to run")
+	}
+	withDefaultDataDir(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	ctx, dir, c := context.Background(), t.TempDir(), &claudeCode{command: command}
+	write(t, filepath.Join(dir, ".claude-plugin", "marketplace.json"),
+		`{"name":"mine","owner":{"name":"x"},"plugins":[{"name":"agentiscale","source":"./agentiscale"}]}`)
+	write(t, filepath.Join(dir, "agentiscale", ".claude-plugin", "plugin.json"), `{"name":"agentiscale","description":"x","mcpServers":{
+		"agentiscale":{"command":"agentiscale","args":["mcp"]},"other":{"command":"agentiscale","args":["mcp","-data-dir","/srv/other"]}}}`)
+	run := func(args ...string) string {
+		t.Helper()
+		b, err := claudeCommand(ctx, command, time.Minute, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	run("plugin", "marketplace", "add", dir)
+	run("plugin", "install", "agentiscale@mine", "--scope", "user")
+	const other = "plugin:agentiscale:other"
+	if servers := run("mcp", "list"); !strings.Contains(servers, other) {
+		t.Fatalf("Claude Code does not have the plugin's servers:\n%s", servers)
+	}
+	var out bytes.Buffer
+	disconnectClients(ctx, &out, []agentClient{c}, currentDataDir())
+	if servers := run("mcp", "list"); !strings.Contains(servers, other) {
+		t.Errorf("disconnecting removed the other node's server:\n%s\n%s", servers, &out)
+	}
+	_, step, ok := strings.Cut(out.String(), "    claude ")
+	if !ok {
+		t.Fatalf("no step to uninstall the plugin:\n%s", &out)
+	}
+	run(strings.Fields(step)...)
+	if got := clientState(ctx, c, currentDataDir()); got != "not connected" {
+		t.Errorf("after %q, client list: %s", step, got)
+	}
 }
 
 // up brings a marketplace plugin older than this agentiscaled up to date

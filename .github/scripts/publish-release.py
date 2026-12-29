@@ -11,8 +11,8 @@ import sys
 
 
 TAP_FILE = "repos/whiteredhouse/homebrew-tap/contents/Casks/agentiscaled.rb"
-# whiteredhouse's plugin marketplace, which Claude Code and GitHub Copilot
-# read. Each product's release keeps its own entry pinned to its newest
+# whiteredhouse's plugin marketplace, which Claude Code, Codex and GitHub
+# Copilot read. Each product's release keeps its own entry pinned to its newest
 # stable release and leaves the other entries alone.
 MARKETPLACE_FILE = "repos/whiteredhouse/agent-plugins/contents/.claude-plugin/marketplace.json"
 MARKETPLACE = {
@@ -152,8 +152,10 @@ def marketplace_entry(repo, tag, commit, plugin):
     for field in ("description", "author", "homepage", "repository", "license", "keywords"):
         if field in plugin:
             entry[field] = plugin[field]
+    # Codex has no "github" source and leaves out an entry that uses one. Every
+    # client reads "url"; VS Code only when the URL ends in .git.
     # The tag says which release; the commit keeps a moved tag from changing it.
-    entry["source"] = {"source": "github", "repo": repo, "ref": tag, "sha": commit}
+    entry["source"] = {"source": "url", "url": f"https://github.com/{repo}.git", "ref": tag, "sha": commit}
     return entry
 
 

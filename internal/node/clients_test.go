@@ -264,14 +264,14 @@ func TestClaudeDesktopFirstConfig(t *testing.T) {
 }
 
 // fakeCodex is a stand-in codex that answers `mcp list --json` from a file and
-// appends each `mcp add` to another.
+// appends each `mcp add` to another. It is from before plugins.
 func fakeCodexClient(t *testing.T, list string) (*codexClient, string) {
 	dir := t.TempDir()
 	listFile, log := filepath.Join(dir, "list.json"), filepath.Join(dir, "added")
 	if err := os.WriteFile(listFile, []byte(list), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	script := "#!/bin/sh\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\nadd) shift 2; echo \"$*\" >> " + shellQuote(log) + ";;\nremove) shift 2; echo \"remove $*\" >> " + shellQuote(log) + ";;\nesac\n"
+	script := "#!/bin/sh\n[ \"$1\" = plugin ] && { echo \"error: unrecognized subcommand 'plugin'\" >&2; exit 2; }\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\nadd) shift 2; echo \"$*\" >> " + shellQuote(log) + ";;\nremove) shift 2; echo \"remove $*\" >> " + shellQuote(log) + ";;\nesac\n"
 	cmd := filepath.Join(dir, "codex")
 	if err := writeExecutable(cmd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)

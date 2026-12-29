@@ -124,7 +124,7 @@ func (r *withRestart) busyCheck(c *settingsChange) error {
 func (r *withRestart) prepare(c *settingsChange) error {
 	if !c.before.Foreground {
 		var err error
-		if r.svc, err = newService(r.ctx, r.dataDir); err != nil {
+		if r.svc, err = machineServices.newService(r.ctx, r.dataDir); err != nil {
 			// A service that runs the node must not run on with other
 			// settings than those saved. Where no node runs, none does.
 			if nodeListening(r.dataDir) {
