@@ -96,7 +96,8 @@ test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-agent && echo '{"loggedIn":true}'
 
 // On a machine of the agent's own, an executor runs an event end to end: it
 // pulls it for its agent, runs the agent's CLI outside any sandbox, with
-// its own settings and sign-in token, and says that the event ended. The
+// its own settings and sign-in token, hands in its result and says that
+// the event ended. The
 // agent is saved at its default level, os, which this machine can't hold.
 func TestExecOwnVMRunsAnEvent(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "owner-key")
@@ -139,6 +140,13 @@ func TestExecOwnVMRunsAnEvent(t *testing.T) {
 	stop()
 	if err := <-done; err != nil {
 		t.Fatalf("exec = %v", err)
+	}
+	// Its result went to its run, signed through the link.
+	inbox.mu.Lock()
+	result := inbox.webhookResults[1]
+	inbox.mu.Unlock()
+	if result != "looks good" {
+		t.Errorf("result kept %q", result)
 	}
 	args := " " + strings.ReplaceAll(readRecord(t, record+".args"), "\n", " ")
 	for _, want := range []string{" --restricted ", " --strict-mcp-config ", " --tools Read,Grep,Glob ", " --permission-mode dontAsk "} {

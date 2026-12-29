@@ -116,8 +116,12 @@ type fakeInbox struct {
 	webhookBodies map[int64][]byte
 	webhookStatus int
 	webhookReads  int
-	slackReads    []string
-	slackLimited  int
+	// webhookResults are the results handed in, by event; resultStatus,
+	// when set, refuses them with it.
+	webhookResults map[int64]string
+	resultStatus   int
+	slackReads     []string
+	slackLimited   int
 	// slackRecent is what a recent read gets, the mention alone when
 	// unset, and slackRecentMore whether it ends before the mention;
 	// slackRecentStatus refuses recent reads with it, as a control
@@ -701,6 +705,34 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			return
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"webhook_id": "msg_2Lq", "body": base64.StdEncoding.EncodeToString(body)})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/webhook/result", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases []inboxLease `json:"leases"`
+			Result string       `json:"result"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sum := sha256.Sum256([]byte(req.Result))
+		if len(req.Leases) != 1 || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-webhook-result\n%s\n%s\n%d\n%d:%d\n%x", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt, sum)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.resultStatus != 0 {
+			writeTestJSON(w, f.resultStatus, map[string]string{"error": "refused"})
+			return
+		}
+		if slices.Contains(f.acked, req.Leases[0]) {
+			writeTestJSON(w, http.StatusConflict, map[string]string{"error": "no live lease"})
+			return
+		}
+		if f.webhookResults == nil {
+			f.webhookResults = map[int64]string{}
+		}
+		f.webhookResults[req.Leases[0].ID] = req.Result
+		w.WriteHeader(http.StatusNoContent)
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)

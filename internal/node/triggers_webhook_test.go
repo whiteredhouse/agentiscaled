@@ -13,11 +13,13 @@ func webhookEvent(id int64, action string) inboxEvent {
 }
 
 // A webhook delivery becomes a task for its agent on the body, read
-// through the control service; nothing is posted or reported, and the
-// event is acknowledged once the task has ended.
+// through the control service; nothing is posted, the task's result goes
+// to the control service for its run, and the event is acknowledged once
+// the task has ended.
 func TestTriggerRunsWebhook(t *testing.T) {
 	h := newTriggerHarness(t)
 	h.inbox.webhookBodies = map[int64][]byte{1: []byte(`{"type":"deploy.finished","env":"prod"}`)}
+	h.runner.answer, h.runner.done = "Noted the prod deploy.", true
 	h.t.handleAll(context.Background(), []inboxEvent{webhookEvent(1, "deploy.finished")})
 
 	if len(h.runner.tasks) != 1 || h.runner.triggers[0] != "webhook:deploys" || h.runner.grants[0] != "" {
@@ -31,6 +33,59 @@ func TestTriggerRunsWebhook(t *testing.T) {
 	}
 	if len(h.inbox.ackedLeases()) != 1 || len(h.inbox.endedRuns()) != 0 || len(h.inbox.slackReplies) != 0 {
 		t.Fatalf("acked %v ended %v", h.inbox.ackedLeases(), h.inbox.endedRuns())
+	}
+	if got := h.inbox.webhookResults[1]; got != "Noted the prod deploy." {
+		t.Fatalf("result kept %q", got)
+	}
+}
+
+// The task's result is handed in before the event is acknowledged, cut to
+// what the control service keeps; a task without a result hands in
+// nothing, and a control service that keeps none, or refuses it, still
+// sees the event acknowledged.
+func TestTriggerWebhookResult(t *testing.T) {
+	run := func(t *testing.T, answer string, done bool, status int) *triggerHarness {
+		h := newTriggerHarness(t)
+		h.inbox.webhookBodies = map[int64][]byte{1: []byte("{}")}
+		h.inbox.resultStatus = status
+		h.runner.answer, h.runner.done = answer, done
+		h.t.handleAll(context.Background(), []inboxEvent{webhookEvent(1, "")})
+		if len(h.inbox.ackedLeases()) != 1 || len(h.inbox.retried) != 0 {
+			t.Fatalf("acked %v retried %v", h.inbox.ackedLeases(), h.inbox.retried)
+		}
+		return h
+	}
+	t.Run("long", func(t *testing.T) {
+		// A two-byte character across the limit is left out whole.
+		answer := strings.Repeat("a", maxWebhookResult-1) + "é" + "tail"
+		got := run(t, answer, true, 0).inbox.webhookResults[1]
+		if got != strings.Repeat("a", maxWebhookResult-1) {
+			t.Fatalf("result of %d bytes, ends %q", len(got), got[max(0, len(got)-4):])
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		for _, c := range []struct {
+			answer string
+			done   bool
+		}{{"  \n", true}, {"half an answer", false}} {
+			if h := run(t, c.answer, c.done, 0); len(h.inbox.webhookResults) != 0 {
+				t.Fatalf("%q handed in %v", c.answer, h.inbox.webhookResults)
+			}
+		}
+	})
+	for _, status := range []int{http.StatusNotFound, http.StatusConflict, http.StatusBadGateway} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			run(t, "done", true, status)
+		})
+	}
+}
+
+func TestWebhookResultText(t *testing.T) {
+	if got := webhookResultText("ok \xff"); got != "ok \uFFFD" {
+		t.Fatalf("%q", got)
+	}
+	if got := webhookResultText(strings.Repeat("€", maxWebhookResult)); len(got) > maxWebhookResult || len(got)%3 != 0 {
+		t.Fatalf("cut to %d bytes", len(got))
 	}
 }
 

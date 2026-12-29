@@ -18,13 +18,54 @@ import (
 // Webhooks), queued for the agent the endpoint names. The event carries
 // only its routing: the node reads the delivery's body through the
 // control service while it holds the event's lease. A webhook has no
-// one to answer: the agent's task runs on the body, and its result goes
-// nowhere. Nothing is posted, and the run is not reported: the event is
-// acknowledged once the task has ended.
+// one to answer: the agent's task runs on the body, nothing is posted,
+// and the task's result goes to the control service, which keeps it with
+// the run for the network's owner. The event is acknowledged once the
+// task has ended.
 
 // maxWebhookBody is the largest body the control service keeps for a
 // delivery.
 const maxWebhookBody = 64 << 10
+
+// maxWebhookResult is the most of a task's result the control service
+// keeps with a webhook's run; a longer result is cut to it.
+const maxWebhookResult = 32 << 10
+
+// webhookResult hands the task's result for lease's webhook to the control
+// service, which keeps it with the run, signed over the result's SHA-256.
+// The control service answers 204.
+func (c inboxClient) webhookResult(ctx context.Context, lease inboxLease, result string) error {
+	leases := []inboxLease{lease}
+	r, err := c.request(ctx, "/v1/node-inbox/webhook/result", func(pid string, ts int64) []byte {
+		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-webhook-result", c.network, pid, ts, leases), "\n%s", sha256Hex(result))
+	}, map[string]any{"leases": leases, "result": result})
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(r)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		return inboxErrorOf(resp)
+	}
+	return nil
+}
+
+// webhookResultText is result as the control service keeps it: valid
+// UTF-8 of at most maxWebhookResult bytes, cut on a character boundary.
+func webhookResultText(result string) string {
+	result = strings.ToValidUTF8(result, "\uFFFD")
+	if len(result) <= maxWebhookResult {
+		return result
+	}
+	cut := maxWebhookResult
+	for cut > 0 && !utf8.RuneStart(result[cut]) {
+		cut--
+	}
+	return result[:cut]
+}
 
 // webhookBody reads the body of lease's webhook delivery through the
 // control service, with the sender's ID of the delivery.
@@ -105,9 +146,27 @@ func (t *triggerInbox) handleWebhook(ctx context.Context, ev inboxEvent) {
 		if !done || strings.TrimSpace(answer) == "" {
 			log.Printf("triggers: %s: agent %s ended without a result", ev.Subject, agent)
 		} else {
-			log.Printf("triggers: %s: agent %s ended with a result of %d characters", ev.Subject, agent, utf8.RuneCountInString(answer))
+			t.keepWebhookResult(ctx, ev, agent, answer)
 		}
 		t.ack(ctx, ev)
+	}
+}
+
+// keepWebhookResult hands answer to the control service for ev's run. The
+// task has ended either way, so a result the control service doesn't take
+// is only logged: an older control service keeps none (404), and a lease
+// that ended (409) means the run did too.
+func (t *triggerInbox) keepWebhookResult(ctx context.Context, ev inboxEvent, agent, answer string) {
+	result := webhookResultText(answer)
+	err := t.inbox.webhookResult(ctx, ev.lease(), result)
+	var refused *inboxError
+	switch {
+	case err == nil:
+		log.Printf("triggers: %s: agent %s ended with a result of %d characters, kept with its run", ev.Subject, agent, utf8.RuneCountInString(result))
+	case errors.As(err, &refused) && refused.Status == http.StatusNotFound:
+		log.Printf("triggers: %s: agent %s ended with a result of %d characters; the control service keeps none", ev.Subject, agent, utf8.RuneCountInString(result))
+	default:
+		log.Printf("triggers: %s: agent %s ended with a result the control service did not keep: %v", ev.Subject, agent, err)
 	}
 }
 
