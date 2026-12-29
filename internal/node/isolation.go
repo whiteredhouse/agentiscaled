@@ -1197,6 +1197,21 @@ type agentChecks struct {
 	refused error
 }
 
+// vmEnv are the variables that a run and a check of the CLI get at vm of
+// those the node's sandbox gives them at os: the runtime's fixed ones and
+// the agent's sign-in token.
+func (c *agentChecks) vmEnv() ([]string, error) {
+	env := slices.Clone(c.manifest.fixedEnv)
+	if t := c.manifest.token; t != nil {
+		token, err := readToken(c.profile, t)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, t.env+"="+token)
+	}
+	return env, nil
+}
+
 // checkedPolicy is the agent's policy with how its CLI is checked; refused
 // is why the node can't hold it at its level (agentIsolationError), or nil.
 func (a agentConfig) checkedPolicy(dataDir string, refused error) agentPolicy {
@@ -1228,13 +1243,24 @@ func sandboxedProbe(ctx context.Context, policy agentPolicy, cmd *exec.Cmd) (out
 	case c.refused != nil:
 		return nil, nil, c.refused
 	case c.level == isolationVM:
-		// On the agent's own machine a check runs as a run does, with
+		// On the agent's own machine a check runs as a run does: with
+		// the same variables, none other of the executor's, and with
 		// the agent's sign-in token. One not signed in yet goes without.
-		if t := c.manifest.token; t != nil {
-			if token, err := readToken(c.profile, t); err == nil {
-				cmd.Env = append(withoutEnv(cmd.Environ(), []string{t.env}), t.env+"="+token)
-			}
+		own, err := c.vmEnv()
+		if errors.Is(err, errNoToken) {
+			own = c.manifest.fixedEnv
+		} else if err != nil {
+			return nil, nil, err
 		}
+		env := processEnv(cmd.Environ())
+		if c.manifest.homeEnv != "" {
+			profile, err := filepath.Abs(c.profile)
+			if err != nil {
+				return nil, nil, err
+			}
+			env = append(env, c.manifest.homeEnv+"="+profile)
+		}
+		cmd.Env = append(env, own...)
 		return cmd.Output, func() {}, nil
 	}
 	return checkInSandbox(ctx, c, cmd)

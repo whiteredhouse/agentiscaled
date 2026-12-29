@@ -411,13 +411,13 @@ func (r *claudeRuntime) Run(ctx context.Context, dir string, req taskRequest) (t
 		cmd.Env = claudeEnv(os.Environ(), req.Sandbox.state)
 	default:
 		cmd.Env = claudeEnv(os.Environ(), r.config)
-		// At vm no sandbox gives the run the agent's token.
-		if t := levelToken(r.policy); t != nil {
-			token, err := readToken(r.policy.checks.profile, t)
+		// At vm no sandbox gives the run its variables.
+		if c := r.policy.checks; c != nil && c.level == isolationVM {
+			env, err := c.vmEnv()
 			if err != nil {
 				return turnResult{}, err
 			}
-			cmd.Env = append(cmd.Env, t.env+"="+token)
+			cmd.Env = append(cmd.Env, env...)
 		}
 	}
 	if !dirInstructions {

@@ -145,22 +145,30 @@ func RunExec(ctx context.Context, args []string) error {
 		return setup(errors.New("-idle-exit must be positive"))
 	}
 	// The credential is read before any agent process runs, and kept
-	// where none inherits it or finds it: not in its file, nor in this
-	// process's memory, which an agent run as the same user could read.
-	if err := hideMemory(); err != nil {
-		return setup(fmt.Errorf("keep the link's credential from the agent: %w", err))
+	// where none inherits it or finds it: not in its file, nor open, nor in
+	// this process's memory, which an agent run as the same user could read.
+	for _, keep := range []func() error{hideMemory, keepInheritedFiles} {
+		if err := keep(); err != nil {
+			return setup(fmt.Errorf("keep the link's credential from the agent: %w", err))
+		}
 	}
-	token, err := takeSecret(*tokenPath)
-	if err != nil {
-		return setup(fmt.Errorf("-link-token-path: %w", err))
+	if *ownVM {
+		if err := memoryStaysHidden(); err != nil {
+			return setup(fmt.Errorf("-own-vm: keep the link's credential from the agent: %w", err))
+		}
 	}
+	// The rest of the link is checked first: reading the credential
+	// deletes it.
 	ca, err := os.ReadFile(*caPath)
 	if err != nil {
 		return setup(fmt.Errorf("-link-ca-path: %w", err))
 	}
-	lc, err := newLinkConfig(*linkURL, token, ca)
+	lc, err := newLinkConfig(*linkURL, "", ca)
 	if err != nil {
 		return setup(err)
+	}
+	if lc.token, err = takeSecret(*tokenPath); err != nil {
+		return setup(fmt.Errorf("-link-token-path: %w", err))
 	}
 	c := execConfig{dataDir: *dataDir, agent: *agent, idleExit: *idleExit, relayOnly: *relayOnly, ownVM: *ownVM}
 	return runExec(ctx, c, func(ctx context.Context) (execLink, error) {

@@ -147,8 +147,14 @@ func TestExecOwnVMRunsAnEvent(t *testing.T) {
 		}
 	}
 	env := readRecord(t, record+".env")
-	if !strings.Contains(env, "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-agent\n") {
-		t.Error("the run lacks the agent's sign-in token")
+	for _, want := range []string{"CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-agent\n", "DISABLE_AUTOUPDATER=1\n", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n"} {
+		if !strings.Contains(env, want) {
+			t.Errorf("the run lacks %q", want)
+		}
+	}
+	// A check of the CLI gets what a run does, and nothing else.
+	if check := readRecord(t, record+".version.env"); strings.Contains(check, "owner-key") || !strings.Contains(check, "DISABLE_AUTOUPDATER=1\n") {
+		t.Errorf("the CLI was checked with\n%s", check)
 	}
 	if strings.Contains(env, "owner-key") {
 		t.Error("the owner's credential reached the run")
@@ -249,13 +255,23 @@ func TestExecHidesItsCredential(t *testing.T) {
 	if goruntime.GOOS != "linux" {
 		t.Skip("an executor runs no agent as its own user without a sandbox here")
 	}
-	if os.Getuid() == 0 {
-		t.Skip("root reads every process's memory")
+	if err := memoryStaysHidden(); err != nil {
+		t.Skip(err)
 	}
+	for _, c := range []struct {
+		what string
+		open bool // the token's file is handed over open, as /dev/fd/3
+	}{{"by its path", false}, {"as an open file", true}} {
+		t.Run(c.what, func(t *testing.T) { testExecHidesItsCredential(t, c.open) })
+	}
+}
+
+func testExecHidesItsCredential(t *testing.T, handOpen bool) {
 	files := t.TempDir()
 	tokenPath, caPath, seen := filepath.Join(files, "token"), filepath.Join(files, "ca.pem"), filepath.Join(files, "seen")
-	dataDir, _ := ownVMFixture(t, `{
+	dataDir, record := ownVMFixture(t, `{
 cat `+shellQuote(tokenPath)+` && echo "read the token file"
+(cat /proc/self/fd/3) && echo "read the open token file"
 tr '\0' '\n' < /proc/$PPID/environ && echo "read the executor's environment"
 (exec 3< /proc/$PPID/mem) && echo "opened the executor's memory"
 tr '\0' '\n' < /proc/$$/environ > /dev/null && echo "read the CLI's environment"
@@ -265,8 +281,19 @@ grep PPid /proc/$$/status
 	// The agent's CLI is checked before the link opens; that is enough.
 	f.refuse = 401
 	writeFiles(t, files, map[string]string{"token": f.token, "ca.pem": string(f.ca())})
-	cmd := exec.CommandContext(t.Context(), os.Args[0], "-data-dir", dataDir, "-link", f.srv.URL, "-link-token-path", tokenPath, "-link-ca-path", caPath, "-own-vm")
-	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_EXEC=1", "START_SECRET=in-the-environment")
+	path := tokenPath
+	var handed []*os.File
+	if handOpen {
+		token, err := os.Open(tokenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer token.Close()
+		path, handed = "/dev/fd/3", []*os.File{token}
+	}
+	cmd := execProcess(t, dataDir, f.srv.URL, path, caPath)
+	cmd.Env = append(cmd.Env, "START_SECRET=in-the-environment")
+	cmd.ExtraFiles = handed
 	out, _ := cmd.CombinedOutput()
 	if code := cmd.ProcessState.ExitCode(); code != ExecExitRefused {
 		t.Fatalf("exec exited %d:\n%s", code, out)
@@ -275,12 +302,47 @@ grep PPid /proc/$$/status
 	if !strings.Contains(got, "PPid:\t"+strconv.Itoa(cmd.Process.Pid)+"\n") || !strings.Contains(got, "read the CLI's environment") {
 		t.Fatalf("the CLI did not look at the executor (%d):\n%s", cmd.Process.Pid, got)
 	}
-	for _, avoid := range []string{f.token, "in-the-environment", "read the token file", "read the executor's environment", "opened the executor's memory"} {
+	for _, avoid := range []string{f.token, "in-the-environment", "read the token file", "read the open token file", "read the executor's environment", "opened the executor's memory"} {
 		if strings.Contains(got, avoid) {
 			t.Errorf("the agent's CLI saw %q:\n%s", avoid, got)
 		}
 	}
+	// Nor is it given the environment by a check of its version.
+	if check := readRecord(t, record+".version.env"); strings.Contains(check, "in-the-environment") {
+		t.Errorf("the CLI was checked with the executor's environment:\n%s", check)
+	}
 	if _, err := os.Stat(tokenPath); !os.IsNotExist(err) {
 		t.Errorf("the token file is still there: %v", err)
+	}
+}
+
+// execProcess is agentiscaled exec -own-vm as its own process.
+func execProcess(t *testing.T, dataDir, link, tokenPath, caPath string) *exec.Cmd {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-data-dir", dataDir, "-link", link, "-link-token-path", tokenPath, "-link-ca-path", caPath, "-own-vm")
+	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_EXEC=1")
+	return cmd
+}
+
+// The rest of the link is checked before the credential is read, which
+// deletes it: a wrong setting can be fixed and exec started again.
+func TestExecKeepsTheCredentialOfAWrongLink(t *testing.T) {
+	files := t.TempDir()
+	tokenPath, caPath := filepath.Join(files, "token"), filepath.Join(files, "ca.pem")
+	f := newFarEnd(t, "helper")
+	for what, c := range map[string]struct{ url, ca string }{
+		"the CA":  {f.srv.URL, "no certificate"},
+		"the URL": {"http://plain", string(f.ca())},
+	} {
+		writeFiles(t, files, map[string]string{"token": f.token, "ca.pem": c.ca})
+		cmd := execProcess(t, t.TempDir(), c.url, tokenPath, caPath)
+		// Not -own-vm, which a test run as root would stop at.
+		cmd.Args = slices.DeleteFunc(cmd.Args, func(a string) bool { return a == "-own-vm" })
+		out, _ := cmd.CombinedOutput()
+		if code := cmd.ProcessState.ExitCode(); code != ExecExitSetup || !strings.Contains(string(out), "-link") {
+			t.Errorf("%s: exec exited %d:\n%s", what, code, out)
+		}
+		if _, err := os.Stat(tokenPath); err != nil {
+			t.Errorf("%s: the token is gone: %v", what, err)
+		}
 	}
 }
