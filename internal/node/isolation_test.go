@@ -873,7 +873,7 @@ func TestChannelsNeedTheSandbox(t *testing.T) {
 	t.Cleanup(func() { levelSystem = system })
 	a := agentConfig{Runtime: "claude", Name: "helper", OwnConfig: true, NoNetwork: true, UID: "x"}
 	levelSystem = "linux"
-	if got := triggersOf(a); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) && !slices.Equal(got, []string{triggerSlack, triggerGitHub}) {
+	if got := triggersOf(a); !slices.Equal(got, []string{triggerGitHub, triggerSlack, triggerWebhook}) {
 		t.Errorf("claude at os on linux takes %q", got)
 	}
 	a.Isolation = isolationNone

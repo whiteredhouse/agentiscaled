@@ -2078,7 +2078,7 @@ func TestTriggerPromptSaysWhy(t *testing.T) {
 // triggers; the node lists no other and says so in its metadata.
 func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 	safe := agentConfig{Name: "reviewer", UID: "u1", Runtime: "claude", OwnConfig: true, NoNetwork: true}
-	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack}) {
+	if got := triggersOf(safe); !slices.Equal(got, []string{triggerGitHub, triggerSlack, triggerWebhook}) {
 		t.Fatalf("isolated claude agent takes %q", got)
 	}
 	// agy's deny rules are a snapshot of the disk at the turn's start, so
@@ -2108,7 +2108,7 @@ func TestTriggersNeedAnIsolatedAgent(t *testing.T) {
 		}
 	}
 	md := agentActivity{Name: "reviewer", Triggers: triggersOf(safe)}.serviceMetadata()
-	if md[caller.TriggersMetadataKey] != "github,slack" {
+	if md[caller.TriggersMetadataKey] != "github,slack,webhook" {
 		t.Fatalf("metadata %v", md)
 	}
 	if md := (agentActivity{Name: "reviewer", Triggers: []string{triggerSlack}}).serviceMetadata(); md[caller.TriggersMetadataKey] != "slack" {
@@ -2692,5 +2692,20 @@ func TestStoppingNodeGivesBackUnstartedEvents(t *testing.T) {
 				t.Fatalf("leases still held: %v", h.t.held)
 			}
 		})
+	}
+}
+
+// A trigger source the node reads without channel rules for it is taken by
+// no agent, whatever its runtime: it fails closed rather than falling to
+// every runtime.
+func TestTriggerSourceWithoutRulesIsTakenByNone(t *testing.T) {
+	sources := triggerSources
+	t.Cleanup(func() { triggerSources = sources })
+	triggerSources = append(slices.Clone(sources), "new-source")
+	for _, rt := range runtimeNames() {
+		a := agentConfig{Name: "reviewer", UID: "u1", Runtime: rt, ACP: rt == "acp", OwnConfig: true, NoNetwork: true}
+		if slices.Contains(triggersOf(a), "new-source") {
+			t.Errorf("an isolated %s agent takes a source with no rules", rt)
+		}
 	}
 }
