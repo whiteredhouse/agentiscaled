@@ -86,7 +86,9 @@ func webhookResultText(result string) string {
 
 // webhookResultRetryable says whether a hand-in that failed with err can
 // succeed if tried again soon, and after how long: no answer (but not the
-// node stopping), or a gateway's or an unavailable control service's.
+// node stopping), a gateway's or an unavailable control service's, or
+// the control service's own failure (its store or encryption failing for
+// a moment). A hand-in tried again only sets the same result again.
 func webhookResultRetryable(ctx context.Context, err error) (time.Duration, bool) {
 	if ctx.Err() != nil {
 		return 0, false
@@ -96,7 +98,7 @@ func webhookResultRetryable(ctx context.Context, err error) (time.Duration, bool
 		return time.Second, true
 	}
 	switch refused.Status {
-	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return cmp.Or(refused.RetryAfter, time.Second), true
 	}
 	return 0, false

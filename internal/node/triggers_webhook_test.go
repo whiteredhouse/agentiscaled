@@ -42,7 +42,8 @@ func TestTriggerRunsWebhook(t *testing.T) {
 
 // The task's result is handed in before the event is acknowledged, cut to
 // what the control service keeps, saying so; a task without a result hands
-// in nothing. A hand-in refused by a failure that can clear is tried
+// in nothing. A hand-in refused by a failure that can clear (no answer, a
+// gateway, the control service failing or unavailable) is tried
 // again, a few times; other refusals, such as an older control service's
 // 404, are not. The event is acknowledged either way.
 func TestTriggerWebhookResult(t *testing.T) {
@@ -86,6 +87,7 @@ func TestTriggerWebhookResult(t *testing.T) {
 	}{
 		{"unavailable once", []int{http.StatusServiceUnavailable}, 2, true},
 		{"no answer, then a gateway", []int{-1, http.StatusBadGateway}, 3, true},
+		{"control service failing once", []int{http.StatusInternalServerError}, 2, true},
 		{"gateway every time", []int{502, 503, 504, 502}, webhookResultTries, false},
 		{"older control service", []int{http.StatusNotFound}, 1, false},
 		{"lease gone", []int{http.StatusConflict}, 1, false},
