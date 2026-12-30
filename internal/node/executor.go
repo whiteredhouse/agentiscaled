@@ -257,6 +257,14 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	if err != nil {
 		return setup(err)
 	}
+	// The agent calls other agents as itself, by its ID in the network
+	// (agentIdentity), and the far end names the agent by that ID too. An
+	// agent saved before agents had IDs has none: a node gives it one at
+	// its start (saveAgentUIDs), but an ID the executor made up would not
+	// be the one the network knows, so it is refused, not run as the node.
+	if a.UID == "" {
+		return setup(fmt.Errorf("agent %s has no ID in the network: start the node once with 'agentiscaled run' or change the agent with 'agentiscaled agent set', either of which gives it one", caller.ShownAgentName(a.Name)))
+	}
 	if c.ownVM {
 		// vm is the highest level, so this never runs the agent lower
 		// than its owner chose (RT-LVL-1).
@@ -342,12 +350,21 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	}
 	// Also when the start fails after the agent began taking tasks.
 	defer stack.stop()
-	// The agent calls with the node's credential: the link carries no
-	// exchange for a credential of the agent's own (agentIdentity).
+	// The agent calls other agents as itself where the network gives
+	// agents credentials of their own, as on a node: it asks the control
+	// service for its agent token, signed through the link, and the far end
+	// exchanges the token for its credential.
+	stack.network.identity = newAgentIdentity(info.ControlURL, info.NetworkID, linkSigner{client: lc, peer: info.PeerID}, info.PeerID, func() []string {
+		if caller.ValidAgentID(hosted.UID) {
+			return []string{hosted.UID}
+		}
+		return nil
+	}, lc.agentCredential)
 	if err := stack.start(agents, []agentConfig{a}); err != nil {
 		return setup(err)
 	}
 	life := stack.life
+	go stack.network.identity.run(life)
 	// The node's own calls to the agent (the trigger inbox's) take the
 	// local agent API, as on any node.
 	localAPI, err := stack.serveLocal(info.PeerID, execAuthorizer)

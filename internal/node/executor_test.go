@@ -60,6 +60,15 @@ type farEnd struct {
 	// minted counts the turn tokens made; revoked are those revoked.
 	minted  int
 	revoked []string
+	// subjects are the subject tokens of the turn tokens made: an agent's
+	// own credential, or empty for the node's.
+	subjects []string
+	// agentTokens are the agent tokens traded for the agent's credential
+	// (agentCredentialPath), which the far end answers with credential
+	// unless credentialStatus is set.
+	agentTokens      []string
+	credential       string
+	credentialStatus int
 }
 
 func newFarEnd(t *testing.T, agent string) *farEnd {
@@ -200,8 +209,25 @@ func (f *farEnd) serveOut(w http.ResponseWriter, r *http.Request) {
 		providers := append([]*api.DiscoveredProvider{}, f.providers...)
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(providers)
-	case r.Method == http.MethodPost && r.URL.Path == "/oauth/token":
+	case r.Method == http.MethodPost && r.URL.Path == linkAgentCredentialPath:
+		var body struct{ Token string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		f.mu.Lock()
+		f.agentTokens = append(f.agentTokens, body.Token)
+		status, cred := f.credentialStatus, f.credential
+		f.mu.Unlock()
+		if status != 0 {
+			http.Error(w, "no", status)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"credential": cred, "expires_at": time.Now().Add(time.Hour)})
+	case r.Method == http.MethodPost && r.URL.Path == "/oauth/token":
+		_ = r.ParseForm()
+		f.mu.Lock()
+		f.subjects = append(f.subjects, r.PostForm.Get("subject_token"))
 		f.minted++
 		token := fmt.Sprintf("turn-token-%d", f.minted)
 		f.mu.Unlock()

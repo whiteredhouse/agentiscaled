@@ -45,6 +45,9 @@ const (
 	linkServicePath = "/v1/link/service"
 	linkSignPath    = "/v1/link/sign"
 	linkDrainPath   = "/v1/link/drain"
+	// linkAgentCredentialPath trades an agent token for the link's
+	// agent's own credential.
+	linkAgentCredentialPath = "/v1/link/agent-credential"
 )
 
 // linkRedialFor bounds how long the executor tries to open its link again
@@ -488,6 +491,28 @@ func (c linkClient) setService(ctx context.Context, description string, metadata
 // calls in flight have ended.
 func (c linkClient) drain(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, linkDrainPath, nil, nil)
+}
+
+// agentCredential trades an agent token from the control service for the
+// agent's own credential (agentIdentity.exchange). The far end makes the
+// exchange at the mesh with the node's key, as a node does itself
+// (exchangeAgentToken), and only for a token that names the link's agent:
+// a token for another agent is refused there. It also refuses a credential
+// of no role, which the agent then waits out.
+func (c linkClient) agentCredential(ctx context.Context, token string) (agentCredential, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var answer struct {
+		Credential string    `json:"credential"`
+		ExpiresAt  time.Time `json:"expires_at"`
+	}
+	if err := c.do(ctx, http.MethodPost, linkAgentCredentialPath, map[string]string{"token": token}, &answer); err != nil {
+		return agentCredential{}, err
+	}
+	if raw, err := base64.StdEncoding.DecodeString(answer.Credential); err != nil || len(raw) == 0 || answer.ExpiresAt.IsZero() {
+		return agentCredential{}, errors.New("the link answered without a credential")
+	}
+	return agentCredential{token: answer.Credential, expires: answer.ExpiresAt}, nil
 }
 
 // linkSigner signs with the node's key, which the far end holds: only the

@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"math/big"
@@ -459,7 +460,7 @@ func TestExecNodeSocketRefusesLinkPaths(t *testing.T) {
 		}
 	}
 	client := nodeclient.SocketClient(filepath.Join(dataDir, nodeclient.MeshSocketName))
-	for _, p := range []string{linkSignPath, linkDrainPath, linkServicePath, linkInfoPath, "/mesh/../v1/link/sign"} {
+	for _, p := range []string{linkSignPath, linkAgentCredentialPath, linkDrainPath, linkServicePath, linkInfoPath, "/mesh/../v1/link/sign"} {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://agentiscaled"+p, strings.NewReader(`{"payload":"eA"}`))
 		req.URL.Path, req.URL.RawPath = p, ""
 		resp, err := client.Do(req)
@@ -707,5 +708,140 @@ func TestLinkWindowsAreHardBounds(t *testing.T) {
 	// 400ms of backoff and the rest of the 500ms window, not 400ms + 500ms.
 	if d := time.Since(dropped); d > 750*time.Millisecond {
 		t.Errorf("given up %s after the drop, the window was 500ms", d)
+	}
+}
+
+// Where the network gives agents credentials of their own, the executor's
+// agent calls as itself, as on a node: it asks the control service for its
+// agent token, signed through the link, trades the token for its
+// credential over the link, and its turns' tokens are made from that
+// credential, never from the node's.
+func TestExecAgentCallsAsItself(t *testing.T) {
+	t.Parallel()
+	control := newFakeAgentControl(t, "mesh")
+	dataDir, _ := execFixtureAs(t, func(a *agentConfig) { a.NoNetwork = false })
+	f := newFarEnd(t, "helper")
+	pub, err := crypto.UnmarshalEd25519PublicKey(f.key.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := peer.IDFromPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.info.PeerID, f.info.NetworkID, f.info.ControlURL = pid.String(), control.network, control.url
+	f.credential = base64.StdEncoding.EncodeToString([]byte("the agent's own credential"))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, f)
+	// A turn that starts before the credential is held opens without a
+	// token (its calls wait for it), and this agent's turns make no call,
+	// so tasks go until a turn has made its token.
+	c := a2aClient(t, "http://agent", f.agent(testSender).Transport)
+	for deadline := time.Now().Add(20 * time.Second); ; {
+		if _, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))}); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		minted := len(f.subjects)
+		f.mu.Unlock()
+		if minted > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no turn made a token")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	stop()
+	if err := <-done; err != nil {
+		t.Fatalf("exec = %v", err)
+	}
+
+	if asked := control.requests(); len(asked) == 0 || !slices.Equal(asked[0], []string{"uid-1"}) {
+		t.Errorf("the control service was asked for %v, want the agent's token", asked)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.agentTokens) == 0 || f.agentTokens[0] == "" {
+		t.Fatal("no agent token was traded over the link")
+	}
+	if len(f.subjects) == 0 {
+		t.Fatal("the turn made no token")
+	}
+	for _, s := range f.subjects {
+		if s != f.credential {
+			t.Errorf("a turn's token was made from %q, not the agent's credential", s)
+		}
+	}
+}
+
+// An agent whose credential the far end won't give, such as one that has
+// no route for it, waits for it: its turns never fall back to the node's
+// credential.
+func TestExecAgentWaitsForItsOwnCredential(t *testing.T) {
+	t.Parallel()
+	control := newFakeAgentControl(t, "mesh")
+	dataDir, _ := execFixtureAs(t, func(a *agentConfig) { a.NoNetwork = false })
+	f := newFarEnd(t, "helper")
+	pub, err := crypto.UnmarshalEd25519PublicKey(f.key.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := peer.IDFromPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.info.PeerID, f.info.NetworkID, f.info.ControlURL = pid.String(), control.network, control.url
+	f.credentialStatus = http.StatusNotFound
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour}, f)
+
+	send, sent := context.WithTimeout(ctx, 3*time.Second)
+	defer sent()
+	c := a2aClient(t, "http://agent", f.agent(testSender).Transport)
+	_, _ = c.SendMessage(send, &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))})
+	stop()
+	if err := <-done; err != nil {
+		t.Fatalf("exec = %v", err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.agentTokens) == 0 {
+		t.Error("the agent never asked for its credential")
+	}
+	for _, s := range f.subjects {
+		if s == "" {
+			t.Error("a turn's token was made from the node's credential")
+		}
+	}
+}
+
+// An agent saved before agents had IDs in the network has none: the
+// executor refuses it, rather than run it with the node's credential or
+// with an ID the network does not know.
+func TestExecRefusesAnAgentWithoutAnID(t *testing.T) {
+	t.Parallel()
+	dataDir, record := execFixtureAs(t, func(a *agentConfig) { a.UID, a.NoNetwork = "", false })
+	f := newFarEnd(t, "helper")
+	f.info.AgentID = ""
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	err := runExec(ctx, execConfig{dataDir: dataDir, idleExit: time.Hour}, f.dial(t))
+	if ExecExitCode(err) != ExecExitSetup || err == nil || !strings.Contains(err.Error(), "no ID in the network") {
+		t.Fatalf("exec = %v (status %d)", err, ExecExitCode(err))
+	}
+	if _, err := os.Stat(record + ".runs"); err == nil {
+		t.Error("the agent ran")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sessions) != 0 {
+		t.Error("the link was opened")
 	}
 }
