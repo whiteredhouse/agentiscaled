@@ -212,6 +212,9 @@ type agentConfig struct {
 	// it at vm (vmRefusal). It is never saved: it says where the process
 	// runs, not what the owner chose.
 	ownVM bool
+	// gateway, when set, is what an agent at vm reaches its model through
+	// (agentiscaled exec -model-gateway). Like ownVM it is never saved.
+	gateway *modelGateway
 }
 
 // newRuntime makes the agent's runtime, which checks that it can run, with

@@ -177,6 +177,9 @@ type isolationManifest struct {
 	// check gets it in. A token is never refreshed, so no task's run can
 	// spend the sign-in of the agent's next task.
 	token *tokenSignIn
+	// gateway, for a runtime whose CLI can reach its model through a
+	// gateway (modelGateway), names the variables that point it there.
+	gateway *gatewaySignIn
 	// signIn, for a runtime whose sign-in is a file of the profile that
 	// renews, gives what of it a run or a check gets, by name among
 	// signInFiles: the node's copy, without what renews it, renewed by
@@ -249,6 +252,10 @@ type tokenSignIn struct {
 	command []string
 }
 
+// gatewaySignIn names the variables that point a runtime's CLI at a model
+// gateway (isolationManifest.gateway).
+type gatewaySignIn struct{ url, key, ca string }
+
 // isolationManifests are the runtimes the node can hold at os. A runtime
 // without one is refused os everywhere.
 var isolationManifests = map[string]isolationManifest{
@@ -259,6 +266,7 @@ var isolationManifests = map[string]isolationManifest{
 		// run would refresh: the agent's sign-in is its token.
 		stateFiles: []string{".claude.json", "settings.json"},
 		token:      &tokenSignIn{file: "claude-token", env: "CLAUDE_CODE_OAUTH_TOKEN", command: []string{"setup-token"}},
+		gateway:    &gatewaySignIn{url: "ANTHROPIC_BASE_URL", key: "ANTHROPIC_AUTH_TOKEN", ca: "NODE_EXTRA_CA_CERTS"},
 		env:        []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"},
 		// No telemetry or update checks: they would only be refused.
 		fixedEnv: []string{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "DISABLE_AUTOUPDATER=1"},
@@ -339,6 +347,8 @@ func vmRefusal(a agentConfig) error {
 		return errors.New("-own-vm can't run an ACP agent: nothing would hold its runs read-only")
 	case !runtimeMeets(a.Runtime, []string{ruleOwnMachine}):
 		return fmt.Errorf("-own-vm can't run %s on %s: without the node's sandbox nothing would hold its runs read-only", a.Runtime, levelSystem)
+	case a.gateway != nil && isolationManifests[a.Runtime].gateway == nil:
+		return errNoGateway
 	}
 	return nil
 }
@@ -1015,7 +1025,7 @@ func writeToken(profileDir string, t *tokenSignIn, token string) error {
 // levelToken is the token sign-in of the agent at os or vm whose policy is
 // policy, or nil for an agent that doesn't sign in so.
 func levelToken(policy agentPolicy) *tokenSignIn {
-	if c := policy.checks; c != nil && (c.level == isolationOS || c.level == isolationVM) {
+	if c := policy.checks; c != nil && c.gateway == nil && (c.level == isolationOS || c.level == isolationVM) {
 		return c.manifest.token
 	}
 	return nil
@@ -1192,16 +1202,32 @@ type agentChecks struct {
 	manifest isolationManifest
 	dataDir  string
 	profile  string
+	// gateway, when set, is what the agent at vm reaches its model through
+	// (agentConfig.gateway).
+	gateway *modelGateway
 	// refused, when set, is why the node can't hold the agent at its
 	// level: every check of its CLI is refused with it.
 	refused error
 }
 
-// vmEnv are the variables that a run and a check of the CLI get at vm of
-// those the node's sandbox gives them at os: the runtime's fixed ones and
-// the agent's sign-in token.
-func (c *agentChecks) vmEnv() ([]string, error) {
-	env := slices.Clone(c.manifest.fixedEnv)
+// vmEnv is environ with what a run and a check of the CLI get at vm of what
+// the node's sandbox gives them at os: the runtime's fixed variables and the
+// agent's sign-in token. With a model gateway they get its address and key
+// in place of the token, and no proxy: the gateway is reached directly, and
+// a proxy's address can hold a credential.
+func (c *agentChecks) vmEnv(environ []string) ([]string, error) {
+	env := append(slices.Clone(environ), c.manifest.fixedEnv...)
+	if g := c.gateway; g != nil {
+		v := c.manifest.gateway
+		if v == nil {
+			return nil, errNoGateway
+		}
+		env = append(withoutProxies(env), v.url+"="+g.url, v.key+"="+g.key)
+		if g.caPath != "" {
+			env = append(env, v.ca+"="+g.caPath)
+		}
+		return env, nil
+	}
 	if t := c.manifest.token; t != nil {
 		token, err := readToken(c.profile, t)
 		if err != nil {
@@ -1216,7 +1242,7 @@ func (c *agentChecks) vmEnv() ([]string, error) {
 // is why the node can't hold it at its level (agentIsolationError), or nil.
 func (a agentConfig) checkedPolicy(dataDir string, refused error) agentPolicy {
 	p := a.policy()
-	p.checks = &agentChecks{level: a.isolation(), manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: agentProfileDir(dataDir, a.stateKey()), refused: refused}
+	p.checks = &agentChecks{level: a.isolation(), manifest: isolationManifests[a.Runtime], dataDir: dataDir, profile: agentProfileDir(dataDir, a.stateKey()), gateway: a.gateway, refused: refused}
 	return p
 }
 
@@ -1246,12 +1272,6 @@ func sandboxedProbe(ctx context.Context, policy agentPolicy, cmd *exec.Cmd) (out
 		// On the agent's own machine a check runs as a run does: with
 		// the same variables, none other of the executor's, and with
 		// the agent's sign-in token. One not signed in yet goes without.
-		own, err := c.vmEnv()
-		if errors.Is(err, errNoToken) {
-			own = c.manifest.fixedEnv
-		} else if err != nil {
-			return nil, nil, err
-		}
 		env := processEnv(cmd.Environ())
 		if c.manifest.homeEnv != "" {
 			profile, err := filepath.Abs(c.profile)
@@ -1260,7 +1280,13 @@ func sandboxedProbe(ctx context.Context, policy agentPolicy, cmd *exec.Cmd) (out
 			}
 			env = append(env, c.manifest.homeEnv+"="+profile)
 		}
-		cmd.Env = append(env, own...)
+		own, err := c.vmEnv(env)
+		if errors.Is(err, errNoToken) {
+			own = append(env, c.manifest.fixedEnv...)
+		} else if err != nil {
+			return nil, nil, err
+		}
+		cmd.Env = own
 		return cmd.Output, func() {}, nil
 	}
 	return checkInSandbox(ctx, c, cmd)

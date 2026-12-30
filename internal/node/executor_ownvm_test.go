@@ -75,10 +75,11 @@ func TestOwnVMRefusal(t *testing.T) {
 func ownVMFixture(t *testing.T, onAuth string, edit func(*agentConfig)) (dataDir, record string) {
 	t.Helper()
 	command, record := writeFakeCLI(t, fakeDir(t), fakeCLI{name: "claude", version: "9.9.9 (Claude Code)", promptFromStdin: true,
-		// Signed in only with the agent's token, as its CLI would be.
+		// Signed in only with the agent's token or a gateway's key, as its
+		// CLI would be.
 		commands: `--help) echo --restricted --permission-prompts; exit 0;;
 auth) ` + onAuth + `
-test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-agent && echo '{"loggedIn":true}' || echo '{"loggedIn":false}'; exit 0;;`},
+test "$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_AUTH_TOKEN" = sk-ant-oat01-agent -o "$CLAUDE_CODE_OAUTH_TOKEN$ANTHROPIC_AUTH_TOKEN" = gateway-key && echo '{"loggedIn":true}' || echo '{"loggedIn":false}'; exit 0;;`},
 		fakeOutput{Out: claudeTurn("looks good", false)})
 	var a agentConfig
 	dataDir, _ = execFixtureAs(t, func(saved *agentConfig) {
@@ -94,14 +95,10 @@ test "$CLAUDE_CODE_OAUTH_TOKEN" = sk-ant-oat01-agent && echo '{"loggedIn":true}'
 	return dataDir, record
 }
 
-// On a machine of the agent's own, an executor runs an event end to end: it
-// pulls it for its agent, runs the agent's CLI outside any sandbox, with
-// its own settings and sign-in token, hands in its result and says that
-// the event ended. The
-// agent is saved at its default level, os, which this machine can't hold.
-func TestExecOwnVMRunsAnEvent(t *testing.T) {
-	t.Setenv("ANTHROPIC_API_KEY", "owner-key")
-	dataDir, record := ownVMFixture(t, "", nil)
+// runOwnVMEvent runs the executor c describes until its agent has answered
+// one event.
+func runOwnVMEvent(t *testing.T, c execConfig) {
+	t.Helper()
 	f := newFarEnd(t, "helper")
 	pub, err := crypto.UnmarshalEd25519PublicKey(f.key.Public().(ed25519.PublicKey))
 	if err != nil {
@@ -123,7 +120,7 @@ func TestExecOwnVMRunsAnEvent(t *testing.T) {
 	defer cancel()
 	run, stop := context.WithCancel(ctx)
 	defer stop()
-	done := startExec(t, run, execConfig{dataDir: dataDir, idleExit: time.Hour, ownVM: true}, f)
+	done := startExec(t, run, c, f)
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 		inbox.mu.Lock()
 		acked, retried, deferred, ended := len(inbox.acked), len(inbox.retried), len(inbox.deferred), len(inbox.ended)
@@ -149,6 +146,17 @@ func TestExecOwnVMRunsAnEvent(t *testing.T) {
 	if result != "looks good" || resultAgent != "uid-1" {
 		t.Errorf("result kept %q for %q", result, resultAgent)
 	}
+}
+
+// On a machine of the agent's own, an executor runs an event end to end: it
+// pulls it for its agent, runs the agent's CLI outside any sandbox, with
+// its own settings and sign-in token, hands in its result and says that
+// the event ended. The
+// agent is saved at its default level, os, which this machine can't hold.
+func TestExecOwnVMRunsAnEvent(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "owner-key")
+	dataDir, record := ownVMFixture(t, "", nil)
+	runOwnVMEvent(t, execConfig{dataDir: dataDir, idleExit: time.Hour, ownVM: true})
 	args := " " + strings.ReplaceAll(readRecord(t, record+".args"), "\n", " ")
 	for _, want := range []string{" --restricted ", " --strict-mcp-config ", " --tools Read,Grep,Glob ", " --permission-mode dontAsk "} {
 		if !strings.Contains(args, want) {
@@ -171,6 +179,85 @@ func TestExecOwnVMRunsAnEvent(t *testing.T) {
 	// The level is this machine's, not the owner's choice.
 	if s, err := loadSettings(dataDir); err != nil || len(s.Agents) != 1 || s.Agents[0].Isolation != "" {
 		t.Errorf("saved after the run: %+v, %v", s.Agents, err)
+	}
+}
+
+// With a model gateway the agent needs no sign-in: its runs and the checks
+// of its CLI get the gateway's address and key and its CA, and neither the
+// machine's proxy nor a sign-in token the agent has all the same.
+func TestExecRunsThroughAModelGateway(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "owner-key")
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "NO_PROXY"} {
+		t.Setenv(k, "http://task:proxy-secret@proxy.test:3128")
+	}
+	for _, signedIn := range []bool{false, true} {
+		dataDir, record := ownVMFixture(t, `env > "$rec.auth.env"`, nil)
+		s, err := loadSettings(dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !signedIn {
+			if err := os.Remove(tokenPath(agentProfileDir(dataDir, s.Agents[0].stateKey()), isolationManifests["claude"].token)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runOwnVMEvent(t, execConfig{dataDir: dataDir, idleExit: time.Hour, ownVM: true, gateway: &modelGateway{url: "https://gateway.test:8443/anthropic", key: "gateway-key", caPath: "/run/gateway-ca.pem"}})
+		for _, what := range []string{".env", ".version.env", ".auth.env"} {
+			env := readRecord(t, record+what)
+			for _, want := range []string{"ANTHROPIC_BASE_URL=https://gateway.test:8443/anthropic\n", "ANTHROPIC_AUTH_TOKEN=gateway-key\n", "NODE_EXTRA_CA_CERTS=/run/gateway-ca.pem\n", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n"} {
+				if !strings.Contains(env, want) {
+					t.Errorf("%s lacks %q", what, want)
+				}
+			}
+			for _, avoid := range []string{"proxy-secret", "owner-key", "sk-ant-oat01-agent"} {
+				if strings.Contains(env, avoid) {
+					t.Errorf("%s has %q", what, avoid)
+				}
+			}
+		}
+	}
+}
+
+// What is wrong with a gateway stops the executor before it reads, and so
+// deletes, a credential.
+func TestExecRefusesAWrongModelGateway(t *testing.T) {
+	files := t.TempDir()
+	f := newFarEnd(t, "helper")
+	path := func(name string) string { return filepath.Join(files, name) }
+	key := []string{"-model-gateway-key-path", path("key")}
+	for what, c := range map[string]struct {
+		args []string
+		want string
+	}{
+		"without -own-vm": {append([]string{"-model-gateway", "https://g.test"}, key...), "needs -own-vm"},
+		"without a key":   {[]string{"-own-vm", "-model-gateway", "https://g.test"}, "go together"},
+		"only a key":      {append([]string{"-own-vm"}, key...), "go together"},
+		"only a CA":       {[]string{"-own-vm", "-model-gateway-ca-path", path("ca.pem")}, "needs -model-gateway"},
+	} {
+		writeFiles(t, files, map[string]string{"token": f.token, "ca.pem": string(f.ca()), "key": "gateway-key"})
+		args := append([]string{"-data-dir", t.TempDir(), "-link", f.srv.URL, "-link-token-path", path("token"), "-link-ca-path", path("ca.pem")}, c.args...)
+		if err := RunExec(t.Context(), args); ExecExitCode(err) != ExecExitSetup || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want it to say %q", what, err, c.want)
+		}
+		for _, kept := range []string{"token", "key"} {
+			if _, err := os.Stat(path(kept)); err != nil {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+	}
+	for _, url := range []string{"http://g.test", "https://", "https://user@g.test", "https://g.test?q=1", "g.test"} {
+		if _, err := newModelGateway(url, ""); err == nil {
+			t.Errorf("%s was taken", url)
+		}
+	}
+	writeFiles(t, files, map[string]string{"no.pem": "no certificate"})
+	for _, ca := range []string{path("no.pem"), path("none")} {
+		if _, err := newModelGateway("https://g.test", ca); err == nil {
+			t.Errorf("CA file %s was taken", ca)
+		}
+	}
+	if g, err := newModelGateway("https://g.test:8443/anthropic/", path("ca.pem")); err != nil || g.url != "https://g.test:8443/anthropic" || g.caPath != path("ca.pem") {
+		t.Errorf("gateway %+v, %v", g, err)
 	}
 }
 
