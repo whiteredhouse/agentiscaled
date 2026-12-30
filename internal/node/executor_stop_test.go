@@ -581,6 +581,7 @@ func TestExecInboxTakesItsAgentsSources(t *testing.T) {
 	ev := prEvent(1, nil)
 	ev.Agent = "uid-1"
 	inbox.events = []inboxEvent{ev}
+	inbox.leaseAgent = "uid-1" // exec acts for its agent alone
 	f.info.ControlURL = inbox.srv.URL
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

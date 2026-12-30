@@ -156,6 +156,11 @@ type inboxClient struct {
 	priv signer
 	peer string
 	http *http.Client
+	// agent, when set, is the ID of the one agent the client acts for
+	// (an executor's): every lease it names says so, signed, so that a
+	// signer serving only that agent signs it and the control service
+	// can check each event was leased for it.
+	agent string
 }
 
 // signer signs with the node's key.
@@ -184,6 +189,12 @@ func (c inboxClient) peerID() (string, error) {
 type inboxLease struct {
 	ID      int64 `json:"id"`
 	Attempt int   `json:"attempt"`
+}
+
+// agentLease is a lease as a client acting for one agent sends it.
+type agentLease struct {
+	inboxLease
+	Agent string `json:"agent"`
 }
 
 // inboxEvent is a queued event as the inbox gives it.
@@ -256,10 +267,21 @@ func inboxPayload(network, peerID string, unixMs int64, agents []string) []byte 
 	return fmt.Appendf(nil, "agentiscale-node-inbox\n%s\n%s\n%d\n%s", network, peerID, unixMs, strings.Join(agents, ","))
 }
 
-func inboxLeasesPayload(kind, network, peerID string, unixMs int64, leases []inboxLease) []byte {
+// leasesPayload is inboxLeasesPayload for the client's network and agent.
+func (c inboxClient) leasesPayload(kind, peerID string, unixMs int64, leases []inboxLease) []byte {
+	return inboxLeasesPayload(kind, c.network, peerID, unixMs, leases, c.agent)
+}
+
+// inboxLeasesPayload is what the node signs for a request about leases: the
+// lines after the time are the leases, each ID:ATTEMPT, followed by
+// @AGENT when agent is set.
+func inboxLeasesPayload(kind, network, peerID string, unixMs int64, leases []inboxLease, agent string) []byte {
 	s := make([]string, len(leases))
 	for i, l := range leases {
 		s[i] = strconv.FormatInt(l.ID, 10) + ":" + strconv.Itoa(l.Attempt)
+		if agent != "" {
+			s[i] += "@" + agent
+		}
 	}
 	return fmt.Appendf(nil, "%s\n%s\n%s\n%d\n%s", kind, network, peerID, unixMs, strings.Join(s, ","))
 }
@@ -303,6 +325,13 @@ func (c inboxClient) request(ctx context.Context, path string, payload func(peer
 	req := map[string]any{"network_id": c.network, "peer_id": pid, "timestamp_ms": ts, "signature": base64.RawURLEncoding.EncodeToString(sig)}
 	for k, v := range body {
 		req[k] = v
+	}
+	if leases, ok := body["leases"].([]inboxLease); ok && c.agent != "" {
+		named := make([]agentLease, len(leases))
+		for i, l := range leases {
+			named[i] = agentLease{l, c.agent}
+		}
+		req["leases"] = named
 	}
 	b, _ := json.Marshal(req)
 	r, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.control, "/")+path, bytes.NewReader(b))
@@ -348,7 +377,7 @@ func (c inboxClient) ack(ctx context.Context, leases []inboxLease) error {
 		Acked []inboxLease `json:"acked"`
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/ack", func(pid string, ts int64) []byte {
-		return inboxLeasesPayload("agentiscale-node-inbox-ack", c.network, pid, ts, leases)
+		return c.leasesPayload("agentiscale-node-inbox-ack", pid, ts, leases)
 	}, map[string]any{"leases": leases}, &out)
 	return err
 }
@@ -366,7 +395,7 @@ func (c inboxClient) extend(ctx context.Context, leases []inboxLease) ([]extende
 		Extended []extendedLease `json:"extended"`
 	}
 	ahead, err := c.call(ctx, "/v1/node-inbox/extend", func(pid string, ts int64) []byte {
-		return inboxLeasesPayload("agentiscale-node-inbox-extend", c.network, pid, ts, leases)
+		return c.leasesPayload("agentiscale-node-inbox-extend", pid, ts, leases)
 	}, map[string]any{"leases": leases}, &out)
 	for i := range out.Extended {
 		out.Extended[i].LeasedUntil = out.Extended[i].LeasedUntil.Add(-ahead)
@@ -384,7 +413,7 @@ func (c inboxClient) received(ctx context.Context, leases []inboxLease) error {
 		Received []inboxLease `json:"received"`
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/received", func(pid string, ts int64) []byte {
-		return inboxLeasesPayload("agentiscale-node-inbox-received", c.network, pid, ts, leases)
+		return c.leasesPayload("agentiscale-node-inbox-received", pid, ts, leases)
 	}, map[string]any{"leases": leases}, &out)
 	return err
 }
@@ -399,7 +428,7 @@ func (c inboxClient) deferLease(ctx context.Context, lease inboxLease, delay tim
 	leases := []inboxLease{lease}
 	delayMs := max(delay.Milliseconds(), 1)
 	_, err := c.call(ctx, "/v1/node-inbox/defer", func(pid string, ts int64) []byte {
-		return fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-defer", c.network, pid, ts, leases), "\n%d", delayMs)
+		return fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-defer", pid, ts, leases), "\n%d", delayMs)
 	}, map[string]any{"leases": leases, "delay_ms": delayMs}, &out)
 	return slices.Contains(out.Deferred, lease), err
 }
@@ -427,7 +456,7 @@ func (c inboxClient) retryLease(ctx context.Context, lease inboxLease, delay tim
 		body["refused"] = true
 	}
 	_, err = c.call(ctx, "/v1/node-inbox/retry", func(pid string, ts int64) []byte {
-		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-retry", c.network, pid, ts, leases), "\n%d", delayMs)
+		b := fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-retry", pid, ts, leases), "\n%d", delayMs)
 		if refused {
 			b = append(b, "\nrefused"...)
 		}
@@ -484,7 +513,7 @@ func (c inboxClient) post(ctx context.Context, lease inboxLease, r inboxRun) (st
 	}
 	leases := []inboxLease{lease}
 	_, err := c.call(ctx, "/v1/node-inbox/post", func(pid string, ts int64) []byte {
-		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-post", c.network, pid, ts, leases),
+		b := fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-post", pid, ts, leases),
 			"\n%s\n%s\n%s\n%d", r.Kind, r.Commit, r.Diff, r.Comments)
 		if r.Relayed {
 			b = append(b, "\nrelayed"...)
@@ -524,7 +553,7 @@ func (c inboxClient) finish(ctx context.Context, lease inboxLease, o inboxOutcom
 		Resolving []string `json:"resolving"`
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/finish", func(pid string, ts int64) []byte {
-		b := fmt.Appendf(inboxLeasesPayload("agentiscale-node-inbox-finish", c.network, pid, ts, leases), "\n%s\n%s\n%s\n%d", o.State, o.ID, o.Reason, o.Comments)
+		b := fmt.Appendf(c.leasesPayload("agentiscale-node-inbox-finish", pid, ts, leases), "\n%s\n%s\n%s\n%d", o.State, o.ID, o.Reason, o.Comments)
 		if len(o.Threads) > 0 || len(o.Resolve) > 0 {
 			b = fmt.Appendf(b, "\n%s\n%s", strings.Join(o.Threads, ","), strings.Join(o.Resolve, ","))
 		}
@@ -566,7 +595,7 @@ func (c inboxClient) token(ctx context.Context, lease inboxLease, access string)
 		body["access"] = access
 	}
 	_, err := c.call(ctx, "/v1/node-inbox/token", func(pid string, ts int64) []byte {
-		b := inboxLeasesPayload("agentiscale-node-inbox-token", c.network, pid, ts, leases)
+		b := c.leasesPayload("agentiscale-node-inbox-token", pid, ts, leases)
 		if access != "" {
 			b = fmt.Appendf(b, "\n%s", access)
 		}
