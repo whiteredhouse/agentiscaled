@@ -116,8 +116,17 @@ type fakeInbox struct {
 	webhookBodies map[int64][]byte
 	webhookStatus int
 	webhookReads  int
-	slackReads    []string
-	slackLimited  int
+	// webhookResults are the results handed in, by event; resultStatus,
+	// when set, refuses them with it, after resultStatuses, each for one
+	// hand-in (-1 drops the connection); resultCalls counts them.
+	webhookResults map[int64]string
+	resultStatus   int
+	resultStatuses []int
+	resultCalls    int
+	// resultAgents are the agent IDs the results were handed in for.
+	resultAgents map[int64]string
+	slackReads   []string
+	slackLimited int
 	// slackRecent is what a recent read gets, the mention alone when
 	// unset, and slackRecentMore whether it ends before the mention;
 	// slackRecentStatus refuses recent reads with it, as a control
@@ -701,6 +710,50 @@ func newFakeInbox(t *testing.T, pub crypto.PubKey) *fakeInbox {
 			return
 		}
 		writeTestJSON(w, http.StatusOK, map[string]any{"webhook_id": "msg_2Lq", "body": base64.StdEncoding.EncodeToString(body)})
+	})
+	mux.HandleFunc("POST /v1/node-inbox/webhook/result", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			signedFields
+			Leases  []inboxLease `json:"leases"`
+			AgentID string       `json:"agent_id"`
+			Result  string       `json:"result"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sum := sha256.Sum256([]byte(req.Result))
+		if len(req.Leases) != 1 || req.AgentID == "" || !f.verify(req.signedFields, fmt.Sprintf("agentiscale-node-inbox-webhook-result\n%s\n%s\n%d\n%d:%d\n%s\n%x", req.NetworkID, req.PeerID, req.TimestampMs, req.Leases[0].ID, req.Leases[0].Attempt, req.AgentID, sum)) {
+			writeTestJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid signature"})
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.resultCalls++
+		status := f.resultStatus
+		if len(f.resultStatuses) > 0 {
+			status, f.resultStatuses = f.resultStatuses[0], f.resultStatuses[1:]
+		}
+		if status == -1 {
+			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				conn.Close()
+			}
+			return
+		}
+		if status != 0 {
+			writeTestJSON(w, status, map[string]string{"error": "refused"})
+			return
+		}
+		if slices.Contains(f.acked, req.Leases[0]) {
+			writeTestJSON(w, http.StatusConflict, map[string]string{"error": "no live lease"})
+			return
+		}
+		if f.webhookResults == nil {
+			f.webhookResults = map[int64]string{}
+		}
+		f.webhookResults[req.Leases[0].ID] = req.Result
+		if f.resultAgents == nil {
+			f.resultAgents = map[int64]string{}
+		}
+		f.resultAgents[req.Leases[0].ID] = req.AgentID
+		w.WriteHeader(http.StatusNoContent)
 	})
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
