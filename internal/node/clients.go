@@ -350,7 +350,12 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			// was the current node, beside the one that follows it.
 			fmt.Fprintf(out, "  %s: has %s for this node too, so it starts this node's server more than once and lists its tools twice. Remove %s from its configuration.\n", c.name(), entryList(have, extra), entryList(have, extra))
 		}
+		shared := sharedEntry(have, dataDir)
 		switch {
+		case shared != "" && (found == "" || have[found].Disabled):
+			// An entry of its own would list its tools twice.
+			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, have[shared], "already reaches this node through "+entryLabel(shared, have[shared])+", which serves all your nodes"))
+			continue
 		case found != "" && have[found].Disabled && old:
 			fmt.Fprintf(out, "  %s: has %q for this node, but it is turned off; left it as it is. It starts %s, whose MCP server is agentiscale's now: when you turn it on again, change its command to %s.\n", c.name(), found, have[found].Command, e.Command)
 			continue
@@ -524,6 +529,24 @@ func entryToKeep(have map[string]mcpEntry, e mcpEntry, dataDir string) string {
 		}
 	}
 	return entryForNode(following, dataDir)
+}
+
+// sharedEntry is the name of an entry through which the client reaches the
+// node in dataDir although it isn't that node's: one that follows the current
+// node serves all of the user's nodes (caller.RunMCP). It is "" when there is
+// none, or when the node is the current one, whose entry it is.
+func sharedEntry(have map[string]mcpEntry, dataDir string) string {
+	s, err := nodestate.LoadClientSettings()
+	if err != nil || s.NameOf(dataDir) == "" {
+		return ""
+	}
+	for _, n := range slices.Sorted(maps.Keys(have)) {
+		e := have[n]
+		if !e.Disabled && !e.Idle && follows(e) && !oldClientEntry(e) && servesNode(e, currentDataDir()) && !servesNode(e, dataDir) {
+			return n
+		}
+	}
+	return ""
 }
 
 // extraEntries are the entries turned on that serve the node, other than

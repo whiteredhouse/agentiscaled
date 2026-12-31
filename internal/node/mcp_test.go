@@ -2,24 +2,48 @@ package node
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
+
+// startMCP runs `agentiscale mcp` as an agent client does, on its standard
+// input and output, with home as the user's: the server also uses the nodes
+// of the user's contexts, and a test must not see this machine's. stop, which
+// also runs at the test's end, closes the client, which has to end the server
+// cleanly.
+func startMCP(t *testing.T, ctx context.Context, home string, args ...string) (session *mcp.ClientSession, stop func()) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], append([]string{"mcp"}, args...)...)
+	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_MCP=1", "HOME="+home, "XDG_CONFIG_HOME=", nodestate.DataDirEnv+"=", nodestate.ContextEnv+"=")
+	cmd.Stderr = os.Stderr
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "test"}, nil).Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop = sync.OnceFunc(func() {
+		if err := session.Close(); err != nil {
+			t.Errorf("agentiscale mcp did not end cleanly: %v", err)
+		}
+	})
+	t.Cleanup(stop)
+	return session, stop
+}
 
 // A client speaking MCP over stdio reaches the tools of a Streamable HTTP
 // server on a Unix socket through `agentiscale mcp`, for a session of
-// several requests, with the bridge's shorter descriptions and instructions.
+// several requests, with the bridge's instructions.
 func TestMCPBridgeReachesTheNodeOverItsSocket(t *testing.T) {
 	t.Parallel()
 	// Unix socket paths are short; t.TempDir can be too long on macOS.
@@ -28,18 +52,16 @@ func TestMCPBridgeReachesTheNodeOverItsSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
-	socket := filepath.Join(dir, "node.sock")
+	socket := filepath.Join(dir, nodeclient.MeshSocketName)
 
-	server := mcp.NewServer(&mcp.Implementation{Name: "node", Version: "test"}, &mcp.ServerOptions{Instructions: "Use find_remote_tools for remote MCP tools."})
+	server := mcp.NewServer(&mcp.Implementation{Name: "node", Version: "test"}, nil)
 	type echoIn struct {
 		Text string `json:"text"`
 	}
 	echo := func(_ context.Context, _ *mcp.CallToolRequest, in echoIn) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: in.Text}}}, nil, nil
 	}
-	// One of the node's network tools, and one of its remote MCP tools.
 	mcp.AddTool(server, &mcp.Tool{Name: "get_mesh_info", Description: "echo"}, echo)
-	mcp.AddTool(server, &mcp.Tool{Name: "find_remote_tools", Description: "echo"}, echo)
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -51,21 +73,9 @@ func TestMCPBridgeReachesTheNodeOverItsSocket(t *testing.T) {
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 
-	// The client's stdin and stdout, crossed over to the bridge.
-	toBridge, fromClient := io.Pipe()
-	toClient, fromBridge := io.Pipe()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	bridged := make(chan error, 1)
-	go func() {
-		bridged <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: toBridge, Writer: fromBridge}, socket)
-	}()
-
-	client := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "test"}, nil)
-	session, err := client.Connect(ctx, &mcp.IOTransport{Reader: toClient, Writer: fromClient}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	session, stop := startMCP(t, ctx, t.TempDir(), "-data-dir", dir)
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -74,14 +84,8 @@ func TestMCPBridgeReachesTheNodeOverItsSocket(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	// The node's tools, plus the A2A task tools the bridge adds.
-	if want := []string{"cancel_task", "find_remote_tools", "get_agent_card", "get_mesh_info", "get_task", "send_task"}; !slices.Equal(names, want) {
-		t.Fatalf("tools: %v, want %v", names, want)
-	}
-	for _, tool := range tools.Tools {
-		if tool.Name == "find_remote_tools" && !strings.Contains(tool.Description, "mcp://service/tool") {
-			t.Fatalf("find_remote_tools kept the node's description: %q", tool.Description)
-		}
+	if !slices.Contains(names, "get_mesh_info") {
+		t.Fatalf("tools: %v", names)
 	}
 	if got := session.InitializeResult().Instructions; got != caller.BridgeInstructions {
 		t.Fatalf("instructions: %q", got)
@@ -96,25 +100,7 @@ func TestMCPBridgeReachesTheNodeOverItsSocket(t *testing.T) {
 		}
 	}
 
-	// Closing the client ends the bridge cleanly.
-	session.Close()
-	select {
-	case err := <-bridged:
-		if err != nil {
-			t.Fatalf("bridge: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatal("the bridge did not stop when the client closed")
-	}
-}
-
-func TestMCPNeedsARunningNode(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	if err := caller.RunMCP(ctx, []string{"-data-dir", t.TempDir()}); err == nil {
-		t.Fatal("no socket: want an error")
-	}
+	stop()
 }
 
 // At login the client may start before the node's background service has

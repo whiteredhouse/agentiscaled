@@ -1,5 +1,19 @@
 # Call agents from a shell
 
+**Pick the network.** Each command reaches the person's current node. When they
+have others, each is a context, usually on a network of its own:
+
+```sh
+agentiscale context list -json                  # name, data_dir, and current: true on the current one
+agentiscale network agent list -context NAME -json
+agentiscale task send -context NAME AGENT "request"
+```
+
+Pass the same `-context` to every command about an agent or a task. A command that
+`agentiscale` prints for you to run names the node already, with `-data-dir`: run
+it as printed. When a node isn't running, a command waits for it before it
+fails.
+
 **Find the agent.**
 
 ```sh
@@ -7,8 +21,8 @@ agentiscale network agent list -json            # agents on this node and online
 agentiscale network agent card AGENT            # its current card: what it does, where
 ```
 
-- Each entry of `agents` has a `service`, the name you pass as `AGENT`; an
-  agent on another node also has a `peer_id`. Without one, it is on this node.
+- Each entry of `agents` has a `service`, the name you pass as `AGENT`, and the
+  `peer_id` of its node. The `peer_id` beside `agents` is this node's.
 - If several nodes offer an agent of that name, pick one by its card, or ask
   the person which one they mean, and pass `-peer <peer ID>` to
   `network agent card` and to every task command about it. Without `-peer`, an
@@ -52,9 +66,7 @@ agentiscale task send -json AGENT "request"     # ref, task_id, state, message, 
    task went: keep it as the command printed it.
 
 `agentiscale task cancel <task reference>` stops a task you no longer need,
-for example when the person changes their mind. `-context NAME` or
-`-data-dir DIR` selects another node than the current one
-(`agentiscale context list`).
+for example when the person changes their mind.
 
 **States.** The exit status of `task send` and `task wait` says how the task
 settled.

@@ -1,7 +1,6 @@
 package caller
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -108,7 +106,7 @@ func RunNetwork(ctx context.Context, args []string, stdin io.Reader, out, errOut
 	table.Row("AGENT", "PEER", "STATUS", "RUNTIME", "MODEL", "ISOLATION", "DESCRIPTION")
 	for _, agent := range list.Agents {
 		where := agent.PeerID
-		if where == "" {
+		if where == list.PeerID {
 			where = "local"
 		}
 		description := strings.Join(strings.Fields(terminalSafe(agent.Description)), " ")
@@ -163,8 +161,6 @@ func listNetworkAgents(ctx context.Context, client agentNetwork) (AgentList, err
 	}
 	list := ListedAgents(info, "", nil)
 	list.Agents = append(list.Agents, remote...)
-	slices.SortFunc(list.Agents, func(a, b AgentRow) int {
-		return cmp.Or(cmp.Compare(a.Service, b.Service), cmp.Compare(a.PeerID, b.PeerID))
-	})
+	list.sort()
 	return list, nil
 }

@@ -68,8 +68,10 @@ func (t *Client) mayUse(target Target, id string) error {
 	return t.Sent.Check(id, target)
 }
 
+// Target is an agent of a node. In Go code, an empty PeerID is this node's;
+// the tools take no call without one (addTaskTool).
 type Target struct {
-	PeerID  string    `json:"peer_id,omitempty" jsonschema:"Peer ID from discover_remote_services for a remote agent; omit for an agent from list_local_services on this node."`
+	PeerID  string    `json:"peer_id" jsonschema:"The peer_id of the agent's row in the list it came from"`
 	Service AgentName `json:"service" jsonschema:"The agent's name from list_local_services, or srv_name from discover_remote_services"`
 }
 

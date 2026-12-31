@@ -514,7 +514,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 	})
 	t.Run("node that is not current", func(t *testing.T) {
-		// The plugin's server reaches the current node only.
+		// The plugin is the current node's.
 		withSkillHome(t, "agentiscale")
 		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
 		var out bytes.Buffer
@@ -522,7 +522,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		if got := claudeCalls(t, calls); strings.Contains(got, "install") {
 			t.Errorf("plugin installed for a node that is not current:\n%s", got)
 		}
-		if !strings.Contains(out.String(), "reaches the current node only") {
+		if !strings.Contains(out.String(), "once installed for the current node, reaches this one too") {
 			t.Errorf("output %q", &out)
 		}
 	})

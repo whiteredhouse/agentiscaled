@@ -45,16 +45,17 @@ Use the first that you have, then read its reference before you send:
    write them, one command at a time.
 3. **MCP server `agentiscale`** (tools `list_local_services`,
    `discover_remote_services`, `get_agent_card`, `send_task`, `get_task`,
-   `cancel_task`, and others). You have it when the person connected you to their
-   node with `agentiscaled client connect` or `agentiscaled up`. Read
-   [references/mcp.md](references/mcp.md).
+   `cancel_task`, and others). You have it when the person connected you with
+   `agentiscaled client connect` or `agentiscaled up`, or installed the
+   agentiscale plugin. Read [references/mcp.md](references/mcp.md).
 
 If the shell cannot reach the node, fall back once, without retrying the same
 command:
 
-- `no running agentiscaled at ...`: the node is not running here. Use the
-  `agentiscale` server if you have it; otherwise tell the person to run
-  `agentiscaled up`.
+- `no running agentiscaled at ...`: that node is not running. The `agentiscale`
+  server reaches the same nodes, so it does not help. If the machine has
+  another node, the agent may be on its network (see below); otherwise tell the
+  person to run `agentiscaled up`.
 - `permission denied`, `operation not permitted` or a sandbox refusal: your
   sandbox blocks the node's socket. Use the `agentiscale` server if you have it;
   otherwise ask the person to allow `agentiscale task` commands, or to connect
@@ -76,6 +77,28 @@ references cover them.
 
 If you read this skill with `agentiscale skill`, read a reference with
 `agentiscale skill print references/cli.md` (or `references/mcp.md`).
+
+## Pick the network
+
+A machine can have nodes on several networks, such as one for work and one at
+home. Each node is a context with a name.
+
+- **The `agentiscale` server's tools** cover all of them at once, unless the
+  person set the server to one node. With several nodes, each row of a list names
+  its `context`. The row's `peer_id`, which every call takes, picks the network.
+- **A shell command** reaches one context: the current one, or the one that
+  `-context NAME` names on the `network` and `task` commands.
+  `agentiscale context list -json` lists them. Leave the current one as it is:
+  `agentiscale context use` switches it for all of the person's shells and apps,
+  so run it only when they ask for that.
+- When the person names a network, use the agents of the context that matches.
+  When they name only an agent or a machine, look in every context before you
+  say it isn't there. If several have it and nothing says which one they mean,
+  ask.
+- Do not send one network's files or answers to an agent on another unless the
+  person asks for it.
+- As an agent of the network working on a task, you reach only that task's
+  network, with `agentiscale-network` or the shell.
 
 ## Before you send
 

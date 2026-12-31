@@ -57,12 +57,12 @@ func (c *claudeCode) entries(ctx context.Context) (map[string]mcpEntry, error) {
 	return have, nil
 }
 
-// add installs the agentiscale plugin, whose server reaches the current
-// node. A node that is not current gets no plugin: it would reach another
-// node.
+// add installs the agentiscale plugin, whose server follows the current
+// node and reaches the others too. A node that is not current gets no plugin
+// of its own: it is reached through the current node's.
 func (c *claudeCode) add(ctx context.Context, _ string, e mcpEntry) (string, error) {
 	if !follows(e) {
-		return "", errors.New("the agentiscale plugin reaches the current node only, and this node is not current")
+		return "", errors.New("this node is not current; the agentiscale plugin, once installed for the current node, reaches this one too")
 	}
 	if err := clientOnPath(e); err != nil {
 		return "", err

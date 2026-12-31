@@ -69,7 +69,7 @@ func RunContext(args []string, out, errOut io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "agentiscale now reaches the node in %s (context %q). An agent client that is running keeps its node until it starts its agentiscale MCP server again.\n", cli.HomeRelative(c.DataDir), args[0])
+		fmt.Fprintf(out, "agentiscale now reaches the node in %s (context %q). An agent client reaches your nodes on all networks either way, and lists this one first once it starts its agentiscale MCP server again.\n", cli.HomeRelative(c.DataDir), args[0])
 		warnOverride(errOut)
 		return nil
 	case "remove", "rm":

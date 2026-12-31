@@ -630,7 +630,7 @@ func applyCurrent(out io.Writer, dataDir string, c currentChoice) {
 		fmt.Fprintf(out, "Could not add this node to agentiscale's nodes (%v); agentiscale reaches it with -data-dir %s.\n", err, shellQuote(dataDir))
 		return
 	}
-	fmt.Fprintf(out, "agentiscale and your agent apps still reach the current node; to reach this one, %q, instead, run 'agentiscale context use %s'.\n", name, name)
+	fmt.Fprintf(out, "Your agent apps reach this node beside the current one. agentiscale commands still use the current node; to use this one, pass -context %s, or run 'agentiscale context use %s' to make it current.\n", name, name)
 }
 
 // noteCurrentNode says which node a command acts on when it took the
@@ -1330,7 +1330,7 @@ func printNextSteps(out io.Writer, exe, dataDir string) {
 	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
 	fmt.Fprintf(out, "\nConnect your agents to this node:\n\n")
 	if follows(e) {
-		// The plugin reaches the current node only.
+		// The plugin is the current node's.
 		fmt.Fprintf(out, "  Claude Code:\n%s\n", newClaudeCode().step(name, e))
 	}
 	fmt.Fprintf(out, "  Codex CLI:\n%s\n  Claude Desktop:\n%s", newCodexClient().step(name, e), newClaudeDesktop().step(name, e))

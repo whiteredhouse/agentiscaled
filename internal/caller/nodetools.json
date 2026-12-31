@@ -1,0 +1,132 @@
+[
+  {
+    "name": "call_remote_tool",
+    "description": "Call a remote MCP tool by peer_id and namespaced tool_name, with arguments matching its input schema.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "description": "Server arguments as a JSON object whose keys match the target server's input_schema. Call describe_remote_tool first to learn the schema.",
+          "type": "object"
+        },
+        "peer_id": {
+          "description": "The Peer ID of the target agent",
+          "type": "string"
+        },
+        "required_labels": {
+          "description": "Comma-separated key=value pairs (e.g. 'region=us-east-1,team=platform'). Fails closed: the call is rejected unless the peer attests every one of them. Empty means no requirement.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "The name of the server to call",
+          "type": "string"
+        }
+      },
+      "required": [
+        "peer_id",
+        "tool_name"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "describe_remote_tool",
+    "description": "Read a remote MCP tool's description and input schema, by the peer_id and namespaced tool_name that find_remote_tools returned. Do this before call_remote_tool.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "peer_id": {
+          "description": "Peer ID of the node hosting the server. Required.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "Namespaced server name as returned by find_remote_tools (e.g. 'mcp://code-reviewer/review_pr'). Required.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "peer_id",
+        "tool_name"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "discover_remote_services",
+    "description": "Find services on other nodes of your networks by type (a2a, mcp or inference), or one service by name. With nodes on several networks, context names the one each row was found through, and limit and offset count for each.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Optional limit for pagination. Defaults to 20.",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Optional service name. Omit to list all services of the given type.",
+          "type": "string"
+        },
+        "offset": {
+          "description": "Optional offset for pagination. Defaults to 0.",
+          "type": "integer"
+        },
+        "type": {
+          "description": "Required. One of: mcp, inference, a2a.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "find_remote_tools",
+    "description": "Find MCP tools that services on other nodes offer: each with its peer_id, namespaced tool_name (mcp://service/tool) and description, and its context with nodes on several networks. Narrow by peer_id, service_name or tool_name.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "intent": {
+          "description": "Rank tools by matching words in their names and descriptions. Nonmatching tools remain in the results. Ignored when tool_name is set.",
+          "type": "string"
+        },
+        "peer_id": {
+          "description": "Restrict the search to a single peer. Empty means search the whole mesh.",
+          "type": "string"
+        },
+        "service_name": {
+          "description": "Restrict results to tools whose name starts with this service prefix (e.g. 'code-reviewer'). Empty means no service filter.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "Exact (non-namespaced) tool name to locate across the mesh, e.g. 'review_pr'. Empty means list all tools.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_mesh_info",
+    "description": "Get this node's peer ID and its connection to the network; with nodes on several networks, a list of each one's.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_local_services",
+    "description": "List the services, such as agents (type a2a), that this machine's nodes host, optionally of one type. Each row has the peer_id to call it with, and names its context with nodes on several networks.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "description": "Optional service type filter (mcp, inference, a2a). Empty means all types.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    }
+  }
+]

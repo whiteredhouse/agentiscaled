@@ -25,7 +25,7 @@ const clientsUsage = `usage: agentiscaled client list|connect|disconnect [-data-
   disconnect  remove this node from the clients' MCP configuration (default: every one)
 
 Clients: claude (Claude Code: installs or uninstalls the agentiscale plugin, for the
-current node only), claude-desktop, codex (Codex CLI: the agentiscale plugin for the
+current node), claude-desktop, codex (Codex CLI: the agentiscale plugin for the
 current node, an MCP server entry for another)`
 
 // RunClients is `agentiscaled client`: it connects agent clients to a node
@@ -180,7 +180,10 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	if err != nil {
 		return fmt.Sprintf("could not read its configuration (%v)", err)
 	}
-	switch found := entryForNode(have, dataDir); {
+	found, shared := entryForNode(have, dataDir), sharedEntry(have, dataDir)
+	switch {
+	case shared != "" && (found == "" || have[found].Disabled):
+		return withCaveat(c, have[shared], "reaches this node through "+entryLabel(shared, have[shared])+", which serves all your nodes")
 	case found == "":
 		return "not connected"
 	case have[found].Disabled:
@@ -188,6 +191,17 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	default:
 		return withCaveat(c, have[found], "connected as "+entryLabel(found, have[found]))
 	}
+}
+
+// otherNodes are the names of the saved contexts other than that of the node
+// in dataDir.
+func otherNodes(dataDir string) []string {
+	s, err := nodestate.LoadClientSettings()
+	if err != nil {
+		return nil
+	}
+	own := s.NameOf(dataDir)
+	return slices.DeleteFunc(slices.Sorted(maps.Keys(s.Contexts)), func(n string) bool { return n == own })
 }
 
 // disconnectClients removes every entry that serves the node from each
@@ -221,7 +235,9 @@ func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient
 				return servesNode(have[n], dataDir) && !done[server{n, have[n].Plugin}]
 			})
 			if i < 0 {
-				if len(done) == 0 {
+				if shared := sharedEntry(have, dataDir); shared != "" {
+					fmt.Fprintf(out, "  %s: still reaches this node through %s, which serves all your nodes. Disconnect the current node to remove it for all of them. To keep the app on one network, use an entry that runs 'agentiscale mcp -context NAME' instead.\n", c.name(), entryLabel(shared, have[shared]))
+				} else if len(done) == 0 {
 					fmt.Fprintf(out, "  %s: not connected to this node.\n", c.name())
 				}
 				break
@@ -243,6 +259,9 @@ func disconnectClients(ctx context.Context, out io.Writer, clients []agentClient
 				continue
 			}
 			fmt.Fprintf(out, "  %s: %s\n", c.name(), did)
+			if others := otherNodes(dataDir); follows(e) && !oldClientEntry(e) && len(others) > 0 {
+				fmt.Fprintf(out, "  %s reached your other nodes through it too: %s.\n", c.name(), strings.Join(others, ", "))
+			}
 		}
 	}
 }

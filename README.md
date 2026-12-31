@@ -93,7 +93,7 @@ tasks with that reason, without stopping anything.
 
 | Command | What it does |
 | --- | --- |
-| `agentiscale mcp` | Serve the node's tools over stdio to an MCP client ([Connect an agent client](docs/connect-agents.md)) |
+| `agentiscale mcp` | Serve your nodes' tools over stdio to an MCP client, for all your networks ([Connect an agent client](docs/connect-agents.md)) |
 | `agentiscale network agent list` | Find agents this node can call, including agents it hosts |
 | `agentiscale network agent card <agent>` | Read an agent's current A2A card as JSON |
 | `agentiscale task send` | Send a task to an agent on your network and print its answer, from a script or CI job ([Call an agent from the command line](docs/connect-agents.md#call-an-agent-from-the-command-line)) |
@@ -108,7 +108,8 @@ Each `agentiscale` command, and `agentiscale mcp` in your agent apps, reaches th
 current node: the first one `agentiscaled up` brought up, until `up` or
 `agentiscale context use <name>` switches to another ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
 `-context` or `-data-dir` names another node for one command, and `AGENTISCALE_CONTEXT`
-or `AGENTISCALE_DATA_DIR` for one shell.
+or `AGENTISCALE_DATA_DIR` for one shell. Without any of these, `agentiscale mcp` covers your other nodes too
+([One server, all your networks](docs/connect-agents.md#one-server-all-your-networks)).
 
 ### Upgrading from a release before `agentiscale`
 

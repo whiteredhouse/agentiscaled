@@ -29,7 +29,7 @@ Commands:
                              nodes offer
   task     send a task to an agent, wait for it to finish, or cancel it
            (send, wait, cancel)
-  mcp      serve the node's MCP tools on stdio for agent clients
+  mcp      serve your nodes' MCP tools on stdio for agent clients
   skill    print or install the skill for finding and calling agents
   context  show or switch the node that agentiscale reaches
            (show, list, use, remove)
