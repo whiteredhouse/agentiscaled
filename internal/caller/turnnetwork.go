@@ -232,11 +232,18 @@ func (t *turnNetwork) call(ctx context.Context, name string, args any, out any, 
 	return text.String(), nil
 }
 
-// agents lists the agents the turn may call, this node's and the others'.
+// agents lists the agents the turn may call, this node's and the others'. A
+// node from before every row had a peer ID, which runs on after an upgrade
+// until it restarts, leaves out its own on its agents' rows.
 func (t *turnNetwork) agents(ctx context.Context) (AgentList, error) {
 	var list AgentList
 	if _, err := t.call(ctx, "list_agents", map[string]any{}, &list, nil); err != nil {
 		return AgentList{}, err
+	}
+	for i := range list.Agents {
+		if list.Agents[i].PeerID == "" {
+			list.Agents[i].PeerID = list.PeerID
+		}
 	}
 	return list, nil
 }
