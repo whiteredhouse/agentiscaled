@@ -56,8 +56,8 @@ type settings struct {
 	// keeps unless given again.
 	Foreground bool `json:"foreground,omitempty"`
 	// Clients is the choice of agent clients that releases up to 0.35 saved
-	// with each node. `up` moves it to the owner's own settings
-	// (nodestate.ClientSettings.AgentClients), unless they have one there.
+	// with each node, kept as it was: it counts until the owner has one for
+	// all of their nodes (clients.Saved).
 	Clients string `json:"clients,omitempty"`
 	// Service is the background service last selected for the node, by the
 	// name that systemd or launchd knows it by. It is saved before the
@@ -78,7 +78,7 @@ type settings struct {
 	MeshURL   string `json:"mesh_url,omitempty"`
 }
 
-const settingsFile = "agentiscaled.json"
+const settingsFile = nodestate.SettingsFile
 
 func loadSettings(dataDir string) (settings, error) {
 	s, _, err := loadSettingsToChange(dataDir)
@@ -401,9 +401,8 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 	}
 	// The owner chose their clients once, for every node. Settings that cannot
 	// be read count as no choice here, and nextSteps leaves the clients then.
-	cs, err := nodestate.LoadClientSettings()
-	savedClients := cmp.Or(cs.AgentClients, saved.Clients)
-	askClients := opts.askClients && !set["clients"] && savedClients == "" && err == nil
+	savedClients, err := clients.Saved(c.dataDir)
+	askClients := ask != nil && opts.askClients && !set["clients"] && savedClients == "" && err == nil
 	if !set["clients"] && savedClients != "" {
 		*clientChoice = savedClients
 	}
@@ -436,13 +435,13 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 
 	// Gather and validate changes while the existing node remains available.
 	// Runtime login or an invalid workspace must not stop a working service.
-	if ask != nil {
-		if askClients {
-			if *clientChoice, err = ask.chooseClients(clients.Installed()); err != nil {
-				return err
-			}
+	if askClients {
+		if *clientChoice, err = ask.chooseClients(clients.Installed()); err != nil {
+			return err
 		}
 	}
+	// Chosen in this run, rather than before.
+	choseClients := set["clients"] || askClients
 	var skill *skillStep
 	noSkill := saved.NoSkill
 	if opts.skill {
@@ -511,6 +510,7 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 		MachineName:    c.machineName,
 		Path:           os.Getenv("PATH"),
 		Foreground:     *noService,
+		Clients:        saved.Clients,
 		Service:        saved.Service,
 		NoSkill:        noSkill,
 	}
@@ -548,7 +548,7 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(by.exe), shellQuote(c.dataDir))
 		applyCurrent(out, c.dataDir, use)
 		if opts.askClients || *clientChoice != clients.None {
-			return nextSteps(ctx, out, ask, savedClients, *clientChoice, c, skill)
+			return nextSteps(ctx, out, ask, choseClients, *clientChoice, c, skill)
 		}
 		return nil
 	}
@@ -564,7 +564,7 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 	}
 	applyCurrent(out, c.dataDir, use)
 	if opts.askClients || *clientChoice != clients.None {
-		return nextSteps(ctx, out, ask, savedClients, *clientChoice, c, skill)
+		return nextSteps(ctx, out, ask, choseClients, *clientChoice, c, skill)
 	}
 	return nil
 }
@@ -846,19 +846,27 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	return nil
 }
 
-// nextSteps adds choice to the owner's choice of agent clients, savedClients
-// when they have none saved for all of their nodes, and connects them with the
-// agentiscale next to this agentiscaled, or prints how to, and takes the skill
-// step, if any. It answers ctx's error when it was stopped, as with
-// Ctrl-C, while waiting for the owner.
-func nextSteps(ctx context.Context, out io.Writer, ask *wizard, savedClients, choice string, c config, skill *skillStep) error {
-	saveErr := nodestate.ChangeAgentClients(func(saved string) string {
-		return clients.Add(cmp.Or(saved, savedClients), choice)
-	})
+// connectClients adds choice to the owner's choice of agent clients, and
+// connects them with the agentiscale next to this agentiscaled, or prints how
+// to. A choice not made in this run (chose) gives way to the owner's as it is
+// now: another command may have changed it since this one started.
+func connectClients(ctx context.Context, out io.Writer, ask *wizard, chose bool, choice, dataDir string) {
+	saved, done, err := clients.Begin(ctx, out, dataDir)
+	if err == nil {
+		defer done()
+		if !chose {
+			choice = cmp.Or(saved, choice)
+		}
+		err = nodestate.SetAgentClients(clients.Add(saved, choice))
+	}
+	if ctx.Err() != nil {
+		return
+	} else if err != nil {
+		fmt.Fprintf(out, "\nLeft every agent client as it is: %v.\n", err)
+		return
+	}
 	exe, err := clientExecutable()
 	switch {
-	case saveErr != nil:
-		fmt.Fprintf(out, "\nLeft every agent client as it is: %v.\n", saveErr)
 	case err != nil:
 		fmt.Fprintf(out, "\nAgent clients: %v. Then connect them with 'agentiscale client connect'.\n", err)
 	case choice == clients.None:
@@ -870,6 +878,13 @@ func nextSteps(ctx context.Context, out io.Writer, ask *wizard, savedClients, ch
 		}
 		clients.Connect(ctx, out, in, choice, exe)
 	}
+}
+
+// nextSteps connects the agent clients (connectClients), takes the skill step,
+// if any, and says what the owner can do next. It answers ctx's error when it
+// was stopped, as with Ctrl-C, while waiting for the owner.
+func nextSteps(ctx context.Context, out io.Writer, ask *wizard, chose bool, choice string, c config, skill *skillStep) error {
+	connectClients(ctx, out, ask, chose, choice, c.dataDir)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

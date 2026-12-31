@@ -212,11 +212,9 @@ func Add(saved, more string) string {
 }
 
 // without is the saved choice of clients once the named ones are
-// disconnected.
+// disconnected. With none made yet, it is None: `agentiscaled up` is not to
+// connect the others without asking.
 func without(saved string, gone []string) string {
-	if saved == "" {
-		saved = Auto
-	}
 	return choiceOf(slices.DeleteFunc(names(saved), func(n string) bool { return slices.Contains(gone, n) }))
 }
 
@@ -327,8 +325,9 @@ func connect(ctx context.Context, out io.Writer, in *bufio.Reader, list []client
 			}
 			continue
 		case one != "":
-			// The owner may want the client on that node only, and adding a
-			// server for all of them would give it the others too.
+			// The owner may want the client on that node only, or, with it
+			// turned off, on none, and adding a server for all of them would
+			// give it the others too.
 			say("%s; left it as it is. To connect it to all your nodes, run 'agentiscale client disconnect %s', then 'agentiscale client connect %s'.", limit(one, have[one]), c.id(), c.id())
 			continue
 		case taken:
@@ -374,26 +373,35 @@ func connected(have map[string]mcpEntry) string {
 	return off
 }
 
-// limited is the name of the first of agentiscale's servers in have that the
-// client starts and that does not serve all of the owner's nodes, or "": one
-// that the owner set up for one node, or a release that connected each node by
-// itself.
+// limited is the name of the first of agentiscale's servers in have that does
+// not serve all of the owner's nodes, those turned on before those turned off,
+// or "": one that the owner set up for one node, or a release that connected
+// each node by itself.
 func limited(have map[string]mcpEntry) string {
+	off := ""
 	for _, n := range slices.Sorted(maps.Keys(have)) {
-		if e := have[n]; starts(e) && !servesAll(e) {
+		switch e := have[n]; {
+		case e.Idle || !ours(e) || servesAll(e):
+		case !e.Disabled:
 			return n
+		case off == "":
+			off = n
 		}
 	}
-	return ""
+	return off
 }
 
 // limit says why e, the server named name, does not serve all of the owner's
 // nodes.
 func limit(name string, e mcpEntry) string {
-	if startsNode(e) {
-		return fmt.Sprintf("its server %s starts agentiscaled, which has no MCP server any more", entryLabel(name, e))
+	off := ""
+	if e.Disabled {
+		off = ", and is turned off"
 	}
-	return fmt.Sprintf("its server %s is set up for one node only", entryLabel(name, e))
+	if startsNode(e) {
+		return fmt.Sprintf("its server %s starts agentiscaled, which has no MCP server any more%s", entryLabel(name, e), off)
+	}
+	return fmt.Sprintf("its server %s is set up for one node only%s", entryLabel(name, e), off)
 }
 
 // entryLabel is how to name the entry e, named name, to the owner: with the

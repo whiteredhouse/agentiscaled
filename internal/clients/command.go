@@ -52,20 +52,22 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		return nil
 	}
-	// The choice is saved there: a file that cannot be read cannot be
-	// written either, and is found out before any client is changed.
-	if _, err := nodestate.LoadClientSettings(); err != nil {
+	choice, done, err := Begin(ctx, out)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	} else if err != nil {
 		return fmt.Errorf("%w; left every agent client as it is", err)
 	}
-	var save func(saved string) string
+	defer done()
 	if cmd == "connect" {
 		exe, err := cli.StableExecutable()
 		if err != nil {
 			return err
 		}
-		save = func(saved string) string { return Add(saved, strings.Join(named, ",")) }
-		if len(named) == 0 {
-			save = func(string) string { return Auto }
+		if len(named) > 0 {
+			choice = Add(choice, strings.Join(named, ","))
+		} else {
+			choice = Auto
 			if named = Installed(); len(named) == 0 {
 				fmt.Fprintf(out, "No agent client (%s) is installed.", strings.Join(systemClients(), ", "))
 				PrintSteps(out, exe)
@@ -82,11 +84,11 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 			named = systemClients()
 		}
 		disconnect(ctx, out, selected(strings.Join(named, ",")))
-		save = func(saved string) string { return without(saved, named) }
+		choice = without(choice, named)
 	}
 	if err := ctx.Err(); err != nil {
 		// Stopped, as with Ctrl-C: the choice is not saved.
 		return err
 	}
-	return nodestate.ChangeAgentClients(save)
+	return nodestate.SetAgentClients(choice)
 }

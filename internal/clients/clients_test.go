@@ -88,7 +88,7 @@ func TestChoice(t *testing.T) {
 		want  string
 	}{
 		{"claude,codex", []string{"codex"}, "claude"}, {"codex", []string{"codex"}, None}, {None, []string{"codex"}, None},
-		{Auto, all, None}, {"", all, None}, {Auto, all[1:], "claude"},
+		{Auto, all, None}, {"", all, None}, {"", []string{"codex"}, None}, {Auto, all[1:], "claude"},
 	} {
 		if got := without(tc.saved, tc.gone); got != tc.want {
 			t.Errorf("without(%q, %v) = %q, want %q", tc.saved, tc.gone, got, tc.want)
@@ -350,6 +350,7 @@ func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 		mesh     = `{"name":"mesh","enabled":true,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}}`
 		reviewer = `{"name":"agentiscale-reviewer","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/b"]}}`
 		forwards = `{"name":"mesh","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"],"env_vars":["LOG",{"name":"AGENTISCALE_CONTEXT","source":"local"}]}}`
+		oldOff   = `{"name":"agentiscale","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"]}}`
 		stopped  = `{"name":"agentiscale-reviewer","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/b"]}}`
 	)
 	const added = "agentiscale -- /opt/homebrew/bin/agentiscale mcp\n"
@@ -363,7 +364,10 @@ func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 		// An app that its owner kept to one node gets no other.
 		{"[" + reviewer + "]", `not connected to all your nodes: its server "agentiscale-reviewer" is set up for one node only`, `its server "agentiscale-reviewer" is set up for one node only; left it as it is`, "", "remove agentiscale-reviewer\n"},
 		{"[" + forwards + "]", `not connected to all your nodes: its server "mesh"`, `its server "mesh" is set up for one node only`, "", "remove mesh\n"},
-		{"[" + stopped + "]", "not connected", `added "agentiscale"`, added, "remove agentiscale-reviewer\n"},
+		// Turned off, it is no less its owner's choice.
+		{"[" + stopped + "]", `not connected to all your nodes: its server "agentiscale-reviewer" is set up for one node only, and is turned off`, `is set up for one node only, and is turned off; left it as it is`, "", "remove agentiscale-reviewer\n"},
+		{"[" + stopped + "," + forwards + "]", `not connected to all your nodes: its server "mesh"`, `its server "mesh" is set up for one node only; left it as it is`, "", "remove agentiscale-reviewer\nremove mesh\n"},
+		{"[" + oldOff + "]", `not connected to all your nodes: its server "agentiscale" starts agentiscaled, which has no MCP server any more, and is turned off`, `and is turned off; left it as it is`, "", "remove agentiscale\n"},
 		{"[]", "not connected", `added "agentiscale"`, added, ""},
 		{"not json", "could not read its configuration", "could not read its configuration", "", ""},
 	} {
@@ -571,5 +575,110 @@ func TestRunSavesTheChoice(t *testing.T) {
 		if err := Run(t.Context(), []string{cmd, "codex"}, io.Discard); err == nil || clientstest.Calls(t, calls) != "" {
 			t.Errorf("%s with unreadable settings: %v, codex calls:\n%s", cmd, err, clientstest.Calls(t, calls))
 		}
+	}
+}
+
+// Before the owner's first up of a release with one choice for all nodes,
+// `agentiscale client` starts from the choices their nodes have saved, so that
+// changing one app does not add another they left out.
+func TestRunStartsFromTheNodesChoices(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// first and second are the choices of the default node and of
+		// another, "-" for a node without settings.
+		saved, first, second string
+		args                 []string
+		want                 string
+	}{
+		{"disconnect the only one", "", "codex", "-", []string{"disconnect", "codex"}, None},
+		{"disconnect one", "", "claude,codex", "-", []string{"disconnect", "codex"}, "claude"},
+		{"disconnect one of another node's", "", "codex", "claude", []string{"disconnect", "codex"}, "claude"},
+		{"disconnect after no to all", "", None, "-", []string{"disconnect", "codex"}, None},
+		{"connect after no to all", "", None, "-", []string{"connect", "codex"}, "codex"},
+		{"connect one more", "", "claude", None, []string{"connect", "codex"}, "claude,codex"},
+		{"connect one of all", "", Auto, "codex", []string{"connect", "codex"}, Auto},
+		{"the owner's choice comes first", None, "claude", "claude", []string{"connect", "codex"}, "codex"},
+		{"disconnect before any choice", "", "-", "-", []string{"disconnect", "codex"}, None},
+		{"a node without a choice", "", "", "-", []string{"connect", "codex"}, "codex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientstest.Home(t, Command)
+			clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "have '"+clientstest.CodexPluginOn+"'", "")
+			second := filepath.Join(t.TempDir(), "second")
+			if _, err := nodestate.AddNode(second); err != nil {
+				t.Fatal(err)
+			}
+			for dir, choice := range map[string]string{nodestate.DefaultDataDir(): tc.first, second: tc.second} {
+				if choice != "-" {
+					clientstest.Write(t, filepath.Join(dir, nodestate.SettingsFile), `{"control":"https://control.test","clients":"`+choice+`"}`)
+				}
+			}
+			if tc.saved != "" {
+				if err := nodestate.SetAgentClients(tc.saved); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := Run(t.Context(), tc.args, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != tc.want {
+				t.Errorf("saved %q, %v; want %q", s.AgentClients, err, tc.want)
+			}
+		})
+	}
+
+	// A node's choice that can't be read is not taken for none made.
+	for _, settings := range []string{"{", `{"clients":"cursor"}`} {
+		clientstest.Home(t, Command)
+		calls := clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "", "")
+		file := filepath.Join(nodestate.DefaultDataDir(), nodestate.SettingsFile)
+		clientstest.Write(t, file, settings)
+		err := Run(t.Context(), []string{"disconnect", "codex"}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), file) || clientstest.Calls(t, calls) != "" {
+			t.Errorf("settings %s: %v, codex calls:\n%s", settings, err, clientstest.Calls(t, calls))
+		}
+		if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != "" {
+			t.Errorf("settings %s: saved %q, %v", settings, s.AgentClients, err)
+		}
+	}
+}
+
+// Two commands that change the clients take turns, over the whole of each:
+// the second starts from the choice, and the apps, that the first leaves.
+func TestClientChangesTakeTurns(t *testing.T) {
+	clientstest.Home(t, Command)
+	calls := clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "have '"+clientstest.CodexPluginOn+"'", "")
+	if err := nodestate.SetAgentClients("codex"); err != nil {
+		t.Fatal(err)
+	}
+	saved, done, err := Begin(t.Context(), io.Discard)
+	if err != nil || saved != "codex" {
+		t.Fatalf("Begin: %q, %v", saved, err)
+	}
+	waiting, said := io.Pipe()
+	second := make(chan error, 1)
+	go func() { second <- Run(t.Context(), []string{"connect", "codex"}, said) }()
+	line, err := bufio.NewReader(waiting).ReadString('\n')
+	if err != nil || !strings.Contains(line, "Waiting for another") {
+		t.Fatalf("the second command said %q, %v", line, err)
+	}
+	go io.Copy(io.Discard, waiting)
+	if got := clientstest.Calls(t, calls); got != "" {
+		t.Errorf("it called codex while it waited:\n%s", got)
+	}
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	if err := Run(stopped, []string{"disconnect", "codex"}, io.Discard); !errors.Is(err, context.Canceled) {
+		t.Errorf("a wait that was stopped: %v", err)
+	}
+	if err := nodestate.SetAgentClients("claude"); err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+	if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != "claude,codex" {
+		t.Errorf("saved %q, %v", s.AgentClients, err)
 	}
 }

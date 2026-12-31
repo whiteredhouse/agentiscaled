@@ -143,13 +143,14 @@ It never changes a server that is already there. `disconnect` removes every
 agentiscale server from the app, whichever node it reaches, so the app reaches none
 of your networks. Both keep your choice for your user account, in `client.json`, and
 `agentiscaled up` follows it for every node: it asks which apps to connect only when
-you have not chosen yet.
+you have not chosen yet. Releases up to v0.35.0 kept a choice with each node. Until you
+have one for your account, it is every app you chose for any of your nodes.
 
 Releases up to v0.35.0 gave an app a server for each node, such as
 `agentiscale-reviewer`. When an app has one beside its `agentiscale` server,
 `connect` and `up` name it so that you can remove it. When it has only a server for
-one node, they leave it, since you may want that app on that network only, and
-`client list` says so. To give the app all your networks, run
+one node, turned on or off, they leave it, since you may want that app on that
+network only, or on none, and `client list` says so. To give the app all your networks, run
 `agentiscale client disconnect <app>`, then `agentiscale client connect <app>`. Do the
 same for a server that still starts `agentiscaled mcp`, from before v0.34.0.
 

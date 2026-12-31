@@ -318,11 +318,11 @@ func (s ClientSettings) newName(dir string) string {
 	}
 }
 
-// ChangeAgentClients saves what change makes of the saved choice of agent
-// clients (ClientSettings.AgentClients).
-func ChangeAgentClients(change func(saved string) string) error {
+// SetAgentClients saves the choice of agent clients
+// (ClientSettings.AgentClients).
+func SetAgentClients(choice string) error {
 	return updateClientSettings(func(s *ClientSettings) error {
-		s.AgentClients = change(s.AgentClients)
+		s.AgentClients = choice
 		return nil
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/whiteredhouse/agentiscaled/internal/clients"
@@ -609,20 +610,38 @@ func TestUpAsksOnceForClients(t *testing.T) {
 	upWithInput(t, "", "-foreground", "-data-dir", second, "-clients", "claude")
 	saved("claude,codex")
 
-	// A node from before has a choice of its own, which up moves to the
-	// owner's when they have none yet.
-	if err := nodestate.ChangeAgentClients(func(string) string { return "" }); err != nil {
+	// A node from before has a choice of its own, which up makes the owner's
+	// when they have none yet. While the owner's settings can't be read, it
+	// stays the node's, and the next up takes it.
+	if err := nodestate.SetAgentClients(""); err != nil {
 		t.Fatal(err)
 	}
 	joined(third, "none")
+	settings, err := os.ReadFile(nodestate.ClientFilePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nodestate.ClientFilePath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(calls)
+	out = upWithInput(t, "", "-foreground", "-y", "-data-dir", third)
+	if !strings.Contains(out, "Left every agent client as it is") {
+		t.Errorf("unreadable settings:\n%s", out)
+	}
+	if err := os.WriteFile(nodestate.ClientFilePath(), settings, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	upWithInput(t, "", "-foreground", "-y", "-data-dir", third)
+	saved("none")
+	if got := clientstest.Calls(t, calls); strings.Contains(got, "add") {
+		t.Errorf("the next up connected an app that the owner left out:\n%s", got)
+	}
 	out = upWithInput(t, "n\nn\n", "-foreground", "-data-dir", third)
 	if strings.Contains(out, "Connect Codex CLI?") {
 		t.Errorf("asked again:\n%s", out)
 	}
 	saved("none")
-	if s, err := loadSettings(third); err != nil || s.Clients != "" {
-		t.Errorf("the node's settings still have the choice %q, %v", s.Clients, err)
-	}
 
 	// With settings that cannot be read, up goes on and leaves the clients.
 	if err := os.WriteFile(nodestate.ClientFilePath(), []byte("{"), 0o600); err != nil {
@@ -632,5 +651,37 @@ func TestUpAsksOnceForClients(t *testing.T) {
 	out = upWithInput(t, "", "-foreground", "-data-dir", third)
 	if !strings.Contains(out, "Left every agent client as it is") || clientstest.Calls(t, calls) != "" {
 		t.Errorf("unreadable settings, codex calls %q:\n%s", clientstest.Calls(t, calls), out)
+	}
+}
+
+// up follows the choice as it is when it gets to the apps, not as it was when
+// it started: one disconnected while up stopped the service stays disconnected.
+func TestUpFollowsAChoiceChangedWhileItRan(t *testing.T) {
+	dir, _ := seededUpSettings(t)
+	clientstest.Home(t, "agentiscale")
+	calls := clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "have '"+clientstest.CodexPluginOn+"'", "")
+	if err := nodestate.SetAgentClients("codex"); err != nil {
+		t.Fatal(err)
+	}
+	installTestSupervisor(t, dir, true)
+	run := machineServices.command
+	var once sync.Once
+	machineServices.command = func(ctx context.Context, command string, args ...string) ([]byte, error) {
+		once.Do(func() {
+			if err := clients.Run(ctx, []string{"disconnect", "codex"}, io.Discard); err != nil {
+				t.Error(err)
+			}
+		})
+		return run(ctx, command, args...)
+	}
+	var out bytes.Buffer
+	if err := RunUp(t.Context(), []string{"-y", "-foreground", "-data-dir", dir}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != clients.None {
+		t.Errorf("saved %q, %v\n%s", s.AgentClients, err, &out)
+	}
+	if got := clientstest.Calls(t, calls); strings.Contains(got, "plugin add") {
+		t.Errorf("up connected codex again:\n%s\n%s", got, &out)
 	}
 }
