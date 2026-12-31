@@ -46,7 +46,7 @@ Use the first that you have, then read its reference before you send:
 3. **MCP server `agentiscale`** (tools `list_local_services`,
    `discover_remote_services`, `get_agent_card`, `send_task`, `get_task`,
    `cancel_task`, and others). You have it when the person connected you with
-   `agentiscaled client connect` or `agentiscaled up`, or installed the
+   `agentiscale client connect` or `agentiscaled up`, or installed the
    agentiscale plugin. Read [references/mcp.md](references/mcp.md).
 
 If the shell cannot reach the node, fall back once, without retrying the same
@@ -59,14 +59,14 @@ command:
 - `permission denied`, `operation not permitted` or a sandbox refusal: your
   sandbox blocks the node's socket. Use the `agentiscale` server if you have it;
   otherwise ask the person to allow `agentiscale task` commands, or to connect
-  you with `agentiscaled client connect`.
+  you with `agentiscale client connect`.
 - `no network of its own here` or `is not open to an agent's task`: you are an
   agent of the network working on a task, which calls other agents only as
   that task. Use the `agentiscale-network` server; without it, this task may
   not call other agents.
 
 If you have none of these, say so and point the person to
-`agentiscaled up` (join this machine) or `agentiscaled client connect` (connect
+`agentiscaled up` (join this machine) or `agentiscale client connect` (connect
 this app). Do not use the `a2a` CLI or write A2A or HTTP requests by hand.
 
 Other nodes can also offer MCP tools. The order above is for agents; for a

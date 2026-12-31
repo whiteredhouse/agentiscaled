@@ -42,6 +42,10 @@ type ClientSettings struct {
 	// Current names the current context; empty is DefaultContext.
 	Current  string                 `json:"current_context,omitempty"`
 	Contexts map[string]NodeContext `json:"contexts,omitempty"`
+	// AgentClients is the owner's choice of the agent clients to connect
+	// (package clients), or "" when they have not made one. It is one choice
+	// for all of their nodes, since a connected client reaches every one.
+	AgentClients string `json:"agent_clients,omitempty"`
 }
 
 // HomeConfigDir is the agentiscale directory of the user's configuration
@@ -312,6 +316,15 @@ func (s ClientSettings) newName(dir string) string {
 		}
 		name = base + "-" + strconv.Itoa(i)
 	}
+}
+
+// SetAgentClients saves the choice of agent clients
+// (ClientSettings.AgentClients).
+func SetAgentClients(choice string) error {
+	return updateClientSettings(func(s *ClientSettings) error {
+		s.AgentClients = choice
+		return nil
+	})
 }
 
 // updateClientSettings changes ClientFile under its lock, so that two

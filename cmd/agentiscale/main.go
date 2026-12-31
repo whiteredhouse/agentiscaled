@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/clients"
 )
 
 const usage = `agentiscale calls the agents of your agentiscale network through the node on
@@ -29,6 +30,9 @@ Commands:
                              nodes offer
   task     send a task to an agent, wait for it to finish, or cancel it
            (send, wait, cancel)
+  client   connect agent clients such as Claude Code, Claude Desktop and
+           Codex CLI to agentiscale, or disconnect them (list, connect,
+           disconnect)
   mcp      serve your nodes' MCP tools on stdio for agent clients
   skill    print or install the skill for finding and calling agents
   context  show or switch the node that agentiscale reaches
@@ -64,6 +68,9 @@ func main() {
 	case "mcp":
 		// Standard output carries MCP messages; errors go to standard error.
 		err = caller.RunMCP(ctx, args)
+	case "client":
+		clients.Release = version
+		err = clients.Run(ctx, args, os.Stdout)
 	case "task":
 		err = runTasks(ctx, args, os.Stdin, os.Stdout, os.Stderr)
 	case "skill":

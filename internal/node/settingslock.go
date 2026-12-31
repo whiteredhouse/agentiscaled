@@ -9,10 +9,12 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
 // The commands that change a node's settings (up, agent add, set, rename
-// and remove, client connect and disconnect, reset) each read them, may
+// and remove, reset) each read them, may
 // stop to ask or sign in, and write them back, and some restart the node.
 // Two at once would each write what they read, losing the other's change,
 // or act on checks the other made stale. So each holds the node's
@@ -30,9 +32,6 @@ var (
 	settingsLockEvery = 100 * time.Millisecond
 )
 
-// errSettingsLocked is what tryLockFile says when another holds the lock.
-var errSettingsLocked = errors.New("locked")
-
 // lockSettings takes the settings lock of the node in dataDir, waiting for
 // a command that holds it, and says so on out once. unlock gives it back.
 // With create, as for `up`, which sets a node up, a data directory that
@@ -47,61 +46,21 @@ func lockSettings(ctx context.Context, dataDir string, out io.Writer, create boo
 	} else if _, err := os.Stat(dataDir); errors.Is(err, os.ErrNotExist) {
 		return func() {}, nil
 	}
-	path := filepath.Join(dataDir, settingsLockFile)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("open the settings lock: %w", err)
-	}
-	deadline := time.Now().Add(settingsLockWait)
-	said := false
-	for {
-		err := tryLockFile(f)
-		if err == nil {
-			return func() {
-				unlockFile(f)
-				f.Close()
-			}, nil
-		}
-		if !errors.Is(err, errSettingsLocked) {
-			f.Close()
-			return nil, fmt.Errorf("lock %s: %w", path, err)
-		}
-		if !said && out != nil {
+	unlock, err = nodestate.WaitLock(ctx, filepath.Join(dataDir, settingsLockFile), settingsLockWait, settingsLockEvery, func() {
+		if out != nil {
 			fmt.Fprintln(out, "Waiting for another agentiscaled command that is changing this node's settings to finish…")
-			said = true
 		}
-		if time.Now().After(deadline) {
-			f.Close()
-			return nil, fmt.Errorf("another agentiscaled command has been changing this node's settings for %s; run this one again once it has finished", settingsLockWait)
-		}
-		select {
-		case <-ctx.Done():
-			f.Close()
-			return nil, ctx.Err()
-		case <-time.After(settingsLockEvery):
-		}
+	})
+	if errors.Is(err, nodestate.ErrLockHeld) {
+		return nil, fmt.Errorf("another agentiscaled command has been changing this node's settings for %s; run this one again once it has finished", settingsLockWait)
 	}
+	return unlock, err
 }
 
 // tryLockSettings takes the settings lock of the node in dataDir if no
 // command holds it, without waiting; ok is false when one does.
 func tryLockSettings(dataDir string) (unlock func(), ok bool, err error) {
-	path := filepath.Join(dataDir, settingsLockFile)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, false, fmt.Errorf("open the settings lock: %w", err)
-	}
-	if err := tryLockFile(f); err != nil {
-		f.Close()
-		if errors.Is(err, errSettingsLocked) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("lock %s: %w", path, err)
-	}
-	return func() {
-		unlockFile(f)
-		f.Close()
-	}, true, nil
+	return nodestate.TryLock(filepath.Join(dataDir, settingsLockFile))
 }
 
 // once gives back unlock that gives the lock back the first time it is

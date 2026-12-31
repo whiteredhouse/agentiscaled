@@ -1,4 +1,4 @@
-package node
+package clients
 
 import (
 	"context"
@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"github.com/whiteredhouse/agentiscaled/skills"
 )
 
 // codexPluginTimeout bounds a codex command that may clone a repository.
@@ -28,7 +27,7 @@ const codexPluginTimeout = 2 * time.Minute
 
 // isAgentiscalePlugin tells whether id is the agentiscale plugin's, from
 // whichever marketplace.
-func isAgentiscalePlugin(id string) bool { return strings.HasPrefix(id, skills.AgentiscaleName+"@") }
+func isAgentiscalePlugin(id string) bool { return strings.HasPrefix(id, serverName+"@") }
 
 // codexPluginOf is the id, PLUGIN@MARKETPLACE, of the plugin whose copy is
 // in root, .../plugins/cache/MARKETPLACE/PLUGIN/VERSION, or "" when root is
@@ -98,51 +97,47 @@ func (c *codexClient) withPlugins(have map[string]mcpEntry) error {
 	}
 	for n, e := range have {
 		root, ok := e.Env["PLUGIN_ROOT"]
-		if !ok || !strings.HasPrefix(filepath.Base(e.Command), clientCommand) {
+		if !ok || !strings.HasPrefix(filepath.Base(e.Command), Command) {
 			continue
 		}
 		if e.Plugin = codexPluginOf(root); e.Plugin == "" {
 			return fmt.Errorf("a plugin brings its server %q, and its directory, %s, does not say which", n, root)
 		}
-		// The plugin's command is its release's to change (oldClientEntry).
-		e.Command = clientCommand
+		// The plugin's command is its release's to change (startsNode).
+		e.Command = Command
 		have[n] = e
 	}
 	// Codex starts one server of a name: config.toml's, even turned off
 	// there, before a plugin's, and one plugin's before another's.
-	started, taken := have[skills.AgentiscaleName]
+	started, taken := have[serverName]
 	for id, on := range plugins {
 		if id != started.Plugin {
-			have[id] = mcpEntry{Command: clientCommand, Args: []string{"mcp"}, Plugin: id, Disabled: !on, Idle: on || taken}
+			have[id] = mcpEntry{Command: Command, Args: []string{"mcp"}, Plugin: id, Disabled: !on, Idle: on || taken}
 		}
 	}
 	return nil
 }
 
-// takesPlugin tells whether connecting the server name with e may install
-// the agentiscale plugin: its server is named agentiscale and reaches the
-// current node.
-func takesPlugin(name string, e mcpEntry) bool {
-	return name == skills.AgentiscaleName && follows(e)
+// CodexHasPlugin tells whether Codex starts the agentiscale plugin
+// (codexClient.hasPlugin).
+func CodexHasPlugin(ctx context.Context) bool {
+	c := newCodexClient()
+	return c.installed() && c.hasPlugin(ctx)
 }
 
-// bringsPlugin tells whether connecting the node in dataDir is about to
-// install the agentiscale plugin, with the skill: it adds an entry for the
-// node (entryToKeep), the node is current, and agentiscale is on PATH.
-func (c *codexClient) bringsPlugin(ctx context.Context, dataDir string) bool {
-	if !c.installed() {
-		return false
-	}
-	name, e := clientEntryName(dataDir), mcpEntryFor(clientCommand, dataDir)
-	if !takesPlugin(name, e) || clientOnPath(e) != nil {
+// bringsPlugin tells whether connecting Codex is about to install the
+// agentiscale plugin, with the skill: Codex has no server of agentiscale's or
+// of its name yet, and agentiscale is on PATH.
+func (c *codexClient) bringsPlugin(ctx context.Context) bool {
+	if !c.installed() || onPath(newEntry(Command)) != nil {
 		return false
 	}
 	have, err := c.entries(ctx)
 	if err != nil {
 		return false
 	}
-	_, taken := have[name]
-	return !taken && entryToKeep(have, e, dataDir) == ""
+	_, taken := have[serverName]
+	return !taken && connected(have) == "" && limited(have, false) == ""
 }
 
 // installPlugin installs the agentiscale plugin from the whiteredhouse
@@ -150,7 +145,7 @@ func (c *codexClient) bringsPlugin(ctx context.Context, dataDir string) bool {
 // has keeps Codex's copy of it, which can be from before the plugin, or from
 // before Codex could read its entry, so it is upgraded too.
 func (c *codexClient) installPlugin(ctx context.Context, e mcpEntry) error {
-	if err := clientOnPath(e); err != nil {
+	if err := onPath(e); err != nil {
 		return err
 	}
 	if _, err := runCodex(ctx, c.command, codexPluginTimeout, "plugin", "marketplace", "add", pluginMarketplaceRepo); err != nil {
@@ -169,7 +164,7 @@ func (c *codexClient) installPlugin(ctx context.Context, e mcpEntry) error {
 	if err != nil {
 		return err
 	}
-	if e := have[skills.AgentiscaleName]; e.Plugin != agentiscalePluginID || e.Disabled {
+	if e := have[serverName]; e.Plugin != agentiscalePluginID || e.Disabled {
 		return errors.New("Codex does not start its server after the install")
 	}
 	return nil
@@ -203,7 +198,7 @@ func (c *codexClient) pluginRelease(ctx context.Context) string {
 	return ""
 }
 
-// refresh brings the plugin with the id plugin up to this agentiscaled's
+// refresh brings the plugin with the id plugin up to this agentiscale's
 // release when whiteredhouse's marketplace, as Codex last read it, has an
 // older one, and says what it did, or "" when there was nothing to do.
 // Upgrading the marketplace upgrades the plugins installed from it. Another
@@ -213,7 +208,7 @@ func (c *codexClient) refresh(ctx context.Context, plugin string) string {
 		return ""
 	}
 	before := c.pluginRelease(ctx)
-	if !olderVersion(before, ReleaseVersion) {
+	if !olderVersion(before, Release) {
 		return ""
 	}
 	later := fmt.Sprintf("Run 'codex plugin marketplace upgrade %s' later.", pluginMarketplace)
@@ -222,15 +217,15 @@ func (c *codexClient) refresh(ctx context.Context, plugin string) string {
 		return ""
 	}
 	if err != nil {
-		return fmt.Sprintf("the agentiscale plugin is at %s, older than this agentiscaled (%s), and did not update: %s. %s", before, ReleaseVersion, firstLine(err), later)
+		return fmt.Sprintf("the agentiscale plugin is at %s, older than this agentiscale (%s), and did not update: %s. %s", before, Release, firstLine(err), later)
 	}
 	now := c.pluginRelease(ctx)
 	switch {
 	case now == "":
 		return "updated the agentiscale plugin, but codex plugin list no longer shows it. Check it with 'codex plugin list'."
-	case olderVersion(now, ReleaseVersion):
+	case olderVersion(now, Release):
 		// The marketplace may not have this release yet.
-		return fmt.Sprintf("the agentiscale plugin is at %s, older than this agentiscaled (%s); %s does not offer a newer one yet. %s", now, ReleaseVersion, pluginMarketplace, later)
+		return fmt.Sprintf("the agentiscale plugin is at %s, older than this agentiscale (%s); %s does not offer a newer one yet. %s", now, Release, pluginMarketplace, later)
 	}
 	return fmt.Sprintf("updated the agentiscale plugin to %s; new Codex sessions load it.", now)
 }

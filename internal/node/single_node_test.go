@@ -30,7 +30,7 @@ func TestUpPreservesHostedAgent(t *testing.T) {
 	write(t, filepath.Join(agentProfileDir(dir, "helper"), "auth.json"), "{}")
 	want := settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "debug", Agents: []agentConfig{{Runtime: "codex", Dir: t.TempDir(), Command: command, Name: "helper", UID: "a1", Description: "Helps", OwnConfig: true, Isolation: isolationNone, IgnoreDirSkills: true, Env: []string{"CODEX_HOME=/saved/config"}}}, PeerID: pid, NetworkID: "saved-network", MeshURL: mesh.srv.URL}
 	writeSettings(t, dir, want)
-	want.Clients, want.Foreground = "none", true // the choices this up is given
+	want.Foreground = true // the choice this up is given
 	var out bytes.Buffer
 	for i := 0; i < 2; i++ {
 		if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, &out); err != nil {
@@ -61,18 +61,6 @@ func TestUpPreservesHostedAgent(t *testing.T) {
 	got.Path, got.Agents[0].UID = "", ""
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("up changed settings:\ngot %+v\nwant %+v", got, want)
-	}
-}
-
-func TestDefaultClientsIncludeHostedNode(t *testing.T) {
-	t.Parallel()
-	if len(selectClients(clientsAuto)) == 0 {
-		t.Fatal("hosting an agent must not disable default local clients")
-	}
-	w, _ := testWizard("\n\n")
-	got, err := w.chooseClients([]string{"claude-desktop", "codex"})
-	if err != nil || got != "claude-desktop,codex" {
-		t.Fatalf("clients = %q, %v", got, err)
 	}
 }
 
@@ -182,30 +170,26 @@ func TestUpPreservesDefaultOwnerConfig(t *testing.T) {
 // `down` or `reset`, neither connects clients the owner left out nor
 // installs a login service for a foreground node. No client is connected
 // here, so the test never touches a real client configuration.
-func TestUpKeepsClientsAndForeground(t *testing.T) {
+func TestUpKeepsForeground(t *testing.T) {
 	dir := withDefaultDataDir(t)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	mesh := newStandInMesh(t, "fine")
 	pid := seedNode(t, dir, mesh.srv.URL, mesh.key)
-	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Clients: "codex", PeerID: pid, MeshURL: mesh.srv.URL})
+	writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", PeerID: pid, MeshURL: mesh.srv.URL})
 	if err := RunUp(context.Background(), []string{"-y", "-foreground", "-clients", "none"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := loadSettings(dir); got.Clients != "none" || !got.Foreground {
-		t.Fatalf("flags did not replace the saved choices: clients %q, foreground %t", got.Clients, got.Foreground)
+	if got, _ := loadSettings(dir); !got.Foreground {
+		t.Fatal("the flag did not replace the saved choice")
 	}
 	var out bytes.Buffer
 	if err := RunUp(context.Background(), []string{"-y"}, &out); err != nil {
 		t.Fatalf("plain up: %v\n%s", err, &out)
 	}
-	got, err := loadSettings(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Clients != "none" || !got.Foreground {
-		t.Fatalf("plain up dropped the saved choices: clients %q, foreground %t", got.Clients, got.Foreground)
+	if got, err := loadSettings(dir); err != nil || !got.Foreground {
+		t.Fatalf("plain up dropped the saved choice: %+v, %v", got, err)
 	}
 	if !strings.Contains(out.String(), "Run the node with:") || strings.Contains(out.String(), "background service") {
 		t.Fatalf("plain up left the foreground:\n%s", &out)

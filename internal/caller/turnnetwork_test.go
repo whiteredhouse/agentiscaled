@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
@@ -98,5 +101,75 @@ func TestAgentRunWithoutNetwork(t *testing.T) {
 	}
 	if err := RunTaskSend(context.Background(), []string{"-data-dir", t.TempDir(), "helper", "hi"}, nil, io.Discard, io.Discard); err == nil || !strings.Contains(err.Error(), "no network of its own") {
 		t.Errorf("task send in a marked run without the network: %v", err)
+	}
+}
+
+// A node from before every agent's row had a peer ID, which still runs after
+// an upgrade until it restarts, lists its own agents without one. They are
+// still this node's: preferred, shown as local, and named in a task's
+// reference that task wait and task cancel take.
+func TestTurnOfANodeWithoutPeerIDsOnItsAgents(t *testing.T) {
+	const list = `{"peer_id":"` + peerOne + `","agents":[{"service":"helper","runtime":"codex"},{"service":"helper","peer_id":"` + farOne + `"},{"service":"far","peer_id":"` + farOne + `"}]}`
+	const id = "3f2b6c1e-9d4a-4c1b-8f0e-2a7d5b9c1e33"
+	server := mcp.NewServer(&mcp.Implementation{Name: "agentiscale-network", Version: "0.1.0"}, nil)
+	var calls []string
+	for name, answer := range map[string]string{
+		"list_agents": list,
+		"send_task":   `{"task_id":"` + id + `","state":"submitted"}`,
+		"get_task":    `{"task_id":"` + id + `","state":"completed","terminal":"completed","result":"done"}`,
+		"cancel_task": `{"task_id":"` + id + `","state":"cancelled","terminal":"cancelled"}`,
+	} {
+		server.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var target Target
+			if err := json.Unmarshal(req.Params.Arguments, &target); err != nil {
+				return nil, err
+			}
+			if name != "list_agents" {
+				calls = append(calls, name+" "+target.PeerID+"/"+target.Service.String())
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: answer}}, StructuredContent: json.RawMessage(answer)}, nil
+		})
+	}
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	node := httptest.NewServer(mux)
+	defer node.Close()
+	t.Setenv(NetworkURLEnv, node.URL+"/mcp")
+	t.Setenv(NetworkTokenEnv, "turn-token")
+	dir := t.TempDir()
+
+	var out strings.Builder
+	if err := RunNetwork(t.Context(), []string{"agent", "list", "-data-dir", dir, "-json"}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	var got AgentList
+	if err := json.Unmarshal([]byte(out.String()), &got); err != nil || len(got.Agents) != 3 || got.Agents[0].PeerID != peerOne || got.Agents[1].PeerID != farOne {
+		t.Errorf("network agent list -json: %s", out.String())
+	}
+	out.Reset()
+	if err := RunNetwork(t.Context(), []string{"agent", "list", "-data-dir", dir}, nil, &out, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(out.String(), "\n"); len(lines) < 2 || strings.Join(strings.Fields(lines[1])[:2], " ") != "helper local" {
+		t.Errorf("network agent list:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := RunTaskSend(t.Context(), []string{"-data-dir", dir, "-no-wait", "helper", "hi"}, nil, &out, io.Discard); err != nil {
+		t.Fatalf("task send: %v", err)
+	}
+	ref := strings.TrimSpace(out.String())
+	if ref != peerOne+"/helper/"+id {
+		t.Errorf("task send printed the reference %q", ref)
+	}
+	if err := RunTaskWait(t.Context(), []string{"-data-dir", dir, ref}, io.Discard, io.Discard); err != nil {
+		t.Errorf("task wait: %v", err)
+	}
+	if err := RunTaskCancel(t.Context(), []string{"-data-dir", dir, ref}, io.Discard, io.Discard); err != nil {
+		t.Errorf("task cancel: %v", err)
+	}
+	const here = " " + peerOne + "/helper"
+	if want := "send_task" + here + ", get_task" + here + ", cancel_task" + here; strings.Join(calls, ", ") != want {
+		t.Errorf("calls %q, want %s", calls, want)
 	}
 }

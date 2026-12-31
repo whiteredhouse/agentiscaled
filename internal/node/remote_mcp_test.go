@@ -59,7 +59,7 @@ func TestRemoteMCPToolThroughStdio(t *testing.T) {
 		if _, err := enrollOnly(ctx, c); err != nil {
 			t.Fatalf("enroll %s: %v", name, err)
 		}
-		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, ConfigFile: configFile, MeshURL: mesh.PublicURL()})
+		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Foreground: true, ConfigFile: configFile, MeshURL: mesh.PublicURL()})
 		startNode(t, dir).waitLog(t, "agentiscaled running", 30*time.Second)
 		return dir
 	}

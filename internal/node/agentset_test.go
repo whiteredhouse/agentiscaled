@@ -39,7 +39,7 @@ func agentSetNode(t *testing.T) (dataDir, command string) {
 		t.Fatal(err)
 	}
 	pid := seedNode(t, def, mesh.srv.URL, mesh.key)
-	writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Clients: "none", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
+	writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
 	return def, command
 }
 

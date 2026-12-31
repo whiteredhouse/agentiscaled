@@ -21,6 +21,7 @@ import (
 	"syscall"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/clients"
 	"github.com/whiteredhouse/agentiscaled/internal/node"
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 )
@@ -32,7 +33,6 @@ const usage = `agentiscaled is the agentiscale node.
   status   show the node's service, network and mesh connection
   agent    offer and manage local agents (add, remove, list, drain, undrain)
   runtime  list runtimes and check an agent's runtime support
-  client   connect or disconnect agent clients such as Claude Desktop and Codex CLI
   run      run the node in the foreground with its saved settings
   reset    drop the node's identity and keep its settings
   version  print the version
@@ -44,20 +44,21 @@ The commands act on the current node, which 'up' sets and 'agentiscale
 context use' switches, unless -data-dir, -context, AGENTISCALE_DATA_DIR or
 AGENTISCALE_CONTEXT names another.
 
-Find and call the agents of your network, serve them to agent clients, and
-install the skill with agentiscale (see agentiscale help).
+Find and call the agents of your network, connect agent clients such as Claude
+Code and Codex CLI to it, and install the skill with agentiscale (see
+agentiscale help).
 `
 
 // clientCommands are the commands that agentiscale has, and agentiscaled
 // does not.
-var clientCommands = map[string]bool{"network": true, "task": true, "mcp": true, "skill": true, "context": true}
+var clientCommands = map[string]bool{"network": true, "task": true, "mcp": true, "client": true, "skill": true, "context": true}
 
 func main() {
 	// A run's sandbox starts as this binary re-executed (internal/sandbox).
 	sandbox.Main()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	node.ReleaseVersion = version
+	node.ReleaseVersion, clients.Release = version, version
 	if caller.InTurn() {
 		// A hosted agent's turn may call the network through the turn
 		// (agentiscale), and nothing that acts as the node's owner.
@@ -71,8 +72,6 @@ func main() {
 		switch cmd, args := os.Args[1], os.Args[2:]; cmd {
 		case "up":
 			err = node.RunUp(ctx, args, os.Stdout)
-		case "client":
-			err = node.RunClients(ctx, args, os.Stdout)
 		case "agent":
 			err = node.RunAgent(ctx, args, os.Stdout)
 		case "runtime":

@@ -14,7 +14,7 @@ type serviceChange struct {
 	dataDir string
 	out     io.Writer
 	svc     service // nil where there is none
-	exe     string  // what the service runs (stableExecutable)
+	exe     string  // what the service runs (cli.StableExecutable)
 	// running says that the service ran before the change, and runs again if
 	// it is taken back.
 	running bool
