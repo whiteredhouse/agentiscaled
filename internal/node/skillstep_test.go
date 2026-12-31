@@ -706,3 +706,83 @@ func TestUpFollowsAChoiceChangedWhileItRan(t *testing.T) {
 		})
 	}
 }
+
+// A command that changes the clients while up connects them waits until up has
+// done its skill step too, which would take a plugin removed meanwhile for one
+// that did not install.
+func TestUpKeepsOthersFromTheClientsUntilItsSkillStepIsDone(t *testing.T) {
+	dir, _ := seededUpSettings(t)
+	_, codexDir := withSkillHome(t, "agentiscale")
+	clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "have '"+clientstest.CodexPluginOn+"'", "")
+	if err := nodestate.SetAgentClients("codex"); err != nil {
+		t.Fatal(err)
+	}
+	// A copy that up keeps current, so that its skill step says something.
+	if _, err := caller.InstallSkillDir(codexDir); err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(filepath.Dir(nodestate.ClientFilePath()), "agent-clients.lock")
+	disconnected, waits := make(chan error, 1), make(chan struct{})
+	var out bytes.Buffer
+	tookSkillStep := false
+	err := RunUp(t.Context(), []string{"-y", "-foreground", "-data-dir", dir}, writerFunc(func(b []byte) (int, error) {
+		s := string(b)
+		out.WriteString(s)
+		if strings.Contains(s, "installed the agentiscale plugin") {
+			go func() {
+				var once sync.Once
+				disconnected <- clients.Run(t.Context(), []string{"disconnect", "codex"}, writerFunc(func(b []byte) (int, error) {
+					once.Do(func() { close(waits) })
+					return len(b), nil
+				}))
+			}()
+			<-waits
+		}
+		if strings.Contains(s, "The agentiscale skill:") {
+			tookSkillStep = true
+			unlock, ok, err := nodestate.TryLock(lock)
+			if ok {
+				unlock()
+			}
+			if ok || err != nil || len(disconnected) > 0 {
+				t.Errorf("another command can change the clients during the skill step: %t, %v", ok, err)
+			}
+		}
+		return len(b), nil
+	}))
+	if err != nil || !tookSkillStep {
+		t.Fatalf("skill step %t, %v\n%s", tookSkillStep, err, &out)
+	}
+	if err := <-disconnected; err != nil {
+		t.Fatal(err)
+	}
+	if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != clients.None {
+		t.Errorf("saved %q, %v", s.AgentClients, err)
+	}
+}
+
+// A server for one node that a plugin of the owner's brings, turned off, keeps
+// up from connecting the app to every node. The owner can still ask for that.
+func TestUpLeavesAPluginsTurnedOffServer(t *testing.T) {
+	dir, _ := seededUpSettings(t)
+	withSkillHome(t, "agentiscale")
+	calls := clientstest.Codex(t, `[{"name":"reviewer","enabled":false,"transport":{"type":"stdio","command":"agentiscale","args":["mcp","-data-dir","/srv/b"],"env":{"PLUGIN_ROOT":"/x/plugins/cache/mine/custom/1.0.0"}}}]`,
+		clientstest.CodexNoPlugin, "have '"+clientstest.CodexPluginOn+"'", "")
+	if err := nodestate.SetAgentClients("codex"); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := RunUp(t.Context(), []string{"-y", "-foreground", "-data-dir", dir}, &out); err != nil {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+	if got := clientstest.Calls(t, calls); got != "" || !strings.Contains(out.String(), "and is turned off; left it as it is. To connect it to all your nodes, run 'agentiscale client connect codex'.") {
+		t.Errorf("up ran codex %q:\n%s", got, &out)
+	}
+	out.Reset()
+	if err := clients.Run(t.Context(), []string{"connect", "codex"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if got := clientstest.Calls(t, calls); !strings.Contains(got, "plugin add agentiscale@whiteredhouse") {
+		t.Errorf("client connect codex ran codex %q:\n%s", got, &out)
+	}
+}

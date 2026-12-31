@@ -64,7 +64,8 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if len(named) > 0 {
+		byName := len(named) > 0
+		if byName {
 			choice = Add(choice, strings.Join(named, ","))
 		} else {
 			choice = Auto
@@ -78,7 +79,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		if cli.IsTerminal(os.Stdin) && cli.IsTerminal(os.Stdout) {
 			in = bufio.NewReader(os.Stdin)
 		}
-		Connect(ctx, out, in, strings.Join(named, ","), exe)
+		Connect(ctx, out, in, strings.Join(named, ","), exe, byName)
 	} else {
 		if len(named) == 0 {
 			named = systemClients()

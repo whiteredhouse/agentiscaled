@@ -56,22 +56,24 @@ func TestServesAll(t *testing.T) {
 	}
 }
 
-// A server for one node that its owner turned off keeps the client as it is,
-// but not one that a plugin brings, which disconnect cannot remove and says to
-// turn off instead: connecting has to work then.
+// A server for one node that its owner turned off keeps the client as it is.
+// One that a plugin brings does not when they name the client to connect:
+// disconnect cannot remove it and says to turn it off instead.
 func TestLimitedByATurnedOffServer(t *testing.T) {
 	t.Parallel()
-	one := mcpEntry{Command: Command, Args: []string{"mcp", "-data-dir", "/srv/b"}, Disabled: true}
-	if got := limited(map[string]mcpEntry{"b": one}); got != "b" {
-		t.Errorf("the owner's server: %q", got)
-	}
-	one.Plugin = "custom@mine"
-	if got := limited(map[string]mcpEntry{"b": one}); got != "" {
-		t.Errorf("a plugin's server: %q", got)
-	}
-	one.Disabled = false
-	if got := limited(map[string]mcpEntry{"b": one}); got != "b" {
-		t.Errorf("a plugin's server that is turned on: %q", got)
+	for _, tc := range []struct {
+		plugin    string
+		on, named bool
+		want      string
+	}{
+		{"", false, false, "b"}, {"", false, true, "b"},
+		{"custom@mine", false, false, "b"}, {"custom@mine", false, true, ""},
+		{"custom@mine", true, false, "b"}, {"custom@mine", true, true, "b"},
+	} {
+		e := mcpEntry{Command: Command, Args: []string{"mcp", "-data-dir", "/srv/b"}, Plugin: tc.plugin, Disabled: !tc.on}
+		if got := limited(map[string]mcpEntry{"b": e}, tc.named); got != tc.want {
+			t.Errorf("%+v: %q", tc, got)
+		}
 	}
 }
 
@@ -126,7 +128,7 @@ func testClaudeDesktop(t *testing.T) *claudeDesktop {
 func connectOne(t *testing.T, c client) string {
 	t.Helper()
 	var out bytes.Buffer
-	connect(t.Context(), &out, nil, []client{c}, "/opt/homebrew/bin/agentiscale")
+	connect(t.Context(), &out, nil, []client{c}, "/opt/homebrew/bin/agentiscale", true)
 	return out.String()
 }
 

@@ -265,15 +265,15 @@ func Title(name string) string { return newClient(name).name() }
 // Connect connects the clients in a checked choice with exe, the agentiscale
 // they start, and prints what it did. in is the owner's answers, or nil when
 // nobody may be asked.
-func Connect(ctx context.Context, out io.Writer, in *bufio.Reader, choice, exe string) {
-	connect(ctx, out, in, selected(choice), exe)
+func Connect(ctx context.Context, out io.Writer, in *bufio.Reader, choice, exe string, named bool) {
+	connect(ctx, out, in, selected(choice), exe, named)
 }
 
 // connect adds agentiscale to each client that does not have it. It never
 // changes an entry that is there, or adds one beside a server that reaches
 // fewer nodes: then, and when the name is taken or the configuration cannot be
 // read, it says so and leaves the step to the owner.
-func connect(ctx context.Context, out io.Writer, in *bufio.Reader, list []client, exe string) {
+func connect(ctx context.Context, out io.Writer, in *bufio.Reader, list []client, exe string, named bool) {
 	fmt.Fprintln(out, "\nAgent clients:")
 	e := newEntry(exe)
 	var refreshes []func()
@@ -309,7 +309,7 @@ func connect(ctx context.Context, out io.Writer, in *bufio.Reader, list []client
 			}
 		}
 		found := connected(have)
-		one := limited(have)
+		one := limited(have, named)
 		_, taken := have[serverName]
 		switch {
 		case found != "" && have[found].Disabled:
@@ -328,7 +328,11 @@ func connect(ctx context.Context, out io.Writer, in *bufio.Reader, list []client
 			// The owner may want the client on that node only, or, with it
 			// turned off, on none, and adding a server for all of them would
 			// give it the others too.
-			say("%s; left it as it is. To connect it to all your nodes, run 'agentiscale client disconnect %s', then 'agentiscale client connect %s'.", limit(one, have[one]), c.id(), c.id())
+			steps := fmt.Sprintf("'agentiscale client connect %s'", c.id())
+			if e := have[one]; !e.Disabled || e.Plugin == "" {
+				steps = fmt.Sprintf("'agentiscale client disconnect %s', then %s", c.id(), steps)
+			}
+			say("%s; left it as it is. To connect it to all your nodes, run %s.", limit(one, have[one]), steps)
 			continue
 		case taken:
 			say("has another server named %q; left it as it is. Rename or remove that one, then run 'agentiscale client connect %s'.", serverName, c.id())
@@ -376,16 +380,17 @@ func connected(have map[string]mcpEntry) string {
 // limited is the name of the first of agentiscale's servers in have that does
 // not serve all of the owner's nodes, those turned on before those turned off,
 // or "": one that the owner set up for one node, or a release that connected
-// each node by itself. A server turned off that a plugin of the owner's brings
-// does not count: turning it off is how disconnect says to take it away.
-func limited(have map[string]mcpEntry) string {
+// each node by itself. For a client that the owner named to connect it, a
+// server turned off that a plugin of theirs brings does not count: turning it
+// off is how disconnect says to take it away, as it cannot remove it.
+func limited(have map[string]mcpEntry, named bool) string {
 	off := ""
 	for _, n := range slices.Sorted(maps.Keys(have)) {
 		switch e := have[n]; {
 		case e.Idle || !ours(e) || servesAll(e):
 		case !e.Disabled:
 			return n
-		case off == "" && e.Plugin == "":
+		case off == "" && !(named && e.Plugin != ""):
 			off = n
 		}
 	}
@@ -555,7 +560,7 @@ func state(ctx context.Context, c client) string {
 	case found != "":
 		return withCaveat(c, have[found], "connected as "+entryLabel(found, have[found]))
 	}
-	if one := limited(have); one != "" {
+	if one := limited(have, false); one != "" {
 		return "not connected to all your nodes: " + limit(one, have[one])
 	}
 	return "not connected"

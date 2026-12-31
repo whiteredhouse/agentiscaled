@@ -151,7 +151,9 @@ Releases up to v0.35.0 gave an app a server for each node, such as
 `connect` and `up` name it so that you can remove it. When it has only a server for
 one node, turned on or off, they leave it, since you may want that app on that
 network only, or on none, and `client list` says so. To give the app all your networks, run
-`agentiscale client disconnect <app>`, then `agentiscale client connect <app>`. Do the
+`agentiscale client disconnect <app>`, then `agentiscale client connect <app>`. A server
+for one node that a plugin of yours brings stays when you disconnect: turn it off as
+`disconnect` says, and `agentiscale client connect <app>` then connects the app. Do the
 same for a server that still starts `agentiscaled mcp`, from before v0.34.0.
 
 ## Claude Code

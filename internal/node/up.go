@@ -846,25 +846,13 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	return nil
 }
 
-// connectClients adds choice to the owner's choice of agent clients, and
-// connects them with the agentiscale next to this agentiscaled, or prints how
-// to. A choice not made in this run (chose) gives way to the owner's as it is
-// now: another command may have changed it since this one started. It answers
-// which runtimes it tried to give the agentiscale plugin, with its skill.
-func connectClients(ctx context.Context, out io.Writer, ask *wizard, chose bool, choice, dataDir string) (brings map[string]bool) {
-	saved, done, err := clients.Begin(ctx, out, dataDir)
-	if err == nil {
-		defer done()
-		if !chose {
-			choice = cmp.Or(saved, choice)
-		}
-		err = nodestate.SetAgentClients(clients.Add(saved, choice))
-	}
-	if ctx.Err() != nil {
-		return nil
-	} else if err != nil {
-		fmt.Fprintf(out, "\nLeft every agent client as it is: %v.\n", err)
-		return nil
+// connectClients adds choice to saved, the owner's choice of agent clients,
+// and connects them with the agentiscale next to this agentiscaled, or prints
+// how to. It answers which runtimes it tried to give the agentiscale plugin,
+// with its skill.
+func connectClients(ctx context.Context, out io.Writer, ask *wizard, saved, choice string) (brings map[string]bool, err error) {
+	if err := nodestate.SetAgentClients(clients.Add(saved, choice)); err != nil {
+		return nil, err
 	}
 	exe, err := clientExecutable()
 	switch {
@@ -878,18 +866,31 @@ func connectClients(ctx context.Context, out io.Writer, ask *wizard, chose bool,
 			in = ask.in
 		}
 		brings = clients.BringsPlugin(ctx, choice)
-		clients.Connect(ctx, out, in, choice, exe)
+		clients.Connect(ctx, out, in, choice, exe, false)
 	}
-	return brings
+	return brings, nil
 }
 
 // nextSteps connects the agent clients (connectClients), takes the skill step,
-// if any, and says what the owner can do next. It answers ctx's error when it
-// was stopped, as with Ctrl-C, while waiting for the owner.
+// if any, and says what the owner can do next. A choice of clients not made in
+// this run (chose) gives way to the owner's as it is now: another command may
+// have changed it since this one started. None changes the clients until the
+// skill step is done, which goes by the plugins they have. It answers ctx's
+// error when it was stopped, as with Ctrl-C, while waiting for the owner.
 func nextSteps(ctx context.Context, out io.Writer, ask *wizard, chose bool, choice string, c config, skill *skillStep) error {
-	brings := connectClients(ctx, out, ask, chose, choice, c.dataDir)
-	if err := ctx.Err(); err != nil {
-		return err
+	var brings map[string]bool
+	saved, done, err := clients.Begin(ctx, out, c.dataDir)
+	if err == nil {
+		defer done()
+		if !chose {
+			choice = cmp.Or(saved, choice)
+		}
+		brings, err = connectClients(ctx, out, ask, saved, choice)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	} else if err != nil {
+		fmt.Fprintf(out, "\nLeft every agent client as it is: %v.\n", err)
 	}
 	if skill != nil {
 		skill.connecting = brings

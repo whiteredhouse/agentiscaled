@@ -73,7 +73,7 @@ func TestCodexPluginClient(t *testing.T) {
 			}
 			calls := clientstest.Codex(t, tc.servers, tc.plugins, tc.add, "")
 			var out bytes.Buffer
-			connect(ctx, &out, nil, selected("codex"), exe)
+			connect(ctx, &out, nil, selected("codex"), exe, true)
 			if got := clientstest.Calls(t, calls); got != tc.wantCalls {
 				t.Errorf("codex calls:\n%swant:\n%s", got, tc.wantCalls)
 			}
@@ -120,7 +120,7 @@ func TestCodexPluginClient(t *testing.T) {
 			t.Error("connecting is expected to bring the plugin")
 		}
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("codex"), exe)
+		connect(ctx, &out, nil, selected("codex"), exe, true)
 		if !strings.Contains(out.String(), `its server "agentiscale" (plugin custom@mine) is set up for one node only`) {
 			t.Errorf("connect: %q", &out)
 		}
@@ -157,7 +157,7 @@ func TestCodexPluginClient(t *testing.T) {
 		clientstest.Home(t, "agentiscale")
 		clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "printf 'not found\\n' >&2; exit 1", "printf 'no network\\n' >&2; exit 1")
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("codex"), exe)
+		connect(ctx, &out, nil, selected("codex"), exe, true)
 		if !strings.Contains(out.String(), "did not install: codex plugin marketplace: exit status 1: no network. To try it again") {
 			t.Errorf("output %q", &out)
 		}
@@ -197,7 +197,7 @@ func TestCodexPluginRefresh(t *testing.T) {
 			clientstest.Home(t, "agentiscale")
 			calls := clientstest.Codex(t, tc.servers, tc.config, "", tc.upgrade)
 			var out bytes.Buffer
-			connect(context.Background(), &out, nil, selected("codex"), "/x/agentiscale")
+			connect(context.Background(), &out, nil, selected("codex"), "/x/agentiscale", true)
 			if got := clientstest.Calls(t, calls); got != tc.wantCalls {
 				t.Errorf("codex calls:\n%swant:\n%s", got, tc.wantCalls)
 			}
@@ -566,7 +566,7 @@ func TestCodexPluginStatesWithTheRealCLI(t *testing.T) {
 			}
 			still, oneNow, othersNow = started()
 			says = state(ctx, c)
-			if still || len(oneNow) > 0 || says != "not connected" && !strings.HasSuffix(says, "but turned off") || strings.Contains(gone.String(), "yourself") {
+			if still || len(oneNow) > 0 || says != "not connected" && !strings.HasSuffix(says, "turned off") || strings.Contains(gone.String(), "yourself") {
 				t.Errorf("Codex still starts agentiscale: %t %v, client list: %s, after disconnect:\n%s", still, oneNow, says, &gone)
 			}
 			if !slices.Equal(others, othersNow) {

@@ -137,7 +137,7 @@ func (c *codexClient) bringsPlugin(ctx context.Context) bool {
 		return false
 	}
 	_, taken := have[serverName]
-	return !taken && connected(have) == "" && limited(have) == ""
+	return !taken && connected(have) == "" && limited(have, false) == ""
 }
 
 // installPlugin installs the agentiscale plugin from the whiteredhouse

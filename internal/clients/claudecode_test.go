@@ -23,7 +23,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		clientstest.Home(t, "agentiscale")
 		calls := clientstest.Claude(t, "", "have '"+installed+"'", "")
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("claude"), exe)
+		connect(ctx, &out, nil, selected("claude"), exe, true)
 		if got := clientstest.Calls(t, calls); !strings.Contains(got, "plugin marketplace add whiteredhouse/agent-plugins\nplugin install agentiscale@whiteredhouse --scope user\n") {
 			t.Errorf("claude calls:\n%s", got)
 		}
@@ -38,7 +38,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		clientstest.Home(t, "agentiscale")
 		clientstest.Claude(t, "", "printf 'no network\\n' >&2; exit 1", "")
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("claude"), exe)
+		connect(ctx, &out, nil, selected("claude"), exe, true)
 		if !strings.Contains(out.String(), "no network") || !strings.Contains(out.String(), "claude plugin install agentiscale@whiteredhouse --scope user") {
 			t.Errorf("did not say why, and how to connect by hand: %q", &out)
 		}
@@ -47,7 +47,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		clientstest.Home(t, "agentiscale")
 		clientstest.Claude(t, "", ":", "")
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("claude"), exe)
+		connect(ctx, &out, nil, selected("claude"), exe, true)
 		if !strings.Contains(out.String(), "does not show it after the install") {
 			t.Errorf("output %q", &out)
 		}
@@ -56,7 +56,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		clientstest.Home(t, "agentiscale")
 		calls := clientstest.Claude(t, installed, "", "")
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("claude"), exe)
+		connect(ctx, &out, nil, selected("claude"), exe, true)
 		if got := clientstest.Calls(t, calls); strings.Contains(got, "install") || !strings.Contains(out.String(), `already connected as "agentiscale@whiteredhouse"`) {
 			t.Errorf("calls:\n%s\noutput %q", got, &out)
 		}
@@ -116,7 +116,7 @@ func TestClaudeCodeClient(t *testing.T) {
 	t.Run("not installed", func(t *testing.T) {
 		clientstest.Home(t, "agentiscale")
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("claude"), exe)
+		connect(ctx, &out, nil, selected("claude"), exe, true)
 		if !strings.Contains(out.String(), "Claude Code: not installed") || !strings.Contains(out.String(), "claude plugin marketplace add whiteredhouse/agent-plugins") {
 			t.Errorf("output %q", &out)
 		}
@@ -126,7 +126,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		clientstest.Home(t)
 		calls := clientstest.Claude(t, "", "have '"+installed+"'", "")
 		var out bytes.Buffer
-		connect(ctx, &out, nil, selected("claude"), exe)
+		connect(ctx, &out, nil, selected("claude"), exe, true)
 		if got := clientstest.Calls(t, calls); strings.Contains(got, "install") || !strings.Contains(out.String(), "starts agentiscale from PATH") {
 			t.Errorf("calls:\n%s\noutput %q", got, &out)
 		}
@@ -136,7 +136,7 @@ func TestClaudeCodeClient(t *testing.T) {
 		}
 		// up, finding the plugin there already, says so too.
 		out.Reset()
-		connect(ctx, &out, nil, selected("claude"), exe)
+		connect(ctx, &out, nil, selected("claude"), exe, true)
 		if !strings.Contains(out.String(), "already connected as \"agentiscale@whiteredhouse\", but agentiscale is not on PATH") {
 			t.Errorf("up's output: %q", &out)
 		}
@@ -259,7 +259,7 @@ func TestClaudeCodeRefresh(t *testing.T) {
 			calls := clientstest.Claude(t, tc.list, "", tc.update)
 			Release = tc.release
 			var out bytes.Buffer
-			connect(context.Background(), &out, nil, selected("claude"), "/usr/local/bin/agentiscale")
+			connect(context.Background(), &out, nil, selected("claude"), "/usr/local/bin/agentiscale", true)
 			got := clientstest.Calls(t, calls)
 			if tc.wantCalls == "" && strings.Contains(got, "update") || !strings.Contains(got, tc.wantCalls) {
 				t.Errorf("claude calls:\n%s\nwant %q", got, tc.wantCalls)
