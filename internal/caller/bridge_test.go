@@ -1,8 +1,10 @@
 package caller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -34,6 +36,11 @@ const (
 type bridgeNode struct {
 	name, peerID string
 	far          []string
+	// service is the service of the far peers that this node may use, an
+	// agent and an MCP server: "far" when empty.
+	service string
+	// agent is the agent it hosts: "helper" when empty.
+	agent string
 
 	mu    sync.Mutex
 	calls []string // the tool calls it got, with their arguments
@@ -54,11 +61,13 @@ func (f *bridgeNode) got() []string {
 // test's end. An agent has the tasks that were sent to it through this node.
 func fakeNodeIn(t *testing.T, dir string, f *bridgeNode) *bridgeNode {
 	t.Helper()
+	f.service, f.agent = cmp.Or(f.service, "far"), cmp.Or(f.agent, "helper")
 	server := mcp.NewServer(&mcp.Implementation{Name: "node", Version: "test"}, nil)
 	for _, tool := range NodeTools() {
 		server.AddTool(tool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var in struct {
-				PeerID string `json:"peer_id"`
+				PeerID   string `json:"peer_id"`
+				ToolName string `json:"tool_name"`
 			}
 			if err := json.Unmarshal(req.Params.Arguments, &in); err != nil {
 				return nil, err
@@ -77,21 +86,27 @@ func fakeNodeIn(t *testing.T, dir string, f *bridgeNode) *bridgeNode {
 				res.SetError(fmt.Errorf("%s does not know that peer", f.name))
 				return res, nil
 			}
+			if in.ToolName != "" && in.ToolName != "mcp://"+f.service+"/t" {
+				res.SetError(fmt.Errorf("%s may not use %s", f.name, in.ToolName))
+				return res, nil
+			}
 			rows := []map[string]any{}
 			switch tool.Name {
 			case meshInfoTool:
 				answer(map[string]any{"peer_id": f.peerID, "connected_peers": []string{}})
 			case "list_local_services":
-				answer([]map[string]any{{"type": "a2a", "name": "helper", "description": f.name + "'s"}})
+				answer([]map[string]any{{"type": "a2a", "name": f.agent, "description": f.name + "'s"}})
 			case "discover_remote_services":
 				for _, p := range f.far {
-					rows = append(rows, map[string]any{"peer_id": p, "srv_name": "far"})
+					rows = append(rows, map[string]any{"peer_id": p, "srv_name": f.service})
 				}
 				answer(rows)
 				res.Content = append(res.Content, &mcp.TextContent{Text: "a hint"})
 			case findRemoteTools:
 				for _, p := range f.far {
-					rows = append(rows, map[string]any{"peer_id": p, "tool_name": "mcp://s/t"})
+					if in.PeerID == "" || in.PeerID == p {
+						rows = append(rows, map[string]any{"peer_id": p, "tool_name": "mcp://" + f.service + "/t"})
+					}
 				}
 				answer(rows)
 			default:
@@ -105,6 +120,9 @@ func fakeNodeIn(t *testing.T, dir string, f *bridgeNode) *bridgeNode {
 		var req struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Params struct {
+				ID string `json:"id"`
+			} `json:"params"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "application/json")
@@ -116,7 +134,7 @@ func fakeNodeIn(t *testing.T, dir string, f *bridgeNode) *bridgeNode {
 		case req.Method == "SendMessage":
 			sent = true
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"task":%s}}`, req.ID, task)
-		case sent:
+		case sent && req.Params.ID == taskHere+f.name:
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, task)
 		default:
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"task not found"}}`, req.ID)
@@ -128,18 +146,18 @@ func fakeNodeIn(t *testing.T, dir string, f *bridgeNode) *bridgeNode {
 	mesh := http.NewServeMux()
 	mesh.Handle("/mcp", mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true}))
 	for _, p := range f.far {
-		mesh.HandleFunc("/mesh/"+p+"/a2a/far", agent)
-		mesh.HandleFunc("/mesh/"+p+"/a2a/far/.well-known/agent-card.json", card)
+		mesh.HandleFunc("/mesh/"+p+"/a2a/"+f.service, agent)
+		mesh.HandleFunc("/mesh/"+p+"/a2a/"+f.service+"/.well-known/agent-card.json", card)
 	}
 	mesh.HandleFunc("/mesh/", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, f.name+" does not know that peer", http.StatusBadGateway)
 	})
 	agents := http.NewServeMux()
 	agents.HandleFunc("/info", func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `{"peer_id":%q,"services":["helper"]}`, f.peerID)
+		fmt.Fprintf(w, `{"peer_id":%q,"services":[%q]}`, f.peerID, f.agent)
 	})
-	agents.HandleFunc("/a2a/"+f.peerID+"/helper", agent)
-	agents.HandleFunc("/a2a/"+f.peerID+"/helper/.well-known/agent-card.json", card)
+	agents.HandleFunc("/a2a/"+f.peerID+"/"+f.agent, agent)
+	agents.HandleFunc("/a2a/"+f.peerID+"/"+f.agent+"/.well-known/agent-card.json", card)
 	var servers []*http.Server
 	for socket, handler := range map[string]http.Handler{nodeclient.MeshSocketName: mesh, nodeclient.AgentSocketName: agents} {
 		ln, err := net.Listen("unix", filepath.Join(dir, socket))
@@ -256,8 +274,8 @@ func wantRows(t *testing.T, session *mcp.ClientSession, tool string, want ...str
 // and a call goes to the node that reaches its peer, listed before or not.
 func TestBridgeCoversAllNetworks(t *testing.T) {
 	one, two := twoNodes(t)
-	alpha := fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, far: []string{farOne}})
-	beta := fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo, far: []string{farOne, farTwo}})
+	fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, far: []string{farOne}})
+	fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo, far: []string{farOne, farTwo}})
 
 	for _, listFirst := range []bool{true, false} {
 		session := bridgeClient(t, one)
@@ -279,22 +297,17 @@ func TestBridgeCoversAllNetworks(t *testing.T) {
 			if notes := wantRows(t, session, "discover_remote_services", "one "+farOne+" far", "two "+farTwo+" far"); notes != "a hint\n" {
 				t.Errorf("notes: %q", notes)
 			}
-			wantRows(t, session, findRemoteTools, "one "+farOne+" mcp://s/t", "two "+farTwo+" mcp://s/t")
+			wantRows(t, session, findRemoteTools, "one "+farOne+" mcp://far/t", "two "+farTwo+" mcp://far/t")
 			wantRows(t, session, meshInfoTool, "one "+peerOne+" <nil>", "two "+peerTwo+" <nil>")
 		}
 
 		// The node gets the arguments as the client wrote them.
-		args := map[string]any{"peer_id": farTwo, "tool_name": "mcp://s/t", "arguments": map[string]any{"context": "the tool's own", "n": json.Number("9007199254740993")}}
-		if text, isError := callBridge(t, session, "call_remote_tool", args); isError || text != `beta {"arguments":{"context":"the tool's own","n":9007199254740993},"peer_id":"`+farTwo+`","tool_name":"mcp://s/t"}` {
+		args := map[string]any{"peer_id": farTwo, "tool_name": "mcp://far/t", "arguments": map[string]any{"context": "the tool's own", "n": json.Number("9007199254740993")}}
+		if text, isError := callBridge(t, session, "call_remote_tool", args); isError || text != `beta {"arguments":{"context":"the tool's own","n":9007199254740993},"peer_id":"`+farTwo+`","tool_name":"mcp://far/t"}` {
 			t.Errorf("call_remote_tool: %q", text)
 		}
-		alpha.got()
-		beta.got()
-		if text, isError := callBridge(t, session, findRemoteTools, map[string]any{"peer_id": farTwo}); isError || !strings.Contains(text, farTwo) {
+		if text, isError := callBridge(t, session, findRemoteTools, map[string]any{"peer_id": farTwo}); isError || !strings.Contains(text, `"context":"two"`) || strings.Contains(text, "Not included") {
 			t.Errorf("find_remote_tools of one peer: %q", text)
-		}
-		if calls := alpha.got(); len(calls) > 0 {
-			t.Errorf("a peer that beta reached was asked of alpha: %q", calls)
 		}
 
 		for _, c := range []struct{ peerID, service, node string }{
@@ -369,8 +382,107 @@ func TestBridgeFollowsATaskThroughItsSender(t *testing.T) {
 	}
 }
 
-// With two nodes on one network, each sees the other as a peer: an agent on
-// this machine is still called through its own node.
+// The first node in order that reaches a service is used, unless it takes long
+// to say so.
+func TestFirstNodeKeepsTheOrder(t *testing.T) {
+	nodes := []*clientNode{{name: "one"}, {name: "two"}, {name: "three"}}
+	slow := func(d time.Duration, err error) func(context.Context) error {
+		return func(ctx context.Context) error {
+			select {
+			case <-time.After(d):
+				return err
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	bad := errors.New("no")
+	for _, tc := range []struct {
+		name   string
+		probes []func(context.Context) error
+		want   string
+	}{
+		{"the first answers last", []func(context.Context) error{slow(50*time.Millisecond, nil), slow(0, nil), slow(0, bad)}, "one"},
+		{"the first fails last", []func(context.Context) error{slow(50*time.Millisecond, bad), slow(0, nil), slow(0, nil)}, "two"},
+		{"the first hangs", []func(context.Context) error{slow(time.Minute, nil), slow(0, bad), slow(0, nil)}, "three"},
+		{"none", []func(context.Context) error{slow(0, bad), slow(0, bad), slow(0, bad)}, ""},
+	} {
+		start := time.Now()
+		n, err := firstNode(t.Context(), nodes, func(ctx context.Context, n *clientNode) error { return tc.probes[slices.Index(nodes, n)](ctx) })
+		if tc.want == "" && !errors.Is(err, bad) || tc.want != "" && (err != nil || n.name != tc.want) {
+			t.Errorf("%s: %v, %v", tc.name, n, err)
+		}
+		if took := time.Since(start); took > 10*time.Second {
+			t.Errorf("%s took %v", tc.name, took)
+		}
+	}
+}
+
+// Two nodes on one network can be allowed different services of a peer: each
+// is called through the node that may use it, whatever was called before.
+func TestBridgeCallsAServiceThroughANodeThatMayUseIt(t *testing.T) {
+	one, two := twoNodes(t)
+	fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, far: []string{farOne}, service: "build"})
+	beta := fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo, far: []string{farOne}, service: "review"})
+	session := bridgeClient(t, one)
+	wantRows(t, session, "discover_remote_services", "one "+farOne+" build", "two "+farOne+" review")
+	wantRows(t, session, findRemoteTools, "one "+farOne+" mcp://build/t", "two "+farOne+" mcp://review/t")
+	if text, isError := callBridge(t, session, findRemoteTools, map[string]any{"peer_id": farOne}); isError || !strings.Contains(text, "build") || !strings.Contains(text, "review") {
+		t.Errorf("tools of the peer: %q", text)
+	}
+	for range 2 {
+		for service, node := range map[string]string{"build": "alpha", "review": "beta"} {
+			if text, isError := callBridge(t, session, "send_task", map[string]any{"peer_id": farOne, "service": service, "text": "work"}); isError || !strings.Contains(text, taskHere+node) {
+				t.Errorf("send_task to %s: %q", service, text)
+			}
+			for _, tool := range []string{describeRemoteTool, "call_remote_tool"} {
+				if text, isError := callBridge(t, session, tool, map[string]any{"peer_id": farOne, "tool_name": "mcp://" + service + "/t"}); isError || !strings.HasPrefix(text, node+" ") {
+					t.Errorf("%s of %s: %q", tool, service, text)
+				}
+			}
+		}
+	}
+	// Access that moves to the other node moves the calls.
+	beta.stop()
+	fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo, far: []string{farOne}, service: "build"})
+	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"peer_id": farOne, "service": "review"}); !isError || !strings.Contains(text, "none of your running nodes") {
+		t.Errorf("a service no node may use now: %q", text)
+	}
+}
+
+// A task sent without a peer ID, when one node had an agent of that name, is
+// still found after the server restarts and another node has one too.
+func TestBridgeFindsALocalTaskAfterARestart(t *testing.T) {
+	one, two := twoNodes(t)
+	alpha := fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, agent: "other"})
+	fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo})
+	target := map[string]any{"service": "helper", "text": "work"}
+	if text, isError := callBridge(t, bridgeClient(t, one), "send_task", target); isError || !strings.Contains(text, taskHere+"beta") {
+		t.Fatalf("send_task: %q", text)
+	}
+	alpha.stop()
+	alpha = fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne})
+	delete(target, "text")
+	target["task_id"] = taskHere + "beta"
+	for _, tool := range []string{"get_task", "cancel_task"} {
+		if text, isError := callBridge(t, bridgeClient(t, one), tool, target); isError {
+			t.Errorf("%s: %q", tool, text)
+		}
+	}
+	alpha.stop()
+	if text, isError := callBridge(t, bridgeClient(t, one), "get_task", target); isError {
+		t.Errorf("with the default node down: %q", text)
+	}
+	target["task_id"] = "task-9"
+	fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne})
+	if text, isError := callBridge(t, bridgeClient(t, one), "get_task", target); !isError || !strings.Contains(text, "several of your nodes") {
+		t.Errorf("a task nobody sent: %q", text)
+	}
+}
+
+// With two nodes on one network, each sees the other as a peer. An agent on
+// this machine is still called through its own node, but a node does not call
+// its own MCP tools as a remote's: the other one does.
 func TestBridgeWithTwoNodesOnOneNetwork(t *testing.T) {
 	one, two := twoNodes(t)
 	fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, far: []string{peerTwo}})
@@ -380,6 +492,16 @@ func TestBridgeWithTwoNodesOnOneNetwork(t *testing.T) {
 	for peerID, node := range map[string]string{peerOne: "alpha", peerTwo: "beta"} {
 		if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"peer_id": peerID, "service": "helper"}); isError || !strings.Contains(text, "through "+node) {
 			t.Errorf("card of %s: %q", node, text)
+		}
+	}
+	args := map[string]any{"peer_id": peerTwo}
+	if text, isError := callBridge(t, session, findRemoteTools, args); isError || !strings.Contains(text, `"context":"one"`) {
+		t.Errorf("tools of the second node: %q", text)
+	}
+	args["tool_name"] = "mcp://far/t"
+	for _, tool := range []string{describeRemoteTool, "call_remote_tool"} {
+		if text, isError := callBridge(t, session, tool, args); isError || !strings.HasPrefix(text, "alpha ") {
+			t.Errorf("%s of the second node: %q", tool, text)
 		}
 	}
 }

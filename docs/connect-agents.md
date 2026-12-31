@@ -111,8 +111,8 @@ one node, nothing changes. With several:
   `agentiscale context list` does, and has a `peer_id`, also for the agents on
   this machine. An agent that two of your nodes reach is listed once.
   `get_mesh_info` answers with a list, one entry for each node.
-- The other tools take that `peer_id` as they do today, and the server finds the
-  node that reaches it. An agent never has to name a network. A task is followed
+- The other tools take that `peer_id` as they do today, and the server finds a
+  node that may use that service of the peer. An agent never has to name a network. A task is followed
   and cancelled through the node that sent it.
 - A call that names an agent of this machine without a `peer_id` works when one
   of your nodes has an agent of that name. When several do, it fails and names
@@ -136,9 +136,11 @@ second node before it became current, since that one stays on its node when you
 switch. Both then start that node's server and the client lists its tools
 twice: `client connect` says so, and you remove the older entry. `client connect -data-dir <dir>` for a
 node that is not the current one adds an entry that names its directory instead,
-named after it, such as `agentiscale-reviewer`, which reaches that node only.
-The `agentiscale` server reaches it too, so add one only for an app that should
-stay on that node's network.
+named after it, such as `agentiscale-reviewer`, which reaches that node only. It
+adds nothing when the app already has the `agentiscale` server, which reaches that
+node too. For the same reason, `client disconnect` of a node that is not current
+says when the app still reaches it that way, and disconnecting the current node
+removes the app's access to all of them.
 `client connect`, `client list` and `client disconnect` know which node an
 entry serves from its `-data-dir` or `-context`, or from an
 `AGENTISCALE_DATA_DIR` or `AGENTISCALE_CONTEXT` the entry sets in its `env`, or

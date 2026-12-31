@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -29,8 +30,11 @@ const nodeInfoTimeout = 5 * time.Second
 // node that `up` adds is used at once. The default stays the same while the
 // bridge runs, whatever `agentiscale context use` does.
 //
-// A call names a peer, not a node. Peer IDs are unique across networks, so
-// the node that reaches the peer is the one to call it through.
+// A call names a peer and a service there, not a node. Peer IDs are unique
+// across networks, so a node that reaches that service is one to call it
+// through. That is asked for each call and not remembered: two nodes on one
+// network can be allowed different services of a peer, and access changes.
+// Only the node that sent a task is remembered, since no other is shown it.
 type clientNodes struct {
 	dataDir string
 	// only leaves out every other node than the default one.
@@ -40,13 +44,12 @@ type clientNodes struct {
 
 	mu      sync.Mutex
 	clients map[string]*Client // by data directory
-	peers   map[string]string  // the data directory that reached a peer
 	tasks   map[string]string  // the data directory that sent a task
 }
 
 func newClientNodes(dataDir string, only bool, startWait time.Duration) *clientNodes {
 	return &clientNodes{dataDir: dataDir, only: only, startBy: time.Now().Add(startWait),
-		clients: map[string]*Client{}, peers: map[string]string{}, tasks: map[string]string{}}
+		clients: map[string]*Client{}, tasks: map[string]string{}}
 }
 
 // clientNode is a running node.
@@ -152,13 +155,6 @@ func (c *clientNodes) client(dir string) *Client {
 	return client
 }
 
-// learn records that n reaches the peer now.
-func (c *clientNodes) learn(peerID string, n *clientNode) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.peers[peerID] = n.dir
-}
-
 // sent records that n sent the task.
 func (c *clientNodes) sent(taskID string, n *clientNode) {
 	c.mu.Lock()
@@ -166,65 +162,88 @@ func (c *clientNodes) sent(taskID string, n *clientNode) {
 	c.tasks[taskID] = n.dir
 }
 
-// known is the running node that sent the task, or without a task the one
-// that reached the peer before; nil when none is known to.
-func (c *clientNodes) known(found *foundNodes, peerID, taskID string) *clientNode {
+// sender is the running node known to have sent the task, or nil.
+func (c *clientNodes) sender(found *foundNodes, taskID string) *clientNode {
 	c.mu.Lock()
-	dir := c.peers[peerID]
-	if taskID != "" {
-		dir = c.tasks[taskID]
-	}
+	dir, known := c.tasks[taskID]
 	c.mu.Unlock()
-	for _, n := range found.running {
-		if n.dir == dir {
-			return n
+	if known {
+		for _, n := range found.running {
+			if n.dir == dir {
+				return n
+			}
 		}
 	}
 	return nil
 }
 
-// route is the node to call peerID through: the peer itself, if it is one of
-// the client's, the one known to reach it, or else the first for which probe,
-// a read, succeeds. A call about a task goes through the node that sent it.
-func (c *clientNodes) route(ctx context.Context, found *foundNodes, peerID, taskID string, probe func(context.Context, *clientNode) error) (*clientNode, error) {
+// remoteNode is the node to call a service of a peer through: the first for
+// which probe, a read of that service, succeeds.
+func (c *clientNodes) remoteNode(ctx context.Context, found *foundNodes, probe func(context.Context, *clientNode) error) (*clientNode, error) {
 	if !found.several() {
 		return found.running[0], nil
 	}
-	// The peer itself comes before another node on its network, which
-	// would call it as any other peer does.
-	if taskID == "" {
-		for _, n := range found.running {
-			if n.peerID == peerID {
-				return n, nil
-			}
-		}
-	}
-	if n := c.known(found, peerID, taskID); n != nil {
+	n, err := firstNode(ctx, found.running, probe)
+	if err == nil {
 		return n, nil
 	}
-	n, err := firstNode(ctx, found.running, probe)
-	if err != nil {
-		if !errors.Is(err, a2a.ErrTaskNotFound) && len(found.running) > 1 {
-			var names []string
-			for _, n := range found.running {
-				names = append(names, n.name)
-			}
-			err = fmt.Errorf("none of your running nodes (%s) reaches it: %w", strings.Join(names, ", "), err)
+	if !errors.Is(err, a2a.ErrTaskNotFound) && len(found.running) > 1 {
+		var names []string
+		for _, n := range found.running {
+			names = append(names, n.name)
 		}
-		if len(found.stopped) > 0 {
-			err = fmt.Errorf("%w\nIt may be on a network whose node can't be used now:\n%s", err, strings.Join(found.stopped, "\n"))
-		}
-		return nil, err
+		err = fmt.Errorf("none of your running nodes (%s) reaches it: %w", strings.Join(names, ", "), err)
 	}
-	if taskID != "" {
-		c.sent(taskID, n)
-	} else {
-		c.learn(peerID, n)
+	if len(found.stopped) > 0 {
+		err = fmt.Errorf("%w\nIt may be on a network whose node can't be used now:\n%s", err, strings.Join(found.stopped, "\n"))
 	}
-	return n, nil
+	return nil, err
 }
 
-// firstNode is the first of nodes for which probe succeeds. When none does,
+// agentNode is the node to call the agent target through. A call about a task
+// goes through the node that sent it.
+func (c *clientNodes) agentNode(ctx context.Context, found *foundNodes, target Target, taskID string) (*clientNode, error) {
+	if !found.several() {
+		return found.running[0], nil
+	}
+	if taskID != "" {
+		if n := c.sender(found, taskID); n != nil {
+			return n, nil
+		}
+		// Such as after a restart of the client.
+		n, err := c.remoteNode(ctx, found, func(ctx context.Context, n *clientNode) error {
+			_, err := n.client.Watch(ctx, target, a2a.TaskID(taskID), 0, nil)
+			return err
+		})
+		if err == nil {
+			c.sent(taskID, n)
+			return n, nil
+		} else if target.PeerID != "" {
+			return nil, err
+		}
+	}
+	if target.PeerID == "" {
+		return c.localAgent(ctx, found, target.Service)
+	}
+	// The agent's own node comes before another on its network, which would
+	// call it as any other peer does.
+	for _, n := range found.running {
+		if n.peerID == target.PeerID {
+			return n, nil
+		}
+	}
+	return c.remoteNode(ctx, found, func(ctx context.Context, n *clientNode) error {
+		_, err := n.client.Card(ctx, target)
+		return err
+	})
+}
+
+// earlierWait is how long a node that reaches a service waits for the ones
+// before it to say whether they do. One that can't usually says so at once.
+const earlierWait = time.Second
+
+// firstNode is the first of nodes, in their order, for which probe succeeds,
+// so that two nodes that reach the same service are not used by turns. When none does,
 // the error is the one that says most: that an agent doesn't know the task,
 // or else the first node's.
 func firstNode(ctx context.Context, nodes []*clientNode, probe func(context.Context, *clientNode) error) (*clientNode, error) {
@@ -239,12 +258,25 @@ func firstNode(ctx context.Context, nodes []*clientNode, probe func(context.Cont
 		go func() { answers <- answer{i, probe(ctx, n)} }()
 	}
 	errs := make([]error, len(nodes))
-	for range nodes {
-		a := <-answers
-		if a.err == nil {
-			return nodes[a.i], nil
+	answered := make([]bool, len(nodes))
+	best := len(nodes)
+	var waited <-chan time.Time
+	for slices.Contains(answered[:best], false) {
+		select {
+		case a := <-answers:
+			answered[a.i], errs[a.i] = true, a.err
+			if a.err == nil && a.i < best {
+				best = a.i
+				if waited == nil {
+					waited = time.After(earlierWait)
+				}
+			}
+		case <-waited:
+			return nodes[best], nil
 		}
-		errs[a.i] = a.err
+	}
+	if best < len(nodes) {
+		return nodes[best], nil
 	}
 	for _, err := range errs {
 		if errors.Is(err, a2a.ErrTaskNotFound) {
@@ -258,15 +290,7 @@ func firstNode(ctx context.Context, nodes []*clientNode, probe func(context.Cont
 // the one node that hosts it. Agents of one name on several nodes are not
 // guessed between, nor is another node's taken for one of the default node
 // while that doesn't run.
-func (c *clientNodes) localAgent(ctx context.Context, found *foundNodes, name AgentName, taskID string) (*clientNode, error) {
-	if !found.several() {
-		return found.running[0], nil
-	}
-	if taskID != "" {
-		if n := c.known(found, "", taskID); n != nil {
-			return n, nil
-		}
-	}
+func (c *clientNodes) localAgent(ctx context.Context, found *foundNodes, name AgentName) (*clientNode, error) {
 	var hosts []*clientNode
 	var where []string
 	for _, n := range found.running {

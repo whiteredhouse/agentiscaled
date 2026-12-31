@@ -669,6 +669,61 @@ func TestClientEntriesFollowTheCurrentNode(t *testing.T) {
 	}
 }
 
+// The entry that follows the current node serves the user's other nodes too:
+// connecting, listing and disconnecting one of those says so, and adds or
+// removes nothing.
+func TestTheCurrentNodesEntryServesTheOthers(t *testing.T) {
+	def := withDefaultDataDir(t)
+	t.Setenv(nodestate.DataDirEnv, "")
+	other := "/srv/agentiscale-work"
+	for _, dir := range []string{def, other} {
+		if _, err := nodestate.AddNode(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const (
+		shared   = `{"name":"agentiscale","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}}`
+		disabled = `{"name":"agentiscale","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}}`
+		home     = `{"name":"home","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-context","default"]}}`
+		own      = `{"name":"agentiscale-work","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/agentiscale-work"]}}`
+	)
+	const reaches = `through "agentiscale", which serves all your nodes`
+	for _, tc := range []struct {
+		name, list, dir, connect, added, state, disconnect, removed string
+	}{
+		{"shared", "[" + shared + "]", other, "already reaches this node " + reaches, "", "reaches this node " + reaches, "still reaches this node " + reaches, ""},
+		{"turned off", "[" + disabled + "]", other, "added", "agentiscale-work -- /opt/homebrew/bin/agentiscale mcp -data-dir /srv/agentiscale-work\n", "not connected", "not connected to this node", ""},
+		{"kept to the current node", "[" + home + "]", other, "added", "agentiscale-work -- /opt/homebrew/bin/agentiscale mcp -data-dir /srv/agentiscale-work\n", "not connected", "not connected to this node", ""},
+		{"its own only", "[" + own + "]", other, "already connected to this node", "", `connected as "agentiscale-work"`, "", "remove agentiscale-work\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, log := fakeCodexClient(t, tc.list)
+			out := connect(t, c, tc.dir)
+			if b, _ := os.ReadFile(log); !strings.Contains(out, tc.connect) || string(b) != tc.added {
+				t.Errorf("connect ran %q:\n%s", b, out)
+			}
+			if got := clientState(t.Context(), c, tc.dir); !strings.HasPrefix(got, tc.state) {
+				t.Errorf("state: %s", got)
+			}
+			os.Remove(log)
+			var gone bytes.Buffer
+			disconnectClients(t.Context(), &gone, []agentClient{c}, tc.dir)
+			if b, _ := os.ReadFile(log); !strings.Contains(gone.String(), tc.disconnect) || string(b) != tc.removed {
+				t.Errorf("disconnect ran %q:\n%s", b, &gone)
+			}
+		})
+	}
+
+	// Disconnecting the current node says what else it takes away.
+	c := testClaudeDesktop(t)
+	connect(t, c, def)
+	var gone bytes.Buffer
+	disconnectClients(t.Context(), &gone, []agentClient{c}, def)
+	if !strings.Contains(gone.String(), "reached your other nodes through it too: work.") || clientState(t.Context(), c, other) != "not connected" {
+		t.Errorf("disconnect the current node:\n%s", &gone)
+	}
+}
+
 // Codex gets the same entry for the current node: no -data-dir, so it
 // follows the current node; a second node there from before, which names
 // its directory, is reported as a second server for the node.

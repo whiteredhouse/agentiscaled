@@ -361,6 +361,11 @@ func connectClients(ctx context.Context, out io.Writer, in *bufio.Reader, client
 			fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, have[found], "already connected to this node as "+entryLabel(found, have[found])))
 			continue
 		case found == "":
+			if shared := sharedEntry(have, dataDir); shared != "" {
+				// An entry of its own would list its tools twice.
+				fmt.Fprintf(out, "  %s: %s.\n", c.name(), withCaveat(c, have[shared], "already reaches this node through "+entryLabel(shared, have[shared])+", which serves all your nodes"))
+				continue
+			}
 			if _, taken := have[name]; taken {
 				fmt.Fprintf(out, "  %s: has another server named %q; left it as it is. Connect this node under another name:\n%s", c.name(), name, c.step(freeName(have, name), e))
 				continue
@@ -524,6 +529,24 @@ func entryToKeep(have map[string]mcpEntry, e mcpEntry, dataDir string) string {
 		}
 	}
 	return entryForNode(following, dataDir)
+}
+
+// sharedEntry is the name of an entry through which the client reaches the
+// node in dataDir although it isn't that node's: one that follows the current
+// node serves all of the user's nodes (caller.RunMCP). It is "" when there is
+// none, or when the node is the current one, whose entry it is.
+func sharedEntry(have map[string]mcpEntry, dataDir string) string {
+	s, err := nodestate.LoadClientSettings()
+	if err != nil || s.NameOf(dataDir) == "" {
+		return ""
+	}
+	for _, n := range slices.Sorted(maps.Keys(have)) {
+		e := have[n]
+		if !e.Disabled && !e.Idle && follows(e) && !oldClientEntry(e) && servesNode(e, currentDataDir()) && !servesNode(e, dataDir) {
+			return n
+		}
+	}
+	return ""
 }
 
 // extraEntries are the entries turned on that serve the node, other than

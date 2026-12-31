@@ -148,7 +148,7 @@ This machine can have nodes on several networks. Then each list covers all of th
 
 // bridge is the owner's MCP server. It covers all of the client's nodes
 // (clientNodes): lists join what each running node answers, and a call goes
-// to the node that reaches its peer (route).
+// to a node that reaches what it names.
 type bridge struct {
 	nodes *clientNodes
 }
@@ -199,13 +199,10 @@ func (b *bridge) callNodeTool(ctx context.Context, name string, args json.RawMes
 	if err != nil {
 		return nil, err
 	}
-	if _, list := listTools[name]; list && in.PeerID == "" {
-		return b.list(ctx, found, name, args)
+	if _, list := listTools[name]; list {
+		return b.list(ctx, found, name, args, in.PeerID != "")
 	}
-	node, err := b.nodes.route(ctx, found, in.PeerID, "", func(ctx context.Context, n *clientNode) error {
-		if name == findRemoteTools {
-			return n.reachesTools(ctx, args)
-		}
+	node, err := b.nodes.remoteNode(ctx, found, func(ctx context.Context, n *clientNode) error {
 		_, err := n.callTool(ctx, describeRemoteTool, map[string]any{"peer_id": in.PeerID, "tool_name": in.ToolName})
 		return err
 	})
@@ -218,8 +215,9 @@ func (b *bridge) callNodeTool(ctx context.Context, name string, args json.RawMes
 // list answers the list tool name: as the node does when the client has one
 // node, else with the rows of all that run, each with the context it was
 // found through, and a peer_id on the rows of a node itself. A node that
-// isn't running or fails is named after the rows.
-func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
+// isn't running or fails is named after the rows, except that with onePeer,
+// when args ask for one peer's rows, most nodes fail to reach it.
+func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args json.RawMessage, onePeer bool) (*mcp.CallToolResult, error) {
 	if !found.several() {
 		return found.running[0].callToolRaw(ctx, name, args)
 	}
@@ -233,7 +231,6 @@ func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args 
 	wg.Wait()
 	rows := []map[string]json.RawMessage{}
 	seen := map[string]bool{}
-	reached := map[string]*clientNode{}
 	var more []mcp.Content
 	var failed []string
 	for i, n := range found.running {
@@ -260,13 +257,6 @@ func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args 
 			if tool.local {
 				row["peer_id"], _ = json.Marshal(n.peerID)
 			}
-			// The first node to list a peer reaches it, the default one
-			// before others. A row with an error says that this one doesn't.
-			var peerID string
-			if json.Unmarshal(row["peer_id"], &peerID) == nil && reached[peerID] == nil && row["error"] == nil {
-				reached[peerID] = n
-				b.nodes.learn(peerID, n)
-			}
 			rows = append(rows, row)
 		}
 		// What a node says beside its rows, such as how to call an
@@ -283,33 +273,11 @@ func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args 
 		return nil, err
 	}
 	content := append([]mcp.Content{&mcp.TextContent{Text: string(data)}}, more...)
-	if missing := append(failed, found.stopped...); len(missing) > 0 {
+	missing := append(failed, found.stopped...)
+	if len(missing) > 0 && !(onePeer && len(rows) > 0) {
 		content = append(content, &mcp.TextContent{Text: "Not included:\n" + strings.Join(missing, "\n")})
 	}
 	return &mcp.CallToolResult{Content: content}, nil
-}
-
-// reachesTools fails unless n reads the tools that find_remote_tools with
-// args asks one peer for. A service it can't connect to is a row with an
-// error.
-func (n *clientNode) reachesTools(ctx context.Context, args json.RawMessage) error {
-	res, err := n.callTool(ctx, findRemoteTools, args)
-	if err != nil {
-		return err
-	}
-	rows, err := readRows(res)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if row["error"] == nil {
-			return nil
-		}
-	}
-	if len(rows) > 0 {
-		return errors.New(resultText(res))
-	}
-	return nil
 }
 
 // readRows reads a node's answer to a list tool: a JSON array, or the one
@@ -375,18 +343,7 @@ func (b *bridge) agentNode(ctx context.Context, target Target, taskID string) (*
 	if err != nil {
 		return nil, err
 	}
-	if target.PeerID == "" {
-		return b.nodes.localAgent(ctx, found, target.Service, taskID)
-	}
-	return b.nodes.route(ctx, found, target.PeerID, taskID, func(ctx context.Context, n *clientNode) error {
-		if taskID != "" {
-			// Only the node that sent a task is shown it.
-			_, err := n.client.Watch(ctx, target, a2a.TaskID(taskID), 0, nil)
-			return err
-		}
-		_, err := n.client.Card(ctx, target)
-		return err
-	})
+	return b.nodes.agentNode(ctx, found, target, taskID)
 }
 
 // BridgeMCP serves an MCP server on the client transport that offers the
