@@ -83,8 +83,8 @@ If you read this skill with `agentiscale skill`, read a reference with
 A machine can have nodes on several networks, such as one for work and one at
 home. Each node is a context with a name.
 
-- **The `agentiscale` server's tools** cover all of them at once. With several
-  nodes, each row of a list names its `context` and has a `peer_id`, also for an
+- **The `agentiscale` server's tools** cover all of them at once, unless the
+  person set the server to one node. With several nodes, each row of a list names its `context` and has a `peer_id`, also for an
   agent on this machine. Pass that `peer_id` in every call: it picks the network.
 - **A shell command** reaches one context: the current one, or the one that
   `-context NAME` names on the `network` and `task` commands.

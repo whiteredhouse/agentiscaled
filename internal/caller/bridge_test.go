@@ -190,7 +190,12 @@ func twoNodes(t *testing.T) (one, two string) {
 // that does not wait for it to start.
 func bridgeClient(t *testing.T, dataDir string) *mcp.ClientSession {
 	t.Helper()
-	server := newBridge(dataDir, 0).server()
+	return connectBridge(t, newBridge(dataDir, false, 0))
+}
+
+func connectBridge(t *testing.T, b *bridge) *mcp.ClientSession {
+	t.Helper()
+	server := b.server()
 	ct, st := mcp.NewInMemoryTransports()
 	if _, err := server.Connect(t.Context(), st, nil); err != nil {
 		t.Fatal(err)
@@ -448,27 +453,76 @@ func TestBridgeWithNodesDown(t *testing.T) {
 	}
 }
 
-// A node that -data-dir names and that has no context comes first and goes
-// by its directory. Switching the current context, or a file of contexts that
-// can't be read, leaves a running server on it.
-func TestBridgeDefaultWithoutAContext(t *testing.T) {
+// Switching the current context, or a file of contexts that can't be read,
+// leaves a running server on the node it started with.
+func TestBridgeKeepsItsDefaultNode(t *testing.T) {
 	one, two := twoNodes(t)
-	dir := filepath.Join(filepath.Dir(one), "n")
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	fakeNodeIn(t, dir, &bridgeNode{name: "gamma", peerID: farOne})
+	fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne})
 	fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo})
-	session := bridgeClient(t, dir)
+	session := bridgeClient(t, one)
 	if _, err := nodestate.UseContext("two"); err != nil {
 		t.Fatal(err)
 	}
-	wantRows(t, session, "list_local_services", dir+" "+farOne+" helper", "two "+peerTwo+" helper")
+	wantRows(t, session, "list_local_services", "one "+peerOne+" helper", "two "+peerTwo+" helper")
 	if err := os.WriteFile(nodestate.ClientFilePath(), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"service": "helper"}); isError || !strings.Contains(text, "through gamma") {
+	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"service": "helper"}); isError || !strings.Contains(text, "through alpha") {
 		t.Errorf("default node: %q", text)
+	}
+}
+
+// A flag or a variable that names a node keeps the client on that node's
+// network; nothing it calls or lists touches another node.
+func TestBridgeOfANamedNodeServesOnlyThatOne(t *testing.T) {
+	one, two := twoNodes(t)
+	alpha := fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, far: []string{farOne}})
+	beta := fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo, far: []string{farTwo}})
+	if _, err := nodestate.UseContext("one"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  string
+		only bool
+	}{
+		{"nothing", nil, "", false},
+		{"data-dir", []string{"-data-dir", two}, "", true},
+		{"context", []string{"-context", "two"}, "", true},
+		{"data-dir variable", nil, nodestate.DataDirEnv + "=" + two, true},
+		{"context variable", nil, nodestate.ContextEnv + "=two", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if name, value, ok := strings.Cut(tc.env, "="); ok {
+				t.Setenv(name, value)
+			}
+			dir, only, err := mcpNode(tc.args)
+			if err != nil || only != tc.only {
+				t.Fatalf("only %t, %v", only, err)
+			}
+			session := connectBridge(t, newBridge(dir, only, 0))
+			if !only {
+				wantRows(t, session, "discover_remote_services", "one "+farOne+" far", "two "+farTwo+" far")
+				return
+			}
+			alpha.got()
+			beta.got()
+			if text, _ := callBridge(t, session, meshInfoTool, nil); text != `{"connected_peers":[],"peer_id":"`+peerTwo+`"}` {
+				t.Errorf("mesh info: %s", text)
+			}
+			for _, target := range []map[string]any{{"peer_id": peerOne, "service": "helper"}, {"peer_id": farOne, "service": "far"}} {
+				if text, isError := callBridge(t, session, "get_agent_card", target); !isError {
+					t.Errorf("another network's agent: %q", text)
+				}
+			}
+			if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"service": "helper"}); isError || !strings.Contains(text, "through beta") {
+				t.Errorf("its own agent: %q", text)
+			}
+			if calls := alpha.got(); len(calls) > 0 {
+				t.Errorf("the other node was called: %q", calls)
+			}
+		})
 	}
 }
 
@@ -476,7 +530,7 @@ func TestBridgeDefaultWithoutAContext(t *testing.T) {
 // the node for a while after the server started.
 func TestBridgeWaitsForItsNodeToStart(t *testing.T) {
 	one, _ := twoNodes(t)
-	b := newBridge(one, 20*time.Second)
+	b := newBridge(one, false, 20*time.Second)
 	done := make(chan error, 1)
 	go func() {
 		_, err := b.nodes.find(t.Context())

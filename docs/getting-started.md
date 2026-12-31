@@ -480,7 +480,8 @@ The commands that `agentiscaled` prints for a node that is not current name its
 directory, so they work from any shell.
 
 Your agent apps reach every node through their one `agentiscale` server: it lists the
-agents of all your networks, so ask for one on any of them without switching
+agents of all your networks, so ask for one on any of them without switching. An
+app whose entry names a node stays on that one
 ([One server, all your networks](connect-agents.md#one-server-all-your-networks)).
 
 Nodes set up by older versions for one agent each, in directories such as

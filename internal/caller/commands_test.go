@@ -36,7 +36,7 @@ func TestDeniedSocketFallbackIsForTheCommandsOnly(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "permission denied") || !strings.Contains(err.Error(), "use the agentiscale MCP server") {
 		t.Fatalf("command: %v", err)
 	}
-	_, err = newBridge(dir, 0).nodes.find(context.Background())
+	_, err = newBridge(dir, true, 0).nodes.find(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "permission denied") || strings.Contains(err.Error(), "MCP server") {
 		t.Fatalf("MCP server: %v", err)
 	}

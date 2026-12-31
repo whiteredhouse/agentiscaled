@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -81,20 +82,23 @@ func openClient(ctx context.Context, dataDir string) (*Client, error) {
 
 // RunMCP serves the owner's MCP bridge on standard input and output.
 func RunMCP(ctx context.Context, args []string) error {
-	dir, err := mcpDataDir(args)
+	dir, only, err := mcpNode(args)
 	if err != nil {
 		return err
 	}
-	return BridgeMCP(ctx, &mcp.StdioTransport{}, dir)
+	return BridgeMCP(ctx, &mcp.StdioTransport{}, dir, only)
 }
 
-// mcpDataDir is the data directory of the node that the MCP bridge puts
-// first (clientNodes).
-func mcpDataDir(args []string) (string, error) {
+// mcpNode is the data directory of the node that the MCP bridge starts from,
+// and whether it serves that one only: a flag or a variable that names a node
+// keeps the client on it, and without one it reaches all nodes, the current
+// one first.
+func mcpNode(args []string) (dataDir string, only bool, err error) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	dir := nodestate.DataDirFlags(fs, "Data directory of the node to list first and wait for, before your other nodes")
+	dir := nodestate.DataDirFlags(fs, "Data directory of the only node to serve, instead of all your nodes")
 	if err := cli.Parse(fs, args); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return *dir, nil
+	only = fs.NFlag() > 0 || os.Getenv(nodestate.DataDirEnv) != "" || os.Getenv(nodestate.ContextEnv) != ""
+	return *dir, only, nil
 }

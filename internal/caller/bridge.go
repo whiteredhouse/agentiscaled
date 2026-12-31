@@ -390,18 +390,18 @@ func (b *bridge) agentNode(ctx context.Context, target Target, taskID string) (*
 }
 
 // BridgeMCP serves an MCP server on the client transport that offers the
-// tools of the node's MCP server, plus the A2A task tools, over all of the
-// client's nodes, until the client closes. The node in dataDir comes first:
-// a call that gives no peer ID is about its agents. No node has to be
-// running for it to start: a call to one that isn't says so.
-func BridgeMCP(ctx context.Context, client mcp.Transport, dataDir string) error {
-	return ServeUntilClosed(ctx, newBridge(dataDir, nodeStartWait).server(), client)
+// tools of the node's MCP server, plus the A2A task tools, until the client
+// closes: over all of the client's nodes, the one in dataDir first, or over
+// that one only. No node has to be running for it to start: a call to one
+// that isn't says so.
+func BridgeMCP(ctx context.Context, client mcp.Transport, dataDir string, only bool) error {
+	return ServeUntilClosed(ctx, newBridge(dataDir, only, nodeStartWait).server(), client)
 }
 
 // newBridge is the bridge of a client whose default node is in dataDir. For
 // startWait from now, its calls wait for a node to start when none runs.
-func newBridge(dataDir string, startWait time.Duration) *bridge {
-	return &bridge{nodes: newClientNodes(dataDir, startWait)}
+func newBridge(dataDir string, only bool, startWait time.Duration) *bridge {
+	return &bridge{nodes: newClientNodes(dataDir, only, startWait)}
 }
 
 // server is the MCP server with b's tools.

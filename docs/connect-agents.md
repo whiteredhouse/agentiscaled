@@ -125,6 +125,10 @@ node that `up` adds later is used at once, without restarting the app.
 A tool you allow in your app without asking, such as `send_task`, is allowed for
 all your networks. A hosted agent's task still reaches only its own network.
 
+To keep an app on one network, name its node: `agentiscale mcp -context NAME` or
+`-data-dir DIR`, or `AGENTISCALE_CONTEXT` or `AGENTISCALE_DATA_DIR` in the
+entry's `env` or the app's own environment. The server then reaches that node only.
+
 `up` and `client connect` add an entry without `-data-dir`, named `agentiscale`,
 which reaches whichever node is current, even when the client already has an
 entry that names the current node's directory, such as one `up` added for a
@@ -132,8 +136,9 @@ second node before it became current, since that one stays on its node when you
 switch. Both then start that node's server and the client lists its tools
 twice: `client connect` says so, and you remove the older entry. `client connect -data-dir <dir>` for a
 node that is not the current one adds an entry that names its directory instead,
-named after it, such as `agentiscale-reviewer`, which lists that node first.
-You rarely need one, since the `agentiscale` server reaches that node too.
+named after it, such as `agentiscale-reviewer`, which reaches that node only.
+The `agentiscale` server reaches it too, so add one only for an app that should
+stay on that node's network.
 `client connect`, `client list` and `client disconnect` know which node an
 entry serves from its `-data-dir` or `-context`, or from an
 `AGENTISCALE_DATA_DIR` or `AGENTISCALE_CONTEXT` the entry sets in its `env`, or

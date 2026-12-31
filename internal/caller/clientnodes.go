@@ -33,6 +33,8 @@ const nodeInfoTimeout = 5 * time.Second
 // the node that reaches the peer is the one to call it through.
 type clientNodes struct {
 	dataDir string
+	// only leaves out every other node than the default one.
+	only bool
 	// startBy is until when a call waits for the default node to start.
 	startBy time.Time
 
@@ -42,8 +44,8 @@ type clientNodes struct {
 	tasks   map[string]string  // the data directory that sent a task
 }
 
-func newClientNodes(dataDir string, startWait time.Duration) *clientNodes {
-	return &clientNodes{dataDir: dataDir, startBy: time.Now().Add(startWait),
+func newClientNodes(dataDir string, only bool, startWait time.Duration) *clientNodes {
+	return &clientNodes{dataDir: dataDir, only: only, startBy: time.Now().Add(startWait),
 		clients: map[string]*Client{}, peers: map[string]string{}, tasks: map[string]string{}}
 }
 
@@ -98,7 +100,7 @@ func (c *clientNodes) look(ctx context.Context) (*foundNodes, error) {
 	def := &clientNode{name: s.NameOf(c.dataDir), dir: c.dataDir}
 	nodes := []*clientNode{def}
 	for _, name := range s.Names() {
-		if name == def.name {
+		if c.only || name == def.name {
 			continue
 		}
 		// A context whose directory is gone has no node any more. The one

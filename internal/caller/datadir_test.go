@@ -66,11 +66,11 @@ func TestClientDataDirPrecedence(t *testing.T) {
 		}},
 		{"mcp", nil, nil, func(ctx context.Context, args []string) error {
 			// The server starts whatever its node's state; its calls say it.
-			dir, err := mcpDataDir(args)
+			dir, only, err := mcpNode(args)
 			if err != nil {
 				return err
 			}
-			found, err := newBridge(dir, 0).nodes.look(ctx)
+			found, err := newBridge(dir, only, 0).nodes.look(ctx)
 			if err != nil {
 				return err
 			}
