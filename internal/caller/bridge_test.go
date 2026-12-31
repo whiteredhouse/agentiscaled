@@ -41,6 +41,9 @@ type bridgeNode struct {
 	service string
 	// agent is the agent it hosts: "helper" when empty.
 	agent string
+	// taskID is the ID of every task sent through this node: "task-of-" and
+	// its name when empty.
+	taskID string
 
 	mu    sync.Mutex
 	calls []string // the tool calls it got, with their arguments
@@ -62,6 +65,7 @@ func (f *bridgeNode) got() []string {
 func fakeNodeIn(t *testing.T, dir string, f *bridgeNode) *bridgeNode {
 	t.Helper()
 	f.service, f.agent = cmp.Or(f.service, "far"), cmp.Or(f.agent, "helper")
+	f.taskID = cmp.Or(f.taskID, taskHere+f.name)
 	server := mcp.NewServer(&mcp.Implementation{Name: "node", Version: "test"}, nil)
 	for _, tool := range NodeTools() {
 		server.AddTool(tool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -129,12 +133,12 @@ func fakeNodeIn(t *testing.T, dir string, f *bridgeNode) *bridgeNode {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.calls = append(f.calls, req.Method)
-		task := fmt.Sprintf(`{"id":"%s%s","contextId":"c","status":{"state":"TASK_STATE_COMPLETED"}}`, taskHere, f.name)
+		task := fmt.Sprintf(`{"id":%q,"contextId":"c","status":{"state":"TASK_STATE_COMPLETED"}}`, f.taskID)
 		switch {
 		case req.Method == "SendMessage":
 			sent = true
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"task":%s}}`, req.ID, task)
-		case sent && req.Params.ID == taskHere+f.name:
+		case sent && req.Params.ID == f.taskID:
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, task)
 		default:
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"task not found"}}`, req.ID)
@@ -477,6 +481,61 @@ func TestBridgeFindsALocalTaskAfterARestart(t *testing.T) {
 	fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne})
 	if text, isError := callBridge(t, bridgeClient(t, one), "get_task", target); !isError || !strings.Contains(text, "several of your nodes") {
 		t.Errorf("a task nobody sent: %q", text)
+	}
+}
+
+// Agents choose their tasks' IDs, so two can give the same one. A call about
+// a task goes to the agent it names, whichever task was sent last.
+func TestBridgeTellsTasksOfOneIDApart(t *testing.T) {
+	const id = "task-1"
+	one, two := twoNodes(t)
+	alpha := fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, far: []string{farOne}, taskID: id})
+	beta := fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo, far: []string{farTwo}, taskID: id})
+	calls := []struct{ tool, text, method string }{
+		{"get_task", "", "GetTask"},
+		{"cancel_task", "", "CancelTask"},
+		{"send_task", "yes", "SendMessage"},
+	}
+	for _, tc := range []struct{ name, service, one, two string }{
+		{"remote agents", "far", farOne, farTwo},
+		{"local agents", "helper", peerOne, peerTwo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := bridgeClient(t, one)
+			for _, peer := range []string{tc.one, tc.two} {
+				if text, isError := callBridge(t, session, "send_task", map[string]any{"peer_id": peer, "service": tc.service, "text": "work"}); isError || !strings.Contains(text, id) {
+					t.Fatalf("send_task to %s: %q", peer, text)
+				}
+			}
+			// Also with a bridge that did not send them.
+			for _, session := range []*mcp.ClientSession{session, bridgeClient(t, one)} {
+				for _, call := range calls {
+					for _, to := range []struct {
+						peer        string
+						node, other *bridgeNode
+					}{{tc.one, alpha, beta}, {tc.two, beta, alpha}} {
+						alpha.got()
+						beta.got()
+						args := map[string]any{"peer_id": to.peer, "service": tc.service, "task_id": id}
+						if call.text != "" {
+							args["text"] = call.text
+						}
+						text, isError := callBridge(t, session, call.tool, args)
+						if got, other := to.node.got(), to.other.got(); isError || !slices.Contains(got, call.method) || len(other) > 0 {
+							t.Errorf("%s of %s's: %q; it got %q, the other node %q", call.tool, to.node.name, text, got, other)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// Without a peer ID, nothing says whose task it is.
+	target := map[string]any{"service": "helper", "task_id": id}
+	alpha.got()
+	beta.got()
+	if text, isError := callBridge(t, bridgeClient(t, one), "cancel_task", target); !isError || !strings.Contains(text, "several of your nodes") || slices.Contains(append(alpha.got(), beta.got()...), "CancelTask") {
+		t.Errorf("cancel_task without a peer ID: %q", text)
 	}
 }
 

@@ -180,11 +180,11 @@ func clientState(ctx context.Context, c agentClient, dataDir string) string {
 	if err != nil {
 		return fmt.Sprintf("could not read its configuration (%v)", err)
 	}
-	switch found := entryForNode(have, dataDir); {
+	found, shared := entryForNode(have, dataDir), sharedEntry(have, dataDir)
+	switch {
+	case shared != "" && (found == "" || have[found].Disabled):
+		return withCaveat(c, have[shared], "reaches this node through "+entryLabel(shared, have[shared])+", which serves all your nodes")
 	case found == "":
-		if shared := sharedEntry(have, dataDir); shared != "" {
-			return withCaveat(c, have[shared], "reaches this node through "+entryLabel(shared, have[shared])+", which serves all your nodes")
-		}
 		return "not connected"
 	case have[found].Disabled:
 		return "connected as " + entryLabel(found, have[found]) + ", but turned off"

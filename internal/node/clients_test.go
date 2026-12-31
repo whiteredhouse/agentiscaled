@@ -686,6 +686,8 @@ func TestTheCurrentNodesEntryServesTheOthers(t *testing.T) {
 		disabled = `{"name":"agentiscale","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp"]}}`
 		home     = `{"name":"home","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-context","default"]}}`
 		own      = `{"name":"agentiscale-work","transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/agentiscale-work"]}}`
+		ownOff   = `{"name":"agentiscale-work","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscale","args":["mcp","-data-dir","/srv/agentiscale-work"]}}`
+		oldOff   = `{"name":"agentiscale-work","enabled":false,"transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp","-data-dir","/srv/agentiscale-work"]}}`
 	)
 	const reaches = `through "agentiscale", which serves all your nodes`
 	for _, tc := range []struct {
@@ -694,6 +696,10 @@ func TestTheCurrentNodesEntryServesTheOthers(t *testing.T) {
 		{"shared", "[" + shared + "]", other, "already reaches this node " + reaches, "", "reaches this node " + reaches, "still reaches this node " + reaches, ""},
 		{"turned off", "[" + disabled + "]", other, "added", "agentiscale-work -- /opt/homebrew/bin/agentiscale mcp -data-dir /srv/agentiscale-work\n", "not connected", "not connected to this node", ""},
 		{"kept to the current node", "[" + home + "]", other, "added", "agentiscale-work -- /opt/homebrew/bin/agentiscale mcp -data-dir /srv/agentiscale-work\n", "not connected", "not connected to this node", ""},
+		{"shared beside its own turned off", "[" + shared + "," + ownOff + "]", other, "already reaches this node " + reaches, "", "reaches this node " + reaches, "still reaches this node " + reaches, "remove agentiscale-work\n"},
+		{"shared beside an old one turned off", "[" + shared + "," + oldOff + "]", other, "already reaches this node " + reaches, "", "reaches this node " + reaches, "still reaches this node " + reaches, "remove agentiscale-work\n"},
+		{"shared beside its own", "[" + shared + "," + own + "]", other, "already connected to this node", "", `connected as "agentiscale-work"`, "still reaches this node " + reaches, "remove agentiscale-work\n"},
+		{"both turned off", "[" + disabled + "," + ownOff + "]", other, "but it is turned off", "", `connected as "agentiscale-work", but turned off`, "", "remove agentiscale-work\n"},
 		{"its own only", "[" + own + "]", other, "already connected to this node", "", `connected as "agentiscale-work"`, "", "remove agentiscale-work\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
