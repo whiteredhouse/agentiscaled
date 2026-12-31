@@ -316,7 +316,7 @@ func (b *bridge) addTaskTools(server *mcp.Server) {
 		}
 		res, task, err := n.client.SendTool(ctx, req, in)
 		if err == nil {
-			b.nodes.sent(task.TaskID, n)
+			b.nodes.sent(in.Target, task.TaskID, n)
 		}
 		return res, task, err
 	})

@@ -44,12 +44,19 @@ type clientNodes struct {
 
 	mu      sync.Mutex
 	clients map[string]*Client // by data directory
-	tasks   map[string]string  // the data directory that sent a task
+	tasks   map[taskKey]string // the data directory that sent a task
+}
+
+// taskKey tells tasks apart by the agent they were sent to, as the call named
+// it: each agent chooses its tasks' IDs, so two can give the same one.
+type taskKey struct {
+	Target
+	id string
 }
 
 func newClientNodes(dataDir string, only bool, startWait time.Duration) *clientNodes {
 	return &clientNodes{dataDir: dataDir, only: only, startBy: time.Now().Add(startWait),
-		clients: map[string]*Client{}, tasks: map[string]string{}}
+		clients: map[string]*Client{}, tasks: map[taskKey]string{}}
 }
 
 // clientNode is a running node.
@@ -155,17 +162,17 @@ func (c *clientNodes) client(dir string) *Client {
 	return client
 }
 
-// sent records that n sent the task.
-func (c *clientNodes) sent(taskID string, n *clientNode) {
+// sent records that n sent the task to target.
+func (c *clientNodes) sent(target Target, taskID string, n *clientNode) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.tasks[taskID] = n.dir
+	c.tasks[taskKey{target, taskID}] = n.dir
 }
 
-// sender is the running node known to have sent the task, or nil.
-func (c *clientNodes) sender(found *foundNodes, taskID string) *clientNode {
+// sender is the running node known to have sent the task to target, or nil.
+func (c *clientNodes) sender(found *foundNodes, target Target, taskID string) *clientNode {
 	c.mu.Lock()
-	dir, known := c.tasks[taskID]
+	dir, known := c.tasks[taskKey{target, taskID}]
 	c.mu.Unlock()
 	if known {
 		for _, n := range found.running {
@@ -207,19 +214,24 @@ func (c *clientNodes) agentNode(ctx context.Context, found *foundNodes, target T
 		return found.running[0], nil
 	}
 	if taskID != "" {
-		if n := c.sender(found, taskID); n != nil {
+		if n := c.sender(found, target, taskID); n != nil {
 			return n, nil
 		}
 		// Such as after a restart of the client.
-		n, err := c.remoteNode(ctx, found, func(ctx context.Context, n *clientNode) error {
+		knows := func(ctx context.Context, n *clientNode) error {
 			_, err := n.client.Watch(ctx, target, a2a.TaskID(taskID), 0, nil)
 			return err
-		})
-		if err == nil {
-			c.sent(taskID, n)
+		}
+		if target.PeerID != "" {
+			n, err := c.remoteNode(ctx, found, knows)
+			if err == nil {
+				c.sent(target, taskID, n)
+			}
+			return n, err
+		}
+		if n := onlyNode(ctx, found.running, knows); n != nil {
+			c.sent(target, taskID, n)
 			return n, nil
-		} else if target.PeerID != "" {
-			return nil, err
 		}
 	}
 	if target.PeerID == "" {
@@ -284,6 +296,27 @@ func firstNode(ctx context.Context, nodes []*clientNode, probe func(context.Cont
 		}
 	}
 	return nil, errs[0]
+}
+
+// onlyNode is the one of nodes for which probe succeeds, or nil when none or
+// several do.
+func onlyNode(ctx context.Context, nodes []*clientNode, probe func(context.Context, *clientNode) error) *clientNode {
+	errs := make([]error, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Go(func() { errs[i] = probe(ctx, n) })
+	}
+	wg.Wait()
+	var only *clientNode
+	for i, n := range nodes {
+		if errs[i] == nil {
+			if only != nil {
+				return nil
+			}
+			only = n
+		}
+	}
+	return only
 }
 
 // localAgent is the node for a call that names an agent without a peer ID:

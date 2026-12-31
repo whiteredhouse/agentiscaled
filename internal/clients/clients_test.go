@@ -357,6 +357,7 @@ func TestCodexAddsOnlyAMissingEntry(t *testing.T) {
 		{"[" + all + "]", `connected as "agentiscale"`, `already connected as "agentiscale".`, "", "remove agentiscale\n"},
 		{"[" + off + "]", `connected as "agentiscale", but turned off`, `has "agentiscale", but it is turned off`, "", "remove agentiscale\n"},
 		{"[" + off + "," + mesh + "]", `connected as "mesh"`, `already connected as "mesh".`, "", "remove agentiscale\nremove mesh\n"},
+		{"[" + all + "," + stopped + "]", `connected as "agentiscale"`, `already connected as "agentiscale".`, "", "remove agentiscale\nremove agentiscale-reviewer\n"},
 		// The layout of releases that connected each node by itself.
 		{"[" + all + "," + reviewer + "]", `connected as "agentiscale"`, `also has "agentiscale-reviewer", which it does not need`, "", "remove agentiscale\nremove agentiscale-reviewer\n"},
 		// An app that its owner kept to one node gets no other.
