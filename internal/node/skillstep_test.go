@@ -11,8 +11,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/whiteredhouse/agentiscaled/internal/clients"
+	"github.com/whiteredhouse/agentiscaled/internal/clients/clientstest"
+	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 	"github.com/whiteredhouse/agentiscaled/skills"
 )
 
@@ -20,25 +22,15 @@ import (
 // and a PATH with only the given agent CLIs on it.
 func withSkillHome(t *testing.T, clis ...string) (claudeDir, codexDir string) {
 	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
-	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	bin := t.TempDir()
-	for _, name := range clis {
-		write(t, filepath.Join(bin, name), "#!/bin/sh\n")
-		if err := os.Chmod(filepath.Join(bin, name), 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Setenv("PATH", bin)
-	old, oldCLI := skillTargets, claudeCLI
+	clientstest.Home(t, clis...)
+	old, oldCLI := skillTargets, clients.ClaudeCLI
 	skillTargets = findSkillTargets
-	claudeCLI = func() string {
+	clients.ClaudeCLI = func() string {
 		path, _ := exec.LookPath("claude")
 		return path
 	}
-	t.Cleanup(func() { skillTargets, claudeCLI = old, oldCLI })
+	t.Cleanup(func() { skillTargets, clients.ClaudeCLI = old, oldCLI })
+	home := os.Getenv("HOME")
 	return filepath.Join(home, ".claude", "skills", "agentiscale"), filepath.Join(home, ".agents", "skills", "agentiscale")
 }
 
@@ -174,7 +166,7 @@ func TestSkillStepLeavesLinks(t *testing.T) {
 
 // upWithInput runs `up` on a node that has joined, as if in a terminal
 // that answers input, and returns what it printed.
-func upWithInput(t *testing.T, dir, input string, args ...string) string {
+func upWithInput(t *testing.T, input string, args ...string) string {
 	t.Helper()
 	stdin, err := os.CreateTemp(t.TempDir(), "wizard-input")
 	if err != nil {
@@ -191,7 +183,7 @@ func upWithInput(t *testing.T, dir, input string, args ...string) string {
 	os.Stdin, interactive = stdin, func() bool { return input != "" }
 	t.Cleanup(func() { os.Stdin, interactive = oldStdin, oldInteractive })
 	var out bytes.Buffer
-	if err := RunUp(context.Background(), append([]string{"-foreground", "-clients", "none"}, args...), &out); err != nil {
+	if err := RunUp(context.Background(), args, &out); err != nil {
 		t.Fatalf("up %v: %v\n%s", args, err, &out)
 	}
 	return out.String()
@@ -210,9 +202,9 @@ func TestUpInstallsSkill(t *testing.T) {
 	}
 	t.Run("yes by default", func(t *testing.T) {
 		claudeDir, codexDir := withSkillHome(t, "claude", "codex")
-		dir := joined(t)
+		joined(t)
 		// Enter at the skill, then no agent offered.
-		out := upWithInput(t, dir, "\nn\n")
+		out := upWithInput(t, "\nn\n", "-foreground", "-clients", "none")
 		if !strings.Contains(out, "Install the agentiscale skill for Claude Code and Codex") {
 			t.Errorf("did not ask:\n%s", out)
 		}
@@ -220,22 +212,22 @@ func TestUpInstallsSkill(t *testing.T) {
 			t.Errorf("skill not installed:\n%s", out)
 		}
 		// Installed everywhere, a later up asks nothing about it.
-		if out := upWithInput(t, dir, "n\n"); strings.Contains(out, "Install the agentiscale skill") {
+		if out := upWithInput(t, "n\n", "-foreground", "-clients", "none"); strings.Contains(out, "Install the agentiscale skill") {
 			t.Errorf("asked again with the skill installed:\n%s", out)
 		}
 	})
 	t.Run("no is kept", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t, "claude")
 		dir := joined(t)
-		upWithInput(t, dir, "n\nn\n")
+		upWithInput(t, "n\nn\n", "-foreground", "-clients", "none")
 		if s, _ := loadSettings(dir); !s.NoSkill || currentSkill(t, claudeDir) {
 			t.Fatalf("no to the skill: saved no_skill=%v, installed %v", s.NoSkill, currentSkill(t, claudeDir))
 		}
-		if out := upWithInput(t, dir, "n\n"); strings.Contains(out, "Install the agentiscale skill") {
+		if out := upWithInput(t, "n\n", "-foreground", "-clients", "none"); strings.Contains(out, "Install the agentiscale skill") {
 			t.Errorf("asked again after a no:\n%s", out)
 		}
 		// -skill installs it and forgets the no.
-		upWithInput(t, dir, "", "-skill")
+		upWithInput(t, "", "-skill", "-foreground", "-clients", "none")
 		if s, _ := loadSettings(dir); s.NoSkill || !currentSkill(t, claudeDir) {
 			t.Fatalf("-skill: saved no_skill=%v, installed %v", s.NoSkill, currentSkill(t, claudeDir))
 		}
@@ -244,12 +236,12 @@ func TestUpInstallsSkill(t *testing.T) {
 		claudeDir, codexDir := withSkillHome(t, "claude", "codex")
 		dir := joined(t)
 		staleSkill(t, codexDir)
-		out := upWithInput(t, dir, "")
+		out := upWithInput(t, "", "-foreground", "-clients", "none")
 		if currentSkill(t, claudeDir) || !currentSkill(t, codexDir) {
 			t.Errorf("without a terminal up should only update the installed copy:\n%s", out)
 		}
 		staleSkill(t, codexDir)
-		upWithInput(t, dir, "", "-skill=false")
+		upWithInput(t, "", "-skill=false", "-foreground", "-clients", "none")
 		if b, _ := os.ReadFile(skillFile(codexDir)); string(b) != "old" {
 			t.Error("-skill=false changed the installed copy")
 		}
@@ -258,7 +250,7 @@ func TestUpInstallsSkill(t *testing.T) {
 		if s, _ := loadSettings(dir); s.NoSkill {
 			t.Error("-skill=false saved a no")
 		}
-		if out := upWithInput(t, dir, "n\nn\n"); !strings.Contains(out, "Install the agentiscale skill for Claude Code, so that it knows") {
+		if out := upWithInput(t, "n\nn\n", "-foreground", "-clients", "none"); !strings.Contains(out, "Install the agentiscale skill for Claude Code, so that it knows") {
 			t.Errorf("no question after -skill=false:\n%s", out)
 		}
 	})
@@ -438,235 +430,6 @@ func TestSkillStepWithPlugin(t *testing.T) {
 	}
 }
 
-// claudeWithPlugins puts a claude on PATH whose plugin list prints the plugins it
-// has, list at first. Its plugin install and plugin update run install and
-// update, shell lines that may write the new list with have '<json>' or
-// fail. It returns the file each call's arguments are written to.
-func claudeWithPlugins(t *testing.T, list, install, update string) string {
-	t.Helper()
-	dir := t.TempDir()
-	state, calls := filepath.Join(dir, "plugins"), filepath.Join(dir, "calls")
-	if list != "" {
-		write(t, state, list+"\n")
-	}
-	// Builtins only: PATH holds nothing else.
-	script := "#!/bin/sh\n" +
-		"have() { printf '%s\\n' \"$1\" > '" + state + "'; }\n" +
-		"printf '%s\\n' \"$*\" >> '" + calls + "'\n" +
-		"case \"$*\" in\n" +
-		"'plugin list --json') if [ -f '" + state + "' ]; then read -r l < '" + state + "'; printf '%s\\n' \"$l\"; else printf '[]\\n'; fi ;;\n" +
-		"'plugin install agentiscale@whiteredhouse --scope user') " + install + " ;;\n" +
-		"'plugin update agentiscale@whiteredhouse --scope user') " + update + " ;;\n" +
-		"'plugin uninstall agentiscale@whiteredhouse --scope user') have '[]' ;;\n" +
-		"esac\n"
-	bin := filepath.SplitList(os.Getenv("PATH"))[0]
-	write(t, filepath.Join(bin, "claude"), script)
-	if err := os.Chmod(filepath.Join(bin, "claude"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return calls
-}
-
-func claudeCalls(t *testing.T, calls string) string {
-	t.Helper()
-	b, _ := os.ReadFile(calls)
-	return string(b)
-}
-
-// Claude Code is an agent client like the others: connecting it installs
-// the agentiscale plugin, client list shows it, and disconnecting
-// uninstalls it.
-func TestClaudeCodeClient(t *testing.T) {
-	const installed = `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"user","enabled":true}]`
-	const exe = "/usr/local/bin/agentiscale"
-	ctx := context.Background()
-	t.Run("connect installs the plugin", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
-		if got := claudeCalls(t, calls); !strings.Contains(got, "plugin marketplace add whiteredhouse/agent-plugins\nplugin install agentiscale@whiteredhouse --scope user\n") {
-			t.Errorf("claude calls:\n%s", got)
-		}
-		if !strings.Contains(out.String(), "Claude Code: installed the agentiscale plugin") {
-			t.Errorf("output %q", &out)
-		}
-		if got := clientState(ctx, newClaudeCode(), currentDataDir()); got != `connected as "agentiscale@whiteredhouse"` {
-			t.Errorf("client list: %s", got)
-		}
-	})
-	t.Run("install fails", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		claudeWithPlugins(t, "", "printf 'no network\\n' >&2; exit 1", "")
-		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
-		if !strings.Contains(out.String(), "no network") || !strings.Contains(out.String(), "claude plugin install agentiscale@whiteredhouse --scope user") {
-			t.Errorf("did not say why, and how to connect by hand: %q", &out)
-		}
-	})
-	t.Run("installed but not listed", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		claudeWithPlugins(t, "", ":", "")
-		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
-		if !strings.Contains(out.String(), "does not show it after the install") {
-			t.Errorf("output %q", &out)
-		}
-	})
-	t.Run("node that is not current", func(t *testing.T) {
-		// The plugin is the current node's.
-		withSkillHome(t, "agentiscale")
-		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, filepath.Join(t.TempDir(), "node two"))
-		if got := claudeCalls(t, calls); strings.Contains(got, "install") {
-			t.Errorf("plugin installed for a node that is not current:\n%s", got)
-		}
-		if !strings.Contains(out.String(), "once installed for the current node, reaches this one too") {
-			t.Errorf("output %q", &out)
-		}
-	})
-	t.Run("already connected", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		calls := claudeWithPlugins(t, installed, "", "")
-		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
-		if got := claudeCalls(t, calls); strings.Contains(got, "install") || !strings.Contains(out.String(), `already connected to this node as "agentiscale@whiteredhouse"`) {
-			t.Errorf("calls:\n%s\noutput %q", got, &out)
-		}
-	})
-	t.Run("disconnect uninstalls", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		calls := claudeWithPlugins(t, installed, "", "")
-		var out bytes.Buffer
-		disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
-		if got := claudeCalls(t, calls); !strings.Contains(got, "plugin uninstall agentiscale@whiteredhouse --scope user\n") {
-			t.Errorf("claude calls:\n%s", got)
-		}
-		if !strings.Contains(out.String(), "uninstalled the agentiscale plugin") {
-			t.Errorf("output %q", &out)
-		}
-		if got := clientState(ctx, newClaudeCode(), currentDataDir()); got != "not connected" {
-			t.Errorf("client list after disconnect: %s", got)
-		}
-	})
-	t.Run("synced plugin left to claude.ai", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		calls := claudeWithPlugins(t, `[{"id":"agentiscale@synced","version":"","scope":"user","enabled":true}]`, "", "")
-		var out bytes.Buffer
-		disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
-		if got := claudeCalls(t, calls); strings.Contains(got, "uninstall") || !strings.Contains(out.String(), "claude.ai plugins page") {
-			t.Errorf("calls:\n%s\noutput %q", got, &out)
-		}
-	})
-	for enabled, want := range map[string]string{
-		"true":  "only /mcp turns the server on again. Or uninstall the plugin:\n    claude plugin uninstall agentiscale@mine --scope user\n",
-		"false": "left the plugin agentiscale@mine as it is; it is turned off.",
-	} {
-		t.Run("another marketplace's plugin left to its owner, enabled "+enabled, func(t *testing.T) {
-			withSkillHome(t, "agentiscale")
-			calls := claudeWithPlugins(t, `[{"id":"agentiscale@mine","version":"0.33.0","scope":"user","enabled":`+enabled+`}]`, "", "")
-			var out bytes.Buffer
-			disconnectClients(ctx, &out, selectClients("claude"), currentDataDir())
-			if got := claudeCalls(t, calls); strings.Contains(got, "uninstall") || !strings.Contains(out.String(), want) || strings.Contains(out.String(), "yourself") {
-				t.Errorf("calls:\n%s\noutput %q", got, &out)
-			}
-		})
-	}
-	t.Run("turned off", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		claudeWithPlugins(t, `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"user","enabled":false}]`, "", "")
-		if got := clientState(ctx, newClaudeCode(), currentDataDir()); got != `connected as "agentiscale@whiteredhouse", but turned off` {
-			t.Errorf("client list: %s", got)
-		}
-	})
-	t.Run("project scope does not count", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		claudeWithPlugins(t, `[{"id":"agentiscale@whiteredhouse","version":"0.33.0","scope":"project","enabled":true}]`, "", "")
-		if got := clientState(ctx, newClaudeCode(), currentDataDir()); got != "not connected" {
-			t.Errorf("client list: %s", got)
-		}
-	})
-	t.Run("not installed", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
-		if !strings.Contains(out.String(), "Claude Code: not installed") || !strings.Contains(out.String(), "claude plugin marketplace add whiteredhouse/agent-plugins") {
-			t.Errorf("output %q", &out)
-		}
-	})
-	t.Run("agentiscale not on PATH", func(t *testing.T) {
-		// The plugin's server starts agentiscale by name.
-		withSkillHome(t)
-		calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-		var out bytes.Buffer
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
-		if got := claudeCalls(t, calls); strings.Contains(got, "install") || !strings.Contains(out.String(), "starts agentiscale from PATH") {
-			t.Errorf("calls:\n%s\noutput %q", got, &out)
-		}
-		claudeWithPlugins(t, installed, "", "")
-		if got := clientState(ctx, newClaudeCode(), currentDataDir()); !strings.Contains(got, "agentiscale is not on PATH") {
-			t.Errorf("client list: %s", got)
-		}
-		// up, finding the plugin there already, says so too.
-		out.Reset()
-		connectClients(ctx, &out, nil, selectClients("claude"), exe, currentDataDir())
-		if !strings.Contains(out.String(), "already connected to this node as \"agentiscale@whiteredhouse\", but agentiscale is not on PATH") {
-			t.Errorf("up's output: %q", &out)
-		}
-	})
-	t.Run("manual steps for a node that is not current", func(t *testing.T) {
-		withSkillHome(t, "agentiscale")
-		dir := filepath.Join(t.TempDir(), "node2")
-		step := newClaudeCode().step("", mcpEntryFor(exe, dir))
-		if !strings.Contains(step, upCommand(dir)+" -use\n") || !strings.Contains(step, "claude plugin install") {
-			t.Errorf("steps do not make the node current first:\n%s", step)
-		}
-		if step := newClaudeCode().step("", mcpEntryFor(exe, currentDataDir())); strings.Contains(step, "-use") || strings.Contains(step, "context use") {
-			t.Errorf("steps for the current node:\n%s", step)
-		}
-	})
-	t.Run("disconnect stopped", func(t *testing.T) {
-		// Ctrl-C while one client is disconnected leaves the next as it is.
-		withSkillHome(t, "agentiscale")
-		stopped, cancel := context.WithCancel(ctx)
-		defer cancel()
-		e := mcpEntryFor(exe, currentDataDir())
-		first := &stubClient{entry: e, onRemove: cancel}
-		next := &stubClient{entry: e}
-		var out bytes.Buffer
-		disconnectClients(stopped, &out, []agentClient{first, next}, currentDataDir())
-		if first.removed != 1 || next.removed != 0 || strings.Contains(out.String(), "yourself") {
-			t.Errorf("removed %d then %d; output %q", first.removed, next.removed, &out)
-		}
-	})
-}
-
-// stubClient is an agent client that has one server, entry.
-type stubClient struct {
-	entry    mcpEntry
-	removed  int
-	onRemove func()
-}
-
-func (c *stubClient) name() string    { return "Stub" }
-func (c *stubClient) installed() bool { return true }
-func (c *stubClient) entries(context.Context) (map[string]mcpEntry, error) {
-	return map[string]mcpEntry{"agentiscale": c.entry}, nil
-}
-func (c *stubClient) add(context.Context, string, mcpEntry) (string, error) { return "added", nil }
-func (c *stubClient) remove(ctx context.Context, _ string, _ mcpEntry) (string, error) {
-	c.removed++
-	if c.onRemove != nil {
-		c.onRemove()
-	}
-	return "", ctx.Err()
-}
-func (c *stubClient) replace(context.Context, string, mcpEntry, mcpEntry) (string, error) {
-	return "", errors.New("no")
-}
-func (c *stubClient) step(string, mcpEntry) string { return "" }
-
 // The skill step leaves Claude Code to its client when up connects it, and
 // installs a copy when it does not, or when connecting brought no plugin.
 func TestSkillStepWithClaudeCodeClient(t *testing.T) {
@@ -674,13 +437,13 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	ctx := context.Background()
 	t.Run("connected with the plugin", func(t *testing.T) {
 		claudeDir, codexDir := withSkillHome(t, "codex")
-		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, clientsAuto, currentDataDir())
+		clientstest.Claude(t, "", "", "")
+		s := newSkillStep(ctx, clients.Auto)
 		if got := s.missing(); !slices.Equal(got, []string{"Codex"}) {
 			t.Errorf("missing %v; connecting Claude Code brings the skill", got)
 		}
 		// The client step installed the plugin meanwhile.
-		claudeWithPlugins(t, installed, "", "")
+		clientstest.Claude(t, installed, "", "")
 		s.install = true
 		var out bytes.Buffer
 		if err := s.run(ctx, &out); err != nil {
@@ -692,8 +455,8 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	})
 	t.Run("connecting brought no plugin", func(t *testing.T) {
 		claudeDir, _ := withSkillHome(t)
-		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude", currentDataDir())
+		clientstest.Claude(t, "", "", "")
+		s := newSkillStep(ctx, "claude")
 		var out bytes.Buffer
 		if err := s.run(ctx, &out); err != nil {
 			t.Fatal(err)
@@ -702,13 +465,13 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 			t.Errorf("copy %v; output %q", currentSkill(t, claudeDir), &out)
 		}
 	})
-	for _, clients := range []string{"none", "codex"} {
-		t.Run("-clients "+clients, func(t *testing.T) {
+	for _, choice := range []string{"none", "codex"} {
+		t.Run("-clients "+choice, func(t *testing.T) {
 			// Claude Code is not connected: -skill gives it a copy, and
 			// nothing installs the plugin.
 			claudeDir, _ := withSkillHome(t)
-			calls := claudeWithPlugins(t, "", "have '"+installed+"'", "")
-			s := newSkillStep(ctx, clients, currentDataDir())
+			calls := clientstest.Claude(t, "", "have '"+installed+"'", "")
+			s := newSkillStep(ctx, choice)
 			if got := s.missing(); !slices.Equal(got, []string{"Claude Code"}) {
 				t.Errorf("missing %v, want Claude Code", got)
 			}
@@ -716,8 +479,8 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 			if err := s.run(ctx, io.Discard); err != nil {
 				t.Fatal(err)
 			}
-			if !currentSkill(t, claudeDir) || strings.Contains(claudeCalls(t, calls), "install") {
-				t.Errorf("copy %v; calls:\n%s", currentSkill(t, claudeDir), claudeCalls(t, calls))
+			if !currentSkill(t, claudeDir) || strings.Contains(clientstest.Calls(t, calls), "install") {
+				t.Errorf("copy %v; calls:\n%s", currentSkill(t, claudeDir), clientstest.Calls(t, calls))
 			}
 		})
 	}
@@ -725,9 +488,9 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 		// up found the plugin, which then went: -skill falls back to a
 		// copy.
 		claudeDir, _ := withSkillHome(t)
-		claudeWithPlugins(t, installed, "", "")
-		s := newSkillStep(ctx, "none", currentDataDir())
-		claudeWithPlugins(t, "[]", "", "")
+		clientstest.Claude(t, installed, "", "")
+		s := newSkillStep(ctx, "none")
+		clientstest.Claude(t, "[]", "", "")
 		s.install = true
 		if err := s.run(ctx, io.Discard); err != nil {
 			t.Fatal(err)
@@ -738,8 +501,8 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	})
 	t.Run("stopped", func(t *testing.T) {
 		withSkillHome(t)
-		claudeWithPlugins(t, "", "", "")
-		s := newSkillStep(ctx, "claude", currentDataDir())
+		clientstest.Claude(t, "", "", "")
+		s := newSkillStep(ctx, "claude")
 		stopped, cancel := context.WithCancel(ctx)
 		cancel()
 		if err := s.run(stopped, io.Discard); !errors.Is(err, context.Canceled) {
@@ -748,91 +511,126 @@ func TestSkillStepWithClaudeCodeClient(t *testing.T) {
 	})
 }
 
-// TestClaudeCodeDisconnectWithTheRealCLI disconnects a real Claude Code,
-// AGENTISCALE_TEST_CLAUDE, that has the agentiscale plugin of a marketplace of
-// the owner's, with servers for two nodes: both stay, until the owner runs the
-// command it prints.
-//
-//	AGENTISCALE_TEST_CLAUDE=$(command -v claude) go test ./internal/node -run TestClaudeCodeDisconnectWithTheRealCLI -v
-func TestClaudeCodeDisconnectWithTheRealCLI(t *testing.T) {
-	command := os.Getenv("AGENTISCALE_TEST_CLAUDE")
-	if command == "" {
-		t.Skip("set AGENTISCALE_TEST_CLAUDE to a Claude Code CLI to run")
-	}
-	withDefaultDataDir(t)
-	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
-	ctx, dir, c := context.Background(), t.TempDir(), &claudeCode{command: command}
-	write(t, filepath.Join(dir, ".claude-plugin", "marketplace.json"),
-		`{"name":"mine","owner":{"name":"x"},"plugins":[{"name":"agentiscale","source":"./agentiscale"}]}`)
-	write(t, filepath.Join(dir, "agentiscale", ".claude-plugin", "plugin.json"), `{"name":"agentiscale","description":"x","mcpServers":{
-		"agentiscale":{"command":"agentiscale","args":["mcp"]},"other":{"command":"agentiscale","args":["mcp","-data-dir","/srv/other"]}}}`)
-	run := func(args ...string) string {
-		t.Helper()
-		b, err := claudeCommand(ctx, command, time.Minute, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	run("plugin", "marketplace", "add", dir)
-	run("plugin", "install", "agentiscale@mine", "--scope", "user")
-	const other = "plugin:agentiscale:other"
-	if servers := run("mcp", "list"); !strings.Contains(servers, other) {
-		t.Fatalf("Claude Code does not have the plugin's servers:\n%s", servers)
-	}
-	var out bytes.Buffer
-	disconnectClients(ctx, &out, []agentClient{c}, currentDataDir())
-	if servers := run("mcp", "list"); !strings.Contains(servers, other) {
-		t.Errorf("disconnecting removed the other node's server:\n%s\n%s", servers, &out)
-	}
-	_, step, ok := strings.Cut(out.String(), "    claude ")
-	if !ok {
-		t.Fatalf("no step to uninstall the plugin:\n%s", &out)
-	}
-	run(strings.Fields(step)...)
-	if got := clientState(ctx, c, currentDataDir()); got != "not connected" {
-		t.Errorf("after %q, client list: %s", step, got)
+// The skill step leaves Codex to the plugin that connecting it installs,
+// and gives it a copy when there is no plugin.
+func TestSkillStepWithCodexPlugin(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, clients, servers, plugins string
+		noClient                        bool
+		// after is Codex's plugins once up connected the clients.
+		after       string
+		wantMissing []string
+		wantCopy    bool
+	}{
+		{name: "connecting brings the plugin", clients: "codex", after: clientstest.CodexPluginOn},
+		{name: "the plugin did not install", clients: "codex", after: clientstest.CodexNoPlugin, wantCopy: true},
+		{name: "has the plugin", clients: "none", plugins: clientstest.CodexPluginOn, after: clientstest.CodexPluginOn},
+		// Another server in the plugin's place leaves unknown whether Codex
+		// loads the skill, so up asks.
+		{name: "another server in the plugin's place", clients: "none", servers: `[{"name":"agentiscale","transport":{"command":"/x/other","args":[]}}]`,
+			plugins: clientstest.CodexPluginOn, after: clientstest.CodexPluginOn, wantMissing: []string{"Codex"}},
+		// None of these brings the plugin: a copy only when asked for.
+		{name: "not connected by up", clients: "none", after: clientstest.CodexNoPlugin, wantMissing: []string{"Codex"}},
+		{name: "connected by an entry", clients: "codex", servers: `[{"name":"agentiscale","transport":{"command":"/x/agentiscale","args":["mcp"]}}]`,
+			after: clientstest.CodexNoPlugin, wantMissing: []string{"Codex"}},
+		{name: "agentiscale not on PATH", clients: "codex", noClient: true, after: clientstest.CodexNoPlugin, wantMissing: []string{"Codex"}},
+		// Connecting adds nothing beside an entry for one node.
+		{name: "connected to one node", clients: "codex", servers: `[{"name":"agentiscale-second","transport":{"command":"/x/agentiscale","args":["mcp","-data-dir","/srv/b"]}}]`,
+			after: clientstest.CodexNoPlugin, wantMissing: []string{"Codex"}},
+		{name: "plugin turned off", clients: "codex", plugins: clientstest.CodexPluginOff, after: clientstest.CodexPluginOff, wantMissing: []string{"Codex"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clis := []string{"agentiscale"}
+			if tc.noClient {
+				clis = nil
+			}
+			_, codexDir := withSkillHome(t, clis...)
+			if tc.servers == "" {
+				tc.servers = "[]"
+			}
+			if tc.plugins == "" {
+				tc.plugins = clientstest.CodexNoPlugin
+			}
+			clientstest.Codex(t, tc.servers, tc.plugins, "", "")
+			s := newSkillStep(ctx, tc.clients)
+			if got := s.missing(); !slices.Equal(got, tc.wantMissing) {
+				t.Errorf("missing %v, want %v", got, tc.wantMissing)
+			}
+			clientstest.Codex(t, tc.servers, tc.after, "", "")
+			if err := s.run(ctx, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			if got := currentSkill(t, codexDir); got != tc.wantCopy {
+				t.Errorf("copy %v, want %v", got, tc.wantCopy)
+			}
+		})
 	}
 }
 
-// up brings a marketplace plugin older than this agentiscaled up to date
-// when Claude Code is connected already.
-func TestClaudeCodeRefresh(t *testing.T) {
-	plugin := func(id, version string) string {
-		return `[{"id":"` + id + `","version":"` + version + `","scope":"user","enabled":true}]`
+// The choice of agent clients is one for the owner: the first up asks, and one
+// for another node connects them without asking and keeps the choice.
+func TestUpAsksOnceForClients(t *testing.T) {
+	withSkillHome(t, "agentiscale")
+	calls := clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "have '"+clientstest.CodexPluginOn+"'", "")
+	joined := func(dir, clients string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mesh := newStandInMesh(t, "fine")
+		pid := seedNode(t, dir, mesh.srv.URL, mesh.key)
+		writeSettings(t, dir, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Clients: clients, PeerID: pid, NetworkID: "saved-network", MeshURL: mesh.srv.URL})
 	}
-	old := ReleaseVersion
-	t.Cleanup(func() { ReleaseVersion = old })
-	for _, tc := range []struct {
-		name, release, id, list, update string
-		wantCalls, wantOut              string
-	}{
-		{"older", "0.34.0", "agentiscale@whiteredhouse", plugin("agentiscale@whiteredhouse", "0.33.0"), "have '" + plugin("agentiscale@whiteredhouse", "0.34.0") + "'",
-			"plugin marketplace update whiteredhouse\nplugin update agentiscale@whiteredhouse --scope user\n", "updated the agentiscale plugin to 0.34.0"},
-		{"not in the marketplace yet", "0.34.0", "agentiscale@whiteredhouse", plugin("agentiscale@whiteredhouse", "0.33.0"), ":",
-			"plugin update", "does not offer a newer one yet"},
-		{"update fails", "0.34.0", "agentiscale@whiteredhouse", plugin("agentiscale@whiteredhouse", "0.33.0"), "exit 1",
-			"plugin update", "did not update"},
-		{"gone after the update", "0.34.0", "agentiscale@whiteredhouse", plugin("agentiscale@whiteredhouse", "0.33.0"), "have '[]'",
-			"plugin update", "no longer shows it turned on"},
-		{"current", "0.33.0", "agentiscale@whiteredhouse", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
-		{"newer", "0.32.0", "agentiscale@whiteredhouse", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
-		{"dev build", "dev", "agentiscale@whiteredhouse", plugin("agentiscale@whiteredhouse", "0.33.0"), "", "", ""},
-		{"synced", "0.34.0", "agentiscale@synced", plugin("agentiscale@synced", "0.33.0"), "", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			withSkillHome(t, "agentiscale")
-			calls := claudeWithPlugins(t, tc.list, "", tc.update)
-			ReleaseVersion = tc.release
-			var out bytes.Buffer
-			connectClients(context.Background(), &out, nil, selectClients("claude"), "/usr/local/bin/agentiscale", currentDataDir())
-			got := claudeCalls(t, calls)
-			if tc.wantCalls == "" && strings.Contains(got, "update") || !strings.Contains(got, tc.wantCalls) {
-				t.Errorf("claude calls:\n%s\nwant %q", got, tc.wantCalls)
-			}
-			if !strings.Contains(out.String(), tc.wantOut) || tc.wantOut == "" && strings.Contains(out.String(), "plugin is at") {
-				t.Errorf("output %q, want %q", &out, tc.wantOut)
-			}
-		})
+	saved := func(want string) {
+		t.Helper()
+		if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != want {
+			t.Errorf("saved %q, %v; want %q", s.AgentClients, err, want)
+		}
+	}
+	first, second, third := defaultDataDir(), filepath.Join(t.TempDir(), "second"), filepath.Join(t.TempDir(), "third")
+	joined(first, "")
+	// Enter at Codex, then no agent offered.
+	out := upWithInput(t, "\nn\n", "-foreground")
+	if !strings.Contains(out, "Connect Codex CLI?") || !strings.Contains(out, "Codex CLI: installed the agentiscale plugin") {
+		t.Errorf("first up:\n%s", out)
+	}
+	saved("codex")
+
+	joined(second, "")
+	os.Remove(calls)
+	out = upWithInput(t, "n\nn\n", "-foreground", "-data-dir", second)
+	if strings.Contains(out, "Connect Codex CLI?") || !strings.Contains(out, `Codex CLI: already connected as "agentiscale"`) || clientstest.Calls(t, calls) != "" {
+		t.Errorf("up for a second node ran codex %q:\n%s", clientstest.Calls(t, calls), out)
+	}
+	// none is for that run only.
+	upWithInput(t, "", "-foreground", "-data-dir", second, "-clients", "none")
+	saved("codex")
+	upWithInput(t, "", "-foreground", "-data-dir", second, "-clients", "claude")
+	saved("claude,codex")
+
+	// A node from before has a choice of its own, which up moves to the
+	// owner's when they have none yet.
+	if err := nodestate.ChangeAgentClients(func(string) string { return "" }); err != nil {
+		t.Fatal(err)
+	}
+	joined(third, "none")
+	out = upWithInput(t, "n\nn\n", "-foreground", "-data-dir", third)
+	if strings.Contains(out, "Connect Codex CLI?") {
+		t.Errorf("asked again:\n%s", out)
+	}
+	saved("none")
+	if s, err := loadSettings(third); err != nil || s.Clients != "" {
+		t.Errorf("the node's settings still have the choice %q, %v", s.Clients, err)
+	}
+
+	// With settings that cannot be read, up goes on and leaves the clients.
+	if err := os.WriteFile(nodestate.ClientFilePath(), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(calls)
+	out = upWithInput(t, "", "-foreground", "-data-dir", third)
+	if !strings.Contains(out, "Left every agent client as it is") || clientstest.Calls(t, calls) != "" {
+		t.Errorf("unreadable settings, codex calls %q:\n%s", clientstest.Calls(t, calls), out)
 	}
 }

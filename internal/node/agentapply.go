@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
@@ -182,7 +183,7 @@ func (r *withRestart) prepare(c *settingsChange) error {
 		return r.ctx.Err()
 	}
 	var err error
-	if r.exe, err = stableExecutable(); err != nil {
+	if r.exe, err = cli.StableExecutable(); err != nil {
 		return err
 	}
 	c.after.Service = r.svc.id()

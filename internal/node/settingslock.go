@@ -12,7 +12,7 @@ import (
 )
 
 // The commands that change a node's settings (up, agent add, set, rename
-// and remove, client connect and disconnect, reset) each read them, may
+// and remove, reset) each read them, may
 // stop to ask or sign in, and write them back, and some restart the node.
 // Two at once would each write what they read, losing the other's change,
 // or act on checks the other made stale. So each holds the node's

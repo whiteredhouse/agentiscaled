@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	iofs "io/fs"
@@ -11,12 +10,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
+	"github.com/whiteredhouse/agentiscaled/internal/clients"
 	"github.com/whiteredhouse/agentiscaled/skills"
-	"golang.org/x/mod/semver"
 )
 
 // skillTarget is a runtime's user skills directory that `up` may keep the
@@ -51,7 +49,7 @@ func findSkillTargets(ctx context.Context) []skillTarget {
 		}
 		command, err := exec.LookPath(runtimes[rt].defaultCommand)
 		if rt == "claude" {
-			command = claudeCLI()
+			command = clients.ClaudeCLI()
 			err = nil
 			if command == "" {
 				err = exec.ErrNotFound
@@ -72,107 +70,11 @@ func (t skillTarget) hasPlugin(ctx context.Context) bool {
 	case !t.cli:
 		return false
 	case t.runtime == "claude":
-		_, ok := claudeAgentiscalePlugin(ctx, t.command)
-		return ok
+		return clients.ClaudeHasPlugin(ctx, t.command)
 	case t.runtime == "codex":
-		return newCodexClient().hasPlugin(ctx)
+		return clients.CodexHasPlugin(ctx)
 	}
 	return false
-}
-
-// claudePlugin is a plugin as `claude plugin list --json` lists it.
-type claudePlugin struct {
-	ID      string `json:"id"`
-	Version string `json:"version"`
-	Scope   string `json:"scope"`
-	Enabled bool   `json:"enabled"`
-}
-
-// The marketplace that serves the agentiscale plugin, and the plugin's id
-// in it.
-const (
-	pluginMarketplaceRepo = "whiteredhouse/agent-plugins"
-	pluginMarketplace     = "whiteredhouse"
-	agentiscalePluginID   = skills.AgentiscaleName + "@" + pluginMarketplace
-)
-
-// claudeCommand runs Claude Code's command with args and returns what it
-// printed, with what it said on standard error in the error.
-func claudeCommand(ctx context.Context, command string, timeout time.Duration, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	var stderr strings.Builder
-	cmd := exec.CommandContext(ctx, command, args...)
-	cmd.Stderr = &stderr
-	b, err := cmd.Output()
-	if err != nil {
-		if msg := strings.TrimSpace(stderr.String()); msg != "" {
-			err = fmt.Errorf("%w: %s", err, msg)
-		}
-		return nil, fmt.Errorf("claude %s: %w", strings.Join(args, " "), err)
-	}
-	return b, nil
-}
-
-// claudePlugins are the plugins Claude Code, run as command, lists.
-func claudePlugins(ctx context.Context, command string) ([]claudePlugin, error) {
-	b, err := claudeCommand(ctx, command, 15*time.Second, "plugin", "list", "--json")
-	if err != nil {
-		return nil, err
-	}
-	var plugins []claudePlugin
-	if err := json.Unmarshal(b, &plugins); err != nil {
-		return nil, fmt.Errorf("claude plugin list --json: %w", err)
-	}
-	return plugins, nil
-}
-
-// agentiscalePlugin tells whether p is an agentiscale plugin everywhere the
-// user runs Claude Code: installed from whichever marketplace at user
-// scope, or synced from their claude.ai account (id agentiscale@synced,
-// with no install record). A plugin at project or local scope reaches one
-// directory only.
-func agentiscalePlugin(p claudePlugin) bool {
-	return strings.HasPrefix(p.ID, skills.AgentiscaleName+"@") && p.Scope != "project" && p.Scope != "local"
-}
-
-// claudeAgentiscalePlugin is the agentiscale plugin of Claude Code, run as
-// command, when one is turned on (agentiscalePlugin). A CLI that cannot
-// say counts as no plugin, so up goes on as before.
-func claudeAgentiscalePlugin(ctx context.Context, command string) (claudePlugin, bool) {
-	plugins, err := claudePlugins(ctx, command)
-	if err != nil {
-		return claudePlugin{}, false
-	}
-	i := slices.IndexFunc(plugins, func(p claudePlugin) bool { return agentiscalePlugin(p) && p.Enabled })
-	if i < 0 {
-		return claudePlugin{}, false
-	}
-	return plugins[i], true
-}
-
-// installClaudePlugin installs the agentiscale plugin for the user's
-// Claude Code, run as command, from the whiteredhouse marketplace, which it
-// adds first. Both steps leave what is there already as it is. Its MCP
-// server reaches the current node, as every agentiscale client does.
-func installClaudePlugin(ctx context.Context, command string) error {
-	if _, err := claudeCommand(ctx, command, 2*time.Minute, "plugin", "marketplace", "add", pluginMarketplaceRepo); err != nil {
-		return err
-	}
-	if _, err := claudeCommand(ctx, command, 2*time.Minute, "plugin", "install", agentiscalePluginID, "--scope", "user"); err != nil {
-		return err
-	}
-	if _, ok := claudeAgentiscalePlugin(ctx, command); !ok {
-		return fmt.Errorf("claude plugin list does not show it after the install")
-	}
-	return nil
-}
-
-// olderVersion tells whether release version v is older than than.
-// Anything that is not a release version, such as dev, is not older.
-func olderVersion(v, than string) bool {
-	v, than = "v"+strings.TrimPrefix(v, "v"), "v"+strings.TrimPrefix(than, "v")
-	return semver.IsValid(v) && semver.IsValid(than) && semver.Compare(v, than) < 0
 }
 
 // skillStep is what `up` does with the agentiscale skill: install it into
@@ -189,28 +91,9 @@ type skillStep struct {
 	connecting map[string]bool
 }
 
-// newSkillStep is up's skill step for the -clients choice and the node in
-// dataDir.
-func newSkillStep(ctx context.Context, clients, dataDir string) *skillStep {
-	s := &skillStep{targets: skillTargets(ctx)}
-	s.expect(ctx, clients, dataDir)
-	return s
-}
-
-// expect sets the runtimes that connecting the -clients choice to the node
-// in dataDir is about to bring the plugin (connecting). What it finds
-// changes when the node becomes the current one, so up asks again just
-// before it connects them.
-func (s *skillStep) expect(ctx context.Context, clients, dataDir string) {
-	s.connecting = map[string]bool{}
-	for _, c := range selectClients(clients) {
-		switch c := c.(type) {
-		case *claudeCode:
-			s.connecting["claude"] = c.installed()
-		case *codexClient:
-			s.connecting["codex"] = c.bringsPlugin(ctx, dataDir)
-		}
-	}
+// newSkillStep is up's skill step for a choice of agent clients to connect.
+func newSkillStep(ctx context.Context, choice string) *skillStep {
+	return &skillStep{targets: skillTargets(ctx), connecting: clients.BringsPlugin(ctx, choice)}
 }
 
 // covered tells whether t has the skill another way than a copy: the

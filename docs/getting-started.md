@@ -93,7 +93,7 @@ agentiscale skill and whether to offer an agent. Pressing Enter at each takes it
 default:
 
 ```text
-Agent clients on this machine can use this node.
+Agent clients on this machine can reach your nodes through agentiscale.
   Connect Claude Code? [Y/n]:
   Connect Claude Desktop? [Y/n]:
   Connect Codex CLI? [Y/n]:
@@ -106,7 +106,7 @@ Offer an agent from this machine to your network? Found: codex, claude [y/N]:
 `up -y` asks nothing, and neither does `up` in a script, a service or an SSH session
 without a terminal. Without asking, `up` connects the apps, offers no agent and
 installs no skill, though it updates one already installed. `-clients` answers the first question and `-skill` the second. Each
-question also has a command of its own for later: `agentiscaled client` connects or
+question also has a command of its own for later: `agentiscale client` connects or
 disconnects agent apps ([step 3](#3-your-agents-are-connected)), `agentiscale skill
 install` installs the skill ([Teach your agents](connect-agents.md#teach-your-agents-to-call-other-agents))
 and `agentiscaled agent add` offers an agent
@@ -171,37 +171,37 @@ the connection.
 
 For Claude Code, connecting installs the agentiscale plugin (`claude plugin install
 agentiscale@whiteredhouse --scope user`), which brings the agentiscale skill and the
-`agentiscale` server and reaches the current node; disconnecting uninstalls it
+`agentiscale` server; disconnecting uninstalls it
 ([Claude Code](connect-agents.md#claude-code)). The Codex CLI gets the same plugin, or
-a server like the other apps where the plugin cannot serve
+a server like the other apps where the plugin does not install
 ([Codex CLI](connect-agents.md#codex-cli)). For the other apps
 `up` only adds an `agentiscale` server, which runs `agentiscale mcp`. It keeps everything
 else in the apps' configuration, saves a copy of a file before changing it, and never
 changes a server that is already there: if an app already has a server named
-`agentiscale` for something else, `up` leaves it and prints the lines to add yourself.
-Running `up` again finds its entry and changes nothing. The one exception is this node's
-own entry from a release before `agentiscale`, which runs `agentiscaled mcp`: `up` and
-`client connect` change its command to `agentiscale` and keep the rest of it. So after
-upgrading from such a release, run `agentiscaled up` once. An app installed later gets connected by
-`agentiscaled client connect`, or by hand with the lines in
+`agentiscale` for something else, `up` leaves it and says so.
+Running `up` again finds its server and changes nothing. An app installed later gets
+connected by `agentiscale client connect`, or by hand with the lines in
 [Connect an agent client](connect-agents.md).
 
 Answering n for an app, or `-clients none`, leaves it as it is; `-clients none` also
 prints the lines to add yourself, and `-clients codex` connects only the Codex CLI.
-`up` remembers your choice, and `-foreground`, so a later `up` keeps them until you
-pass the flag again.
+`up` remembers which apps you chose, for this node and any other you add: a connected
+app reaches them all. `-clients codex` later adds an app to your choice, as
+`client connect` does, and `-clients none` leaves your apps alone for that run. `up`
+remembers `-foreground` too, for each node, until you pass the flag again.
 
-To change which apps use the node later, without running `up`:
+To change which apps are connected later, without running `up`:
 
 ```sh
-agentiscaled client list                    # which apps use this node
-agentiscaled client connect codex           # add it to the Codex CLI
-agentiscaled client disconnect claude-desktop
+agentiscale client list                    # which apps are connected
+agentiscale client connect codex           # connect the Codex CLI
+agentiscale client disconnect claude-desktop
 ```
 
 `connect` without names connects every installed app, and `disconnect` without names
-disconnects every one. `disconnect` removes only this node's server, saving a copy of
-the file first. Both remember the choice, so a later `up` keeps it.
+disconnects every one. `disconnect` removes agentiscale, with all your networks, and
+no other server, saving a copy of the file first. Both remember the choice, so a later
+`up` keeps it.
 
 Claude Code and the Codex CLI call your other agents better with the agentiscale
 skill, which tells them when and how to hand work to another agent. `up` asks to

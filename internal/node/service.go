@@ -597,39 +597,3 @@ func systemdQuote(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "%", "%%", "$", "$$")
 	return `"` + r.Replace(s) + `"`
 }
-
-// stableExecutable is the path the service should start. A Homebrew install
-// runs from a versioned Cellar or Caskroom directory that `brew upgrade`
-// removes, so the service starts Homebrew's stable link to it instead, and
-// picks up upgrades.
-func stableExecutable() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return stablePath(exe), nil
-}
-
-func stablePath(exe string) string {
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
-	}
-	for _, store := range []string{"/Cellar/", "/Caskroom/"} {
-		prefix, rest, ok := strings.Cut(exe, store)
-		if !ok {
-			continue
-		}
-		// <prefix>/Cellar/<formula>/<version>/bin/<name> or
-		// <prefix>/Caskroom/<cask>/<version>/<name>
-		parts := strings.Split(rest, "/")
-		if (store == "/Cellar/" && (len(parts) != 4 || parts[2] != "bin")) || (store == "/Caskroom/" && len(parts) != 3) {
-			continue
-		}
-		name := parts[len(parts)-1]
-		link := filepath.Join(prefix, "bin", name)
-		if target, err := filepath.EvalSymlinks(link); err == nil && strings.Contains(target, store+parts[0]+"/") {
-			return link
-		}
-	}
-	return exe
-}

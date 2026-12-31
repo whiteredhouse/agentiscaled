@@ -15,7 +15,8 @@ the same peer identity. Published `status`, `down` and `up` then verify connecte
 and stopped status, actual service removal and identity-preserving resumption.
 The original key/credential and saved options must survive, with exactly one
 sign-in enrollment across the primary lifecycle. `up` may add only what an older
-release did not record: the `-clients` choice and the name of its service. On Linux
+release did not record: the `-clients` choice (which releases after v0.35.0 keep
+for the user, and drop from the node's options) and the name of its service. On Linux
 the user manager reads the isolated unit through links. Since v0.34.0 `down` removes
 the ones that `up` had systemd make and names the file they were to; the suite
 accepts that file only when `down` names it and systemd has the unit disabled, by

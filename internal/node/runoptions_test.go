@@ -250,7 +250,7 @@ func TestIdleExitStopsTheNode(t *testing.T) {
 	if _, err := enrollOnly(ctx, c); err != nil {
 		t.Fatal(err)
 	}
-	writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, MeshURL: mesh.PublicURL()})
+	writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Foreground: true, MeshURL: mesh.PublicURL()})
 	// The idle time runs from some point after the process starts, so
 	// the stop can come no sooner than that after started.
 	started := time.Now()

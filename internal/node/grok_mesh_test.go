@@ -100,7 +100,7 @@ echo '{"type":"thread.started","thread_id":"0199a7e0-0000-7000-8000-000000000001
 		if _, err := enrollOnly(ctx, c); err != nil {
 			t.Fatalf("enroll %s: %v", name, err)
 		}
-		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, Agents: agents, MeshURL: mesh.PublicURL()})
+		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Foreground: true, Agents: agents, MeshURL: mesh.PublicURL()})
 		p = start(dir)
 		p.waitLog(t, "agentiscaled running", 30*time.Second)
 		var info localAgentInfo

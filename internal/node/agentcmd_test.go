@@ -20,74 +20,13 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
 )
 
-func TestWithClients(t *testing.T) {
-	t.Parallel()
-	all := strings.Join(systemClients(), ",")
-	for _, tc := range []struct {
-		saved string
-		names []string
-		add   bool
-		want  string
-	}{
-		{"", []string{"codex"}, true, clientsAuto},
-		{clientsAuto, []string{"codex"}, true, clientsAuto},
-		{"none", []string{"codex"}, true, "codex"},
-		{"codex", []string{"claude-desktop"}, true, "claude-desktop,codex"},
-		{"claude-desktop,codex", []string{"codex"}, false, "claude-desktop"},
-		{"codex", []string{"codex"}, false, "none"},
-		{"none", []string{"codex"}, false, "none"},
-		{clientsAuto, systemClients(), false, "none"},
-		{"none", systemClients(), true, all},
-	} {
-		if got := withClients(tc.saved, tc.names, tc.add); got != tc.want {
-			t.Errorf("withClients(%q, %v, %t) = %q, want %q", tc.saved, tc.names, tc.add, got, tc.want)
-		}
-	}
-}
-
-func TestClaudeDesktopDisconnectKeepsOtherServers(t *testing.T) {
-	withDefaultDataDir(t)
-	c := testClaudeDesktop(t)
-	before := `{"preferences": {"theme": "dark"}, "mcpServers": {"files": {"command": "npx", "args": ["files"]}}}`
-	if err := os.WriteFile(c.path, []byte(before), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	dataDir := "/srv/agentiscale-review"
-	connect(t, c, dataDir)
-	if got := clientState(context.Background(), c, dataDir); got != `connected as "agentiscale-review"` {
-		t.Fatalf("after connect: %s", got)
-	}
-	var out bytes.Buffer
-	disconnectClients(context.Background(), &out, []agentClient{c}, dataDir)
-	if !strings.Contains(out.String(), `removed "agentiscale-review"`) {
-		t.Fatalf("output:\n%s", &out)
-	}
-	if got := clientState(context.Background(), c, dataDir); got != "not connected" {
-		t.Fatalf("after disconnect: %s", got)
-	}
-	have, err := c.entries(context.Background())
-	if err != nil || len(have) != 1 || have["files"].Command != "npx" {
-		t.Fatalf("other servers: %v, %v", have, err)
-	}
-	b, _ := os.ReadFile(c.path)
-	if !strings.Contains(string(b), `"theme": "dark"`) {
-		t.Fatalf("lost the owner's settings:\n%s", b)
-	}
-	out.Reset()
-	disconnectClients(context.Background(), &out, []agentClient{c}, dataDir)
-	if !strings.Contains(out.String(), "not connected to this node") {
-		t.Fatalf("second disconnect:\n%s", &out)
-	}
-}
-
-func TestClientsNeedANode(t *testing.T) {
-	withDefaultDataDir(t)
-	if err := RunClients(context.Background(), []string{"list"}, io.Discard); err == nil || !strings.Contains(err.Error(), "agentiscaled up") {
-		t.Fatalf("clients without a node: %v", err)
-	}
-	if err := RunClients(context.Background(), []string{"connect", "cursor"}, io.Discard); err == nil || !strings.Contains(err.Error(), "unknown client") {
-		t.Fatalf("unknown client: %v", err)
-	}
+// withDefaultDataDir points the default data directory into a test directory.
+func withDefaultDataDir(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	return defaultDataDir()
 }
 
 func TestUpHasNoAgentFlags(t *testing.T) {
@@ -116,7 +55,7 @@ func TestAgentAddListRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := seedNode(t, def, mesh.srv.URL, mesh.key)
-	writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Clients: "none", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
+	writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
 	ctx := context.Background()
 	work := t.TempDir()
 	var out bytes.Buffer
@@ -132,7 +71,7 @@ func TestAgentAddListRemove(t *testing.T) {
 		t.Errorf("add acp with an unclosed quote made a workspace: %v", err)
 	}
 	s, _ := loadSettings(def)
-	if len(s.Agents) != 1 || s.Agents[0].Runtime != "codex" || s.Agents[0].Name != "helper" || s.Agents[0].Dir != work || !s.Foreground || s.Clients != "none" || s.PeerID != pid {
+	if len(s.Agents) != 1 || s.Agents[0].Runtime != "codex" || s.Agents[0].Name != "helper" || s.Agents[0].Dir != work || !s.Foreground || s.PeerID != pid {
 		t.Fatalf("first agent: %+v", s)
 	}
 	// Adding the same name again is refused: add only adds.
@@ -232,7 +171,7 @@ esac
 			t.Setenv("CODEX_HOME", ownerProfile)
 			key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 			pid := seedNode(t, dir, "https://mesh.invalid", key)
-			writeSettings(t, dir, settings{PeerID: pid, Clients: "none", Foreground: true})
+			writeSettings(t, dir, settings{PeerID: pid, Foreground: true})
 			upWizardInput(t, "helper\n\n"+t.TempDir()+"\n"+tc.answer+"\n")
 
 			var out bytes.Buffer
@@ -329,7 +268,7 @@ func TestAgentAddNeverEnrollsAStaleNode(t *testing.T) {
 	if err := os.MkdirAll(def, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	writeSettings(t, def, settings{Control: "https://control.test", Clients: "none", Foreground: true, PeerID: "12D3KooWGone"})
+	writeSettings(t, def, settings{Control: "https://control.test", Foreground: true, PeerID: "12D3KooWGone"})
 	err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-dir", t.TempDir(), "-command", command}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "has not joined") {
 		t.Fatalf("add on a node whose identity is gone: %v", err)
@@ -412,7 +351,7 @@ func TestAgentAddSaysItRunsInOneLayer(t *testing.T) {
 			t.Fatal(err)
 		}
 		pid := seedNode(t, def, mesh.srv.URL, mesh.key)
-		writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Clients: "none", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
+		writeSettings(t, def, settings{Control: "https://control.test", Listen: "/ip4/127.0.0.1/tcp/0", LogLevel: "info", Foreground: true, PeerID: pid, MeshURL: mesh.srv.URL})
 		var out bytes.Buffer
 		err := RunAgent(context.Background(), []string{"add", "codex", "-y", "-name", "helper", "-dir", t.TempDir(), "-command", command, "-owner-config=false"}, &out)
 		if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ func TestLoginShellEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !contains(env, "GITHUB_TOKEN=from-shell") {
+	if !slices.Contains(env, "GITHUB_TOKEN=from-shell") {
 		t.Errorf("environment lacks the shell's token: %q", env)
 	}
 	for _, kv := range env {

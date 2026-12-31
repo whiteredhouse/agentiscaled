@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/whiteredhouse/agentiscaled/internal/clients"
 )
 
 func testWizard(input string) (*wizard, *bytes.Buffer) {
@@ -41,7 +43,7 @@ func TestChooseClients(t *testing.T) {
 		}
 	}
 	w, out := testWizard("")
-	if got, _ := w.chooseClients(nil); got != clientsAuto || out.Len() != 0 {
+	if got, _ := w.chooseClients(nil); got != clients.Auto || out.Len() != 0 {
 		t.Errorf("no installed client: %q, asked %q", got, out)
 	}
 }
@@ -119,7 +121,7 @@ func TestSetUpAgentSignsInOnce(t *testing.T) {
 	runAttached = func(_ context.Context, cmd *exec.Cmd) error {
 		ran = append(ran, cmd.Args)
 		if cmd.Args[len(cmd.Args)-1] == "login" {
-			if !contains(cmd.Env, "CODEX_HOME="+agentProfileDir(offer.dataDir, offer.name)) {
+			if !slices.Contains(cmd.Env, "CODEX_HOME="+agentProfileDir(offer.dataDir, offer.name)) {
 				t.Errorf("login env lacks the agent's CODEX_HOME")
 			}
 		}

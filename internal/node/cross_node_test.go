@@ -89,7 +89,7 @@ func TestTaskTokensAcrossNodes(t *testing.T) {
 		if _, err := enrollOnly(ctx, c); err != nil {
 			t.Fatalf("enroll %s: %v", name, err)
 		}
-		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, Agents: agents, MeshURL: mesh.PublicURL()})
+		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Foreground: true, Agents: agents, MeshURL: mesh.PublicURL()})
 		p := startNode(t, dir)
 		p.waitLog(t, "agentiscaled running", 30*time.Second)
 		if len(agents) == 0 {

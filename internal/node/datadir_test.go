@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -55,7 +54,7 @@ func TestDataDirFromEnvironment(t *testing.T) {
 }
 
 // A node in the variable's directory is still not the default node: its
-// service, client entry and printed commands name its directory, so they
+// service and printed commands name its directory, so they
 // work from a shell without the variable.
 func TestDataDirFromEnvironmentIsNotDefault(t *testing.T) {
 	home := t.TempDir()
@@ -69,12 +68,6 @@ func TestDataDirFromEnvironmentIsNotDefault(t *testing.T) {
 	}
 	if serviceSuffix(envDir) == "" {
 		t.Errorf("serviceSuffix(%q) is the default node's", envDir)
-	}
-	if e := mcpEntryFor("/x/agentiscaled", envDir); len(e.Args) < 3 || e.Args[2] != envDir {
-		t.Errorf("mcpEntryFor(%q) = %v, want -data-dir", envDir, e.Args)
-	}
-	if got := clientEntryName(envDir); got == "agentiscale" {
-		t.Errorf("clientEntryName(%q) is the default node's", envDir)
 	}
 }
 
@@ -128,52 +121,6 @@ func TestRecoveryCommandsNameTheDefaultNode(t *testing.T) {
 	statusOf(t, def)
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Fatalf("status after reset brought the halt back: %v", err)
-	}
-}
-
-// Codex can forward variables from its own environment (env_vars), whose
-// values the node cannot see: an entry forwarding AGENTISCALE_DATA_DIR
-// without -data-dir may serve any node, so disconnecting the default node
-// leaves it alone.
-func TestCodexForwardedDataDirIsNotTheDefaultNode(t *testing.T) {
-	def := withDefaultDataDir(t)
-	dir := t.TempDir()
-	listFile, log := filepath.Join(dir, "list.json"), filepath.Join(dir, "calls")
-	list := `[` +
-		`{"name":"second","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":["AGENTISCALE_DATA_DIR"]}},` +
-		`{"name":"third","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":[{"name":"AGENTISCALE_DATA_DIR","source":"local"}]}},` +
-		`{"name":"home","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp"],"env_vars":["HOME"]}},` +
-		`{"name":"pinned","transport":{"type":"stdio","command":"/x/agentiscaled","args":["mcp","-data-dir",` + strconv.Quote(def) + `],"env_vars":["AGENTISCALE_DATA_DIR"]}}` +
-		`]`
-	if err := os.WriteFile(listFile, []byte(list), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	script := "#!/bin/sh\ncase \"$2\" in\nlist) cat " + shellQuote(listFile) + ";;\n*) shift; echo \"$*\" >> " + shellQuote(log) + ";;\nesac\n"
-	cmd := filepath.Join(dir, "codex")
-	if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	home := filepath.Join(dir, "home")
-	if err := os.Mkdir(home, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	c := &codexClient{command: cmd, home: home}
-
-	have, err := c.entries(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, want := range map[string]bool{"second": false, "third": false, "home": false, "pinned": true} {
-		if got := servesNode(have[name], def); got != want {
-			t.Errorf("servesNode(%s %+v, default) = %v, want %v", name, have[name], got, want)
-		}
-	}
-
-	var out bytes.Buffer
-	disconnectClients(context.Background(), &out, []agentClient{c}, def)
-	b, _ := os.ReadFile(log)
-	if calls := strings.TrimSpace(string(b)); calls != "remove pinned" {
-		t.Errorf("codex calls %q, want only the pinned entry removed\n%s", calls, &out)
 	}
 }
 

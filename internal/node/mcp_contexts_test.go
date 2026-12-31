@@ -62,7 +62,7 @@ func TestOneMCPServerReachesTwoNetworks(t *testing.T) {
 		if _, err := enrollOnly(ctx, c); err != nil {
 			t.Fatalf("enroll %s: %v", name, err)
 		}
-		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, MeshURL: mesh.PublicURL(),
+		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Foreground: true, MeshURL: mesh.PublicURL(),
 			Agents: []agentConfig{{Runtime: "codex", Name: name, Dir: t.TempDir(), Command: codex, Env: []string{"CODEX_HOME=" + codexHome}}}})
 		p = startNode(t, dir)
 		p.waitLog(t, "agentiscaled running", 30*time.Second)

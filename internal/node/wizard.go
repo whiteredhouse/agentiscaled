@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
+	"github.com/whiteredhouse/agentiscaled/internal/clients"
 )
 
 // wizard asks `up`'s questions in a terminal. Every question has a default,
@@ -104,32 +105,17 @@ var installedRuntimes = func() []string {
 	return names
 }
 
-// installedClients are the clients this system can have that are installed,
-// by their -clients names.
-func installedClients() []string {
-	var names []string
-	for _, n := range clientNames {
-		if n == "claude-desktop" && goruntime.GOOS != "darwin" {
-			continue
-		}
-		if c := selectClients(n); len(c) == 1 && c[0].installed() {
-			names = append(names, n)
-		}
-	}
-	return names
-}
-
 // chooseClients asks which installed clients to connect, each one chosen by
-// default, including when the node hosts an agent, and answers a -clients value.
+// default, and answers a choice of clients (package clients).
 func (w *wizard) chooseClients(installed []string) (string, error) {
 	if len(installed) == 0 {
-		return clientsAuto, nil
+		return clients.Auto, nil
 	}
-	fmt.Fprintln(w.out, "\nAgent clients on this machine can use this node.")
+	fmt.Fprintln(w.out, "\nAgent clients on this machine can reach your nodes through agentiscale.")
 	var chosen []string
 	for _, n := range installed {
 		// At the end of the input each answer is its default.
-		yes, err := w.yesNo("  Connect "+selectClients(n)[0].name()+"?", true)
+		yes, err := w.yesNo("  Connect "+clients.Title(n)+"?", true)
 		if err := ignoreEOF(err); err != nil {
 			return "", err
 		}
@@ -138,7 +124,7 @@ func (w *wizard) chooseClients(installed []string) (string, error) {
 		}
 	}
 	if len(chosen) == 0 {
-		return "none", nil
+		return clients.None, nil
 	}
 	return strings.Join(chosen, ","), nil
 }

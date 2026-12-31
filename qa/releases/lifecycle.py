@@ -353,7 +353,11 @@ def expected_after_up(saved, resumed, service):
     # up records what a release before it did not: since 0.4.0 the -clients
     # choice it is given, and since 0.34.0 the name of the service it starts.
     # A node set up by an older release gains exactly these, with these values.
+    # Releases after 0.35.0 keep the -clients choice for the user instead, and
+    # drop it from the node's options.
     expected = dict(saved)
+    if "clients" not in resumed:
+        expected.pop("clients", None)
     for key, value in (("clients", "none"), ("service", service)):
         if key not in saved and resumed.get(key) == value:
             expected[key] = value

@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
+	"github.com/whiteredhouse/agentiscaled/internal/clients"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
@@ -50,10 +52,13 @@ type settings struct {
 	// PATH for the service, captured at `up`, since launchd and systemd
 	// start services with a minimal one and an agent CLI may need more.
 	Path string `json:"path,omitempty"`
-	// The owner's choices of agent clients and of running in the
-	// foreground, which a later `up` keeps unless given again.
-	Clients    string `json:"clients,omitempty"`
-	Foreground bool   `json:"foreground,omitempty"`
+	// The owner's choice of running in the foreground, which a later `up`
+	// keeps unless given again.
+	Foreground bool `json:"foreground,omitempty"`
+	// Clients is the choice of agent clients that releases up to 0.35 saved
+	// with each node. `up` moves it to the owner's own settings
+	// (nodestate.ClientSettings.AgentClients), unless they have one there.
+	Clients string `json:"clients,omitempty"`
 	// Service is the background service last selected for the node, by the
 	// name that systemd or launchd knows it by. It is saved before the
 	// service is installed and started, which can still fail, and stays when
@@ -259,9 +264,9 @@ func giveAgentUIDs(agents []agentConfig) bool {
 // browser if the node has no identity yet and joins the node to their
 // network, then, in a terminal, asks which agent clients to connect, whether
 // to install the agentiscale skill and whether to offer an agent, as
-// `client connect`, `skill install` and `agent add` do on their own. Last it
-// saves the node's settings and (re)starts it as a per-user background
-// service.
+// `agentiscale client connect`, `agentiscale skill install` and `agent add` do
+// on their own. Last it saves the node's settings and (re)starts it as a
+// per-user background service.
 func RunUp(ctx context.Context, args []string, out io.Writer) error {
 	return bringUp(ctx, machineServices, args, out, upOptions{askClients: true, askAgent: true, skill: true})
 }
@@ -317,8 +322,8 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 	fs.StringVar(&auth.audience, "auth-audience", defaultAuth.audience, "API audience the sign-in is for")
 	noService := fs.Bool("foreground", false, "Do not install a background service; join and exit, then run 'agentiscaled run' yourself")
 	assumeYes := fs.Bool("y", false, "Ask nothing; take every default, as when 'up' runs without a terminal")
-	clients := fs.String("clients", clientsAuto, "Agent clients to connect to this node: auto (every installed one, including when it hosts an agent), none, or a list of "+strings.Join(clientNames, ","))
-	useNode := fs.Bool("use", false, "Make this node the one agentiscale and your agent apps reach; -use=false keeps the current one (default: when nothing usable is current, or when you say so in a terminal)")
+	clientChoice := fs.String("clients", clients.Auto, "Agent clients to connect to agentiscale, as 'agentiscale client connect' does: auto (every installed one), none (leave them as they are), or a list of "+clients.Names())
+	useNode := fs.Bool("use", false, "Make this node the current one, which agentiscale commands use; -use=false keeps the current one (default: when nothing usable is current, or when you say so in a terminal)")
 	installSkill := fs.Bool("skill", false, "Install the agentiscale skill for Claude Code and Codex; -skill=false leaves it as it is (default: ask in a terminal, and update it where it is installed)")
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -361,10 +366,9 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 			"api-token-path": saved.APITokenPath, "listen": saved.Listen, "log-level": saved.LogLevel,
 			"hostname":   saved.MachineName,
 			"foreground": strconv.FormatBool(saved.Foreground),
-			"clients":    saved.Clients,
 		}
 		for name, value := range values {
-			if !set[name] && !(name == "clients" && value == "") {
+			if !set[name] {
 				if err := fs.Set(name, value); err != nil {
 					return err
 				}
@@ -395,8 +399,16 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 	if err := agentsTogether(c.agents, c.dataDir); err != nil {
 		return err
 	}
-	if err := checkClients(*clients); err != nil {
-		return err
+	// The owner chose their clients once, for every node. Settings that cannot
+	// be read count as no choice here, and nextSteps leaves the clients then.
+	cs, err := nodestate.LoadClientSettings()
+	savedClients := cmp.Or(cs.AgentClients, saved.Clients)
+	askClients := opts.askClients && !set["clients"] && savedClients == "" && err == nil
+	if !set["clients"] && savedClients != "" {
+		*clientChoice = savedClients
+	}
+	if err := clients.Check(*clientChoice); err != nil {
+		return fmt.Errorf("agent clients: %w", err)
 	}
 
 	// A new node signs in and joins first, before the wizard asks anything:
@@ -425,8 +437,8 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 	// Gather and validate changes while the existing node remains available.
 	// Runtime login or an invalid workspace must not stop a working service.
 	if ask != nil {
-		if opts.askClients && !set["clients"] && (!haveSaved || saved.Clients == "") {
-			if *clients, err = ask.chooseClients(installedClients()); err != nil {
+		if askClients {
+			if *clientChoice, err = ask.chooseClients(clients.Installed()); err != nil {
 				return err
 			}
 		}
@@ -434,7 +446,7 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 	var skill *skillStep
 	noSkill := saved.NoSkill
 	if opts.skill {
-		skill = newSkillStep(ctx, *clients, c.dataDir)
+		skill = newSkillStep(ctx, *clientChoice)
 		switch {
 		case set["skill"]:
 			// -skill=false is for this run only; -skill also
@@ -498,7 +510,6 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 		Agents:         c.agents,
 		MachineName:    c.machineName,
 		Path:           os.Getenv("PATH"),
-		Clients:        *clients,
 		Foreground:     *noService,
 		Service:        saved.Service,
 		NoSkill:        noSkill,
@@ -536,8 +547,8 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 		}
 		fmt.Fprintf(out, "  %s run -data-dir %s\n", shellQuote(by.exe), shellQuote(c.dataDir))
 		applyCurrent(out, c.dataDir, use)
-		if opts.askClients || *clients != "none" {
-			return nextSteps(ctx, out, ask, *clients, c, skill)
+		if opts.askClients || *clientChoice != clients.None {
+			return nextSteps(ctx, out, ask, savedClients, *clientChoice, c, skill)
 		}
 		return nil
 	}
@@ -552,8 +563,8 @@ func bringUp(ctx context.Context, services *serviceManager, args []string, out i
 		fmt.Fprintln(out, "Connected to the mesh.")
 	}
 	applyCurrent(out, c.dataDir, use)
-	if opts.askClients || *clients != "none" {
-		return nextSteps(ctx, out, ask, *clients, c, skill)
+	if opts.askClients || *clientChoice != clients.None {
+		return nextSteps(ctx, out, ask, savedClients, *clientChoice, c, skill)
 	}
 	return nil
 }
@@ -614,7 +625,7 @@ func chooseCurrent(services *serviceManager, ask *wizard, dataDir string, given,
 	case ask == nil:
 		return choice(false), nil
 	}
-	yes, err := ask.yesNo(fmt.Sprintf("\nagentiscale and your agent apps reach the node %q (%s). Make this node the one they reach instead?", name, cli.HomeRelative(current.DataDir)), newNode)
+	yes, err := ask.yesNo(fmt.Sprintf("\nagentiscale commands use the node %q (%s). Make this node the one they use instead?", name, cli.HomeRelative(current.DataDir)), newNode)
 	return choice(yes), ignoreEOF(err)
 }
 
@@ -692,7 +703,7 @@ type withUp struct {
 func (u *withUp) prepare(c *settingsChange) error {
 	giveAgentUIDs(c.after.Agents)
 	var err error
-	if u.exe, err = stableExecutable(); err != nil {
+	if u.exe, err = cli.StableExecutable(); err != nil {
 		return err
 	}
 	if err := u.ctx.Err(); err != nil {
@@ -835,26 +846,29 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 	return nil
 }
 
-// nextSteps connects the chosen agent clients to the node with the
-// agentiscale next to this agentiscaled, or prints how to, and takes the
-// skill step, if any. It answers ctx's error when it was stopped, as with
+// nextSteps adds choice to the owner's choice of agent clients, savedClients
+// when they have none saved for all of their nodes, and connects them with the
+// agentiscale next to this agentiscaled, or prints how to, and takes the skill
+// step, if any. It answers ctx's error when it was stopped, as with
 // Ctrl-C, while waiting for the owner.
-func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, c config, skill *skillStep) error {
+func nextSteps(ctx context.Context, out io.Writer, ask *wizard, savedClients, choice string, c config, skill *skillStep) error {
+	saveErr := nodestate.ChangeAgentClients(func(saved string) string {
+		return clients.Add(cmp.Or(saved, savedClients), choice)
+	})
 	exe, err := clientExecutable()
 	switch {
+	case saveErr != nil:
+		fmt.Fprintf(out, "\nLeft every agent client as it is: %v.\n", saveErr)
 	case err != nil:
-		fmt.Fprintf(out, "\nAgent clients: %v. Then connect them with 'agentiscaled client connect%s'.\n", err, dataDirFlag(c.dataDir))
-	case clients == "none":
-		printNextSteps(out, exe, c.dataDir)
+		fmt.Fprintf(out, "\nAgent clients: %v. Then connect them with 'agentiscale client connect'.\n", err)
+	case choice == clients.None:
+		clients.PrintSteps(out, exe)
 	default:
 		var in *bufio.Reader
 		if ask != nil {
 			in = ask.in
 		}
-		if skill != nil {
-			skill.expect(ctx, clients, c.dataDir)
-		}
-		connectClients(ctx, out, in, selectClients(clients), exe, c.dataDir)
+		clients.Connect(ctx, out, in, choice, exe)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -864,7 +878,7 @@ func nextSteps(ctx context.Context, out io.Writer, ask *wizard, clients string, 
 			return err
 		}
 	}
-	fmt.Fprintf(out, "\nConnect or disconnect agent clients later with 'agentiscaled client connect%s' or 'client disconnect'.\n", dataDirFlag(c.dataDir))
+	fmt.Fprintln(out, "\nConnect or disconnect agent clients later with 'agentiscale client connect' or 'agentiscale client disconnect'.")
 	if len(c.agents) == 0 {
 		fmt.Fprintln(out, "Offer an agent from this machine with 'agentiscaled agent add'.")
 	}
@@ -1322,22 +1336,6 @@ func waitReady(ctx context.Context, dataDir string, wait time.Duration) error {
 		case <-time.After(time.Second):
 		}
 	}
-}
-
-// printNextSteps tells the owner how to connect their agent clients to this
-// node (docs/connect-agents.md).
-func printNextSteps(out io.Writer, exe, dataDir string) {
-	name, e := clientEntryName(dataDir), mcpEntryFor(exe, dataDir)
-	fmt.Fprintf(out, "\nConnect your agents to this node:\n\n")
-	if follows(e) {
-		// The plugin is the current node's.
-		fmt.Fprintf(out, "  Claude Code:\n%s\n", newClaudeCode().step(name, e))
-	}
-	fmt.Fprintf(out, "  Codex CLI:\n%s\n  Claude Desktop:\n%s", newCodexClient().step(name, e), newClaudeDesktop().step(name, e))
-}
-
-func indent(s, prefix string) string {
-	return prefix + strings.ReplaceAll(s, "\n", "\n"+prefix)
 }
 
 // shellQuote quotes s for a POSIX shell when it needs it.
