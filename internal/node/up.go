@@ -849,8 +849,9 @@ func addAgent(ctx context.Context, c *config, a agentConfig, service, savedEnv b
 // connectClients adds choice to the owner's choice of agent clients, and
 // connects them with the agentiscale next to this agentiscaled, or prints how
 // to. A choice not made in this run (chose) gives way to the owner's as it is
-// now: another command may have changed it since this one started.
-func connectClients(ctx context.Context, out io.Writer, ask *wizard, chose bool, choice, dataDir string) {
+// now: another command may have changed it since this one started. It answers
+// which runtimes it tried to give the agentiscale plugin, with its skill.
+func connectClients(ctx context.Context, out io.Writer, ask *wizard, chose bool, choice, dataDir string) (brings map[string]bool) {
 	saved, done, err := clients.Begin(ctx, out, dataDir)
 	if err == nil {
 		defer done()
@@ -860,10 +861,10 @@ func connectClients(ctx context.Context, out io.Writer, ask *wizard, chose bool,
 		err = nodestate.SetAgentClients(clients.Add(saved, choice))
 	}
 	if ctx.Err() != nil {
-		return
+		return nil
 	} else if err != nil {
 		fmt.Fprintf(out, "\nLeft every agent client as it is: %v.\n", err)
-		return
+		return nil
 	}
 	exe, err := clientExecutable()
 	switch {
@@ -876,19 +877,22 @@ func connectClients(ctx context.Context, out io.Writer, ask *wizard, chose bool,
 		if ask != nil {
 			in = ask.in
 		}
+		brings = clients.BringsPlugin(ctx, choice)
 		clients.Connect(ctx, out, in, choice, exe)
 	}
+	return brings
 }
 
 // nextSteps connects the agent clients (connectClients), takes the skill step,
 // if any, and says what the owner can do next. It answers ctx's error when it
 // was stopped, as with Ctrl-C, while waiting for the owner.
 func nextSteps(ctx context.Context, out io.Writer, ask *wizard, chose bool, choice string, c config, skill *skillStep) error {
-	connectClients(ctx, out, ask, chose, choice, c.dataDir)
+	brings := connectClients(ctx, out, ask, chose, choice, c.dataDir)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if skill != nil {
+		skill.connecting = brings
 		if err := skill.run(ctx, out); err != nil {
 			return err
 		}

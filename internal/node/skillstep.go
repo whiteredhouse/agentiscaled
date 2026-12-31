@@ -87,7 +87,8 @@ type skillStep struct {
 	leave bool
 	// connecting are the runtimes that up connects as agent clients
 	// through the agentiscale plugin, which brings the skill: they then get
-	// no copy, unless they have no plugin when the step runs.
+	// no copy, unless they have no plugin when the step runs. nextSteps
+	// sets it again to those that up did try to connect.
 	connecting map[string]bool
 }
 

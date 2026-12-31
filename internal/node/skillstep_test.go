@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/clients"
 	"github.com/whiteredhouse/agentiscaled/internal/clients/clientstest"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
@@ -655,33 +656,53 @@ func TestUpAsksOnceForClients(t *testing.T) {
 }
 
 // up follows the choice as it is when it gets to the apps, not as it was when
-// it started: one disconnected while up stopped the service stays disconnected.
+// it started: one disconnected while up stopped the service stays disconnected,
+// and the skill goes only to an app that up did try to connect.
 func TestUpFollowsAChoiceChangedWhileItRan(t *testing.T) {
-	dir, _ := seededUpSettings(t)
-	clientstest.Home(t, "agentiscale")
-	calls := clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "have '"+clientstest.CodexPluginOn+"'", "")
-	if err := nodestate.SetAgentClients("codex"); err != nil {
-		t.Fatal(err)
-	}
-	installTestSupervisor(t, dir, true)
-	run := machineServices.command
-	var once sync.Once
-	machineServices.command = func(ctx context.Context, command string, args ...string) ([]byte, error) {
-		once.Do(func() {
-			if err := clients.Run(ctx, []string{"disconnect", "codex"}, io.Discard); err != nil {
-				t.Error(err)
+	for _, tc := range []struct {
+		name, saved, change string
+		connects            bool
+	}{
+		{"disconnected", "codex", "disconnect", false},
+		// Its plugin does not install, so it gets the skill alone.
+		{"connected", clients.None, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := seededUpSettings(t)
+			_, codexDir := withSkillHome(t, "agentiscale")
+			calls := clientstest.Codex(t, "[]", clientstest.CodexNoPlugin, "fail", "")
+			if err := nodestate.SetAgentClients(tc.saved); err != nil {
+				t.Fatal(err)
+			}
+			installTestSupervisor(t, dir, true)
+			run := machineServices.command
+			var once sync.Once
+			machineServices.command = func(ctx context.Context, command string, args ...string) ([]byte, error) {
+				once.Do(func() {
+					err := nodestate.SetAgentClients("codex")
+					if tc.change != "" {
+						err = clients.Run(ctx, []string{tc.change, "codex"}, io.Discard)
+					}
+					if err != nil {
+						t.Error(err)
+					}
+				})
+				return run(ctx, command, args...)
+			}
+			var out bytes.Buffer
+			if err := RunUp(t.Context(), []string{"-y", "-foreground", "-data-dir", dir}, &out); err != nil {
+				t.Fatalf("%v\n%s", err, &out)
+			}
+			want := map[bool]string{false: clients.None, true: "codex"}[tc.connects]
+			if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != want {
+				t.Errorf("saved %q, %v\n%s", s.AgentClients, err, &out)
+			}
+			if got := clientstest.Calls(t, calls); strings.Contains(got, "plugin add") != tc.connects {
+				t.Errorf("up connected codex: %t, want %t:\n%s\n%s", !tc.connects, tc.connects, got, &out)
+			}
+			if got := caller.SkillInstalled(codexDir); got != tc.connects {
+				t.Errorf("up installed the skill alone: %t, want %t:\n%s", got, tc.connects, &out)
 			}
 		})
-		return run(ctx, command, args...)
-	}
-	var out bytes.Buffer
-	if err := RunUp(t.Context(), []string{"-y", "-foreground", "-data-dir", dir}, &out); err != nil {
-		t.Fatalf("%v\n%s", err, &out)
-	}
-	if s, err := nodestate.LoadClientSettings(); err != nil || s.AgentClients != clients.None {
-		t.Errorf("saved %q, %v\n%s", s.AgentClients, err, &out)
-	}
-	if got := clientstest.Calls(t, calls); strings.Contains(got, "plugin add") {
-		t.Errorf("up connected codex again:\n%s\n%s", got, &out)
 	}
 }
