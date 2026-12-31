@@ -108,8 +108,8 @@ Each `agentiscale` command, and `agentiscale mcp` in your agent apps, reaches th
 current node: the first one `agentiscaled up` brought up, until `up` or
 `agentiscale context use <name>` switches to another ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
 `-context` or `-data-dir` names another node for one command, and `AGENTISCALE_CONTEXT`
-or `AGENTISCALE_DATA_DIR` for one shell. In an agent app, an agent can name another for
-one call ([One server, all your networks](docs/connect-agents.md#one-server-all-your-networks)).
+or `AGENTISCALE_DATA_DIR` for one shell. `agentiscale mcp` covers your other nodes too
+([One server, all your networks](docs/connect-agents.md#one-server-all-your-networks)).
 
 ### Upgrading from a release before `agentiscale`
 

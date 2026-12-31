@@ -105,27 +105,8 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 			}
 		}
 		client := nodeclient.SocketClient(filepath.Join(dir, nodeclient.MeshSocketName))
-		toBridge, fromClient := io.Pipe()
-		toClient, fromBridge := io.Pipe()
-		bridged := make(chan error, 1)
-		go func() {
-			bridged <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: toBridge, Writer: fromBridge}, dir)
-		}()
-		session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, &mcp.IOTransport{Reader: toClient, Writer: fromClient}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			session.Close()
-			select {
-			case err := <-bridged:
-				if err != nil {
-					t.Error(err)
-				}
-			case <-time.After(3 * time.Second):
-				t.Error("MCP bridge did not stop")
-			}
-		}()
+		session, stop := startMCP(t, ctx, t.TempDir(), "-data-dir", dir)
+		defer stop()
 		// The real node's tools, plus the bridge's A2A task tools.
 		tools, err := session.ListTools(ctx, nil)
 		if err != nil {
@@ -135,7 +116,7 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		for _, tool := range tools.Tools {
 			names = append(names, tool.Name)
 		}
-		if want := []string{"call_remote_tool", "cancel_task", "describe_remote_tool", "discover_remote_services", "find_remote_tools", "get_agent_card", "get_mesh_info", "get_task", "list_contexts", "list_local_services", "send_task"}; !slices.Equal(names, want) {
+		if want := []string{"call_remote_tool", "cancel_task", "describe_remote_tool", "discover_remote_services", "find_remote_tools", "get_agent_card", "get_mesh_info", "get_task", "list_local_services", "send_task"}; !slices.Equal(names, want) {
 			t.Fatalf("tools: %v, want %v", names, want)
 		}
 		// The bridge defines these tools itself (caller.NodeTools), with

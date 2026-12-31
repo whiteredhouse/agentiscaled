@@ -70,8 +70,11 @@ func TestClientDataDirPrecedence(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_, _, err = newBridge(dir, 0).node(ctx, "")
-			return err
+			found, err := newBridge(dir, 0).nodes.look(ctx)
+			if err != nil {
+				return err
+			}
+			return found.defaultProblem
 		}},
 	} {
 		t.Run(command.name, func(t *testing.T) {

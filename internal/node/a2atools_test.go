@@ -68,28 +68,7 @@ func TestMCPAgentCardTracksServiceAvailability(t *testing.T) {
 	t.Cleanup(func() { _ = server.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
-	bridgeInput, clientOutput := io.Pipe()
-	clientInput, bridgeOutput := io.Pipe()
-	bridgeResult := make(chan error, 1)
-	go func() {
-		bridgeResult <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: bridgeInput, Writer: bridgeOutput}, directory)
-	}()
-	client, err := mcp.NewClient(&mcp.Implementation{Name: "card-test", Version: "test"}, nil).
-		Connect(ctx, &mcp.IOTransport{Reader: clientInput, Writer: clientOutput}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = client.Close()
-		select {
-		case err := <-bridgeResult:
-			if err != nil {
-				t.Error(err)
-			}
-		case <-ctx.Done():
-			t.Error("bridge did not close")
-		}
-	})
+	client, _ := startMCP(t, ctx, t.TempDir(), "-data-dir", directory)
 	tools, err := client.ListTools(ctx, nil)
 	if err != nil {
 		t.Fatal(err)

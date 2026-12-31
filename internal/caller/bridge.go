@@ -6,17 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-const Instructions = `agentiscale: use list_local_services (type "a2a") to find agents hosted on this node; read their card with get_agent_card and call send_task with their name as service, omitting peer_id in both calls. Use discover_remote_services (type "a2a") to find agents on other nodes; inspect their current card with get_agent_card using peer_id and srv_name as service, then call send_task with the same target. Follow tasks with get_task until terminal (completed, rejected, cancelled, timeout or failed); while a task is working, its message is the agent's latest step. cancel_task stops them. A task in state input_required waits for your answer to the agent's question (its message): answer with send_task, giving the task's task_id and your answer as text, then follow the task again. Use the same target for send/get/cancel. Do not use the a2a CLI or hand-written requests. An offline remote node cannot be reached and nothing is queued.`
+const Instructions = `agentiscale: use list_local_services (type "a2a") to find agents hosted on this node; read their card with get_agent_card and call send_task with their name as service and the row's peer_id, omitting peer_id in both calls when the row has none. Use discover_remote_services (type "a2a") to find agents on other nodes; inspect their current card with get_agent_card using peer_id and srv_name as service, then call send_task with the same target. Follow tasks with get_task until terminal (completed, rejected, cancelled, timeout or failed); while a task is working, its message is the agent's latest step. cancel_task stops them. A task in state input_required waits for your answer to the agent's question (its message): answer with send_task, giving the task's task_id and your answer as text, then follow the task again. Use the same target for send/get/cancel. Do not use the a2a CLI or hand-written requests. An offline remote node cannot be reached and nothing is queued.`
 
 // maxWait bounds how long get_task holds one tool call, below the timeouts
 // MCP clients put on a call.
@@ -103,10 +102,9 @@ func (t *Client) GetTool(ctx context.Context, req *mcp.CallToolRequest, in GetIn
 	return toolResult(t.Watch(ctx, in.Target, a2a.TaskID(in.TaskID), wait, notify))
 }
 
-func toolResult[T any](out T, err error) (*mcp.CallToolResult, T, error) {
+func toolResult(out Task, err error) (*mcp.CallToolResult, Task, error) {
 	if err != nil {
-		var none T
-		return nil, none, err
+		return nil, Task{}, err
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: string(b)}}}, out, nil
@@ -146,130 +144,33 @@ const BridgeInstructions = Instructions + `
 
 MCP tools that services on other nodes offer: find them with find_remote_tools, read one's input schema with describe_remote_tool, then call it with call_remote_tool, giving its peer_id, its namespaced tool_name (mcp://service/tool) and arguments matching that schema. get_mesh_info reports this node's connection to the network.
 
-This machine can have nodes on several networks, each named by a context. list_contexts lists them and marks the one used when context is omitted; every other tool takes context to use another. Agents, tools, peer IDs and tasks belong to one context: pass the same context to every call about them. When you don't find the agent or tool that the person means, look in the other running contexts before you say that it isn't there.`
+This machine can have nodes on several networks. Then each list covers all of them that are running: context names the node that a row was found through, and every row has a peer_id, also for an agent on this machine. Pass that peer_id in every call: it picks the network. When the person names a network, use the rows of that context; when agents of the same name are on several and nothing says which one they mean, ask.`
 
-// ContextInput is the argument by which each of the bridge's tools picks a
-// node.
-type ContextInput struct {
-	Context string `json:"context,omitempty" jsonschema:"The node to use, by its name from list_contexts. Omit for the default one."`
-}
-
-// ContextTask is a task as the bridge's tools return it.
-type ContextTask struct {
-	// Context names the node that sent the task, which every later call
-	// about it needs; empty when that node has no context.
-	Context string `json:"context,omitempty"`
-	Task
-}
-
-// ContextRow is one of the client's nodes, as list_contexts returns it.
-type ContextRow struct {
-	// Name is empty for a node that -data-dir or DataDirEnv named and that
-	// has no context: calls reach it by leaving context out.
-	Name    string `json:"name,omitempty"`
-	DataDir string `json:"data_dir"`
-	// Default marks the node that calls without a context reach.
-	Default bool `json:"used_when_omitted"`
-	Running bool `json:"running"`
-	// Problem says why a node that isn't running can't be used.
-	Problem string `json:"problem,omitempty"`
-}
-
-type ContextList struct {
-	Contexts []ContextRow `json:"contexts"`
-}
-
-// bridge is the owner's MCP server. Each call reaches one of the client's
-// nodes: the one its context names, or else the one in dataDir, which stays
-// the same while the server runs, so that a client that sends a task without
-// naming a context finds it again after `agentiscale context use`.
+// bridge is the owner's MCP server. It covers all of the client's nodes
+// (clientNodes): lists join what each running node answers, and a call goes
+// to the node that reaches its peer (route).
 type bridge struct {
-	dataDir string
-	// startBy is until when a call to dataDir's node waits for it to start.
-	startBy time.Time
-
-	mu      sync.Mutex
-	clients map[string]*Client // by data directory
+	nodes *clientNodes
 }
 
-func newBridge(dataDir string, startWait time.Duration) *bridge {
-	return &bridge{dataDir: dataDir, startBy: time.Now().Add(startWait), clients: map[string]*Client{}}
+// listTools are the node's tools that list what a node knows, by whether
+// each row is of the node itself. A bridge with several nodes joins their
+// answers.
+var listTools = map[string]struct {
+	local bool
+	// key names the fields that tell a row found through two nodes, as when
+	// both are on one network.
+	key []string
+}{
+	"list_local_services":      {local: true},
+	"discover_remote_services": {key: []string{"peer_id", "srv_name"}},
+	findRemoteTools:            {key: []string{"peer_id", "tool_name"}},
+	meshInfoTool:               {local: true},
 }
 
-// node answers the node that contextName names, once it accepts
-// connections, and the name of its context.
-func (b *bridge) node(ctx context.Context, contextName string) (*Client, string, error) {
-	dir, name, wait := b.dataDir, contextName, time.Duration(0)
-	if contextName == "" {
-		name, wait = contextOf(dir), time.Until(b.startBy)
-	} else {
-		var err error
-		if dir, err = nodestate.ContextDataDir(contextName); err != nil {
-			return nil, "", err
-		}
-	}
-	if err := checkNode(ctx, dir, wait); err != nil {
-		return nil, "", err
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	client := b.clients[dir]
-	if client == nil {
-		client = socketClient(dir)
-		b.clients[dir] = client
-	}
-	return client, name, nil
-}
-
-// contextOf is the name of the context for the node in dir, or "" when it
-// has none or the client's settings can't be read.
-func contextOf(dir string) string {
-	s, err := nodestate.LoadClientSettings()
-	if err != nil {
-		return ""
-	}
-	return s.NameOf(dir)
-}
-
-func (b *bridge) listContexts(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, ContextList, error) {
-	s, err := nodestate.LoadClientSettings()
-	if err != nil {
-		return nil, ContextList{}, err
-	}
-	def := s.NameOf(b.dataDir)
-	var list ContextList
-	add := func(name, dir string) {
-		row := ContextRow{Name: name, DataDir: dir, Default: name == def}
-		if err := checkNode(ctx, dir, 0); err != nil {
-			row.Problem = err.Error()
-		} else {
-			row.Running = true
-		}
-		list.Contexts = append(list.Contexts, row)
-	}
-	if def == "" {
-		add("", b.dataDir)
-	}
-	for _, name := range s.Names() {
-		c, _ := s.Context(name)
-		add(name, c.DataDir)
-	}
-	return toolResult(list, nil)
-}
-
-// addNodeTools adds the node's own tools, each with a context argument that
-// the bridge takes out before it passes the call on.
-func (b *bridge) addNodeTools(server *mcp.Server) error {
-	in, err := jsonschema.For[ContextInput](nil)
-	if err != nil {
-		return err
-	}
+// addNodeTools adds the node's own tools.
+func (b *bridge) addNodeTools(server *mcp.Server) {
 	for _, tool := range NodeTools() {
-		schema := tool.InputSchema.(*jsonschema.Schema)
-		if schema.Properties == nil {
-			schema.Properties = map[string]*jsonschema.Schema{}
-		}
-		maps.Copy(schema.Properties, in.Properties)
 		server.AddTool(tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			res, err := b.callNodeTool(ctx, tool.Name, req.Params.Arguments)
 			if err != nil {
@@ -281,108 +182,233 @@ func (b *bridge) addNodeTools(server *mcp.Server) error {
 			return res, nil
 		})
 	}
-	return nil
 }
 
-func (b *bridge) callNodeTool(ctx context.Context, name string, arguments json.RawMessage) (*mcp.CallToolResult, error) {
-	var in ContextInput
-	var args map[string]json.RawMessage
-	if len(arguments) > 0 {
-		if err := errors.Join(json.Unmarshal(arguments, &args), json.Unmarshal(arguments, &in)); err != nil {
-			return nil, fmt.Errorf("arguments: %w", err)
-		}
-		delete(args, "context")
+func (b *bridge) callNodeTool(ctx context.Context, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	var in struct {
+		PeerID   string `json:"peer_id"`
+		ToolName string `json:"tool_name"`
 	}
-	if args == nil { // none, or a null
-		args = map[string]json.RawMessage{}
+	if len(args) == 0 || string(args) == "null" {
+		args = json.RawMessage("{}")
 	}
-	client, _, err := b.node(ctx, in.Context)
+	if err := json.Unmarshal(args, &in); err != nil {
+		return nil, fmt.Errorf("arguments: %w", err)
+	}
+	found, err := b.nodes.find(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// A session for each call: one kept open would not outlive a restart of
-	// its node.
-	node, err := connectNode(ctx, client.Mesh)
+	if _, list := listTools[name]; list && in.PeerID == "" {
+		return b.list(ctx, found, name, args)
+	}
+	node, err := b.nodes.route(ctx, found, in.PeerID, "", func(ctx context.Context, n *clientNode) error {
+		if name == findRemoteTools {
+			return n.reachesTools(ctx, args)
+		}
+		_, err := n.callTool(ctx, describeRemoteTool, map[string]any{"peer_id": in.PeerID, "tool_name": in.ToolName})
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer node.Close()
-	return node.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	return node.callToolRaw(ctx, name, args)
 }
 
-// addTaskTools adds the A2A task tools of AddTools with a context argument.
-func (b *bridge) addTaskTools(server *mcp.Server) {
-	mcp.AddTool(server, cardTool, func(ctx context.Context, req *mcp.CallToolRequest, in struct {
-		ContextInput
-		Target
-	}) (*mcp.CallToolResult, any, error) {
-		client, _, err := b.node(ctx, in.Context)
-		if err != nil {
-			return nil, nil, err
-		}
-		return client.CardTool(ctx, req, in.Target)
-	})
-	mcp.AddTool(server, sendTool, func(ctx context.Context, req *mcp.CallToolRequest, in struct {
-		ContextInput
-		SendInput
-	}) (*mcp.CallToolResult, ContextTask, error) {
-		return b.task(ctx, in.Context, func(client *Client) (*mcp.CallToolResult, Task, error) {
-			return client.SendTool(ctx, req, in.SendInput)
-		})
-	})
-	mcp.AddTool(server, getTool, func(ctx context.Context, req *mcp.CallToolRequest, in struct {
-		ContextInput
-		GetInput
-	}) (*mcp.CallToolResult, ContextTask, error) {
-		return b.task(ctx, in.Context, func(client *Client) (*mcp.CallToolResult, Task, error) {
-			return client.GetTool(ctx, req, in.GetInput)
-		})
-	})
-	mcp.AddTool(server, cancelTool, func(ctx context.Context, req *mcp.CallToolRequest, in struct {
-		ContextInput
-		TaskInput
-	}) (*mcp.CallToolResult, ContextTask, error) {
-		return b.task(ctx, in.Context, func(client *Client) (*mcp.CallToolResult, Task, error) {
-			return client.CancelTool(ctx, req, in.TaskInput)
-		})
-	})
-}
-
-// task calls a task tool on the node that contextName names.
-func (b *bridge) task(ctx context.Context, contextName string, call func(*Client) (*mcp.CallToolResult, Task, error)) (*mcp.CallToolResult, ContextTask, error) {
-	client, name, err := b.node(ctx, contextName)
-	if err != nil {
-		return nil, ContextTask{}, err
+// list answers the list tool name: as the node does when the client has one
+// node, else with the rows of all that run, each with the context it was
+// found through, and a peer_id on the rows of a node itself. A node that
+// isn't running or fails is named after the rows.
+func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	if !found.several() {
+		return found.running[0].callToolRaw(ctx, name, args)
 	}
-	_, task, err := call(client)
-	return toolResult(ContextTask{Context: name, Task: task}, err)
+	tool := listTools[name]
+	answers := make([]*mcp.CallToolResult, len(found.running))
+	errs := make([]error, len(found.running))
+	var wg sync.WaitGroup
+	for i, n := range found.running {
+		wg.Go(func() { answers[i], errs[i] = n.callTool(ctx, name, args) })
+	}
+	wg.Wait()
+	rows := []map[string]json.RawMessage{}
+	seen := map[string]bool{}
+	reached := map[string]*clientNode{}
+	var more []mcp.Content
+	var failed []string
+	for i, n := range found.running {
+		var got []map[string]json.RawMessage
+		if errs[i] == nil {
+			got, errs[i] = readRows(answers[i])
+		}
+		if errs[i] != nil {
+			failed = append(failed, fmt.Sprintf("context %s: %v", n.name, errs[i]))
+			continue
+		}
+		for _, row := range got {
+			if tool.key != nil {
+				var id string
+				for _, k := range tool.key {
+					id += string(row[k]) + " "
+				}
+				if seen[id] {
+					continue
+				}
+				seen[id] = true
+			}
+			row["context"], _ = json.Marshal(n.name)
+			if tool.local {
+				row["peer_id"], _ = json.Marshal(n.peerID)
+			}
+			// The first node to list a peer reaches it, the default one
+			// before others. A row with an error says that this one doesn't.
+			var peerID string
+			if json.Unmarshal(row["peer_id"], &peerID) == nil && reached[peerID] == nil && row["error"] == nil {
+				reached[peerID] = n
+				b.nodes.learn(peerID, n)
+			}
+			rows = append(rows, row)
+		}
+		// What a node says beside its rows, such as how to call an
+		// inference service, is the same for all.
+		if len(more) == 0 && len(got) > 0 {
+			more = answers[i].Content[1:]
+		}
+	}
+	if len(failed) == len(found.running) {
+		return nil, errors.New(strings.Join(append(failed, found.stopped...), "\n"))
+	}
+	data, err := json.Marshal(rows)
+	if err != nil {
+		return nil, err
+	}
+	content := append([]mcp.Content{&mcp.TextContent{Text: string(data)}}, more...)
+	if missing := append(failed, found.stopped...); len(missing) > 0 {
+		content = append(content, &mcp.TextContent{Text: "Not included:\n" + strings.Join(missing, "\n")})
+	}
+	return &mcp.CallToolResult{Content: content}, nil
 }
 
-// BridgeMCP serves an MCP server on the client transport that offers every
-// tool of the node's MCP server, plus the A2A task tools, on each of the
-// client's nodes, until the client closes. A call that names no context
-// reaches the node in dataDir. No node has to be running for it to start: a
-// call to one that isn't says so.
-func BridgeMCP(ctx context.Context, client mcp.Transport, dataDir string) error {
-	server, err := newBridge(dataDir, nodeStartWait).server()
+// reachesTools fails unless n reads the tools that find_remote_tools with
+// args asks one peer for. A service it can't connect to is a row with an
+// error.
+func (n *clientNode) reachesTools(ctx context.Context, args json.RawMessage) error {
+	res, err := n.callTool(ctx, findRemoteTools, args)
 	if err != nil {
 		return err
 	}
-	return ServeUntilClosed(ctx, server, client)
+	rows, err := readRows(res)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row["error"] == nil {
+			return nil
+		}
+	}
+	if len(rows) > 0 {
+		return errors.New(resultText(res))
+	}
+	return nil
+}
+
+// readRows reads a node's answer to a list tool: a JSON array, or the one
+// object of get_mesh_info.
+func readRows(res *mcp.CallToolResult) ([]map[string]json.RawMessage, error) {
+	var text string
+	if len(res.Content) > 0 {
+		if tc, ok := res.Content[0].(*mcp.TextContent); ok {
+			text = tc.Text
+		}
+	}
+	var rows []map[string]json.RawMessage
+	if strings.HasPrefix(text, "{") {
+		text = "[" + text + "]"
+	}
+	if err := json.Unmarshal([]byte(text), &rows); err != nil {
+		return nil, fmt.Errorf("read the node's answer: %w", err)
+	}
+	return rows, nil
+}
+
+// addTaskTools adds the A2A task tools of AddTools, each acting through the
+// node that reaches its agent.
+func (b *bridge) addTaskTools(server *mcp.Server) {
+	mcp.AddTool(server, cardTool, func(ctx context.Context, req *mcp.CallToolRequest, in Target) (*mcp.CallToolResult, any, error) {
+		n, err := b.agentNode(ctx, in, "")
+		if err != nil {
+			return nil, nil, err
+		}
+		return n.client.CardTool(ctx, req, in)
+	})
+	mcp.AddTool(server, sendTool, func(ctx context.Context, req *mcp.CallToolRequest, in SendInput) (*mcp.CallToolResult, Task, error) {
+		n, err := b.agentNode(ctx, in.Target, in.TaskID)
+		if err != nil {
+			return nil, Task{}, err
+		}
+		res, task, err := n.client.SendTool(ctx, req, in)
+		if err == nil {
+			b.nodes.sent(task.TaskID, n)
+		}
+		return res, task, err
+	})
+	mcp.AddTool(server, getTool, func(ctx context.Context, req *mcp.CallToolRequest, in GetInput) (*mcp.CallToolResult, Task, error) {
+		n, err := b.agentNode(ctx, in.Target, in.TaskID)
+		if err != nil {
+			return nil, Task{}, err
+		}
+		return n.client.GetTool(ctx, req, in)
+	})
+	mcp.AddTool(server, cancelTool, func(ctx context.Context, req *mcp.CallToolRequest, in TaskInput) (*mcp.CallToolResult, Task, error) {
+		n, err := b.agentNode(ctx, in.Target, in.TaskID)
+		if err != nil {
+			return nil, Task{}, err
+		}
+		return n.client.CancelTool(ctx, req, in)
+	})
+}
+
+// agentNode is the node to reach the agent target through, or, with a
+// taskID, the one that sent that task to it.
+func (b *bridge) agentNode(ctx context.Context, target Target, taskID string) (*clientNode, error) {
+	found, err := b.nodes.find(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if target.PeerID == "" {
+		return b.nodes.localAgent(ctx, found, target.Service, taskID)
+	}
+	return b.nodes.route(ctx, found, target.PeerID, taskID, func(ctx context.Context, n *clientNode) error {
+		if taskID != "" {
+			// Only the node that sent a task is shown it.
+			_, err := n.client.Watch(ctx, target, a2a.TaskID(taskID), 0, nil)
+			return err
+		}
+		_, err := n.client.Card(ctx, target)
+		return err
+	})
+}
+
+// BridgeMCP serves an MCP server on the client transport that offers the
+// tools of the node's MCP server, plus the A2A task tools, over all of the
+// client's nodes, until the client closes. The node in dataDir comes first:
+// a call that gives no peer ID is about its agents. No node has to be
+// running for it to start: a call to one that isn't says so.
+func BridgeMCP(ctx context.Context, client mcp.Transport, dataDir string) error {
+	return ServeUntilClosed(ctx, newBridge(dataDir, nodeStartWait).server(), client)
+}
+
+// newBridge is the bridge of a client whose default node is in dataDir. For
+// startWait from now, its calls wait for a node to start when none runs.
+func newBridge(dataDir string, startWait time.Duration) *bridge {
+	return &bridge{nodes: newClientNodes(dataDir, startWait)}
 }
 
 // server is the MCP server with b's tools.
-func (b *bridge) server() (*mcp.Server, error) {
+func (b *bridge) server() *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "agentiscale", Version: "0.1.0"},
 		&mcp.ServerOptions{Instructions: BridgeInstructions})
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_contexts",
-		Description: "List the agentiscale nodes this machine can use, each named by a context and joined to a network: whether it is running, and which one a call without context reaches (used_when_omitted). Pass a name as context to the other tools.",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, b.listContexts)
-	if err := b.addNodeTools(server); err != nil {
-		return nil, err
-	}
+	b.addNodeTools(server)
 	b.addTaskTools(server)
-	return server, nil
+	return server
 }

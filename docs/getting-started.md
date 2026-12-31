@@ -432,7 +432,7 @@ and `agentiscale network agent card <agent>` to read one's card. See
 The MCP tools preserve Agent Mesh's discovery distinction: `list_local_services`
 with type `a2a` lists this node's hosted agents; `discover_remote_services` lists
 agents on other nodes. For a local agent, read its card with `get_agent_card`,
-then call `send_task`, using its `name` as `service` and omitting `peer_id` for both. For a remote agent, pass its `srv_name` as `service`
+then call `send_task`, using its `name` as `service` and omitting `peer_id` for both, unless the list gives one, as it does when you have several nodes. For a remote agent, pass its `srv_name` as `service`
 and its `peer_id`. Use the same target with `get_task` and `cancel_task`. While a
 task works, its message is the agent's latest step. A task in
 state `input_required` waits for your answer to the agent's question: answer
@@ -479,8 +479,8 @@ you pass a flag (`runtime check` uses `AGENTISCALE_DATA_DIR` only with `-name`).
 The commands that `agentiscaled` prints for a node that is not current name its
 directory, so they work from any shell.
 
-Your agent apps reach every node through their one `agentiscale` server: ask for an
-agent on another network, by the node's context name, without switching
+Your agent apps reach every node through their one `agentiscale` server: it lists the
+agents of all your networks, so ask for one on any of them without switching
 ([One server, all your networks](connect-agents.md#one-server-all-your-networks)).
 
 Nodes set up by older versions for one agent each, in directories such as

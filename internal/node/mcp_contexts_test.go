@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -17,13 +16,14 @@ import (
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
-// One `agentiscale mcp`, as the plugin starts it, reaches the agents of two
-// networks: two meshes that know nothing of each other, with a node of this
-// machine on each, and stays with the other network once one node stops.
+// One `agentiscale mcp`, as the plugin starts it, lists and reaches the
+// agents of two networks by their peer ID alone: two meshes that know nothing
+// of each other, with a node of this machine on each, and an agent on another
+// node of the second. It stays with that network once the first node stops.
 func TestOneMCPServerReachesTwoNetworks(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
-		t.Skip("starts two meshes and two nodes")
+		t.Skip("starts two meshes and three nodes")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -32,9 +32,7 @@ func TestOneMCPServerReachesTwoNetworks(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Each network has one node, with an agent named after the network that
-	// answers with that name: Codex as far as the node knows.
-	network := func(name string) (dir string, p *nodeProcess) {
+	network := func() *standalone.Server {
 		t.Helper()
 		mesh, err := standalone.New(standalone.Options{BindAddress: "127.0.0.1:0", DataDir: t.TempDir()})
 		if err != nil {
@@ -42,6 +40,12 @@ func TestOneMCPServerReachesTwoNetworks(t *testing.T) {
 		}
 		startMesh(t, ctx, mesh)
 		t.Cleanup(func() { mesh.Close() })
+		return mesh
+	}
+	// Each node has an agent of its name that answers with that name: Codex
+	// as far as the node knows.
+	join := func(mesh *standalone.Server, name string) (dir string, p *nodeProcess) {
+		t.Helper()
 		joinToken := filepath.Join(t.TempDir(), "join-token")
 		if err := os.WriteFile(joinToken, []byte(mesh.JoinToken()), 0o600); err != nil {
 			t.Fatal(err)
@@ -64,8 +68,10 @@ func TestOneMCPServerReachesTwoNetworks(t *testing.T) {
 		p.waitLog(t, "agentiscaled running", 30*time.Second)
 		return dir, p
 	}
-	homeDir, homeNode := network("home")
-	workDir, _ := network("work")
+	work := network()
+	homeDir, homeNode := join(network(), "home")
+	workDir, _ := join(work, "work")
+	join(work, "office")
 
 	// The client's settings, in a home of their own, as `up` leaves them.
 	userHome := t.TempDir()
@@ -83,14 +89,7 @@ func TestOneMCPServerReachesTwoNetworks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(configDir, nodestate.ClientFile), saved, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(os.Args[0], "mcp")
-	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_MCP=1", "HOME="+userHome, "XDG_CONFIG_HOME=", nodestate.DataDirEnv+"=", nodestate.ContextEnv+"=")
-	cmd.Stderr = os.Stderr
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "test"}, nil).Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session, _ := startMCP(t, ctx, userHome)
 	call := func(tool string, args map[string]any) (string, bool) {
 		t.Helper()
 		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
@@ -99,49 +98,70 @@ func TestOneMCPServerReachesTwoNetworks(t *testing.T) {
 		}
 		return res.Content[0].(*mcp.TextContent).Text, res.IsError
 	}
-	contexts := func() map[string]caller.ContextRow {
+	// agents lists the agents of a list tool, by name.
+	type row struct {
+		Context string `json:"context"`
+		PeerID  string `json:"peer_id"`
+	}
+	agents := func(tool string) map[string]row {
 		t.Helper()
-		text, _ := call("list_contexts", nil)
-		var list caller.ContextList
-		if err := json.Unmarshal([]byte(text), &list); err != nil {
-			t.Fatalf("%v: %s", err, text)
+		text, isError := call(tool, map[string]any{"type": "a2a"})
+		var list []struct {
+			row
+			Name    string `json:"name"`
+			SrvName string `json:"srv_name"`
 		}
-		rows := map[string]caller.ContextRow{}
-		for _, row := range list.Contexts {
-			rows[row.Name] = row
+		if err := json.Unmarshal([]byte(text), &list); err != nil || isError {
+			t.Fatalf("%s: %v: %s", tool, err, text)
+		}
+		rows := map[string]row{}
+		for _, a := range list {
+			rows[a.Name+a.SrvName] = a.row
 		}
 		return rows
 	}
 
-	if rows := contexts(); !rows["home"].Running || !rows["home"].Default || !rows["work"].Running || rows["work"].Default {
-		t.Fatalf("contexts: %+v", rows)
+	targets := agents("list_local_services")
+	if len(targets) != 2 || targets["home"].Context != "home" || targets["work"].Context != "work" || targets["home"].PeerID == targets["work"].PeerID {
+		t.Fatalf("agents on this machine: %+v", targets)
 	}
-	for contextName, agent := range map[string]string{"": "home", "work": "work"} {
-		if text, isError := call("list_local_services", map[string]any{"type": "a2a", "context": contextName}); isError || !strings.Contains(text, `"`+agent+`"`) {
-			t.Errorf("agents with context %q: %s", contextName, text)
-		}
-		text, isError := call("send_task", map[string]any{"service": agent, "text": "hello", "context": contextName})
-		var task caller.ContextTask
-		if err := json.Unmarshal([]byte(text), &task); err != nil || isError || task.Context != agent {
-			t.Fatalf("send_task with context %q: %s", contextName, text)
-		}
-		text, isError = call("get_task", map[string]any{"service": agent, "task_id": task.TaskID, "wait_seconds": 30, "context": task.Context})
-		var done caller.ContextTask
-		if err := json.Unmarshal([]byte(text), &done); err != nil || isError || done.Terminal != "completed" || done.Result != "from "+agent {
-			t.Fatalf("get_task with context %q: %s", contextName, text)
-		}
-		if contextName == "work" {
-			if text, isError := call("get_task", map[string]any{"service": agent, "task_id": task.TaskID}); !isError {
-				t.Errorf("the default network has the other's task: %s", text)
+	// The other node's agent takes a moment to be known on its network.
+	for {
+		far := agents("discover_remote_services")
+		if office, ok := far["office"]; ok {
+			if len(far) != 1 || office.Context != "work" {
+				t.Fatalf("agents on other nodes: %+v", far)
 			}
+			targets["office"] = office
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("the agent on the other node was not found")
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	for agent, target := range targets {
+		text, isError := call("send_task", map[string]any{"service": agent, "peer_id": target.PeerID, "text": "hello"})
+		var task caller.Task
+		if err := json.Unmarshal([]byte(text), &task); err != nil || isError {
+			t.Fatalf("send_task to %s: %s", agent, text)
+		}
+		text, isError = call("get_task", map[string]any{"service": agent, "peer_id": target.PeerID, "task_id": task.TaskID, "wait_seconds": 30})
+		var done caller.Task
+		if err := json.Unmarshal([]byte(text), &done); err != nil || isError || done.Terminal != "completed" || done.Result != "from "+agent {
+			t.Fatalf("get_task of %s: %s", agent, text)
 		}
 	}
 
 	homeNode.stop()
-	if rows := contexts(); rows["home"].Running || !rows["work"].Running {
-		t.Errorf("contexts once a node stopped: %+v", rows)
+	if left := agents("list_local_services"); len(left) != 1 || left["work"] != targets["work"] {
+		t.Errorf("agents once a node stopped: %+v", left)
 	}
-	if text, isError := call("get_agent_card", map[string]any{"service": "work", "context": "work"}); isError {
+	if text, isError := call("get_agent_card", map[string]any{"service": "office", "peer_id": targets["office"].PeerID}); isError {
 		t.Errorf("the other network once a node stopped: %s", text)
+	}
+	if text, isError := call("get_agent_card", map[string]any{"service": "home", "peer_id": targets["home"].PeerID}); !isError || !strings.Contains(text, "context home: no running agentiscaled") {
+		t.Errorf("the stopped node's agent: %s", text)
 	}
 }

@@ -81,24 +81,24 @@ If you read this skill with `agentiscale skill`, read a reference with
 ## Pick the network
 
 A machine can have nodes on several networks, such as one for work and one at
-home. Each node is a context with a name. A command or tool call reaches one
-context: the current one, unless you name another.
+home. Each node is a context with a name.
 
-- List them with `agentiscale context list -json`, or with the `agentiscale`
-  server's `list_contexts`, which also says which are running.
-- Name another with `-context NAME` on the shell's `network` and `task`
-  commands, or with the `context` argument of the server's tools. Leave the
-  current context as it is: `agentiscale context use` switches it for all of the
-  person's shells and apps, so run it only when they ask for that.
-- When the person names a network, use the context that matches. When they name
-  only an agent or a machine, look in the current context first, then in the
-  others before you say it isn't there. If several contexts have it and nothing
-  says which one they mean, ask.
-- An agent, its peer ID and its tasks belong to the context you found them in.
-  Use that context for every call about them, and do not send one network's
-  files or answers to an agent on another unless the person asks for it.
+- **The `agentiscale` server's tools** cover all of them at once. With several
+  nodes, each row of a list names its `context` and has a `peer_id`, also for an
+  agent on this machine. Pass that `peer_id` in every call: it picks the network.
+- **A shell command** reaches one context: the current one, or the one that
+  `-context NAME` names on the `network` and `task` commands.
+  `agentiscale context list -json` lists them. Leave the current one as it is:
+  `agentiscale context use` switches it for all of the person's shells and apps,
+  so run it only when they ask for that.
+- When the person names a network, use the agents of the context that matches.
+  When they name only an agent or a machine, look in every context before you
+  say it isn't there. If several have it and nothing says which one they mean,
+  ask.
+- Do not send one network's files or answers to an agent on another unless the
+  person asks for it.
 - As an agent of the network working on a task, you reach only that task's
-  network: `agentiscale-network` has no contexts.
+  network, with `agentiscale-network` or the shell.
 
 ## Before you send
 

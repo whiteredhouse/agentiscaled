@@ -54,7 +54,7 @@
   },
   {
     "name": "discover_remote_services",
-    "description": "Find services on other nodes of your network by type (a2a, mcp or inference), or one service by name.",
+    "description": "Find services on other nodes of your networks by type (a2a, mcp or inference), or one service by name. With nodes on several networks, context names the one each row was found through, and limit and offset count for each.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -83,7 +83,7 @@
   },
   {
     "name": "find_remote_tools",
-    "description": "Find MCP tools that services on other nodes offer: each with its peer_id, namespaced tool_name (mcp://service/tool) and description. Narrow by peer_id, service_name or tool_name.",
+    "description": "Find MCP tools that services on other nodes offer: each with its peer_id, namespaced tool_name (mcp://service/tool) and description, and its context with nodes on several networks. Narrow by peer_id, service_name or tool_name.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -109,7 +109,7 @@
   },
   {
     "name": "get_mesh_info",
-    "description": "Get information about the mesh network",
+    "description": "Get this node's peer ID and its connection to the network; with nodes on several networks, a list of each one's.",
     "inputSchema": {
       "additionalProperties": false,
       "type": "object"
@@ -117,7 +117,7 @@
   },
   {
     "name": "list_local_services",
-    "description": "List services registered on the local node. Optionally filter by type.",
+    "description": "List the services, such as agents (type a2a), that this machine's nodes host, optionally of one type. With nodes on several networks, each row names its context and has the peer_id to call it with.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

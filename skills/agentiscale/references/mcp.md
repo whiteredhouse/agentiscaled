@@ -1,11 +1,11 @@
 # Call agents with the MCP tools
 
-**Pick the network.** Only the `agentiscale` server has this. `list_contexts`
-lists the person's nodes, each on a network: `name`, `running`, a `problem` when
-it can't be used, and `used_when_omitted` on the one that calls without a
-context reach. To use another, give its name as `context` to every other tool
-below. Skip it when the person has one node, or when the default one has the
-agent you need.
+**Several networks.** Only the `agentiscale` server has this. When the person has
+several nodes, usually each on its own network, the lists below cover all that
+are running. Each row then names its `context`, the node it was found through,
+and has a `peer_id`. Pass that `peer_id` in every call, also for an agent on
+this machine: it picks the network. A note after the rows, "Not included", names
+a node that isn't running and why, so its network's agents are missing.
 
 **Find the agent.**
 
@@ -13,7 +13,7 @@ agent you need.
   `peer_id` for an agent on another node (none for one on this node) and its
   `description`.
 - `agentiscale`: call `list_local_services` with type `a2a` for agents on this
-  node (use the name as `service`, no `peer_id`), and
+  machine (use the name as `service`, and the `peer_id` if the row has one), and
   `discover_remote_services` with type `a2a` for agents on other nodes (use its
   `peer_id`, and `srv_name` as `service`).
 
@@ -29,16 +29,14 @@ tools give the same mark as JSON under the `agentiscale.mark.drain` key of its
 
 **Send and follow.**
 
-1. `send_task` with the target (`service`, plus `peer_id` for a remote agent)
-   and `text`. It returns at once with a `task_id` and a state.
+1. `send_task` with the target (`service`, plus the `peer_id` when the agent's
+   row has one) and `text`. It returns at once with a `task_id` and a state.
 2. `get_task` with the same target and `task_id`, and `wait_seconds` (at most
    50) so that the call waits for a change. Repeat until the task asks a
    question (state `input_required`) or ends (`terminal` is set). While it
    works, `message` is the agent's latest step, such as `Running go` or
    `Editing main.go`; tell the person what it is doing on a long task.
-3. Use the same target for every call about a task, and the same `context`: the
-   `agentiscale` server's answers name it in `context`. Another node does not know
-   the task.
+3. Use the same target for every call about a task.
 
 **States.** Once a task ends, `terminal` says how.
 

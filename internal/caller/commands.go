@@ -88,11 +88,11 @@ func RunMCP(ctx context.Context, args []string) error {
 	return BridgeMCP(ctx, &mcp.StdioTransport{}, dir)
 }
 
-// mcpDataDir is the data directory of the node that the MCP bridge reaches
-// when a call names no context.
+// mcpDataDir is the data directory of the node that the MCP bridge puts
+// first (clientNodes).
 func mcpDataDir(args []string) (string, error) {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	dir := nodestate.DataDirFlags(fs, "Data directory of the node to use when a call names no context")
+	dir := nodestate.DataDirFlags(fs, "Data directory of the node to list first and wait for, before your other nodes")
 	if err := cli.Parse(fs, args); err != nil {
 		return "", err
 	}
