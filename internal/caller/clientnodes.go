@@ -47,8 +47,7 @@ type clientNodes struct {
 	tasks   map[taskKey]string // the data directory that sent a task
 }
 
-// taskKey tells tasks apart by the agent they were sent to, as the call named
-// it: each agent chooses its tasks' IDs, so two can give the same one.
+// taskKey tells tasks apart by the agent they were sent to: each agent chooses its tasks' IDs, so two can give the same one.
 type taskKey struct {
 	Target
 	id string
@@ -218,24 +217,14 @@ func (c *clientNodes) agentNode(ctx context.Context, found *foundNodes, target T
 			return n, nil
 		}
 		// Such as after a restart of the client.
-		knows := func(ctx context.Context, n *clientNode) error {
+		n, err := c.remoteNode(ctx, found, func(ctx context.Context, n *clientNode) error {
 			_, err := n.client.Watch(ctx, target, a2a.TaskID(taskID), 0, nil)
 			return err
-		}
-		if target.PeerID != "" {
-			n, err := c.remoteNode(ctx, found, knows)
-			if err == nil {
-				c.sent(target, taskID, n)
-			}
-			return n, err
-		}
-		if n := onlyNode(ctx, found.running, knows); n != nil {
+		})
+		if err == nil {
 			c.sent(target, taskID, n)
-			return n, nil
 		}
-	}
-	if target.PeerID == "" {
-		return c.localAgent(ctx, found, target.Service)
+		return n, err
 	}
 	// The agent's own node comes before another on its network, which would
 	// call it as any other peer does.
@@ -296,58 +285,6 @@ func firstNode(ctx context.Context, nodes []*clientNode, probe func(context.Cont
 		}
 	}
 	return nil, errs[0]
-}
-
-// onlyNode is the one of nodes for which probe succeeds, or nil when none or
-// several do.
-func onlyNode(ctx context.Context, nodes []*clientNode, probe func(context.Context, *clientNode) error) *clientNode {
-	errs := make([]error, len(nodes))
-	var wg sync.WaitGroup
-	for i, n := range nodes {
-		wg.Go(func() { errs[i] = probe(ctx, n) })
-	}
-	wg.Wait()
-	var only *clientNode
-	for i, n := range nodes {
-		if errs[i] == nil {
-			if only != nil {
-				return nil
-			}
-			only = n
-		}
-	}
-	return only
-}
-
-// localAgent is the node for a call that names an agent without a peer ID:
-// the one node that hosts it. Agents of one name on several nodes are not
-// guessed between, nor is another node's taken for one of the default node
-// while that doesn't run.
-func (c *clientNodes) localAgent(ctx context.Context, found *foundNodes, name AgentName) (*clientNode, error) {
-	var hosts []*clientNode
-	var where []string
-	for _, n := range found.running {
-		// A node without agents has no socket for them.
-		if info, err := n.client.LocalInfo(ctx); err == nil {
-			for _, s := range info.Services {
-				if s == name {
-					hosts = append(hosts, n)
-					where = append(where, fmt.Sprintf("peer_id %s (context %s)", n.peerID, n.name))
-				}
-			}
-		}
-	}
-	switch {
-	case found.defaultProblem != nil && len(hosts) > 0:
-		return nil, fmt.Errorf("%w\nTo call the agent %s of another node, pass its %s", found.defaultProblem, name, strings.Join(where, " or "))
-	case found.defaultProblem != nil:
-		return nil, found.defaultProblem
-	case len(hosts) > 1:
-		return nil, fmt.Errorf("several of your nodes host an agent %s: pass %s", name, strings.Join(where, " or "))
-	case len(hosts) == 1:
-		return hosts[0], nil
-	}
-	return found.running[0], nil
 }
 
 // askPeerID asks the node for its peer ID, which it answers once it is

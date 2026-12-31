@@ -20,7 +20,7 @@ import (
 
 type AgentRow struct {
 	Service     AgentName `json:"service"`
-	PeerID      string    `json:"peer_id,omitempty"`
+	PeerID      string    `json:"peer_id"`
 	Description string    `json:"description,omitempty"`
 	// Draining, when set, says that the agent finishes the tasks it has
 	// but takes no new ones, and why.
@@ -42,8 +42,8 @@ type AgentRow struct {
 }
 
 type AgentList struct {
-	// PeerID is this node's peer ID, which names its agents in a task's
-	// reference; empty when the node did not say.
+	// PeerID is this node's peer ID, which its agents' rows have too; empty
+	// when the node did not say.
 	PeerID string     `json:"peer_id,omitempty"`
 	Agents []AgentRow `json:"agents"`
 }
@@ -62,7 +62,7 @@ func ListedAgents(info LocalInfo, self AgentName, providers []*api.DiscoveredPro
 	}
 	for _, name := range info.Services {
 		if name != self {
-			row := AgentRow{Service: name, Runtime: info.Runtimes[name], Isolation: info.Isolations[name]}
+			row := AgentRow{Service: name, PeerID: info.PeerID, Runtime: info.Runtimes[name], Isolation: info.Isolations[name]}
 			if m, ok := info.Models[name]; ok {
 				row.Model = &m
 			}
@@ -100,10 +100,22 @@ func ListedAgents(info LocalInfo, self AgentName, providers []*api.DiscoveredPro
 		}
 		add(row)
 	}
-	slices.SortFunc(out.Agents, func(a, b AgentRow) int {
-		return cmp.Or(cmp.Compare(a.Service, b.Service), cmp.Compare(a.PeerID, b.PeerID))
-	})
+	out.sort()
 	return out
+}
+
+// sort puts the agents in the order of their names, and of those of one name
+// this node's first.
+func (l AgentList) sort() {
+	other := func(r AgentRow) int {
+		if r.PeerID == l.PeerID {
+			return 0
+		}
+		return 1
+	}
+	slices.SortFunc(l.Agents, func(a, b AgentRow) int {
+		return cmp.Or(cmp.Compare(a.Service, b.Service), cmp.Compare(other(a), other(b)), cmp.Compare(a.PeerID, b.PeerID))
+	})
 }
 
 // The mesh rebuilds the provider list for each request in the order peers

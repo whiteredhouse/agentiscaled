@@ -117,7 +117,7 @@
   },
   {
     "name": "list_local_services",
-    "description": "List the services, such as agents (type a2a), that this machine's nodes host, optionally of one type. With nodes on several networks, each row names its context and has the peer_id to call it with.",
+    "description": "List the services, such as agents (type a2a), that this machine's nodes host, optionally of one type. Each row has the peer_id to call it with, and names its context with nodes on several networks.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {

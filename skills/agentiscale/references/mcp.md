@@ -3,19 +3,18 @@
 **Several networks.** Only the `agentiscale` server has this. When the person has
 several nodes, usually each on its own network, the lists below cover all that
 are running. Each row then names its `context`, the node it was found through,
-and has a `peer_id`. Pass that `peer_id` in every call, also for an agent on
-this machine: it picks the network. A note after the rows, "Not included", names
+and the `peer_id` you pass picks the network. A note after the rows, "Not included", names
 a node that isn't running and why, so its network's agents are missing.
 
-**Find the agent.**
+**Find the agent.** Each row of these lists has a `peer_id`, which every call
+about the agent needs, also for an agent on this machine.
 
-- `agentiscale-network`: call `list_agents`. Each row has `service`, a
-  `peer_id` for an agent on another node (none for one on this node) and its
-  `description`.
+- `agentiscale-network`: call `list_agents`. Each row has `service`,
+  `peer_id` and, for an agent on another node, its `description`. The `peer_id`
+  beside the list is this node's.
 - `agentiscale`: call `list_local_services` with type `a2a` for agents on this
-  machine (use the name as `service`, and the `peer_id` if the row has one), and
-  `discover_remote_services` with type `a2a` for agents on other nodes (use its
-  `peer_id`, and `srv_name` as `service`).
+  machine (use the name as `service`), and `discover_remote_services` with type
+  `a2a` for agents on other nodes (use `srv_name` as `service`).
 
 If several nodes offer an agent of the same name, pick by `peer_id` and its
 card, or ask the person which one they mean.
@@ -29,8 +28,8 @@ tools give the same mark as JSON under the `agentiscale.mark.drain` key of its
 
 **Send and follow.**
 
-1. `send_task` with the target (`service`, plus the `peer_id` when the agent's
-   row has one) and `text`. It returns at once with a `task_id` and a state.
+1. `send_task` with the target (`service` and `peer_id`) and `text`. It returns at
+   once with a `task_id` and a state.
 2. `get_task` with the same target and `task_id`, and `wait_seconds` (at most
    50) so that the call waits for a change. Repeat until the task asks a
    question (state `input_required`) or ends (`terminal` is set). While it

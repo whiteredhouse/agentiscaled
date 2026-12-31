@@ -177,11 +177,14 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		if err != nil || local.IsError {
 			t.Fatalf("local inventory: %+v %v", local, err)
 		}
-		var services []*api.ServiceInfo
+		var services []struct {
+			Name   string `json:"name"`
+			PeerID string `json:"peer_id"`
+		}
 		if err := json.Unmarshal([]byte(local.Content[0].(*mcp.TextContent).Text), &services); err != nil {
 			t.Fatal(err)
 		}
-		if len(services) != 1 || services[0].Name != "helper" {
+		if len(services) != 1 || services[0].Name != "helper" || services[0].PeerID != pid {
 			t.Fatalf("local services: %+v", services)
 		}
 		localAPI, err := serveLocalAgent(ctx, node, &meshnode.NodeConfigComplete{}, map[caller.AgentName]string{caller.AgentName(a.Name): targetURL}, dir, nil, nil)
@@ -189,15 +192,14 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer localAPI.Close()
-		cardResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_agent_card", Arguments: map[string]any{"service": "helper"}})
+		cardResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_agent_card", Arguments: map[string]any{"peer_id": services[0].PeerID, "service": "helper"}})
 		if err != nil || cardResult.IsError {
 			t.Fatalf("local get_agent_card through MCP: %+v %v", cardResult, err)
 		}
 		tasks := &caller.Client{Mesh: client, BaseURL: "http://agentiscaled", Local: nodeclient.SocketClient(filepath.Join(dir, localAgentSocketName))}
 		target := caller.Target{PeerID: pid, Service: "helper"}
 		fix.release <- "completed locally"
-		// Omitting peer_id must work through the real bridge and its tool schema.
-		sentResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "send_task", Arguments: map[string]any{"service": "helper", "text": "review locally"}})
+		sentResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "send_task", Arguments: map[string]any{"peer_id": services[0].PeerID, "service": "helper", "text": "review locally"}})
 		if err != nil || sentResult.IsError {
 			t.Fatalf("local send_task through MCP: %+v %v", sentResult, err)
 		}

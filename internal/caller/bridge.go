@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const Instructions = `agentiscale: use list_local_services (type "a2a") to find agents hosted on this node; read their card with get_agent_card and call send_task with their name as service and the row's peer_id, omitting peer_id in both calls when the row has none. Use discover_remote_services (type "a2a") to find agents on other nodes; inspect their current card with get_agent_card using peer_id and srv_name as service, then call send_task with the same target. Follow tasks with get_task until terminal (completed, rejected, cancelled, timeout or failed); while a task is working, its message is the agent's latest step. cancel_task stops them. A task in state input_required waits for your answer to the agent's question (its message): answer with send_task, giving the task's task_id and your answer as text, then follow the task again. Use the same target for send/get/cancel. Do not use the a2a CLI or hand-written requests. An offline remote node cannot be reached and nothing is queued.`
+const Instructions = `agentiscale: use list_local_services (type "a2a") to find agents hosted on this machine, and discover_remote_services (type "a2a") to find agents on other nodes. Read an agent's current card with get_agent_card, giving the row's peer_id and, as service, its name (srv_name for an agent on another node), then call send_task with the same target. Follow tasks with get_task until terminal (completed, rejected, cancelled, timeout or failed); while a task is working, its message is the agent's latest step. cancel_task stops them. A task in state input_required waits for your answer to the agent's question (its message): answer with send_task, giving the task's task_id and your answer as text, then follow the task again. Use the same target for send/get/cancel. Do not use the a2a CLI or hand-written requests. An offline remote node cannot be reached and nothing is queued.`
 
 // maxWait bounds how long get_task holds one tool call, below the timeouts
 // MCP clients put on a call.
@@ -43,7 +43,7 @@ type GetInput struct {
 var (
 	cardTool = &mcp.Tool{
 		Name:        "get_agent_card",
-		Description: "Read the current card of an A2A agent. For a local agent use its service name and omit peer_id; for a remote agent use its discovered peer_id and service name (srv_name). Remote reads use the encrypted mesh connection. An unavailable or refused service returns an error; this does not send a task.",
+		Description: "Read the current card of an A2A agent. Give the peer_id of the agent's row and its service name (srv_name for an agent on another node). Remote reads use the encrypted mesh connection. An unavailable or refused service returns an error; this does not send a task.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}
 	sendTool = &mcp.Tool{
@@ -62,10 +62,23 @@ var (
 
 // AddTools adds the A2A task tools to server, each acting through t.
 func AddTools(server *mcp.Server, t *Client) {
-	mcp.AddTool(server, cardTool, t.CardTool)
-	mcp.AddTool(server, sendTool, t.SendTool)
-	mcp.AddTool(server, getTool, t.GetTool)
-	mcp.AddTool(server, cancelTool, t.CancelTool)
+	addTaskTool(server, cardTool, t.CardTool)
+	addTaskTool(server, sendTool, t.SendTool)
+	addTaskTool(server, getTool, t.GetTool)
+	addTaskTool(server, cancelTool, t.CancelTool)
+}
+
+// addTaskTool adds a tool whose input has a Target, and refuses a call with
+// an empty peer_id as it does one without: each call names its agent's node.
+func addTaskTool[In, Out any](server *mcp.Server, tool *mcp.Tool, handler mcp.ToolHandlerFor[In, Out]) {
+	schema, err := jsonschema.For[In](nil)
+	if err != nil {
+		panic(fmt.Sprintf("input of %s: %v", tool.Name, err))
+	}
+	schema.Properties["peer_id"].MinLength = jsonschema.Ptr(1)
+	t := *tool
+	t.InputSchema = schema
+	mcp.AddTool(server, &t, handler)
 }
 
 func (t *Client) CardTool(ctx context.Context, _ *mcp.CallToolRequest, target Target) (*mcp.CallToolResult, any, error) {
@@ -144,7 +157,7 @@ const BridgeInstructions = Instructions + `
 
 MCP tools that services on other nodes offer: find them with find_remote_tools, read one's input schema with describe_remote_tool, then call it with call_remote_tool, giving its peer_id, its namespaced tool_name (mcp://service/tool) and arguments matching that schema. get_mesh_info reports this node's connection to the network.
 
-This machine can have nodes on several networks. Then each list covers all of them that are running: context names the node that a row was found through, and every row has a peer_id, also for an agent on this machine. Pass that peer_id in every call: it picks the network. When the person names a network, use the rows of that context; when agents of the same name are on several and nothing says which one they mean, ask.`
+This machine can have nodes on several networks. Then each list covers all of them that are running, and context names the node that a row was found through. The peer_id you pass picks the network. When the person names a network, use the rows of that context; when agents of the same name are on several and nothing says which one they mean, ask.`
 
 // bridge is the owner's MCP server. It covers all of the client's nodes
 // (clientNodes): lists join what each running node answers, and a call goes
@@ -212,16 +225,24 @@ func (b *bridge) callNodeTool(ctx context.Context, name string, args json.RawMes
 	return node.callToolRaw(ctx, name, args)
 }
 
-// list answers the list tool name: as the node does when the client has one
-// node, else with the rows of all that run, each with the context it was
-// found through, and a peer_id on the rows of a node itself. A node that
-// isn't running or fails is named after the rows, except that with onePeer,
-// when args ask for one peer's rows, most nodes fail to reach it.
+// list answers the list tool name with the rows of the running nodes. The
+// rows of a node itself get its peer_id, which a call to one of its agents
+// names. When the client has several nodes, each row also gets the context it
+// was found through, and a node that isn't running or fails is named after
+// the rows, except that with onePeer, when args ask for one peer's rows, most
+// nodes fail to reach it.
 func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args json.RawMessage, onePeer bool) (*mcp.CallToolResult, error) {
-	if !found.several() {
-		return found.running[0].callToolRaw(ctx, name, args)
-	}
 	tool := listTools[name]
+	if !found.several() {
+		n := found.running[0]
+		if !tool.local || name == meshInfoTool {
+			return n.callToolRaw(ctx, name, args)
+		}
+		var err error
+		if n.peerID, err = n.askPeerID(ctx); err != nil {
+			return nil, err
+		}
+	}
 	answers := make([]*mcp.CallToolResult, len(found.running))
 	errs := make([]error, len(found.running))
 	var wg sync.WaitGroup
@@ -253,7 +274,9 @@ func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args 
 				}
 				seen[id] = true
 			}
-			row["context"], _ = json.Marshal(n.name)
+			if found.several() {
+				row["context"], _ = json.Marshal(n.name)
+			}
 			if tool.local {
 				row["peer_id"], _ = json.Marshal(n.peerID)
 			}
@@ -264,6 +287,9 @@ func (b *bridge) list(ctx context.Context, found *foundNodes, name string, args 
 		if len(more) == 0 && len(got) > 0 {
 			more = answers[i].Content[1:]
 		}
+	}
+	if !found.several() && errs[0] != nil {
+		return nil, errs[0]
 	}
 	if len(failed) == len(found.running) {
 		return nil, errors.New(strings.Join(append(failed, found.stopped...), "\n"))
@@ -302,14 +328,14 @@ func readRows(res *mcp.CallToolResult) ([]map[string]json.RawMessage, error) {
 // addTaskTools adds the A2A task tools of AddTools, each acting through the
 // node that reaches its agent.
 func (b *bridge) addTaskTools(server *mcp.Server) {
-	mcp.AddTool(server, cardTool, func(ctx context.Context, req *mcp.CallToolRequest, in Target) (*mcp.CallToolResult, any, error) {
+	addTaskTool(server, cardTool, func(ctx context.Context, req *mcp.CallToolRequest, in Target) (*mcp.CallToolResult, any, error) {
 		n, err := b.agentNode(ctx, in, "")
 		if err != nil {
 			return nil, nil, err
 		}
 		return n.client.CardTool(ctx, req, in)
 	})
-	mcp.AddTool(server, sendTool, func(ctx context.Context, req *mcp.CallToolRequest, in SendInput) (*mcp.CallToolResult, Task, error) {
+	addTaskTool(server, sendTool, func(ctx context.Context, req *mcp.CallToolRequest, in SendInput) (*mcp.CallToolResult, Task, error) {
 		n, err := b.agentNode(ctx, in.Target, in.TaskID)
 		if err != nil {
 			return nil, Task{}, err
@@ -320,14 +346,14 @@ func (b *bridge) addTaskTools(server *mcp.Server) {
 		}
 		return res, task, err
 	})
-	mcp.AddTool(server, getTool, func(ctx context.Context, req *mcp.CallToolRequest, in GetInput) (*mcp.CallToolResult, Task, error) {
+	addTaskTool(server, getTool, func(ctx context.Context, req *mcp.CallToolRequest, in GetInput) (*mcp.CallToolResult, Task, error) {
 		n, err := b.agentNode(ctx, in.Target, in.TaskID)
 		if err != nil {
 			return nil, Task{}, err
 		}
 		return n.client.GetTool(ctx, req, in)
 	})
-	mcp.AddTool(server, cancelTool, func(ctx context.Context, req *mcp.CallToolRequest, in TaskInput) (*mcp.CallToolResult, Task, error) {
+	addTaskTool(server, cancelTool, func(ctx context.Context, req *mcp.CallToolRequest, in TaskInput) (*mcp.CallToolResult, Task, error) {
 		n, err := b.agentNode(ctx, in.Target, in.TaskID)
 		if err != nil {
 			return nil, Task{}, err
