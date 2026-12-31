@@ -151,7 +151,7 @@ func (m *claudeModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if slices.Contains(tools, "ToolSearch") {
 		steps = append(steps, step{"ToolSearch", map[string]any{"query": "select:" + server + "list_agents," + server + "send_task", "max_results": 5}})
 	}
-	steps = append(steps, step{server + "list_agents", map[string]any{}}, step{server + "send_task", map[string]any{"service": "helper", "text": "hi"}})
+	steps = append(steps, step{server + "list_agents", map[string]any{}}, step{server + "send_task", map[string]any{"service": "helper", "peer_id": testSender, "text": "hi"}})
 
 	block := map[string]any{"type": "text", "text": "ok"}
 	stop := "end_turn"

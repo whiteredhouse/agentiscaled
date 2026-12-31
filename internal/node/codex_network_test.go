@@ -214,7 +214,7 @@ func (m *networkModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"input": fmt.Sprintf("const r = await tools.exec_command({cmd: %s, login: false});\ntext(JSON.stringify(r));", cmd)}
 	case 2:
 		item = map[string]any{"type": "custom_tool_call", "name": "exec", "call_id": "c3",
-			"input": "const r = await tools.mcp__" + codexNetworkNamespace + "__send_task({service: \"helper\", text: \"hi\"});\ntext(JSON.stringify(r));"}
+			"input": "const r = await tools.mcp__" + codexNetworkNamespace + "__send_task({service: \"helper\", peer_id: \"" + testSender + "\", text: \"hi\"});\ntext(JSON.stringify(r));"}
 	default:
 		item = map[string]any{"type": "message", "role": "assistant", "id": "m1",
 			"content": []map[string]any{{"type": "output_text", "text": "done"}}}

@@ -80,7 +80,7 @@ func TestNetworkAgentListIncludesLocalAndRemote(t *testing.T) {
 	}
 	got := list()
 	want := []caller.AgentRow{
-		{Service: "helper"},
+		{Service: "helper", PeerID: local},
 		{Service: "helper", PeerID: first, Description: "a helper"},
 		{Service: "helper", PeerID: second},
 		{Service: "agent-124", PeerID: first},
@@ -251,8 +251,8 @@ func TestNetworkAgentListShowsModel(t *testing.T) {
 	}
 	// The JSON tells the runtime's default ("") from a node that does not
 	// say (no key).
-	if !strings.Contains(out.String(), `{"service":"plain","model":""}`) || !strings.Contains(out.String(), `{"service":"old-local"}`) ||
-		!strings.Contains(out.String(), `{"service":"null-local"}`) {
+	if !strings.Contains(out.String(), `{"service":"plain","peer_id":"`+local+`","model":""}`) || !strings.Contains(out.String(), `{"service":"old-local","peer_id":"`+local+`"}`) ||
+		!strings.Contains(out.String(), `{"service":"null-local","peer_id":"`+local+`"}`) {
 		t.Fatalf("json: %s", out.String())
 	}
 	out.Reset()
@@ -315,7 +315,7 @@ func TestNetworkAgentListShowsIsolation(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Fatalf("isolation levels = %v, want %v", got, want)
 	}
-	if !strings.Contains(out.String(), `{"service":"helper","isolation":"none"}`) || !strings.Contains(out.String(), `{"service":"old-local"}`) {
+	if !strings.Contains(out.String(), `{"service":"helper","peer_id":"`+local+`","isolation":"none"}`) || !strings.Contains(out.String(), `{"service":"old-local","peer_id":"`+local+`"}`) {
 		t.Fatalf("json: %s", out.String())
 	}
 	out.Reset()
@@ -375,7 +375,7 @@ func TestNetworkAgentListReadsLargeLocalCatalog(t *testing.T) {
 				t.Fatalf("read %d local agents: %v", len(got.Agents), err)
 			}
 			for i, name := range names {
-				if got.Agents[i] != (caller.AgentRow{Service: caller.AgentName(name)}) {
+				if got.Agents[i] != (caller.AgentRow{Service: caller.AgentName(name), PeerID: got.PeerID}) {
 					t.Fatalf("row %d: got %+v, want local agent %s", i, got.Agents[i], name)
 				}
 			}

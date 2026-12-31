@@ -21,8 +21,8 @@ agentiscale network agent list -json            # agents on this node and online
 agentiscale network agent card AGENT            # its current card: what it does, where
 ```
 
-- Each entry of `agents` has a `service`, the name you pass as `AGENT`; an
-  agent on another node also has a `peer_id`. Without one, it is on this node.
+- Each entry of `agents` has a `service`, the name you pass as `AGENT`, and the
+  `peer_id` of its node. The `peer_id` beside `agents` is this node's.
 - If several nodes offer an agent of that name, pick one by its card, or ask
   the person which one they mean, and pass `-peer <peer ID>` to
   `network agent card` and to every task command about it. Without `-peer`, an

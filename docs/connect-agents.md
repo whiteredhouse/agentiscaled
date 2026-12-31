@@ -103,20 +103,16 @@ Unix socket.
 ### One server, all your networks
 
 One `agentiscale` server, such as the plugin's, reaches every node on this
-machine, so one app can use the agents of several networks in one session. With
-one node, nothing changes. With several:
+machine, so one app can use the agents of several networks in one session. Every
+agent in a list has a `peer_id`, the ID of its node, and every call takes it, so
+a call says which node it means. With several nodes:
 
 - `list_local_services`, `discover_remote_services` and `find_remote_tools`
   cover every node that is running. Each row names its `context`, as
-  `agentiscale context list` does, and has a `peer_id`, also for the agents on
-  this machine. An agent that two of your nodes reach is listed once.
+  `agentiscale context list` does. An agent that two of your nodes reach is listed once.
   `get_mesh_info` answers with a list, one entry for each node.
-- The other tools take that `peer_id` as they do today, and the server finds a
-  node that may use that service of the peer. An agent never has to name a network. A task is followed
+- For a call, the server finds a node that may use that service of the peer. An agent never has to name a network. A task is followed
   and cancelled through the node that sent it.
-- A call that names an agent of this machine without a `peer_id` works when one
-  of your nodes has an agent of that name. When several do, it fails and names
-  their peer IDs.
 
 The server starts, with the same tools, whether or not a node is running. A list
 says which of your nodes it leaves out and why, and the others stay in reach. A
@@ -289,8 +285,8 @@ agentiscale network agent card reviewer
 `network agent list` includes agents available on this node and agents
 discovered on other nodes. It identifies the hosting node for each agent.
 Use `network agent list -json` for scripts. The `agents` array gives the
-service name as `service` and includes a `peer_id` for a remote agent. An agent
-whose owner drained it has `draining`, with the owner's `reason`, `since`,
+service name as `service` and its node as `peer_id`; the `peer_id` beside the
+array is this node's. An agent whose owner drained it has `draining`, with the owner's `reason`, `since`,
 when the drain began, and `drained: true` once it has no task left: it finishes
 its tasks but refuses new ones (see [Drain an
 agent](getting-started.md#drain-an-agent)). The table's STATUS column says
@@ -557,10 +553,10 @@ With the default setup, Claude Desktop and the hosted Codex agent use the same
 node. Offer the agent with `agentiscaled agent add codex -dir /absolute/path/to/workspace`,
 then quit and reopen Claude Desktop to load the current MCP bridge. Use
 `list_local_services` with type `a2a`, read the agent's card with `get_agent_card`,
-and call `send_task` with its name as `service`; omit `peer_id` for local calls unless the list gives one.
+and call `send_task` with the row's `peer_id` and its name as `service`.
 Use the same target for `get_task` and `cancel_task`.
 
-An explicit self peer ID also selects this local path. Card reads and task calls
+The node's own peer ID selects this local path. Card reads and task calls
 check the node's current credential, revocation, publish/invocation policy and
 configured label floor through the owner-only Unix socket. An unavailable or
 refused agent returns an error. This path shares the ordinary agent handler and

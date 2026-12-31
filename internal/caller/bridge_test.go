@@ -333,10 +333,6 @@ func TestBridgeCoversAllNetworks(t *testing.T) {
 			}
 		}
 
-		// Agents of one name are not guessed between.
-		if text, isError := callBridge(t, session, "send_task", map[string]any{"service": "helper", "text": "work"}); !isError || !strings.Contains(text, peerOne+" (context one) or peer_id "+peerTwo+" (context two)") {
-			t.Errorf("an agent on both nodes: %q", text)
-		}
 		if text, isError := callBridge(t, session, "send_task", map[string]any{"peer_id": noOnes, "service": "far", "text": "work"}); !isError || !strings.Contains(text, "none of your running nodes (one, two) reaches it: ") {
 			t.Errorf("a peer on no network: %q", text)
 		}
@@ -454,33 +450,32 @@ func TestBridgeCallsAServiceThroughANodeThatMayUseIt(t *testing.T) {
 	}
 }
 
-// A task sent without a peer ID, when one node had an agent of that name, is
-// still found after the server restarts and another node has one too.
-func TestBridgeFindsALocalTaskAfterARestart(t *testing.T) {
+// Every call names its agent's node, whichever nodes the client has: one
+// without a peer ID says so, and reaches no agent.
+func TestBridgeNeedsAPeerID(t *testing.T) {
 	one, two := twoNodes(t)
-	alpha := fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, agent: "other"})
-	fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo})
-	target := map[string]any{"service": "helper", "text": "work"}
-	if text, isError := callBridge(t, bridgeClient(t, one), "send_task", target); isError || !strings.Contains(text, taskHere+"beta") {
-		t.Fatalf("send_task: %q", text)
-	}
-	alpha.stop()
-	alpha = fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne})
-	delete(target, "text")
-	target["task_id"] = taskHere + "beta"
-	for _, tool := range []string{"get_task", "cancel_task"} {
-		if text, isError := callBridge(t, bridgeClient(t, one), tool, target); isError {
-			t.Errorf("%s: %q", tool, text)
+	alpha := fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne})
+	beta := fakeNodeIn(t, two, &bridgeNode{name: "beta", peerID: peerTwo, agent: "other"})
+	for name, session := range map[string]*mcp.ClientSession{
+		"two nodes": bridgeClient(t, one),
+		"one node":  connectBridge(t, newBridge(one, true, 0)),
+	} {
+		for _, tool := range []string{"get_agent_card", "send_task", "get_task", "cancel_task"} {
+			for _, args := range []map[string]any{{"service": "helper"}, {"service": "helper", "peer_id": ""}} {
+				switch tool {
+				case "send_task":
+					args["text"] = "work"
+				case "get_task", "cancel_task":
+					args["task_id"] = "task-1"
+				}
+				if text, isError := callBridge(t, session, tool, args); !isError || !strings.Contains(text, "peer_id") {
+					t.Errorf("%s, %s with %v: %q", name, tool, args, text)
+				}
+			}
 		}
 	}
-	alpha.stop()
-	if text, isError := callBridge(t, bridgeClient(t, one), "get_task", target); isError {
-		t.Errorf("with the default node down: %q", text)
-	}
-	target["task_id"] = "task-9"
-	fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne})
-	if text, isError := callBridge(t, bridgeClient(t, one), "get_task", target); !isError || !strings.Contains(text, "several of your nodes") {
-		t.Errorf("a task nobody sent: %q", text)
+	if calls := append(alpha.got(), beta.got()...); len(calls) > 0 {
+		t.Errorf("calls: %q", calls)
 	}
 }
 
@@ -529,14 +524,6 @@ func TestBridgeTellsTasksOfOneIDApart(t *testing.T) {
 			}
 		})
 	}
-
-	// Without a peer ID, nothing says whose task it is.
-	target := map[string]any{"service": "helper", "task_id": id}
-	alpha.got()
-	beta.got()
-	if text, isError := callBridge(t, bridgeClient(t, one), "cancel_task", target); !isError || !strings.Contains(text, "several of your nodes") || slices.Contains(append(alpha.got(), beta.got()...), "CancelTask") {
-		t.Errorf("cancel_task without a peer ID: %q", text)
-	}
 }
 
 // With two nodes on one network, each sees the other as a peer. An agent on
@@ -565,8 +552,8 @@ func TestBridgeWithTwoNodesOnOneNetwork(t *testing.T) {
 	}
 }
 
-// With one node, lists and calls are the node's own, as they were before the
-// bridge knew several.
+// With one node, answers are the node's own, except that the agents it hosts
+// have its peer ID, as those of several nodes do.
 func TestBridgeWithOneNode(t *testing.T) {
 	one, two := twoNodes(t)
 	if err := os.Remove(two); err != nil {
@@ -574,14 +561,14 @@ func TestBridgeWithOneNode(t *testing.T) {
 	}
 	alpha := fakeNodeIn(t, one, &bridgeNode{name: "alpha", peerID: peerOne, far: []string{farOne}})
 	session := bridgeClient(t, one)
-	if text, _ := callBridge(t, session, "list_local_services", nil); text != `[{"description":"alpha's","name":"helper","type":"a2a"}]` {
+	if text, _ := callBridge(t, session, "list_local_services", nil); text != `[{"description":"alpha's","name":"helper","peer_id":"`+peerOne+`","type":"a2a"}]` {
 		t.Errorf("local services: %s", text)
 	}
 	if text, _ := callBridge(t, session, meshInfoTool, nil); text != `{"connected_peers":[],"peer_id":"`+peerOne+`"}` {
 		t.Errorf("mesh info: %s", text)
 	}
 	alpha.got()
-	if text, isError := callBridge(t, session, "send_task", map[string]any{"service": "helper", "text": "work"}); isError || !strings.Contains(text, taskHere+"alpha") {
+	if text, isError := callBridge(t, session, "send_task", map[string]any{"peer_id": peerOne, "service": "helper", "text": "work"}); isError || !strings.Contains(text, taskHere+"alpha") {
 		t.Errorf("send_task: %q", text)
 	}
 	if calls := alpha.got(); !slices.Equal(calls, []string{"SendMessage"}) {
@@ -603,8 +590,7 @@ func TestBridgeWithNodesDown(t *testing.T) {
 	if notes := wantRows(t, session, "list_local_services", "two "+peerTwo+" helper"); !strings.Contains(notes, "Not included:\ncontext one: no running agentiscaled") {
 		t.Errorf("notes: %q", notes)
 	}
-	// Another node's agent is not taken for the default node's.
-	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"service": "helper"}); !isError || !strings.Contains(text, "no running agentiscaled at "+one) || !strings.Contains(text, peerTwo) {
+	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"peer_id": peerOne, "service": "helper"}); !isError || !strings.Contains(text, "context one: no running agentiscaled at "+one) {
 		t.Errorf("agent of the default node, which is down: %q", text)
 	}
 	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"peer_id": peerTwo, "service": "helper"}); isError {
@@ -648,7 +634,7 @@ func TestBridgeKeepsItsDefaultNode(t *testing.T) {
 	if err := os.WriteFile(nodestate.ClientFilePath(), []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"service": "helper"}); isError || !strings.Contains(text, "through alpha") {
+	if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"peer_id": peerOne, "service": "helper"}); isError || !strings.Contains(text, "through alpha") {
 		t.Errorf("default node: %q", text)
 	}
 }
@@ -697,7 +683,7 @@ func TestBridgeOfANamedNodeServesOnlyThatOne(t *testing.T) {
 					t.Errorf("another network's agent: %q", text)
 				}
 			}
-			if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"service": "helper"}); isError || !strings.Contains(text, "through beta") {
+			if text, isError := callBridge(t, session, "get_agent_card", map[string]any{"peer_id": peerTwo, "service": "helper"}); isError || !strings.Contains(text, "through beta") {
 				t.Errorf("its own agent: %q", text)
 			}
 			if calls := alpha.got(); len(calls) > 0 {

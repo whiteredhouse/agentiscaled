@@ -431,10 +431,10 @@ and `agentiscale network agent card <agent>` to read one's card. See
 
 The MCP tools preserve Agent Mesh's discovery distinction: `list_local_services`
 with type `a2a` lists this node's hosted agents; `discover_remote_services` lists
-agents on other nodes. For a local agent, read its card with `get_agent_card`,
-then call `send_task`, using its `name` as `service` and omitting `peer_id` for both, unless the list gives one, as it does when you have several nodes. For a remote agent, pass its `srv_name` as `service`
-and its `peer_id`. Use the same target with `get_task` and `cancel_task`. While a
-task works, its message is the agent's latest step. A task in
+agents on other nodes. Read an agent's card with `get_agent_card`, then
+call `send_task`, giving both the row's `peer_id` and, as `service`, its `name`,
+or its `srv_name` for a remote agent. Use the same target with `get_task`
+and `cancel_task`. While a task works, its message is the agent's latest step. A task in
 state `input_required` waits for your answer to the agent's question: answer
 with `send_task` and the task's `task_id`.
 
