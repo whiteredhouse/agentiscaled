@@ -8,14 +8,15 @@ after `up`. Use this page to connect a client by hand.
 Once agentiscaled has joined your network and is running, a local agent reaches
 the network through the node's MCP server. Clients that start MCP servers as a
 local command use `agentiscale mcp`. It relays MCP over standard input and
-output to the running node, through the node's Unix socket in its data
+output to your running nodes, through each node's Unix socket in its data
 directory. Only your user account can open that socket, so the client's
 configuration holds no token.
 
 Use the absolute path of your `agentiscale` binary, the client that the same
 package installs next to `agentiscaled`, in the examples below. `agentiscale mcp`
 needs no other arguments: it reaches your current node (see below), as every
-other `agentiscale` command does.
+other `agentiscale` command does, and your other nodes when an agent names one
+([One server, all your networks](#one-server-all-your-networks)).
 
 ### Choose the node agentiscale reaches
 
@@ -55,9 +56,9 @@ damaged, stops rather than act on the default node, which may not be the one you
 meant; `-data-dir` still names a node, and `client connect` and
 `client disconnect` leave your apps as they are.
 An agent app reads it when it starts its
-agentiscale server, so one that is running keeps its node until you restart it
-(or its server): switching mid-session would send a session's later calls, such
-as waiting for a task it sent, to a node that never sent it. A hosted agent's
+agentiscale server, so one that is running keeps its default node until you
+restart it (or its server): switching mid-session would send a session's later
+calls, such as waiting for a task it sent, to a node that never sent it. A hosted agent's
 task cannot switch it.
 
 Commands that change a node say which one it is when nothing named it and the
@@ -100,6 +101,26 @@ If the launcher clears the environment, pass `-context` or `-data-dir`
 immediately after the full subcommand. The command still needs permission to open the node's
 Unix socket.
 
+### One server, all your networks
+
+One `agentiscale` server, such as the plugin's, reaches every node on this
+machine, so one app can use the agents of several networks in one session:
+
+- `list_contexts` lists the nodes `agentiscale context list` does, and says
+  which are running and which one a call reaches when it names none.
+- Every other tool takes an optional `context`, a name from that list. Without
+  it, the call reaches the node the server started with: your current node, or
+  the one its `-data-dir` or `-context` names.
+- `send_task`, `get_task` and `cancel_task` answer with the `context` that has
+  the task. Only that node can follow or cancel it.
+
+The server starts, with the same tools, whether or not a node is running. A call
+to a node that is stopped says so, and your other nodes stay in reach. A node
+that `up` adds later can be used at once, without restarting the app.
+
+A tool you allow in your app without asking, such as `send_task`, is allowed for
+all your networks. A hosted agent's task still reaches only its own network.
+
 `up` and `client connect` add an entry without `-data-dir`, named `agentiscale`,
 which reaches whichever node is current, even when the client already has an
 entry that names the current node's directory, such as one `up` added for a
@@ -107,7 +128,9 @@ second node before it became current, since that one stays on its node when you
 switch. Both then start that node's server and the client lists its tools
 twice: `client connect` says so, and you remove the older entry. `client connect -data-dir <dir>` for a
 node that is not the current one adds an entry that names its directory instead,
-named after it, such as `agentiscale-reviewer`, which stays with that node.
+named after it, such as `agentiscale-reviewer`, which uses that node by default.
+You need one only to give a node its own server in the app, since the
+`agentiscale` one reaches it by its context.
 `client connect`, `client list` and `client disconnect` know which node an
 entry serves from its `-data-dir` or `-context`, or from an
 `AGENTISCALE_DATA_DIR` or `AGENTISCALE_CONTEXT` the entry sets in its `env`, or
@@ -120,9 +143,10 @@ count it as no node's and never remove it.
 ## Claude Code
 
 Claude Code connects through the agentiscale plugin, which brings the
-agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`
-for the current node. `agentiscaled up` (client `claude`) and
-`agentiscaled client connect claude` install it for your user. The server
+agentiscale skill and an `agentiscale` MCP server that runs `agentiscale mcp`:
+it uses the current node by default and reaches your others by their context.
+`agentiscaled up` (client `claude`) and `agentiscaled client connect claude`
+install it for your user. The server
 starts `agentiscale` by name, so it has to be on your `PATH`; connecting refuses
 when it is not, and `client list` says so:
 
@@ -144,9 +168,10 @@ plugin, not by that choice: they say connected although the server is off in a
 project. To use the server there again, turn it on in `/mcp`; `claude mcp list`,
 run in the project, says when it is off.
 
-The plugin reaches the current node only, so connecting a node that is not
-current installs nothing: make it current with `agentiscale context use NAME`
-first. A later `up` brings a plugin from a marketplace up to
+The plugin uses the current node by default, so connecting a node that is not
+current installs nothing. Once the plugin is installed for the current node, agents
+reach the other one by its context; to make that one the default, run
+`agentiscale context use NAME`. A later `up` brings a plugin from a marketplace up to
 its own version once the marketplace has it. If the plugin does not install,
 `up` says why and gives Claude Code a copy of the skill instead.
 
@@ -196,7 +221,7 @@ it, and `client disconnect codex` uninstalls it. A plugin from another
 marketplace that connects the node is yours: `client disconnect codex` leaves it,
 since it can bring more than this server, and prints how to turn off the one.
 
-The plugin starts `agentiscale` by name and reaches the current node only. Where
+The plugin starts `agentiscale` by name and uses the current node by default. Where
 that does not do, `up` and `client connect` add a server to Codex's
 configuration instead, with the absolute path of `agentiscale` and, for a node
 that is not current, its directory: when `agentiscale` is not on your `PATH`, when
@@ -511,7 +536,9 @@ from your user skills like your own runs do.
 
 ## If it does not connect
 
-- `agentiscale mcp` exits with "no running agentiscaled": start the node first.
+- A tool answers "no running agentiscaled": start that node, or use another one
+  that `list_contexts` shows as running. For the first 45 seconds after the app
+  starts its server, a call waits for the server's default node to start.
 - The node answers 503 until it is connected to its mesh; check its log for
   "agentiscaled running".
 

@@ -18,6 +18,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
+	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 )
 
 func testAgentCard() *a2a.AgentCard {
@@ -38,7 +39,7 @@ func TestMCPAgentCardTracksServiceAvailability(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(directory) })
-	socket := filepath.Join(directory, "node.sock")
+	socket := filepath.Join(directory, nodeclient.MeshSocketName)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +72,7 @@ func TestMCPAgentCardTracksServiceAvailability(t *testing.T) {
 	clientInput, bridgeOutput := io.Pipe()
 	bridgeResult := make(chan error, 1)
 	go func() {
-		bridgeResult <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: bridgeInput, Writer: bridgeOutput}, socket)
+		bridgeResult <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: bridgeInput, Writer: bridgeOutput}, directory)
 	}()
 	client, err := mcp.NewClient(&mcp.Implementation{Name: "card-test", Version: "test"}, nil).
 		Connect(ctx, &mcp.IOTransport{Reader: clientInput, Writer: clientOutput}, nil)

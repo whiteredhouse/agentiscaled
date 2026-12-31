@@ -25,7 +25,7 @@ const clientsUsage = `usage: agentiscaled client list|connect|disconnect [-data-
   disconnect  remove this node from the clients' MCP configuration (default: every one)
 
 Clients: claude (Claude Code: installs or uninstalls the agentiscale plugin, for the
-current node only), claude-desktop, codex (Codex CLI: the agentiscale plugin for the
+current node), claude-desktop, codex (Codex CLI: the agentiscale plugin for the
 current node, an MCP server entry for another)`
 
 // RunClients is `agentiscaled client`: it connects agent clients to a node

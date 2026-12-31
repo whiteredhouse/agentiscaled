@@ -49,7 +49,7 @@ func TestSkillNamesRealTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := []string{"list_agents", networkServerName, "list_local_services", "discover_remote_services"}
+	names := []string{"list_agents", networkServerName, "list_contexts", "list_local_services", "discover_remote_services"}
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}

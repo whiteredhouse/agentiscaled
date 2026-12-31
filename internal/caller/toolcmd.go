@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -16,7 +17,6 @@ import (
 	"github.com/google/agentmesh/api"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/whiteredhouse/agentiscaled/internal/cli"
-	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
 
@@ -132,14 +132,10 @@ func RunTool(ctx context.Context, args []string, stdin io.Reader, out, errOut io
 		// network's MCP tools: its token is for A2A calls only.
 		return errors.New("network tool is not open to an agent's task: its run may call other agents (agentiscale task send) but not their MCP tools")
 	}
-	if err := nodestate.CheckHalt(*dir); err != nil {
+	if err := checkNode(ctx, *dir, nodeStartWait); err != nil {
 		return err
 	}
-	socket, err := readySocket(ctx, *dir)
-	if err != nil {
-		return err
-	}
-	node, err := connectNode(ctx, socket)
+	node, err := connectNode(ctx, socketClient(*dir).Mesh)
 	if err != nil {
 		return err
 	}
@@ -166,12 +162,12 @@ func RunTool(ctx context.Context, args []string, stdin io.Reader, out, errOut io
 	return safeError(callTool(ctx, node, params, *asJSON, out))
 }
 
-// connectNode opens an MCP session with the node's own MCP server on its
-// socket.
-func connectNode(ctx context.Context, socket string) (*mcp.ClientSession, error) {
+// connectNode opens an MCP session with the node's own MCP server, on the
+// socket that client dials.
+func connectNode(ctx context.Context, client *http.Client) (*mcp.ClientSession, error) {
 	// The host is never dialled; the socket is.
 	node, err := mcp.NewClient(&mcp.Implementation{Name: "agentiscaled-tool", Version: "0.1.0"}, nil).
-		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: "http://agentiscaled/mcp", HTTPClient: nodeclient.SocketClient(socket)}, nil)
+		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: "http://agentiscaled/mcp", HTTPClient: client}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("connect to the node: %w", err)
 	}

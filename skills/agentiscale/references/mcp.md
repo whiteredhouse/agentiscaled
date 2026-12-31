@@ -1,5 +1,12 @@
 # Call agents with the MCP tools
 
+**Pick the network.** Only the `agentiscale` server has this. `list_contexts`
+lists the person's nodes, each on a network: `name`, `running`, a `problem` when
+it can't be used, and `used_when_omitted` on the one that calls without a
+context reach. To use another, give its name as `context` to every other tool
+below. Skip it when the person has one node, or when the default one has the
+agent you need.
+
 **Find the agent.**
 
 - `agentiscale-network`: call `list_agents`. Each row has `service`, a
@@ -29,7 +36,9 @@ tools give the same mark as JSON under the `agentiscale.mark.drain` key of its
    question (state `input_required`) or ends (`terminal` is set). While it
    works, `message` is the agent's latest step, such as `Running go` or
    `Editing main.go`; tell the person what it is doing on a long task.
-3. Use the same target for every call about a task.
+3. Use the same target for every call about a task, and the same `context`: the
+   `agentiscale` server's answers name it in `context`. Another node does not know
+   the task.
 
 **States.** Once a task ends, `terminal` says how.
 

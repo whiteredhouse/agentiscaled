@@ -121,12 +121,12 @@ func TestNoNodeAtTheCurrentNode(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
-	_, err := readySocket(ctx, gone)
+	err := readySocket(ctx, gone, nodeStartWait)
 	if err == nil || !strings.Contains(err.Error(), `the current node, context "gone"`) || !strings.Contains(err.Error(), "agentiscale context use default") {
 		t.Fatalf("no node at the current node: %v", err)
 	}
 	t.Setenv(nodestate.DataDirEnv, gone)
-	if _, err := readySocket(ctx, gone); err == nil || strings.Contains(err.Error(), "context use") {
+	if err := readySocket(ctx, gone, nodeStartWait); err == nil || strings.Contains(err.Error(), "context use") {
 		t.Fatalf("a node the variable names is not the current one: %v", err)
 	}
 }

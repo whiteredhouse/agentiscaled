@@ -477,9 +477,11 @@ to one command, or set `AGENTISCALE_CONTEXT` to its name (or `AGENTISCALE_DATA_D
 to its directory) in a shell: every command that takes `-data-dir` uses it unless
 you pass a flag (`runtime check` uses `AGENTISCALE_DATA_DIR` only with `-name`).
 The commands that `agentiscaled` prints for a node that is not current name its
-directory, so they work from any shell. To keep a node in an agent app beside the
-current one, connect it with `client connect -data-dir <dir>`: its server is named
-after the directory, such as `agentiscale-reviewer`, and stays with that node.
+directory, so they work from any shell.
+
+Your agent apps reach every node through their one `agentiscale` server: ask for an
+agent on another network, by the node's context name, without switching
+([One server, all your networks](connect-agents.md#one-server-all-your-networks)).
 
 Nodes set up by older versions for one agent each, in directories such as
 `agentiscale-codex-2` or `agentiscale-<name>`, stay independent: this version does not
