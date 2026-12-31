@@ -56,6 +56,25 @@ func TestServesAll(t *testing.T) {
 	}
 }
 
+// A server for one node that its owner turned off keeps the client as it is,
+// but not one that a plugin brings, which disconnect cannot remove and says to
+// turn off instead: connecting has to work then.
+func TestLimitedByATurnedOffServer(t *testing.T) {
+	t.Parallel()
+	one := mcpEntry{Command: Command, Args: []string{"mcp", "-data-dir", "/srv/b"}, Disabled: true}
+	if got := limited(map[string]mcpEntry{"b": one}); got != "b" {
+		t.Errorf("the owner's server: %q", got)
+	}
+	one.Plugin = "custom@mine"
+	if got := limited(map[string]mcpEntry{"b": one}); got != "" {
+		t.Errorf("a plugin's server: %q", got)
+	}
+	one.Disabled = false
+	if got := limited(map[string]mcpEntry{"b": one}); got != "b" {
+		t.Errorf("a plugin's server that is turned on: %q", got)
+	}
+}
+
 func TestChoice(t *testing.T) {
 	t.Parallel()
 	if got := selected("codex"); len(got) != 1 || got[0].name() != "Codex CLI" {

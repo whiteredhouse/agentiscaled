@@ -376,7 +376,8 @@ func connected(have map[string]mcpEntry) string {
 // limited is the name of the first of agentiscale's servers in have that does
 // not serve all of the owner's nodes, those turned on before those turned off,
 // or "": one that the owner set up for one node, or a release that connected
-// each node by itself.
+// each node by itself. A server turned off that a plugin of the owner's brings
+// does not count: turning it off is how disconnect says to take it away.
 func limited(have map[string]mcpEntry) string {
 	off := ""
 	for _, n := range slices.Sorted(maps.Keys(have)) {
@@ -384,7 +385,7 @@ func limited(have map[string]mcpEntry) string {
 		case e.Idle || !ours(e) || servesAll(e):
 		case !e.Disabled:
 			return n
-		case off == "":
+		case off == "" && e.Plugin == "":
 			off = n
 		}
 	}
