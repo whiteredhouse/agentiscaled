@@ -20,6 +20,7 @@ import (
 	"time"
 
 	meshnode "github.com/google/agentmesh/export/node"
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 	"github.com/whiteredhouse/agentiscaled/internal/nodeclient"
 	"github.com/whiteredhouse/agentiscaled/internal/nodestate"
 )
@@ -369,19 +370,19 @@ func TestStablePathFollowsHomebrewLinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		resolvedLink, _ := filepath.EvalSymlinks(filepath.Dir(link))
-		if got := stablePath(exe); filepath.Dir(got) != filepath.Dir(link) && filepath.Dir(got) != resolvedLink {
-			t.Errorf("stablePath(%s) = %q, want %q", versioned[0], got, link)
+		if got := cli.StablePath(exe); filepath.Dir(got) != filepath.Dir(link) && filepath.Dir(got) != resolvedLink {
+			t.Errorf("cli.StablePath(%s) = %q, want %q", versioned[0], got, link)
 		}
-		if got := stablePath(link); !strings.HasSuffix(got, "/bin/agentiscaled") || strings.Contains(got, versioned[0]) {
-			t.Errorf("stablePath(%s link) = %q, want the link", versioned[0], got)
+		if got := cli.StablePath(link); !strings.HasSuffix(got, "/bin/agentiscaled") || strings.Contains(got, versioned[0]) {
+			t.Errorf("cli.StablePath(%s link) = %q, want the link", versioned[0], got)
 		}
 	}
 	other := filepath.Join(t.TempDir(), "agentiscaled")
 	if err := writeExecutable(other, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := stablePath(other); !strings.HasSuffix(got, "agentiscaled") || strings.Contains(got, "Cellar") {
-		t.Errorf("stablePath(plain) = %q", got)
+	if got := cli.StablePath(other); !strings.HasSuffix(got, "agentiscaled") || strings.Contains(got, "Cellar") {
+		t.Errorf("cli.StablePath(plain) = %q", got)
 	}
 }
 

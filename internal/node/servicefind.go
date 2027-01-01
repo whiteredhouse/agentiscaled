@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whiteredhouse/agentiscaled/internal/cli"
 )
 
 // A node's service is the one that runs the node's data directory. Its own
@@ -114,7 +116,7 @@ func commandMayRun(command []string, dataDir string) bool {
 // isAgentiscaled says whether a program goes by agentiscaled's name, or by
 // the one that this binary has.
 func isAgentiscaled(program string) bool {
-	self, err := stableExecutable()
+	self, err := cli.StableExecutable()
 	return filepath.Base(program) == "agentiscaled" || err == nil && filepath.Base(program) == filepath.Base(self)
 }
 

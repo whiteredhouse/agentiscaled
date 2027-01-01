@@ -711,7 +711,7 @@ func TestAgentCallsAsItselfAcrossNodes(t *testing.T) {
 	if _, err := enrollOnly(ctx, cB); err != nil {
 		t.Fatal(err)
 	}
-	writeSettings(t, dirB, settings{Listen: cB.listen, LogLevel: "info", Clients: "none", Foreground: true, MeshURL: mesh.PublicURL(),
+	writeSettings(t, dirB, settings{Listen: cB.listen, LogLevel: "info", Foreground: true, MeshURL: mesh.PublicURL(),
 		Agents: []agentConfig{{Runtime: "codex", Name: "helper", Dir: t.TempDir(), Command: helper, Env: []string{"CODEX_HOME=" + codexHome}}}})
 	pB := startNode(t, dirB)
 	pB.waitLog(t, "agentiscaled running", 30*time.Second)

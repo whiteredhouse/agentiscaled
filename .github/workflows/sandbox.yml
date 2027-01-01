@@ -8,6 +8,7 @@ name: Sandbox
 on:
   pull_request:
     paths:
+      - agentrules/**
       - internal/sandbox/**
       - internal/node/isolation*.go
       - internal/node/executor*.go
@@ -23,6 +24,7 @@ on:
   push:
     branches: [main]
     paths:
+      - agentrules/**
       - internal/sandbox/**
       - internal/node/isolation*.go
       - internal/node/executor*.go

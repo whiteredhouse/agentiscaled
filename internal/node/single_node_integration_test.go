@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -104,27 +105,8 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 			}
 		}
 		client := nodeclient.SocketClient(filepath.Join(dir, nodeclient.MeshSocketName))
-		toBridge, fromClient := io.Pipe()
-		toClient, fromBridge := io.Pipe()
-		bridged := make(chan error, 1)
-		go func() {
-			bridged <- caller.BridgeMCP(ctx, &mcp.IOTransport{Reader: toBridge, Writer: fromBridge}, filepath.Join(dir, nodeclient.MeshSocketName))
-		}()
-		session, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, &mcp.IOTransport{Reader: toClient, Writer: fromClient}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() {
-			session.Close()
-			select {
-			case err := <-bridged:
-				if err != nil {
-					t.Error(err)
-				}
-			case <-time.After(3 * time.Second):
-				t.Error("MCP bridge did not stop")
-			}
-		}()
+		session, stop := startMCP(t, ctx, t.TempDir(), "-data-dir", dir)
+		defer stop()
 		// The real node's tools, plus the bridge's A2A task tools.
 		tools, err := session.ListTools(ctx, nil)
 		if err != nil {
@@ -137,10 +119,11 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		if want := []string{"call_remote_tool", "cancel_task", "describe_remote_tool", "discover_remote_services", "find_remote_tools", "get_agent_card", "get_mesh_info", "get_task", "list_local_services", "send_task"}; !slices.Equal(names, want) {
 			t.Fatalf("tools: %v, want %v", names, want)
 		}
-		// The bridge serves its own, shorter descriptions of these tools
-		// (caller.nodeToolDescriptions). When agentmesh changes one, this
-		// fails: check that the bridge's still says what the tool does,
-		// then take agentmesh's new text here.
+		// The bridge defines these tools itself (caller.NodeTools), with
+		// the node's input schemas and mostly shorter descriptions. When
+		// agentmesh changes one, this fails: take its new schema into
+		// nodetools.json, check that the description there still says what
+		// the tool does, then take agentmesh's new text here.
 		direct, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: "http://agentiscaled/mcp", HTTPClient: client}, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -155,15 +138,29 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 			"find_remote_tools":        "Discover MCP tools available on hosted services across the mesh. Returns name + description per tool, plus the provider's declared labels (e.g. region) when known. Optionally narrow by peer_id, service_name, or tool_name (exact tool name; fastest — served from mesh announcements when available). intent ranks by matching words in names and descriptions, retaining nonmatching tools; tool_name takes precedence.",
 			"describe_remote_tool":     "Return the description, input schema, and output schema for a specific aggregated tool on a specific peer. peer_id and tool_name are both required; tool_name must be a namespaced 'scheme://service/tool' name as returned by find_remote_tools.",
 			"call_remote_tool":         "Call an MCP tool on a remote agent",
+			"get_mesh_info":            "Get information about the mesh network",
+			"list_local_services":      "List services registered on the local node. Optionally filter by type.",
+		}
+		bridgeTools := map[string]*mcp.Tool{}
+		for _, tool := range caller.NodeTools() {
+			bridgeTools[tool.Name] = tool
 		}
 		for _, tool := range nodeTools.Tools {
-			if want, ok := upstream[tool.Name]; ok && tool.Description != want {
+			mine := bridgeTools[tool.Name]
+			if mine == nil {
+				t.Errorf("the node serves %s, which the MCP bridge does not offer: add it to nodetools.json", tool.Name)
+				continue
+			}
+			delete(bridgeTools, tool.Name)
+			if want := upstream[tool.Name]; tool.Description != want {
 				t.Errorf("agentmesh changed the description of %s, which the MCP bridge replaces: check the bridge's, then update this test.\ngot:  %q\nwant: %q", tool.Name, tool.Description, want)
 			}
-			delete(upstream, tool.Name)
+			if got, want := asJSONValue(t, mine.InputSchema), asJSONValue(t, tool.InputSchema); !reflect.DeepEqual(got, want) {
+				t.Errorf("nodetools.json has another input schema for %s than the node.\ngot:  %v\nwant: %v", tool.Name, got, want)
+			}
 		}
-		for name := range upstream {
-			t.Errorf("the node no longer serves %s, whose description the MCP bridge replaces", name)
+		for name := range bridgeTools {
+			t.Errorf("the node no longer serves %s, which the MCP bridge offers", name)
 		}
 		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "discover_remote_services", Arguments: map[string]any{"type": "a2a", "name": "helper"}})
 		if err != nil || result.IsError {
@@ -180,11 +177,14 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 		if err != nil || local.IsError {
 			t.Fatalf("local inventory: %+v %v", local, err)
 		}
-		var services []*api.ServiceInfo
+		var services []struct {
+			Name   string `json:"name"`
+			PeerID string `json:"peer_id"`
+		}
 		if err := json.Unmarshal([]byte(local.Content[0].(*mcp.TextContent).Text), &services); err != nil {
 			t.Fatal(err)
 		}
-		if len(services) != 1 || services[0].Name != "helper" {
+		if len(services) != 1 || services[0].Name != "helper" || services[0].PeerID != pid {
 			t.Fatalf("local services: %+v", services)
 		}
 		localAPI, err := serveLocalAgent(ctx, node, &meshnode.NodeConfigComplete{}, map[caller.AgentName]string{caller.AgentName(a.Name): targetURL}, dir, nil, nil)
@@ -192,15 +192,14 @@ func TestSingleNodeTasksSurviveRestartAndReset(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer localAPI.Close()
-		cardResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_agent_card", Arguments: map[string]any{"service": "helper"}})
+		cardResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "get_agent_card", Arguments: map[string]any{"peer_id": services[0].PeerID, "service": "helper"}})
 		if err != nil || cardResult.IsError {
 			t.Fatalf("local get_agent_card through MCP: %+v %v", cardResult, err)
 		}
 		tasks := &caller.Client{Mesh: client, BaseURL: "http://agentiscaled", Local: nodeclient.SocketClient(filepath.Join(dir, localAgentSocketName))}
 		target := caller.Target{PeerID: pid, Service: "helper"}
 		fix.release <- "completed locally"
-		// Omitting peer_id must work through the real bridge and its tool schema.
-		sentResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "send_task", Arguments: map[string]any{"service": "helper", "text": "review locally"}})
+		sentResult, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "send_task", Arguments: map[string]any{"peer_id": services[0].PeerID, "service": "helper", "text": "review locally"}})
 		if err != nil || sentResult.IsError {
 			t.Fatalf("local send_task through MCP: %+v %v", sentResult, err)
 		}
@@ -330,4 +329,17 @@ func standInRouter(t *testing.T, key ed25519.PrivateKey) multiaddr.Multiaddr {
 		t.Fatal(err)
 	}
 	return routerAddr
+}
+
+func asJSONValue(t *testing.T, v any) any {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

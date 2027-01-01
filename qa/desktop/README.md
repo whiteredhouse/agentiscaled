@@ -2,7 +2,7 @@
 
 `.github/workflows/desktop.yml` runs `preflight.py` on a clean GitHub-hosted
 macOS runner (Apple Silicon). It installs the real Claude Desktop app, launches
-it and checks that it can be driven, as a base for testing `agentiscaled
+it and checks that it can be driven, as a base for testing `agentiscale
 client connect` against the real app.
 
 The version, download URL and SHA-256 in `pins.json` come from the

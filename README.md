@@ -38,7 +38,7 @@ release. See [Get started](docs/getting-started.md#1-install).
 `up` first signs you in through your browser if needed and joins this machine to your
 network. It then asks which agent apps to connect (Claude Code through the agentiscale
 plugin), whether to install the agentiscale skill for the others, and whether to offer an agent, and keeps the node
-running in the background. Later, `agentiscaled client connect`
+running in the background. Later, `agentiscale client connect`
 connects an app installed after `up`, and `agentiscaled agent add` offers another
 agent, accessible to local clients and other machines. See
 [Get started](docs/getting-started.md) for
@@ -70,7 +70,6 @@ token](docs/getting-started.md#nodes-that-join-with-a-workload-token).
 | Command | What it does |
 | --- | --- |
 | `agentiscaled up` | Sign in if needed and join; in a terminal, then ask which agent apps to connect, whether to install the agentiscale skill and whether to offer an agent; start the node as a background service |
-| `agentiscaled client list\|connect\|disconnect` | Connect your agent apps (Claude Code, Claude Desktop, Codex CLI) to the node, or disconnect them |
 | `agentiscaled agent add\|remove\|list` | Offer an agent (Codex, Claude Code, Antigravity, OpenCode, Grok Build, or any agent that speaks ACP) from this machine to your network, or stop offering it |
 | `agentiscaled agent set\|rename` | Change an agent's settings, such as its name, runtime or directory, keeping the rest and its state ([Change an agent](docs/getting-started.md#change-an-agent)) |
 | `agentiscaled agent drain\|undrain` | Let an agent finish its tasks but take no new ones, for example before maintenance, and let it take tasks again ([Drain an agent](docs/getting-started.md#drain-an-agent)) |
@@ -93,28 +92,32 @@ tasks with that reason, without stopping anything.
 
 | Command | What it does |
 | --- | --- |
-| `agentiscale mcp` | Serve the node's tools over stdio to an MCP client ([Connect an agent client](docs/connect-agents.md)) |
+| `agentiscale client list\|connect\|disconnect` | Connect your agent apps (Claude Code, Claude Desktop, Codex CLI) to agentiscale, once for all your networks, or disconnect them ([Connect an app once](docs/connect-agents.md#connect-an-app-once)) |
+| `agentiscale mcp` | Serve your nodes' tools over stdio to an MCP client, for all your networks ([Connect an agent client](docs/connect-agents.md)) |
 | `agentiscale network agent list` | Find agents this node can call, including agents it hosts |
 | `agentiscale network agent card <agent>` | Read an agent's current A2A card as JSON |
 | `agentiscale task send` | Send a task to an agent on your network and print its answer, from a script or CI job ([Call an agent from the command line](docs/connect-agents.md#call-an-agent-from-the-command-line)) |
 | `agentiscale task wait` | Wait for a task to end or ask a question, and print its answer ([Wait for a task](docs/connect-agents.md#wait-for-a-task)) |
 | `agentiscale task cancel` | Cancel tasks this node sent, so that their agents stop ([Cancel a task](docs/connect-agents.md#cancel-a-task)) |
 | `agentiscale network tool find\|describe\|call` | Find, describe and call the MCP tools that other nodes offer ([Call a remote MCP tool](docs/connect-agents.md#call-a-remote-mcp-tool-from-the-command-line)) |
-| `agentiscale context [list\|use <name>]` | Show or switch the node that `agentiscale` and your agent apps reach ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)) |
+| `agentiscale context [list\|use <name>]` | Show or switch the node that `agentiscale` commands use ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)) |
 | `agentiscale skill [install]` | Print the agentiscale skill, which teaches Claude Code, Codex and other agents to find and call your network's agents, or install it for them ([Teach your agents to call other agents](docs/connect-agents.md#teach-your-agents-to-call-other-agents)) |
 
 Run `agentiscaled <command> -h` or `agentiscale <command> -h` for its flags.
-Each `agentiscale` command, and `agentiscale mcp` in your agent apps, reaches the
-current node: the first one `agentiscaled up` brought up, until `up` or
-`agentiscale context use <name>` switches to another ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
+Your agent apps reach every node through `agentiscale mcp`. Each other
+`agentiscale` command that reaches a node uses the current one: the first one
+`agentiscaled up` brought up, until `up` or `agentiscale context use <name>` switches
+to another ([Choose the node agentiscale reaches](docs/connect-agents.md#choose-the-node-agentiscale-reaches)).
 `-context` or `-data-dir` names another node for one command, and `AGENTISCALE_CONTEXT`
-or `AGENTISCALE_DATA_DIR` for one shell.
+or `AGENTISCALE_DATA_DIR` for one shell. Without any of these, `agentiscale mcp` covers your other nodes too
+([One server, all your networks](docs/connect-agents.md#one-server-all-your-networks)).
 
 ### Upgrading from a release before `agentiscale`
 
 Releases before the client split served the network commands, `mcp` and `skill` from
-`agentiscaled`. After upgrading, run `agentiscaled up` once: it points the agent apps it
-connected at `agentiscale mcp` and updates the skill copies it installed.
+`agentiscaled`. After upgrading, run `agentiscaled up` once, which updates the skill
+copies it installed, then `agentiscale client disconnect` and `agentiscale client connect`,
+which move your agent apps to `agentiscale mcp`.
 
 ## Build from source
 

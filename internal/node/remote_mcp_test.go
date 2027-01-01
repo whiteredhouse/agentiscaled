@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -60,7 +59,7 @@ func TestRemoteMCPToolThroughStdio(t *testing.T) {
 		if _, err := enrollOnly(ctx, c); err != nil {
 			t.Fatalf("enroll %s: %v", name, err)
 		}
-		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Clients: "none", Foreground: true, ConfigFile: configFile, MeshURL: mesh.PublicURL()})
+		writeSettings(t, dir, settings{Listen: c.listen, LogLevel: "info", Foreground: true, ConfigFile: configFile, MeshURL: mesh.PublicURL()})
 		startNode(t, dir).waitLog(t, "agentiscaled running", 30*time.Second)
 		return dir
 	}
@@ -68,14 +67,7 @@ func TestRemoteMCPToolThroughStdio(t *testing.T) {
 	node("node-b", nodeConfig)
 
 	// The client starts `agentiscale mcp` for A and speaks to it on stdio.
-	cmd := exec.Command(os.Args[0], "mcp", "-data-dir", a)
-	cmd.Env = append(os.Environ(), "AGENTISCALED_TEST_MCP=1")
-	cmd.Stderr = os.Stderr
-	session, err := mcp.NewClient(&mcp.Implementation{Name: "client", Version: "test"}, nil).Connect(ctx, &mcp.CommandTransport{Command: cmd}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
+	session, _ := startMCP(t, ctx, t.TempDir(), "-data-dir", a)
 	text := func(res *mcp.CallToolResult) string {
 		var b strings.Builder
 		for _, c := range res.Content {

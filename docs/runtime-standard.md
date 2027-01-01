@@ -190,7 +190,7 @@ rules keep what strangers write from reaching what you have, and a part met
 is a way in. The code keeps
 one record of the rules each runtime meets (`runtimeRules` in
 `internal/node/runtime_rules.go`, and `platformRules` for the level rules on
-each system) and of the rules each feature needs (`channelRules`), and turns a
+each system, whose RT-LVL-9 comes from the `agentrules` package) and of the rules each feature needs (`channelRules`), and turns a
 feature on from them, never from a runtime's name. A test (`internal/node/standard_test.go`) checks that record against
 the status table, and the lists below against the code. A runtime that
 comes to meet a feature's rules gets the feature by updating its row and

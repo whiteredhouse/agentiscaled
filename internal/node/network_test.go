@@ -183,19 +183,19 @@ func (c *callingRuntime) Run(ctx context.Context, _ string, req taskRequest) (tu
 	if err := call("list_agents", nil, &agents); err != nil {
 		return turnResult{}, err
 	}
-	if len(agents.Agents) != 1 || agents.Agents[0] != (agentRow{Service: "helper"}) {
+	if len(agents.Agents) != 1 || agents.PeerID == "" || agents.Agents[0] != (agentRow{Service: "helper", PeerID: agents.PeerID}) {
 		return turnResult{}, errors.New("list_agents: " + jsonString(agents))
 	}
 	var self caller.Task
-	if err := call("send_task", map[string]any{"service": "caller", "text": "loop"}, &self); err == nil || !strings.Contains(err.Error(), "cannot send tasks to itself") {
+	if err := call("send_task", map[string]any{"service": "caller", "peer_id": agents.PeerID, "text": "loop"}, &self); err == nil || !strings.Contains(err.Error(), "cannot send tasks to itself") {
 		return turnResult{}, errors.New("sending a task to itself: " + jsonString(self))
 	}
 	var sent, done caller.Task
-	if err := call("send_task", map[string]any{"service": "helper", "text": "help with " + req.Text}, &sent); err != nil {
+	if err := call("send_task", map[string]any{"service": "helper", "peer_id": agents.PeerID, "text": "help with " + req.Text}, &sent); err != nil {
 		return turnResult{}, err
 	}
 	c.helper.release <- "helped"
-	if err := call("get_task", map[string]any{"service": "helper", "task_id": sent.TaskID, "wait_seconds": 10}, &done); err != nil {
+	if err := call("get_task", map[string]any{"service": "helper", "peer_id": agents.PeerID, "task_id": sent.TaskID, "wait_seconds": 10}, &done); err != nil {
 		return turnResult{}, err
 	}
 	if done.Terminal != "completed" {
@@ -459,7 +459,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	}
 	first, endFirst := turn("parent")
 	helperRT.ask <- "Which file?"
-	child, err := toolCall(first, "send_task", map[string]any{"service": "helper", "text": "child"})
+	child, err := toolCall(first, "send_task", map[string]any{"service": "helper", "peer_id": pid, "text": "child"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -468,7 +468,7 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 	endFirst()
 	next, endNext := turn("parent")
 	defer endNext()
-	if got, err := toolCall(next, "get_task", map[string]any{"service": "helper", "task_id": child.TaskID}); err != nil || got.State != "input_required" {
+	if got, err := toolCall(next, "get_task", map[string]any{"service": "helper", "peer_id": pid, "task_id": child.TaskID}); err != nil || got.State != "input_required" {
 		t.Fatalf("the task's next turn following its own task: %+v %v", got, err)
 	}
 	other, endOther := turn("other")
@@ -483,9 +483,9 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 			tool string
 			args map[string]any
 		}{
-			{"get_task", map[string]any{"service": "helper", "task_id": id}},
-			{"cancel_task", map[string]any{"service": "helper", "task_id": id}},
-			{"send_task", map[string]any{"service": "helper", "task_id": id, "text": "an answer"}},
+			{"get_task", map[string]any{"service": "helper", "peer_id": pid, "task_id": id}},
+			{"cancel_task", map[string]any{"service": "helper", "peer_id": pid, "task_id": id}},
+			{"send_task", map[string]any{"service": "helper", "peer_id": pid, "task_id": id, "text": "an answer"}},
 		} {
 			if _, err := toolCall(other, call.tool, call.args); err == nil || !strings.Contains(err.Error(), "not one you sent") {
 				t.Errorf("%s on task %s of another: %v", call.tool, id, err)
@@ -509,14 +509,14 @@ func TestHostedAgentCallsAnotherAgent(t *testing.T) {
 
 	// A call in flight ends with its grant, without waiting for the peer:
 	// here a get_task that would wait 40 seconds for a busy helper.
-	slow, err := toolCall(next, "send_task", map[string]any{"service": "helper", "text": "slow"})
+	slow, err := toolCall(next, "send_task", map[string]any{"service": "helper", "peer_id": pid, "text": "slow"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	nextPrompt()
 	stuck := make(chan error, 1)
 	go func() {
-		_, err := toolCall(next, "get_task", map[string]any{"service": "helper", "task_id": slow.TaskID, "wait_seconds": 40})
+		_, err := toolCall(next, "get_task", map[string]any{"service": "helper", "peer_id": pid, "task_id": slow.TaskID, "wait_seconds": 40})
 		stuck <- err
 	}()
 	time.Sleep(300 * time.Millisecond)

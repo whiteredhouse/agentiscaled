@@ -1173,17 +1173,17 @@ func TestSaveAndRestartTakesTheSettingsAsTheyAreNow(t *testing.T) {
 		t.Errorf("saved: %+v", after.Agents)
 	}
 
-	// Only the clients changed: they are kept.
+	// Only another setting changed: it is kept.
 	now = read
-	now.Clients = "codex"
+	now.LogLevel = "debug"
 	writeSettings(t, def, now)
 	changed := slices.Clone(read.Agents)
 	changed[0].Description = "Changed."
 	if _, err := applyAgents(shortCtx(t), agentEdit{dataDir: def, saved: read, agents: changed}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if after, _ := loadSettings(def); after.Clients != "codex" || after.Agents[0].Description != "Changed." || sup.starts != 1 {
-		t.Errorf("saved: clients %q, %+v, %d starts", after.Clients, after.Agents[0], sup.starts)
+	if after, _ := loadSettings(def); after.LogLevel != "debug" || after.Agents[0].Description != "Changed." || sup.starts != 1 {
+		t.Errorf("saved: log level %q, %+v, %d starts", after.LogLevel, after.Agents[0], sup.starts)
 	}
 }
 

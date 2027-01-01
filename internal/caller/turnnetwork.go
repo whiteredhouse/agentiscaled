@@ -232,12 +232,18 @@ func (t *turnNetwork) call(ctx context.Context, name string, args any, out any, 
 	return text.String(), nil
 }
 
-// agents lists the agents the turn may call: this node's without a peer
-// ID, the others' with theirs.
+// agents lists the agents the turn may call, this node's and the others'. A
+// node from before every row had a peer ID, which runs on after an upgrade
+// until it restarts, leaves out its own on its agents' rows.
 func (t *turnNetwork) agents(ctx context.Context) (AgentList, error) {
 	var list AgentList
 	if _, err := t.call(ctx, "list_agents", map[string]any{}, &list, nil); err != nil {
 		return AgentList{}, err
+	}
+	for i := range list.Agents {
+		if list.Agents[i].PeerID == "" {
+			list.Agents[i].PeerID = list.PeerID
+		}
 	}
 	return list, nil
 }
@@ -249,7 +255,7 @@ func (t *turnNetwork) localAgents(ctx context.Context) (LocalInfo, error) {
 	}
 	info := LocalInfo{PeerID: list.PeerID}
 	for _, row := range list.Agents {
-		if row.PeerID != "" {
+		if row.PeerID != list.PeerID {
 			continue
 		}
 		info.Services = append(info.Services, row.Service)
@@ -294,7 +300,7 @@ func (t *turnNetwork) remoteAgents(ctx context.Context, name AgentName, self str
 	}
 	var rows []AgentRow
 	for _, row := range list.Agents {
-		if row.PeerID != "" && row.PeerID != self && (name == "" || row.Service == name) {
+		if row.PeerID != self && (name == "" || row.Service == name) {
 			rows = append(rows, row)
 		}
 	}

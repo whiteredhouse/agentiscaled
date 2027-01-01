@@ -38,7 +38,7 @@ func (h *hangingRuntime) Run(ctx context.Context, _ string, req taskRequest) (tu
 // sendingRuntime sends the helper a task without waiting for it, as
 // `task send -no-wait` does, and then ends its turn, or works on until its
 // task is cancelled when the task's text is "stay".
-// With peer, it sends to the helper of that node.
+// It sends to the helper of the node peer.
 type sendingRuntime struct {
 	sending, sent chan string
 	peer          string
@@ -64,10 +64,7 @@ func (s *sendingRuntime) Run(ctx context.Context, _ string, req taskRequest) (tu
 		session.Close()
 	}()
 	s.sending <- req.Text
-	args := map[string]any{"service": "helper", "text": req.Text}
-	if s.peer != "" {
-		args["peer_id"] = s.peer
-	}
+	args := map[string]any{"service": "helper", "peer_id": s.peer, "text": req.Text}
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "send_task", Arguments: args})
 	if ctx.Err() != nil {
 		return turnResult{}, ctx.Err()
@@ -107,6 +104,7 @@ func TestEndedTaskCancelsTheTasksItSent(t *testing.T) {
 		}
 		return holdingFront(t, target, &hold)
 	})
+	sender.peer = m.pid
 	callerTarget := caller.Target{Service: "caller"}
 
 	recv := func(what string, ch chan string) string {

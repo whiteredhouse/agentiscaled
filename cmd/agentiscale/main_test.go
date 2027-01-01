@@ -63,7 +63,7 @@ func TestCommands(t *testing.T) {
 // owner before it reads any flag.
 func TestTurnRefusesOwnerCommands(t *testing.T) {
 	turn := []string{"AGENTISCALE_NETWORK_URL=http://127.0.0.1:1/mcp", "AGENTISCALE_NETWORK_TOKEN=t"}
-	for _, args := range [][]string{{"mcp"}, {"skill", "install"}, {"network", "tool", "find"}} {
+	for _, args := range [][]string{{"mcp"}, {"client", "connect"}, {"skill", "install"}, {"network", "tool", "find"}} {
 		out, err := run(t, turn, args...)
 		if err == nil || !strings.Contains(out, "is not open to an agent's task") {
 			t.Errorf("%q in a turn: %v\n%s", args, err, out)

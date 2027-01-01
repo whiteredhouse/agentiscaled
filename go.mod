@@ -8,6 +8,7 @@ require (
 	github.com/eclipse-biscuit/biscuit-go/v2 v2.2.2
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/agentmesh v0.4.0
+	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
 	github.com/landlock-lsm/go-landlock v0.11.2
 	github.com/libp2p/go-libp2p v0.52.0
@@ -16,6 +17,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/multiformats/go-multiaddr v0.16.1
 	github.com/rivo/uniseg v0.4.7
+	github.com/whiteredhouse/agentiscaled/agentrules v0.0.0
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.64.0
@@ -72,7 +74,6 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/gopacket v1.1.19 // indirect
-	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.25 // indirect
 	github.com/googleapis/gax-go/v2 v2.27.0 // indirect
@@ -211,3 +212,6 @@ replace github.com/google/agentmesh => github.com/whiteredhouse/agentmesh v0.0.0
 // task updates outside a request. See AGENTISCALE.md on the fork's
 // agentiscale branch.
 replace github.com/a2aproject/a2a-go/v2 => github.com/whiteredhouse/a2a-go/v2 v2.0.0-20261215030523-b3b07b062f94
+
+// A module of its own in this repository.
+replace github.com/whiteredhouse/agentiscaled/agentrules => ./agentrules

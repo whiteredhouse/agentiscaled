@@ -45,6 +45,10 @@ func RuntimeConfigDirOf(dir, defaultDir string) (string, error) {
 	return filepath.Join(home, defaultDir), nil
 }
 
+// SettingsFile is the file in a node's data directory that `agentiscaled up`
+// keeps the node's settings in.
+const SettingsFile = "agentiscaled.json"
+
 const HaltFile = "node-halted.json"
 
 // Halt records why the node stopped retrying its network.

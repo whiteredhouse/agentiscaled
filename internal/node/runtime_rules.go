@@ -3,6 +3,8 @@ package node
 import (
 	goruntime "runtime"
 	"slices"
+
+	"github.com/whiteredhouse/agentiscaled/agentrules"
 )
 
 // Rules of the runtime standard (docs/runtime-standard.md) that features of
@@ -32,14 +34,27 @@ var levelRules = []string{"RT-LVL-1", "RT-LVL-2", "RT-LVL-3", "RT-LVL-4", "RT-LV
 // the other rules: Yes in the standard's status by platform, which
 // TestStandardRuntimeRules checks against this.
 // Where the node refuses os and vm, the runtime meets RT-LVL-1 by that
-// refusal alone.
-var platformRules = map[string]map[string][]string{
+// refusal alone. RT-LVL-9 is agentrules' to say (onOwnMachine).
+var platformRules = onOwnMachine(map[string]map[string][]string{
 	"codex":    {"linux": heldAtOS, "darwin": heldAtOS},
-	"claude":   {"linux": append([]string{ruleOwnMachine}, heldAtOS...), "darwin": heldAtOS},
+	"claude":   {"linux": heldAtOS, "darwin": heldAtOS},
 	"agy":      {"linux": levelRefused, "darwin": levelRefused},
 	"opencode": {"linux": levelRefused, "darwin": levelRefused},
 	"grok":     {"linux": levelRefused, "darwin": levelRefused},
 	"acp":      {"linux": levelRefused, "darwin": levelRefused},
+})
+
+// onOwnMachine adds RT-LVL-9 to rules for the runtimes that run on a machine
+// of the agent's own (agentrules.OwnVMRuntimes).
+func onOwnMachine(rules map[string]map[string][]string) map[string]map[string][]string {
+	for rt, systems := range rules {
+		for goos, met := range systems {
+			if slices.Contains(agentrules.OwnVMRuntimes(goos), rt) {
+				systems[goos] = append(slices.Clone(met), ruleOwnMachine)
+			}
+		}
+	}
+	return rules
 }
 
 var (

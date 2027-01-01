@@ -64,7 +64,18 @@ func TestClientDataDirPrecedence(t *testing.T) {
 		{"task cancel", nil, []string{ref}, func(ctx context.Context, args []string) error {
 			return RunTaskCancel(ctx, args, io.Discard, io.Discard)
 		}},
-		{"mcp", nil, nil, RunMCP},
+		{"mcp", nil, nil, func(ctx context.Context, args []string) error {
+			// The server starts whatever its node's state; its calls say it.
+			dir, only, err := mcpNode(args)
+			if err != nil {
+				return err
+			}
+			found, err := newBridge(dir, only, 0).nodes.look(ctx)
+			if err != nil {
+				return err
+			}
+			return found.defaultProblem
+		}},
 	} {
 		t.Run(command.name, func(t *testing.T) {
 			for _, tc := range []struct {

@@ -1027,3 +1027,10 @@ func runtimeTitle(rt string) string {
 	}
 	return rt
 }
+
+// parseInterleaved parses flags given before, between or after the
+// arguments, and answers the arguments; "--" ends the flags, so that an
+// argument such as a message can start with a dash.
+func parseInterleaved(fs *flag.FlagSet, args []string) ([]string, error) {
+	return cli.ParseInterleaved(fs, args)
+}

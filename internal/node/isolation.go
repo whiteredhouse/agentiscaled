@@ -25,6 +25,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/agentmesh/sdk/meshnet"
 	"github.com/google/uuid"
+	"github.com/whiteredhouse/agentiscaled/agentrules"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 	"github.com/whiteredhouse/agentiscaled/internal/sandbox"
 	"golang.org/x/net/http/httpproxy"
@@ -336,17 +337,23 @@ func isolationRefusal(a agentConfig) error {
 
 // vmRefusal is isolationRefusal at vm: the node makes no VM, so it holds
 // the level only where the machine is the agent's own (ownVM), and only for
-// a runtime whose own settings hold its runs there (RT-LVL-9).
+// a runtime whose own settings hold its runs there (RT-LVL-9), which
+// agentrules decides, for programs that prepare an agent for such a machine
+// too.
 func vmRefusal(a agentConfig) error {
-	switch {
-	case !a.ownVM:
+	if !a.ownVM {
 		return errors.New("this node can't run an agent at -isolation vm yet: use -isolation os or none")
-	case a.policy().OwnerConfig:
+	}
+	err := agentrules.CheckOwnVM(levelSystem, agentrules.OwnVMAgent{Runtime: a.Runtime, ACP: a.runsACP(), OwnConfig: !a.policy().OwnerConfig})
+	switch {
+	case errors.Is(err, agentrules.ErrOwnVMOwnerConfig):
 		return errors.New("-own-vm needs the agent's own configuration: set the agent's -owner-config=false")
-	case a.runsACP():
+	case errors.Is(err, agentrules.ErrOwnVMACP):
 		return errors.New("-own-vm can't run an ACP agent: nothing would hold its runs read-only")
-	case !runtimeMeets(a.Runtime, []string{ruleOwnMachine}):
+	case errors.Is(err, agentrules.ErrOwnVMRuntime):
 		return fmt.Errorf("-own-vm can't run %s on %s: without the node's sandbox nothing would hold its runs read-only", a.Runtime, levelSystem)
+	case err != nil:
+		return fmt.Errorf("-own-vm can't run the agent: %w", err)
 	case a.gateway != nil && isolationManifests[a.Runtime].gateway == nil:
 		return errNoGateway
 	}

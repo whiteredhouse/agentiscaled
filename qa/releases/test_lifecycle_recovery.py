@@ -47,7 +47,10 @@ class SavedOptionsTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 resumed = dict(saved, **changes)
                 self.assertEqual(expected_after_up(saved, resumed, service) == resumed, same)
-        # What was recorded before has to stay.
+        # The -clients choice may move out of the node's options.
+        moved = {"log_level": "info", "service": service}
+        self.assertEqual(expected_after_up(dict(moved, clients="none"), moved, service), moved)
+        # What else was recorded before has to stay.
         saved = {"clients": "claude", "service": "agentiscaled.service"}
         for resumed in (dict(saved, clients="none"), dict(saved, service=service), {}):
             with self.subTest(resumed=resumed):

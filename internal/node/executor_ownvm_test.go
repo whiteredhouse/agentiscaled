@@ -3,6 +3,8 @@ package node
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/whiteredhouse/agentiscaled/agentrules"
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
 )
 
@@ -66,6 +69,34 @@ func TestOwnVMRefusal(t *testing.T) {
 	levelSystem = "darwin"
 	if err := isolationRefusal(ownVMAgent(nil)); err == nil || !strings.Contains(err.Error(), "on darwin") {
 		t.Errorf("claude on its own machine on macOS: %v", err)
+	}
+}
+
+// TestOwnVMRulesReadTheSavedSettings: a program that checks an agent's saved
+// settings with agentrules gets the node's own answer.
+func TestOwnVMRulesReadTheSavedSettings(t *testing.T) {
+	system := levelSystem
+	t.Cleanup(func() { levelSystem = system })
+	levelSystem = "linux"
+	for _, rt := range slices.Sorted(maps.Keys(runtimes)) {
+		for _, acp := range []bool{false, true} {
+			for _, own := range []bool{false, true} {
+				a := agentConfig{Name: "helper", UID: "uid-1", Runtime: rt, ACP: acp, OwnConfig: own}
+				saved, err := json.Marshal(a)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var read agentrules.OwnVMAgent
+				if err := json.Unmarshal(saved, &read); err != nil {
+					t.Fatal(err)
+				}
+				a.Isolation, a.ownVM = isolationVM, true
+				node, rules := isolationRefusal(a), agentrules.CheckOwnVM("linux", read)
+				if (node == nil) != (rules == nil) {
+					t.Errorf("%s: the node says %v, agentrules %v", saved, node, rules)
+				}
+			}
+		}
 	}
 }
 

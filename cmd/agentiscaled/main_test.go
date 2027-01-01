@@ -19,7 +19,7 @@ func TestSingularCommandGroups(t *testing.T) {
 	t.Setenv("AGENTISCALED_TEST_MAIN", "1")
 	t.Setenv("PATH", t.TempDir())
 	dataDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dataDir, "agentiscaled.json"), []byte(`{"clients":"none"}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dataDir, "agentiscaled.json"), []byte(`{}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -28,7 +28,6 @@ func TestSingularCommandGroups(t *testing.T) {
 		want             string
 	}{
 		{"agent", "agents", []string{"list", "-data-dir", dataDir}, "agentiscaled agent add"},
-		{"client", "clients", []string{"list", "-data-dir", dataDir}, "codex"},
 		{"runtime", "runtimes", []string{"list"}, "RUNTIME"},
 	} {
 		t.Run(tc.singular, func(t *testing.T) {
@@ -48,7 +47,7 @@ func TestSingularCommandGroups(t *testing.T) {
 // names the command to run instead.
 func TestClientCommandsAreAgentiscales(t *testing.T) {
 	t.Setenv("AGENTISCALED_TEST_MAIN", "1")
-	for _, cmd := range []string{"network", "task", "mcp", "skill"} {
+	for _, cmd := range []string{"network", "task", "mcp", "client", "skill", "context"} {
 		out, err := exec.Command(os.Args[0], cmd, "x").CombinedOutput()
 		if err == nil || !strings.Contains(string(out), `unknown command "`+cmd+`": the client, agentiscale, has it (agentiscale `+cmd+`)`) {
 			t.Errorf("%s: %v\n%s", cmd, err, out)
@@ -87,7 +86,6 @@ func TestCommandsStopWithoutAKnownNode(t *testing.T) {
 	t.Setenv("AGENTISCALE_CONTEXT", "nope")
 	for _, args := range [][]string{
 		{"up", "-y"}, {"run"}, {"down"}, {"reset"}, {"status"},
-		{"client", "list"}, {"client", "connect"}, {"client", "disconnect"},
 		{"agent", "list"}, {"agent", "add", "codex", "-y"}, {"agent", "set", "x"}, {"agent", "rename", "x", "y"},
 		{"agent", "remove", "x"}, {"agent", "drain", "x"}, {"agent", "undrain", "x"},
 	} {
