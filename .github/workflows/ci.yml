@@ -23,9 +23,15 @@ jobs:
         with:
           cache: vet
       - name: Format
-        run: test -z "$(gofmt -l cmd)"
+        run: test -z "$(gofmt -l cmd agentrules)"
       - name: Vet
         run: go vet ./...
+      - name: Vet and test agentrules
+        # A module of its own, which ./... leaves out.
+        run: |
+          go -C agentrules mod tidy -diff
+          go -C agentrules vet ./...
+          go -C agentrules test -race -count=1 ./...
 
   test:
     runs-on: ubuntu-latest
