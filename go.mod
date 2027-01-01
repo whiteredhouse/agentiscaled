@@ -17,6 +17,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/multiformats/go-multiaddr v0.16.1
 	github.com/rivo/uniseg v0.4.7
+	github.com/whiteredhouse/agentiscaled/agentrules v0.0.0
 	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/mod v0.43.0
 	golang.org/x/net v0.64.0
@@ -211,3 +212,6 @@ replace github.com/google/agentmesh => github.com/whiteredhouse/agentmesh v0.0.0
 // task updates outside a request. See AGENTISCALE.md on the fork's
 // agentiscale branch.
 replace github.com/a2aproject/a2a-go/v2 => github.com/whiteredhouse/a2a-go/v2 v2.0.0-20261215030523-b3b07b062f94
+
+// A module of its own in this repository.
+replace github.com/whiteredhouse/agentiscaled/agentrules => ./agentrules
