@@ -109,6 +109,8 @@ type execConfig struct {
 	// ownVM says the machine is the agent's alone (ownVMUsage): the agent
 	// runs at vm, whatever level it is saved with.
 	ownVM bool
+	// gateway, when set, is what the agent reaches its model through, at vm.
+	gateway *modelGateway
 	// runtime, when set, runs the agent's tasks in place of its CLI: for
 	// tests of what the executor does around them.
 	runtime runtime
@@ -128,6 +130,9 @@ func RunExec(ctx context.Context, args []string) error {
 	idleExit := fs.Duration("idle-exit", 15*time.Minute, "Stop once the agent has had no task, and the trigger inbox no event, for this long")
 	relayOnly := fs.Bool("github-relay-only", false, "Take GitHub events only when the control service reads and posts GitHub for the node, which then never holds a GitHub token")
 	ownVM := fs.Bool("own-vm", false, ownVMUsage)
+	gatewayURL := fs.String("model-gateway", "", "With -own-vm, the gateway the agent reaches its model through, https://host:port/path, directly and not through a proxy. The gateway holds the model's real key: the agent's runs get only the gateway's own, and the agent needs no sign-in")
+	gatewayKeyPath := fs.String("model-gateway-key-path", "", "File holding the key the gateway knows this agent by, which the executor deletes once it has read it; or a pipe. The agent's runs can read this key")
+	gatewayCAPath := fs.String("model-gateway-ca-path", "", "File holding CA certificates (PEM) to trust for the gateway besides the usual ones; it must stay in place while the executor runs")
 	setup := func(err error) error { return &execError{code: ExecExitSetup, err: err} }
 	if err := cli.Parse(fs, args); err != nil {
 		return setup(err)
@@ -143,6 +148,12 @@ func RunExec(ctx context.Context, args []string) error {
 		return setup(errors.New("-link-ca-path is required"))
 	case *idleExit <= 0:
 		return setup(errors.New("-idle-exit must be positive"))
+	case *gatewayURL != "" && !*ownVM:
+		return setup(errors.New("-model-gateway needs -own-vm"))
+	case (*gatewayURL == "") != (*gatewayKeyPath == ""):
+		return setup(errors.New("-model-gateway and -model-gateway-key-path go together"))
+	case *gatewayCAPath != "" && *gatewayURL == "":
+		return setup(errors.New("-model-gateway-ca-path needs -model-gateway"))
 	}
 	// The credential is read before any agent process runs, and kept
 	// where none inherits it or finds it: not in its file, nor open, nor in
@@ -157,8 +168,7 @@ func RunExec(ctx context.Context, args []string) error {
 			return setup(fmt.Errorf("-own-vm: keep the link's credential from the agent: %w", err))
 		}
 	}
-	// The rest of the link is checked first: reading the credential
-	// deletes it.
+	// The rest is checked first: reading a credential deletes it.
 	ca, err := os.ReadFile(*caPath)
 	if err != nil {
 		return setup(fmt.Errorf("-link-ca-path: %w", err))
@@ -167,10 +177,22 @@ func RunExec(ctx context.Context, args []string) error {
 	if err != nil {
 		return setup(err)
 	}
+	var gateway *modelGateway
+	if *gatewayURL != "" {
+		if gateway, err = newModelGateway(*gatewayURL, *gatewayCAPath); err != nil {
+			return setup(err)
+		}
+		if gateway.key, err = takeSecret(*gatewayKeyPath); err != nil {
+			return setup(fmt.Errorf("-model-gateway-key-path: %w", err))
+		}
+		if gateway.key == "" || strings.ContainsAny(gateway.key, "\x00\r\n") {
+			return setup(errors.New("-model-gateway-key-path: the file is not one line of a key"))
+		}
+	}
 	if lc.token, err = takeSecret(*tokenPath); err != nil {
 		return setup(fmt.Errorf("-link-token-path: %w", err))
 	}
-	c := execConfig{dataDir: *dataDir, agent: *agent, idleExit: *idleExit, relayOnly: *relayOnly, ownVM: *ownVM}
+	c := execConfig{dataDir: *dataDir, agent: *agent, idleExit: *idleExit, relayOnly: *relayOnly, ownVM: *ownVM, gateway: gateway}
 	return runExec(ctx, c, func(ctx context.Context) (execLink, error) {
 		return dialTaskLink(ctx, func(ctx context.Context) (*yamux.Session, error) { return openLinkSession(ctx, lc) })
 	})
@@ -268,7 +290,7 @@ func runExec(ctx context.Context, c execConfig, dial func(context.Context) (exec
 	if c.ownVM {
 		// vm is the highest level, so this never runs the agent lower
 		// than its owner chose (RT-LVL-1).
-		a.Isolation, a.ownVM = isolationVM, true
+		a.Isolation, a.ownVM, a.gateway = isolationVM, true, c.gateway
 		log.Printf("executor: this machine is the agent's own (-own-vm): agent %s runs at -isolation vm", caller.QuotedAgentName(a.effectiveName()))
 	}
 	// It alone runs from the data directory, as a node does (ownDataDir).
