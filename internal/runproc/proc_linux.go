@@ -57,6 +57,9 @@ func readStat(pid int) (proc, bool) {
 	return proc{pid: pid, ppid: ppid, sid: sid, start: start, zombie: f[0][0] == 'Z' || f[0][0] == 'X'}, true
 }
 
+// readProc reads process pid, if it is in the process table.
+func readProc(pid int) (proc, bool) { return readStat(pid) }
+
 // pidfdOpen and pidfdSendSignal are unix's; tests make them fail.
 var (
 	pidfdOpen       = unix.PidfdOpen

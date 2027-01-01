@@ -103,6 +103,12 @@ func TestMain(m *testing.M) {
 		runTestTool(pidFile)
 		return
 	}
+	// A process that calls the sockets of the node of this data directory
+	// (TestNodeRefusesItsRunsOnItsSockets).
+	if dir := os.Getenv("AGENTISCALED_TEST_SOCKETS"); dir != "" {
+		fmt.Println(callSockets(dir))
+		return
+	}
 	// agentiscaled exec, as its own process (TestExecHidesItsCredential).
 	if os.Getenv("AGENTISCALED_TEST_EXEC") == "1" {
 		err := RunExec(context.Background(), os.Args[1:])

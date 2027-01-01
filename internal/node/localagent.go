@@ -271,6 +271,7 @@ func serveLocalAgentFrom(ctx context.Context, peerID string, authorize localAuth
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, agentSocketContextKey{}, c.LocalAddr().Network() == "unix")
 	}}
+	refuseAgentRuns(server, "local agent API")
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("local agent API: %v", err)

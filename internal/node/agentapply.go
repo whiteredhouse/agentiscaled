@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/whiteredhouse/agentiscaled/internal/caller"
@@ -268,6 +269,10 @@ func askNodeReload(ctx context.Context, dataDir string, r reloadRequest) (reload
 		return answer, nil
 	case http.StatusNotFound, http.StatusMethodNotAllowed:
 		return reloadAnswer{}, errReloadUnavailable
+	case http.StatusForbidden:
+		// refuseAgentRun's answer, in plain text: the node changed nothing.
+		why, _ := io.ReadAll(limited)
+		return reloadAnswer{}, &reloadError{Kind: reloadRefused, Err: "the node refused the change: " + strings.TrimSpace(string(why))}
 	}
 	var rerr reloadError
 	if err := json.NewDecoder(limited).Decode(&rerr); err != nil || rerr.Kind == "" {

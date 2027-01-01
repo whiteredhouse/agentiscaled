@@ -499,7 +499,8 @@ func nodeAPIPath(u *url.URL) bool {
 }
 
 // serveOverLink serves socket by forwarding each request for the node API
-// (nodeAPIPath) over the link to its far end.
+// (nodeAPIPath) over the link to its far end, and refuses the agent's runs,
+// as the node's own socket does.
 func serveOverLink(ctx context.Context, socket string, link execLink) (*http.Server, error) {
 	// Only a socket no one listens on, left from an earlier run, makes way.
 	ln, err := listenSocket(socket, "node API")
@@ -523,6 +524,7 @@ func serveOverLink(ctx context.Context, socket string, link execLink) (*http.Ser
 		proxy.ServeHTTP(w, r)
 	})
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	refuseAgentRuns(srv, "node API over the link")
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("node API over the link: %v", err)

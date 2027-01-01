@@ -1169,6 +1169,15 @@ what it starts, as Codex does for MCP servers), keep to the run (see
 [Agents call other agents](#agents-call-other-agents)): your own agentiscale MCP
 server, which your configuration may start for the run, refuses to serve there, so
 the agent cannot send tasks with your rights through it.
+The node checks this too, on Linux and macOS: it refuses any connection on its
+own sockets (`mesh.sock` and `agent.sock`) from a process of a run it started,
+whatever that process's environment or sandbox, and its log says so. This stops
+ordinary use of the sockets, not an agent that sets out to get around it. With
+your configuration (`-owner-config`, at `-isolation none`) an agent can still have
+a process outside its run connect, detach from the run where runs have no cgroup
+(macOS, or a node that is not a systemd service), leave the work to a program
+that already runs, as Grok Build 2 does with its background service, or read the node's key and the
+HTTP API's token in the data folder. `-isolation os` keeps it from all of these.
 A repeated message ID from the same node is refused instead of run
 again, also after node B restarts (`<data-dir>/agents/<service-key>/tasks-delivered.jsonl`). Incomplete
 final log writes are repaired before new tasks start. A malformed completed
